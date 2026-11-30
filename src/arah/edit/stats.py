@@ -289,6 +289,15 @@ def _sqrt_ratio(num: int, den: int, e2: int = 0) -> float:
         return math.inf
 
 
+def _two_sum(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``a + b == s + e`` exactly (Knuth's TwoSum), unless ``s`` overflows."""
+    s = a + b
+    bv = s - a
+    av = s - bv
+    e = (a - av) + (b - bv)
+    return s, e
+
+
 def _two_diff(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """``a - b == s + e`` exactly (Knuth's TwoSum), unless ``s`` overflows."""
     s = a - b
@@ -336,33 +345,124 @@ def _int_block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, acc: _Acc) -> N
         acc.max_int_delta = max(acc.max_int_delta, int(_int_abs_diff(xo[neq], xn[neq]).max()))
 
 
-def _complex_max_sq(xo: np.ndarray, xn: np.ndarray) -> Fraction | None:
-    """The exact largest ``|xn - xo|**2`` (``None`` if a difference overflows).
+_SPLITTER = float(2**27 + 1)
 
-    Differences are split exactly (TwoSum); an approximate magnitude picks the candidates
-    within a relative 1e-9 of the largest, and only those (deduplicated) are evaluated
-    exactly with fractions, so the result never depends on the host's ``hypot``."""
+
+def _two_product(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``x * y == p + q`` exactly (Dekker's TwoProduct with Veltkamp's split), provided
+    nothing underflows or overflows (here ``|x|, |y| < 2`` and the caller accounts for
+    underflow)."""
+    c = _SPLITTER * x
+    xh = c - (c - x)
+    xl = x - xh
+    c = _SPLITTER * y
+    yh = c - (c - y)
+    yl = y - yh
+    p = x * y
+    q = ((xh * yh - p) + xh * yl + xl * yh) + xl * yl
+    return p, q
+
+
+def _exact_sq(sr: float, er: float, si: float, ei: float) -> Fraction:
+    dr = Fraction(sr) + Fraction(er)
+    di = Fraction(si) + Fraction(ei)
+    return dr * dr + di * di
+
+
+_SUM2_BOUND = 2.0**-96
+"""Relative bound on Sum2's error over the 12 product terms (gamma_10 * gamma_11 < 2**-99,
+with margin for the rounding of the absolute sum and of the comparison itself)."""
+
+_UNDERFLOW_SLACK = 2.0**-1000
+"""Absolute bound, in block-scaled units, on everything underflow can perturb: scaled
+inputs, Dekker error terms and Sum2 partial errors (each below a few times 2**-1074)."""
+
+
+def _complex_max_sq(xo: np.ndarray, xn: np.ndarray) -> Fraction | None:
+    """The exact largest ``|xn - xo|**2`` over the block (``None`` if a difference
+    overflows), vectorised, with exact rational arithmetic only for the provable contenders.
+
+    **Method and proof.**
+
+    1. *Exact differences.* TwoSum gives ``xn.real - xo.real == sr + er`` exactly (likewise
+       ``si + ei``) whenever ``sr`` is finite (Knuth; Shewchuk 1997, Theorem 7; exact also
+       under gradual underflow). An infinite ``sr`` or ``si`` means the difference overflows
+       and the block maximum is ``inf``.
+    2. *Exact scaling.* All four arrays are multiplied by ``2**-E``, with ``E`` the binary
+       exponent of the block's largest ``|sr|, |si|``, so every scaled value is below 1.
+       Scaling by a power of two is exact except where a result falls below 2**-1022.
+    3. *Exact products.* With ``a, b, c, d`` the scaled ``sr, er, si, ei``,
+       ``X = a*a + (2a)*b + b*b + c*c + (2c)*d + d*d``. Dekker's TwoProduct (Dekker 1971;
+       Shewchuk 1997, Theorem 18) writes each product exactly as two doubles. It needs no
+       overflow (all factors are below 2) and no underflow, so ``X`` is the exact sum of 12
+       doubles up to an absolute error below :data:`_UNDERFLOW_SLACK`.
+    4. *Tight enclosure.* Sum2 (Ogita, Rump and Oishi 2005, Proposition 4.5 and Lemma
+       4.4), a chain of TwoSums with the errors summed separately, gives an unevaluated
+       pair ``(s, sigma)`` with ``|X - (s + sigma)| <= gamma_10 * gamma_11 * sum(|t|)``,
+       which is below ``2**-99 * sum(|t|)``. The bound ``B = 2**-96 * sum(|t|) + slack``
+       covers it, the rounding of ``sum(|t|)``, and underflow.
+    5. *Filter that cannot drop the maximum.* Take any ``j`` with the largest ``s``. For an
+       element with ``X_i >= X_j``: ``s_i >= s_j / 2`` (both are within a factor
+       ``1 +- 2**-90`` of their ``X``), so ``s_i - s_j`` is exact (Sterbenz), and the
+       computed ``(s_i - s_j) + (sigma_i - sigma_j)`` is at least ``-(B_i + B_j)`` minus its
+       own rounding (below ``2**-100 * s_j``, folded into the tolerance). Every element
+       failing the test therefore has ``X_i < X_j <= max X``, and the survivors contain
+       every maximiser.
+    6. *Exact decision.* Survivors (``X`` within about ``2**-95`` of the maximum: in
+       practice equal values, deduplicated with one lexsort) are evaluated exactly as fractions
+       from the unscaled ``sr, er, si, ei``. Their maximum is the exact block maximum.
+
+    A lexicographic sort of non-overlapping expansions (as first proposed) does **not**
+    order them exactly. For example, ``(1, 2**-60)`` and ``(1 + 2**-52, 2**-60 - 2**-52)``
+    are both non-overlapping and have the same value, yet compare unequal. So the
+    enclosure above, whose proof only needs Sterbenz and the Sum2 bound, is used instead.
+
+    Verification: the TwoSum, Sterbenz and scaling facts were re-derived here. The
+    TwoProduct (Dekker 1971, Shewchuk 1997 Thm. 18) and Sum2 (Ogita-Rump-Oishi 2005) bounds
+    are cited from those papers and not re-proved. All of them are exercised against exact
+    ``Fraction`` references in the tests: phase rotations, parts 600 orders of magnitude
+    apart, exact ties ``x**2 + y**2 = N``, and subnormal differences.
+    """
     with np.errstate(over="ignore", invalid="ignore"):
         sr, er = _two_diff(xn.real, xo.real)
         si, ei = _two_diff(xn.imag, xo.imag)
-        approx = np.hypot(sr, si)
-    if not np.isfinite(approx).all():
+    if not (np.isfinite(sr).all() and np.isfinite(si).all()):
         return None
-    top = float(approx.max())
-    pick = approx >= top * (1 - 1e-9)
-    rows = np.stack([sr[pick], er[pick], si[pick], ei[pick]], axis=1)
-    sign = np.where(rows[:, 0] < 0, -1.0, 1.0)
-    rows[:, 0] *= sign
-    rows[:, 1] *= sign
-    sign = np.where(rows[:, 2] < 0, -1.0, 1.0)
-    rows[:, 2] *= sign
-    rows[:, 3] *= sign
-    best = Fraction(0)
-    for r_s, r_e, i_s, i_e in np.unique(rows, axis=0).tolist():
-        dr = Fraction(r_s) + Fraction(r_e)
-        di = Fraction(i_s) + Fraction(i_e)
-        best = max(best, dr * dr + di * di)
-    return best
+    top = max(float(np.abs(sr).max()), float(np.abs(si).max()))
+    if top == 0.0:
+        return Fraction(0)  # sr == si == 0 implies er == ei == 0
+    k = -math.frexp(top)[1]
+    with np.errstate(under="ignore"):
+        a, b = np.ldexp(sr, k), np.ldexp(er, k)
+        c, d = np.ldexp(si, k), np.ldexp(ei, k)
+        terms = (
+            *_two_product(a, a),
+            *_two_product(2 * a, b),
+            *_two_product(b, b),
+            *_two_product(c, c),
+            *_two_product(2 * c, d),
+            *_two_product(d, d),
+        )
+        s = terms[0]
+        sigma = np.zeros_like(s)
+        mag = np.abs(s)
+        for t in terms[1:]:
+            s, e = _two_sum(s, t)
+            sigma += e
+            mag += np.abs(t)
+    tol = _SUM2_BOUND * mag + _UNDERFLOW_SLACK
+    j = int(np.argmax(s))
+    keep = (s >= s[j] / 2) & ((s - s[j]) + (sigma - sigma[j]) >= -(tol + tol[j] + 2.0**-100 * s[j]))
+    cols = (sr[keep], er[keep], si[keep], ei[keep])
+    first = tuple(col[:1] for col in cols)
+    if all(bool((col == f0).all()) for col, f0 in zip(cols, first, strict=True)):
+        return _exact_sq(*(float(f0[0]) for f0 in first))  # all survivors are one value
+    order = np.lexsort(cols)
+    ordered = [col[order] for col in cols]
+    new_row = np.ones(order.size, dtype=bool)
+    new_row[1:] = np.any([col[1:] != col[:-1] for col in ordered], axis=0)
+    rows = zip(*(col[new_row].tolist() for col in ordered), strict=True)
+    return max(_exact_sq(*row) for row in rows)
 
 
 def _float_block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, size: int, acc: _Acc) -> None:
@@ -388,11 +488,12 @@ def _float_block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, size: int, ac
     n_both = int(np.count_nonzero(both))
     acc.changed_finite += n_both
     if n_both and dtype.is_complex:
-        sq = _complex_max_sq(xo[both], xn[both])
-        if sq is None:
-            acc.max_delta = math.inf
-        else:
-            acc.max_complex_sq = max(acc.max_complex_sq, sq)
+        if acc.max_delta != math.inf:  # once a difference overflowed, the max is inf
+            sq = _complex_max_sq(xo[both], xn[both])
+            if sq is None:
+                acc.max_delta = math.inf
+            else:
+                acc.max_complex_sq = max(acc.max_complex_sq, sq)
     elif n_both:
         with np.errstate(over="ignore", invalid="ignore"):
             d = np.abs(xn[both] - xo[both])  # one correctly rounded subtraction each

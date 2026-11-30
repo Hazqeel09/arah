@@ -8,6 +8,7 @@ import math
 import subprocess
 import sys
 import textwrap
+import time
 from fractions import Fraction
 
 import numpy as np
@@ -18,6 +19,7 @@ from hypothesis import strategies as st
 
 from arah import tensor_id
 from arah._canonical import canonical_loads
+from arah.edit import stats as stats_mod
 from arah.edit.stats import (
     AlarmPolicy,
     DeltaStats,
@@ -583,17 +585,27 @@ def test_int_rms_exact_for_every_width() -> None:
 
 
 def _sqrt_fraction(q: Fraction) -> float:
-    """Correctly rounded sqrt of a non-negative Fraction (reference, via Decimal at high
-    precision then exact rounding check)."""
+    """Correctly rounded (to nearest, ties to even) sqrt of a non-negative Fraction: the
+    reference. A high-precision Decimal root gives a near float; the answer is the float
+    ``c`` whose rounding interval (between the midpoints to its neighbours) holds
+    ``sqrt(q)``, decided exactly by comparing ``q`` with the squared midpoints."""
     import decimal
 
+    if q == 0:
+        return 0.0
     with decimal.localcontext() as ctx:
         ctx.prec = 200
         root = (decimal.Decimal(q.numerator) / decimal.Decimal(q.denominator)).sqrt()
     x = float(root)
-    # nudge to the correctly rounded neighbour by exact comparison of squares
-    candidates = [math.nextafter(x, -math.inf), x, math.nextafter(x, math.inf)]
-    return min(candidates, key=lambda c: abs(Fraction(c) ** 2 - q))
+    for c in (math.nextafter(x, -math.inf), x, math.nextafter(x, math.inf)):
+        if c <= 0:
+            continue
+        lo = (Fraction(math.nextafter(c, 0.0)) + Fraction(c)) / 2
+        hi = (Fraction(c) + Fraction(math.nextafter(c, math.inf))) / 2
+        even = math.frexp(c)[0] * 2**53 % 2 == 0 if c >= 2.0**-1022 else (c / 2.0**-1074) % 2 == 0
+        if lo * lo < q < hi * hi or (q in (lo * lo, hi * hi) and even):
+            return c
+    raise AssertionError(f"no correctly rounded root found near {x!r}")
 
 
 def test_complex_max_delta_exact_against_fraction() -> None:
@@ -678,3 +690,121 @@ def test_alarm_small_tensors_and_ratio_boundaries_from_real_tensors() -> None:
     more[:65] = 100.0
     assert p.fires(delta_stats(base, many))
     assert not p.fires(delta_stats(base, more))
+
+
+# --------------------------------------------------------------------------- fix round 2
+
+
+def _ref_complex_max(old: torch.Tensor, new: torch.Tensor) -> float:
+    best = Fraction(0)
+    for a, b in zip(old.tolist(), new.tolist(), strict=True):
+        if a != b and all(math.isfinite(v) for v in (a.real, a.imag, b.real, b.imag)):
+            dr = Fraction(b.real) - Fraction(a.real)
+            di = Fraction(b.imag) - Fraction(a.imag)
+            best = max(best, dr * dr + di * di)
+    return _sqrt_fraction(best)
+
+
+def _rotated_units(n: int, seed: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    phase = torch.rand(n, generator=g, dtype=torch.float64) * 2 * math.pi
+    old = torch.polar(torch.ones(n, dtype=torch.float64), phase).to(dtype)
+    rot = torch.tensor(complex(math.cos(0.3), math.sin(0.3)), dtype=dtype)
+    return old, old * rot
+
+
+def test_complex_phase_rotation_exact() -> None:
+    for dtype in (torch.complex64, torch.complex128):
+        old, new = _rotated_units(20_000, 11, dtype)
+        assert delta_stats(old, new).max_abs_delta == _ref_complex_max(old, new), dtype
+
+
+def test_complex_far_apart_parts_exact() -> None:
+    g = torch.Generator().manual_seed(12)
+    n = 5_000
+    re = (torch.rand(n, generator=g, dtype=torch.float64) + 0.5) * 1e300
+    im = (torch.rand(n, generator=g, dtype=torch.float64) + 0.5) * 1e-300
+    old = torch.complex(re, im)
+    rot = torch.tensor(complex(math.cos(0.3), math.sin(0.3)), dtype=torch.complex128)
+    new = old * rot
+    assert delta_stats(old, new).max_abs_delta == _ref_complex_max(old, new)
+    # the same far-apart parts, also inside one difference (re large, im tiny change)
+    old2 = torch.complex(re, im)
+    new2 = torch.complex(re, im * 3)
+    assert delta_stats(old2, new2).max_abs_delta == _ref_complex_max(old2, new2)
+
+
+def test_complex_exact_ties() -> None:
+    # 1105 = 4**2 + 33**2 = 9**2 + 32**2 = 12**2 + 31**2 = 23**2 + 24**2
+    reps = [(4, 33), (9, 32), (12, 31), (23, 24), (33, 4), (-24, 23), (31, -12)]
+    near = [(33, 3), (32, 8), (1, 33)]  # 1098, 1088, 1090: just below
+    pairs = reps + near
+    for scale in (1.0, 2.0**-1074, 2.0**500, 0.1):
+        old = torch.zeros(len(pairs), dtype=torch.complex128)
+        new = torch.tensor(
+            [complex(x * scale, y * scale) for x, y in pairs], dtype=torch.complex128
+        )
+        got = delta_stats(old, new).max_abs_delta
+        assert got == _ref_complex_max(old, new), scale
+    old = torch.zeros(len(pairs), dtype=torch.complex128)
+    new = torch.tensor([complex(x, y) for x, y in pairs], dtype=torch.complex128)
+    assert delta_stats(old, new).max_abs_delta == math.sqrt(1105)
+
+
+def test_complex_subnormal_differences() -> None:
+    t = 2.0**-1074
+    # |d| = sqrt(5)~2.24 t, 2 t, sqrt(8)~2.83 t, 3 t, sqrt(6.76)... on the subnormal grid
+    cases = [
+        [(2, 1), (2, 0)],  # exact 5 vs 4
+        [(2, 1), (1, 2), (0, 2)],  # ties at 5
+        [(2, 2), (3, 0)],  # 8 vs 9: the hypot of both rounds to 3 t
+        [(1, 1), (0, 1)],
+    ]
+    for case in cases:
+        old = torch.zeros(len(case), dtype=torch.complex128)
+        new = torch.tensor([complex(x * t, y * t) for x, y in case], dtype=torch.complex128)
+        assert delta_stats(old, new).max_abs_delta == _ref_complex_max(old, new), case
+    # differences of subnormal values whose float64 difference is exact but tiny
+    a = torch.tensor([complex(5 * t, 3 * t), complex(2 * t, 2 * t)], dtype=torch.complex128)
+    b = torch.tensor(
+        [complex(2.4 * 2**-1070, -t), complex(-t, 2.6 * 2**-1070)], dtype=torch.complex128
+    )
+    assert delta_stats(a, b).max_abs_delta == _ref_complex_max(a, b)
+    # a subnormal winner next to a normal element that did not change
+    c = torch.tensor([complex(1.0, 1.0), complex(0.0, 0.0)], dtype=torch.complex128)
+    d = torch.tensor([complex(1.0, 1.0), complex(3 * t, 2 * t)], dtype=torch.complex128)
+    assert delta_stats(c, d).max_abs_delta == _ref_complex_max(c, d)
+
+
+def test_complex_overflow_then_more_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stats_mod, "_SUB_ELEMENTS", 4)
+    old = torch.zeros(20, dtype=torch.complex128)
+    old[0] = complex(1.5e308, 1.5e308)
+    new = old.clone()
+    new[0] = complex(-1.5e308, 0.0)
+    new[5:] = complex(1.0, 1.0)
+    assert delta_stats(old, new).max_abs_delta == math.inf
+
+
+def test_complex_rotation_is_fast() -> None:
+    old, new = _rotated_units(1_000_000, 13, torch.complex128)
+    best = math.inf
+    for _ in range(3):
+        start = time.perf_counter()
+        delta_stats(old, new)
+        best = min(best, time.perf_counter() - start)
+    # the target is 0.5 s on a desktop CPU; the bound is generous so a loaded CI host
+    # does not flake, while the old Fraction-per-candidate path took over 5 s
+    assert best < 2.0, best
+
+
+def test_complex_uniform_and_far_apart_rotations_are_fast() -> None:
+    n = 1_000_000
+    rot = torch.tensor(complex(math.cos(0.3), math.sin(0.3)), dtype=torch.complex128)
+    same = torch.full((n,), 1 + 1j, dtype=torch.complex128)  # every element ties exactly
+    old, _ = _rotated_units(n, 14, torch.complex128)
+    far = torch.complex(old.real * 1e300, old.imag * 1e-300)
+    for o in (same, far):
+        start = time.perf_counter()
+        delta_stats(o, o * rot)
+        assert time.perf_counter() - start < 3.0  # generous; about 0.2 s on a desktop CPU
