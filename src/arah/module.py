@@ -19,6 +19,7 @@ casting live in :mod:`arah.drift`.
 from __future__ import annotations
 
 import sys
+import threading
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -71,6 +72,7 @@ Origin = Literal["authored", "computed", "imported"]
 _RECORDS = "_arah_records"
 _KINDS = ("parameter", "buffer")
 _ORIGINS = ("authored", "computed", "imported")
+_SWAP_TLS = threading.local()
 
 
 def _is_imported(recipe: Recipe) -> bool:
@@ -1373,36 +1375,74 @@ class Module(nn.Module):
         ``torch.__future__.set_swap_module_params_on_conversion(True)`` mode.
 
         ``torch.utils.swap_tensors`` refuses parameters that carry live weak references and
-        discards autograd hooks on the swapped TensorImpl. When swap mode is active, release
-        drift-baseline weak references across the converted subtree (forcing a digest check
-        and fresh baseline on the next :func:`arah.drift`) and, if this module is tracked,
-        temporarily detach and re-sync the tracker's hooks around conversion.
+        swaps in a fresh C++ TensorImpl whose AutogradMeta has no registered hook dicts.
+        When swap mode is active, release drift-baseline weak references across the
+        converted subtree (forcing a digest check and fresh baseline on the next
+        :func:`arah.drift`), detach any live tracker covering this subtree (including on an
+        ancestor or descendant module), preserve any user-registered parameter hook dicts
+        across the swap so both user and arah hooks fire on the swapped TensorImpl, and
+        re-sync the trackers afterwards.
         """
         if not torch.__future__.get_swap_module_params_on_conversion():
             return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
-        mods: Iterable[nn.Module] = self.modules() if recurse else (self,)
-        for mod in mods:
-            recs = mod.__dict__.get(_RECORDS)
-            if recs:
-                for rec in recs.values():
-                    base = rec._baseline
-                    if base is not None and base.ref is not None:
-                        object.__setattr__(base, "ref", None)
-        raw_tracker = self.__dict__.get("_arah_tracker")
-        active = (
-            raw_tracker
-            if raw_tracker is not None
-            and hasattr(raw_tracker, "_detach_for_swap")
-            and raw_tracker.model() is self
-            else None
-        )
-        if active is not None:
-            active._detach_for_swap()
+        active_mods: set[int] | None = getattr(_SWAP_TLS, "active_modules", None)
+        if active_mods is None:
+            active_mods = set()
+            _SWAP_TLS.active_modules = active_mods
+        if id(self) in active_mods:
+            return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
+        mods: list[nn.Module] = list(self.modules()) if recurse else [self]
+        mod_ids = {id(m) for m in mods}
+        added = mod_ids - active_mods
+        active_mods.update(added)
+        active_trackers: list[tuple[Any, nn.Module]] = []
+        saved_hooks: list[tuple[torch.Tensor, Any, Any]] = []
         try:
+            for mod in mods:
+                recs = mod.__dict__.get(_RECORDS)
+                if recs:
+                    for rec in recs.values():
+                        base = rec._baseline
+                        if base is not None and base.ref is not None:
+                            object.__setattr__(base, "ref", None)
+            params: list[torch.Tensor] = []
+            seen_pids: set[int] = set()
+            for mod in mods:
+                for param in mod._parameters.values():
+                    if param is not None and id(param) not in seen_pids:
+                        seen_pids.add(id(param))
+                        params.append(param)
+            tracking_mod = sys.modules.get("arah.edit.tracking")
+            if tracking_mod is not None:
+                for t in list(tracking_mod._LIVE):
+                    root = t._covers(mod_ids, seen_pids)
+                    if root is not None:
+                        active_trackers.append((t, root))
+            for t, _ in active_trackers:
+                t._detach_for_swap()
+            for tensor in params:
+                bw = getattr(tensor, "_backward_hooks", None)
+                pa = getattr(tensor, "_post_accumulate_grad_hooks", None)
+                saved_bw = bw if bw else None
+                saved_pa = pa if pa else None
+                if bw is not None:
+                    tensor._backward_hooks = None
+                if pa is not None:
+                    tensor._post_accumulate_grad_hooks = None  # type: ignore[assignment]
+                if saved_bw is not None or saved_pa is not None:
+                    saved_hooks.append((tensor, saved_bw, saved_pa))
             return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
         finally:
-            if active is not None:
-                active.sync_hooks(self)
+            for tensor, saved_bw, saved_pa in saved_hooks:
+                if saved_bw is not None:
+                    tensor._backward_hooks = saved_bw
+                    if tensor.grad_fn is not None:
+                        tensor.grad_fn._register_hook_dict(tensor)
+                if saved_pa is not None:
+                    tensor._post_accumulate_grad_hooks = saved_pa
+            for t, root in active_trackers:
+                t.sync_hooks(root)
+            active_mods.difference_update(added)
 
     def _arah_refuse_overwrite(self, name: str) -> None:
         recs = self.__dict__.get(_RECORDS)

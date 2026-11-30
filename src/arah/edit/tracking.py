@@ -103,7 +103,7 @@ from arah._io import model_schema
 from arah.drift import drift_report
 from arah.edit._index import ModelIndex
 from arah.errors import ArahError, StoreError, TransactionError
-from arah.module import WeightRecord, _groups, _unwrap, records
+from arah.module import _RECORDS, WeightRecord, _groups, _unwrap, records
 from arah.store.objects import GRAD_PRESENT_MAX, GradientInfo, RecordObject, TreeEntry
 from arah.store.repo import Store, check_branch
 
@@ -243,6 +243,7 @@ class Tracker:
     def _after_fork(self) -> None:
         if self._sync_lock.locked():
             self.needs_sync = True
+            self._seen = []
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
 
@@ -352,6 +353,7 @@ class Tracker:
                 self._entries[pid] = _hook_entries(p, handles)
                 self._params[pid] = weakref.ref(p)
             self._seen = [(weakref.ref(p), p.requires_grad) for p in params]
+            self.needs_sync = False
 
     def _changed(self, model: nn.Module) -> bool:
         """Whether ``model``'s parameters (objects, order, ``requires_grad``) differ from
@@ -365,6 +367,21 @@ class Tracker:
             if ref() is not p or p.requires_grad != rg:
                 return True
         return i + 1 != len(seen)
+
+    def _covers(self, mod_ids: set[int], param_ids: set[int]) -> nn.Module | None:
+        """Return this tracker's root module if its model overlaps ``mod_ids`` or its
+        hooked parameters overlap ``param_ids``, else None."""
+        root = self.model()
+        if root is None:
+            return None
+        if id(root) in mod_ids:
+            return root
+        if any(id(m) in mod_ids for m in root.modules()):
+            return root
+        with self._sync_lock:
+            if any(pid in self._params for pid in param_ids):
+                return root
+        return None
 
     def _detach_for_swap(self) -> None:
         """Temporarily drop parameter hooks and weakrefs before ``torch.utils.swap_tensors``
@@ -381,10 +398,25 @@ class Tracker:
                     p._post_accumulate_grad_hooks = None  # type: ignore[assignment]
             self._params.clear()
             self._seen = []
+        root = self.model()
+        if root is not None:
+            for mod in root.modules():
+                recs = mod.__dict__.get(_RECORDS)
+                if recs:
+                    for rec in recs.values():
+                        base = rec._baseline
+                        if base is not None and base.ref is not None:
+                            object.__setattr__(base, "ref", None)
         for rec, _ in self._state.committed.values():
             base = rec._baseline
             if base is not None and base.ref is not None:
                 object.__setattr__(base, "ref", None)
+        if self._state.index is not None:
+            for mod_fp in self._state.index.modules:
+                for rec in mod_fp.recs:
+                    base = rec._baseline
+                    if base is not None and base.ref is not None:
+                        object.__setattr__(base, "ref", None)
 
     def _remove_hooks(self) -> None:
         with self._sync_lock:
@@ -467,7 +499,7 @@ class _SyncHook:
         if not torch.is_grad_enabled() or self._tracker is None or torch.compiler.is_compiling():
             return
         t = self._tracker()
-        if t is not None and t.model() is module and t._changed(module):
+        if t is not None and t.model() is module and (t.needs_sync or t._changed(module)):
             t.sync_hooks(module, prune=False)
 
     def __reduce__(self) -> tuple[Any, ...]:

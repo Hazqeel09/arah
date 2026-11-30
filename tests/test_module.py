@@ -1071,3 +1071,273 @@ def test_module_to_with_swap_module_params_on_conversion(tmp_path: Path) -> None
             assert t.hook_events == 2
     finally:
         torch.__future__.set_swap_module_params_on_conversion(old_flag)
+
+
+def test_swap_mode_preserves_user_and_arah_hooks(tmp_path: Path) -> None:
+    """Under swap mode, converting a module whose parameters carry user-registered hooks
+    preserves both user hooks (with working RemovableHandle.remove()) and arah's gradient
+    tracking hooks for both autograd.grad() and backward()."""
+    from arah.edit.tracking import gradient_info, track
+    from arah.store.repo import Store
+
+    class Single(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(1.5, [2, 2]), why="w", author="alice")
+
+    old_flag = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    try:
+        # 1. Tracked arah.Module with both user register_hook & register_post_accumulate_grad_hook
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        with Store.init(proj) as s:
+            m = Single()
+            t = track(m, s)
+
+            user_bw_calls: list[torch.Tensor] = []
+            user_pa_calls: list[torch.Tensor] = []
+            user_handle = m.w.register_hook(lambda g: user_bw_calls.append(g.detach().clone()))
+            user_pa_handle = m.w.register_post_accumulate_grad_hook(
+                lambda p: user_pa_calls.append(p.detach().clone())
+            )
+
+            m.to(torch.float64)
+            assert m.w.dtype == torch.float64
+            assert t.hooked == 1
+
+            # autograd.grad fires BOTH user_hook and arah tensor hook
+            torch.autograd.grad((m.w * 3.0).sum(), (m.w,))
+            assert len(user_bw_calls) == 1
+            assert t.hook_events > 0
+            assert gradient_info(t, m, declared_note=None).label == "detected"
+
+            # backward() fires BOTH user_pa_hook and arah accumulate hook
+            bw_before = len(user_bw_calls)
+            events_before = t.hook_events
+            (m.w * 2.0).sum().backward()
+            assert len(user_bw_calls) == bw_before + 1
+            assert len(user_pa_calls) == 1
+            assert t.hook_events > events_before
+            assert t.accumulate_events > 0
+
+            # Removing user handles stops user hooks while arah hooks STILL fire
+            user_handle.remove()
+            user_pa_handle.remove()
+            user_bw_calls.clear()
+            user_pa_calls.clear()
+            events_after_rm = t.hook_events
+            acc_after_rm = t.accumulate_events
+
+            torch.autograd.grad((m.w * 4.0).sum(), (m.w,))
+            assert user_bw_calls == []
+            assert t.hook_events == events_after_rm + 1
+
+            (m.w * 5.0).sum().backward()
+            assert user_bw_calls == []
+            assert user_pa_calls == []
+            assert t.hook_events == events_after_rm + 2
+            assert t.accumulate_events == acc_after_rm + 1
+
+            # Converting again with a user hook registered BEFORE track() also works
+            proj2 = tmp_path / "proj2"
+            proj2.mkdir()
+            with Store.init(proj2) as s2:
+                m2 = Single()
+                pre_bw: list[int] = []
+                pre_h = m2.w.register_hook(lambda _g: pre_bw.append(1))
+                t2 = track(m2, s2)
+                m2.to(torch.float64)
+                m2.to(torch.float32)
+                torch.autograd.grad((m2.w * 2.0).sum(), (m2.w,))
+                assert pre_bw == [1]
+                assert t2.hook_events == 1
+                pre_h.remove()
+                torch.autograd.grad((m2.w * 2.0).sum(), (m2.w,))
+                assert pre_bw == [1]
+                assert t2.hook_events == 2
+
+        # 2. Untracked arah.Module with user hooks also preserves hooks across swap
+        u = Single()
+        u_bw: list[int] = []
+        u_pa: list[int] = []
+        uh1 = u.w.register_hook(lambda _g: u_bw.append(1))
+        uh2 = u.w.register_post_accumulate_grad_hook(lambda _p: u_pa.append(1))
+        u.to(torch.float64)
+        (u.w * 2.0).sum().backward()
+        assert u_bw == [1]
+        assert u_pa == [1]
+        uh1.remove()
+        uh2.remove()
+        (u.w * 2.0).sum().backward()
+        assert u_bw == [1]
+        assert u_pa == [1]
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(old_flag)
+
+
+def test_swap_mode_after_edit_commits_with_tx_alive(tmp_path: Path) -> None:
+    """arah.Module.to() under swap mode succeeds after root, follow-up (full & fast), and
+    aborted transactions even while the Transaction objects remain live in local scope."""
+    from arah.edit.tracking import track
+    from arah.store.repo import Store
+
+    class Single(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(1.0, [2, 2]), why="w", author="a")
+
+    old_flag = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    try:
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        with Store.init(proj) as s:
+            m = Single()
+            t = track(m, s)
+
+            # Root commit: keep tx alive in local scope, then convert under swap mode
+            with m.edit("init", author="a") as tx:
+                pass
+            assert tx.state == "committed"
+            m.to(torch.float64)
+            assert m.w.dtype == torch.float64
+            assert t.hooked == 1
+
+            # Convert back to float32, make a second commit, keep tx & tx2 alive, then convert
+            m.to(torch.float32)
+            with m.edit("step 2", author="a") as tx2:
+                tx2.overlay("w", (0, 0), full(2.0), why="bump")
+            assert tx2.state == "committed"
+            m.to(torch.float64)
+            assert m.w.dtype == torch.float64
+            m.to(torch.float32)
+            assert m.w.dtype == torch.float32
+            assert t.hooked == 1
+
+            # Fast-path commit right after full commit: keep tx..tx4 alive, then convert
+            with m.edit("step 3", author="a") as tx3:
+                tx3.overlay("w", (1, 1), full(3.0), why="bump 2")
+            with m.edit("step 4 fast", author="a", drift_check="fast") as tx4:
+                tx4.overlay("w", (0, 1), full(4.0), why="bump 3")
+            m.to(torch.float64)
+            assert m.w.dtype == torch.float64
+            m.to(torch.float32)
+            assert m.w.dtype == torch.float32
+
+            # Aborted transaction kept alive in local scope also releases transient refs
+            with pytest.raises(RuntimeError, match="abort"), m.edit("aborted", author="a") as tx5:
+                raise RuntimeError("abort")
+            assert tx5.state == "failed"
+            m.to(torch.float64)
+            assert m.w.dtype == torch.float64
+
+            # Post-exit public Transaction properties still work on kept transactions
+            assert tx.commit_id
+            assert tx2.commit_id
+            assert tx3.commit_id
+            assert tx4.commit_id
+            assert "w" in tx2.changes
+            assert isinstance(tx2.change_parts, tuple)
+            assert tx2.notes == ()
+            assert len(tx2.staged) == 1
+            assert tx2.extensions == {}
+            assert "step 2" in tx2.preview()
+
+            # Hooks still fire after all conversions
+            torch.autograd.grad((m.w * 2.0).sum(), (m.w,))
+            assert t.hook_events > 0
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(old_flag)
+
+
+def test_swap_mode_submodule_conversion_under_tracked_parent(tmp_path: Path) -> None:
+    """Converting a child arah.Module (m.child.to(...)) and converting a nested parent
+    arah.Module (m.to(...)) both succeed under swap mode when the parent is tracked,
+    preserving both arah and user hooks."""
+    from arah.edit.tracking import gradient_info, track
+    from arah.store.repo import Store
+
+    class Child(arah.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.w = weight(full(val, [2, 2]), why="child w", author="a")
+
+    class Parent(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(1.0, [2, 2]), why="parent w", author="a")
+            self.child = Child(2.0)
+            self.child2 = Child(3.0)
+
+    old_flag = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    try:
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        with Store.init(proj) as s:
+            m = Parent()
+            t = track(m, s)
+            with m.edit("init", author="a") as tx:
+                pass
+            assert tx.commit_id
+
+            child_user_calls: list[int] = []
+            parent_user_calls: list[int] = []
+            hc = m.child.w.register_hook(lambda _g: child_user_calls.append(1))
+            hp = m.w.register_hook(lambda _g: parent_user_calls.append(1))
+
+            # Submodule conversion under tracked parent
+            m.child.to(torch.float64)
+            assert m.child.w.dtype == torch.float64
+            assert m.w.dtype == torch.float32
+            assert m.child2.w.dtype == torch.float32
+            assert t.hooked == 3
+
+            torch.autograd.grad((m.child.w * 2.0).sum(), (m.child.w,))
+            assert child_user_calls == [1]
+            assert t.hook_events == 1
+            assert gradient_info(t, m, declared_note=None).label == "detected"
+
+            torch.autograd.grad((m.w * 2.0).sum(), (m.w,))
+            assert parent_user_calls == [1]
+            assert t.hook_events == 2
+
+            # Full nested parent conversion (exercises re-entrancy guard on nested arah.Modules)
+            m.to(torch.float64)
+            assert m.w.dtype == torch.float64
+            assert m.child.w.dtype == torch.float64
+            assert m.child2.w.dtype == torch.float64
+            assert t.hooked == 3
+
+            torch.autograd.grad((m.child.w * 2.0).sum(), (m.child.w,))
+            torch.autograd.grad((m.w * 2.0).sum(), (m.w,))
+            torch.autograd.grad((m.child2.w * 2.0).sum(), (m.child2.w,))
+            assert child_user_calls == [1, 1]
+            assert parent_user_calls == [1, 1]
+            assert t.hook_events == 5
+
+            hc.remove()
+            hp.remove()
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(old_flag)
+
+    # Untracked swap-mode conversion does not eagerly import arah.edit.tracking
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, torch, arah\n"
+        "from arah.module import weight\n"
+        "from arah.recipe import full\n"
+        "torch.__future__.set_swap_module_params_on_conversion(True)\n"
+        "class M(arah.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.w = weight(full(1.0, [2, 2]), why='w', author='a')\n"
+        "m = M()\n"
+        "m.to(torch.float64)\n"
+        "assert 'arah.edit.tracking' not in sys.modules\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr

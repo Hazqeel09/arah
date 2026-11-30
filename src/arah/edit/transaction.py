@@ -414,16 +414,21 @@ class Transaction:
     def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
         if self._state != "open":
             return
-        if exc is not None:
-            self._state = "failed"  # nothing was written; exc propagates
-            return
         try:
-            self._commit()
-        except BaseException:
-            # Past the commit point the commit stands, whatever was raised after it.
-            self._state = "failed" if self._commit_id is None else "committed"
-            raise
-        self._state = "committed"
+            if exc is not None:
+                self._state = "failed"  # nothing was written; exc propagates
+                return
+            try:
+                self._commit()
+            except BaseException:
+                # Past the commit point the commit stands, whatever was raised after it.
+                self._state = "failed" if self._commit_id is None else "committed"
+                raise
+            self._state = "committed"
+        finally:
+            self._entry.clear()
+            self._fp = None
+            self._index = None
 
     # ---- staging
 
