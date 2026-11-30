@@ -13,9 +13,9 @@ import platform
 import re
 import struct
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import safetensors
@@ -24,8 +24,10 @@ from safetensors import SafetensorError, safe_open
 
 import arah
 from arah import tensor_id
-from arah.errors import ArahError, CheckpointError
-from arah.module import _Group, _groups
+
+if TYPE_CHECKING:  # typing only: arah.module imports this package's checkpoint, not _io
+    from arah.module import _Group
+from arah.errors import ArahError, CheckpointError, StoreError
 from arah.recipe.base import MAX_RANK
 from arah.tensor_id import digest, dtype_from_name, dtype_name
 
@@ -125,8 +127,22 @@ Fail = Callable[[str, str], ArahError]
 
 
 def fail_checkpoint(where: str, message: str) -> CheckpointError:
-    """The default :data:`Fail`: a ``checkpoint.invalid`` error located at ``where``."""
+    """The default :data:`Fail`: a ``checkpoint.invalid`` error located at ``where``.
+
+    An empty ``where`` (a problem with the whole file, not a place in it) gives a bare
+    :class:`~arah.errors.CheckpointError` with no code or path.
+    """
+    if not where:
+        return CheckpointError(message)
     return CheckpointError(f"{where}: {message}", code="checkpoint.invalid", path=where)
+
+
+def fail_store(where: str, message: str) -> StoreError:
+    """A :data:`Fail` for the weight store: a :class:`~arah.errors.StoreError` (default code
+    ``store.error``) located at ``where`` (a bare message when ``where`` is empty)."""
+    if not where:
+        return StoreError(message)
+    return StoreError(f"{where}: {message}", path=where)
 
 
 # --------------------------------------------------------------------------- validation
@@ -141,12 +157,11 @@ def _name_problem(name: object) -> str | None:
     return None
 
 
-def check_name(name: object, where: str, error: type[ArahError] = CheckpointError) -> str:
-    """Return ``name`` if it is a valid tensor name, else raise ``error`` located at ``where``."""
+def check_name(name: object, where: str, fail: Fail = fail_checkpoint) -> str:
+    """Return ``name`` if it is a valid tensor name, else raise ``fail(where, problem)``."""
     problem = _name_problem(name)
     if problem is not None:
-        code = "checkpoint.invalid" if issubclass(error, CheckpointError) else None
-        raise error(f"{where}: {problem}", code=code, path=where)
+        raise fail(where, problem)
     assert type(name) is str
     return name
 
@@ -228,15 +243,16 @@ def _kept(g: _Group) -> bool:
 
 
 def model_schema(
-    model: torch.nn.Module,
+    groups_in: Iterable[_Group],
     named: frozenset[str] = frozenset(),
     fail: Fail = fail_checkpoint,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
-    """The schema of ``model``: every kept group, plus every group any of whose
+    """The schema of a model's groups (``arah.module._groups(model)``, passed in so this
+    module never imports :mod:`arah.module`): every kept group, plus every group any of whose
     names is in ``named`` (the names a checkpoint lists, whatever their record state)."""
     schema: dict[str, dict[str, Any]] = {}
     groups: dict[str, _Group] = {}
-    for g in _groups(model):
+    for g in groups_in:
         if not (_kept(g) or any(n in named for n in g.names)):
             continue
         name = g.names[0]
@@ -277,7 +293,7 @@ def environment() -> dict[str, str]:
 # --------------------------------------------------------------------------- file I/O
 
 
-def st_header(entries: list[Entry], max_header: int | None = None) -> tuple[bytes, list[Entry]]:
+def st_header(entries: list[Entry], fail: Fail = fail_checkpoint) -> tuple[bytes, list[Entry]]:
     """The safetensors header and the entries in data order.
 
     Data order is itemsize descending (so every tensor starts at a multiple of its itemsize:
@@ -288,13 +304,12 @@ def st_header(entries: list[Entry], max_header: int | None = None) -> tuple[byte
 
     Each getter is called once here (only dtype and shape are read); the writer calls it
     again when it streams the bytes, so no tensor is held across the whole save.
-    ``max_header`` (default :data:`ST_MAX_HEADER_BYTES`) is the largest header allowed.
+    A header over :data:`ST_MAX_HEADER_BYTES` raises ``fail('', message)``.
     """
-    limit = ST_MAX_HEADER_BYTES if max_header is None else max_header
     typed: list[tuple[tuple[int, int, str], Entry, str, list[int], int]] = []
     for e in entries:
         t = e[1]()
-        st = st_dtype(t.dtype, repr(e[0]))
+        st = st_dtype(t.dtype, repr(e[0]), fail)
         n = t.numel() * t.element_size()
         typed.append(((-t.element_size(), _ST_RANK[st], e[0]), e, st, list(t.shape), n))
         del t
@@ -310,30 +325,23 @@ def st_header(entries: list[Entry], max_header: int | None = None) -> tuple[byte
         offset += n
     hb = ("{" + ",".join(parts) + "}").encode("utf-8")
     hb += b" " * (-len(hb) % 8)  # safetensors aligns the data section to 8 bytes
-    if len(hb) > limit:
-        raise CheckpointError(
+    if len(hb) > ST_MAX_HEADER_BYTES:
+        raise fail(
+            "",
             f"the safetensors header would be {len(hb)} bytes, more than the "
-            f"{limit} safetensors readers accept; the model has too many tensors "
-            "(or too long names) for one file"
+            f"{ST_MAX_HEADER_BYTES} safetensors readers accept; the model has too many tensors "
+            "(or too long names) for one file",
         )
     return hb, [x[1] for x in typed]
 
 
-def write_safetensors(
-    path: Path,
-    entries: list[Entry],
-    *,
-    byte_chunks: Callable[[torch.Tensor], Iterator[memoryview]] | None = None,
-    max_header: int | None = None,
-) -> str:
+def write_safetensors(path: Path, entries: list[Entry], fail: Fail = fail_checkpoint) -> str:
     """Write a safetensors file tensor by tensor; return the sha256 of the whole file.
 
-    Refuses an existing ``path`` (opened ``"xb"``). ``byte_chunks`` (default
-    :func:`arah.tensor_id.byte_chunks`) and ``max_header`` (see :func:`st_header`) exist so
-    :mod:`arah.checkpoint` can keep its own overridable names.
+    Refuses an existing ``path`` (opened ``"xb"``). Problems (an oversize header, a tensor
+    whose digest changed while writing) raise ``fail('', message)``.
     """
-    chunks = tensor_id.byte_chunks if byte_chunks is None else byte_chunks
-    hb, entries = st_header(entries, max_header)
+    hb, entries = st_header(entries, fail)
     h = hashlib.sha256()
     with open(path, "xb") as f:
 
@@ -346,11 +354,12 @@ def write_safetensors(
         for key, get, expected in entries:
             t = get()
             if digest(t) != expected:
-                raise CheckpointError(
+                raise fail(
+                    "",
                     f"{key!r} changed while it was being saved (its digest no longer matches "
-                    "its record); save again once nothing writes to the model"
+                    "its record); save again once nothing writes to the model",
                 )
-            for chunk in chunks(t):
+            for chunk in tensor_id.byte_chunks(t):
                 put(chunk)
         f.flush()
         os.fsync(f.fileno())
@@ -385,20 +394,20 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def open_safetensors(path: Path, what: str) -> Any:
+def open_safetensors(path: Path, what: str, fail: Fail = fail_checkpoint) -> Any:
     """Open a safetensors file lazily on the CPU; ``what`` names it in errors."""
     try:
         return safe_open(path, framework="pt", device="cpu")
     except ST_ERRORS as exc:
-        raise CheckpointError(f"{what} is not a readable safetensors file: {exc}") from None
+        raise fail("", f"{what} is not a readable safetensors file: {exc}") from None
 
 
-def get_tensor(f: Any, key: str, what: str) -> torch.Tensor:
+def get_tensor(f: Any, key: str, what: str, fail: Fail = fail_checkpoint) -> torch.Tensor:
     """Read tensor ``key`` from an open safetensors file; ``what`` names the file in errors."""
     try:
         t = f.get_tensor(key)
     except ST_ERRORS as exc:
-        raise CheckpointError(f"{what}: cannot read {key!r}: {exc}") from None
+        raise fail("", f"{what}: cannot read {key!r}: {exc}") from None
     if not isinstance(t, torch.Tensor):
-        raise CheckpointError(f"{what}: {key!r} did not load as a tensor")
+        raise fail("", f"{what}: {key!r} did not load as a tensor")
     return t

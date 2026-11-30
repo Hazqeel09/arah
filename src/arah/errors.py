@@ -19,7 +19,12 @@ from typing import Any
 
 
 class ArahError(Exception):
-    """Base class for all errors raised by arah (see the module docstring for the fields)."""
+    """Base class for all errors raised by arah (see the module docstring for the fields).
+
+    A subclass may set ``default_code``, used as ``code`` when the raise site gives none.
+    """
+
+    default_code: str | None = None
 
     def __init__(
         self,
@@ -29,7 +34,7 @@ class ArahError(Exception):
         hint: str | None = None,
     ) -> None:
         super().__init__(*args)
-        self.code = code
+        self.code = code if code is not None else self.default_code
         self.path = path
         self.hint = hint
 
@@ -92,20 +97,30 @@ class CheckpointBudgetError(CheckpointError, BudgetError):
 class StoreError(ArahError):
     """A weight store cannot be read or written (codes ``store.*``)."""
 
+    default_code = "store.error"
+
 
 class StoreConflictError(StoreError):
     """The store changed under the caller, or an id already exists (code ``store.conflict``)."""
+
+    default_code = "store.conflict"
 
 
 class StoreCorruptError(StoreError):
     """A store's files are damaged or inconsistent (code ``store.corrupt``)."""
 
+    default_code = "store.corrupt"
+
 
 class TransactionError(ArahError):
     """An edit transaction was refused or failed (codes ``edit.audit``, ``edit.drift``,
     ``edit.out_of_band``, ``edit.claims``, ``edit.limits``, ``edit.alarm``, ``edit.empty``,
-    ``edit.untracked``, ``edit.dirty``, ``edit.staging``)."""
+    ``edit.untracked``, ``edit.dirty``, ``edit.staging``; default ``edit.error``)."""
+
+    default_code = "edit.error"
 
 
 class RollbackError(TransactionError):
-    """A failed transaction could not be rolled back (code ``edit.rollback_failed``)."""
+    """A failed transaction could not be rolled back (default code ``edit.rollback``)."""
+
+    default_code = "edit.rollback"

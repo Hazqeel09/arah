@@ -76,7 +76,7 @@ import torch
 from torch import nn
 
 import arah
-from arah import _io, tensor_id
+from arah import _io
 from arah._canonical import canonical_dumps, canonical_loads
 from arah._fpenv import exact_fp
 from arah._util import HEX64_RE
@@ -94,6 +94,7 @@ from arah.module import (
     WeightRecord,
     _commit,
     _Group,
+    _groups,
     _Plan,
     _plan,
     _slot_index,
@@ -158,8 +159,6 @@ _ENV_KEYS = frozenset({"python", "torch", "numpy", "safetensors", "arah", "platf
 _ST_DTYPE = _io.ST_DTYPE
 _ST_ORDER = _io.ST_ORDER
 _ST_ERRORS = _io.ST_ERRORS
-ST_MAX_HEADER_BYTES = _io.ST_MAX_HEADER_BYTES
-"""Largest safetensors header the safetensors reader accepts; :func:`save` refuses beyond."""
 
 _USER_CODE_NOTE = (
     "recipe contains user_code (from_function); cross-machine bit-identity is not guaranteed"
@@ -191,7 +190,7 @@ def _check_schema_entry(name: str, e: object) -> None:
 def _model_schema(
     model: nn.Module, named: frozenset[str] = frozenset()
 ) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
-    return _io.model_schema(model, named, _fail)
+    return _io.model_schema(_groups(model), named, _fail)
 
 
 def _hex64(v: object, where: str) -> str:
@@ -410,23 +409,16 @@ def _looks_like_checkpoint(p: Path) -> bool:
     return True
 
 
-_byte_chunks = tensor_id.byte_chunks  # the one chunked-bytes walk (digest uses it too)
-
-
 def _write_weights(path: Path, entries: list[_Entry]) -> str:
-    # byte_chunks and the header limit are passed from this module's names so they stay
-    # overridable here (the tests do).
-    return _io.write_safetensors(
-        path, entries, byte_chunks=_byte_chunks, max_header=ST_MAX_HEADER_BYTES
-    )
+    return _io.write_safetensors(path, entries, _fail)
 
 
 def _open_weights(path: Path) -> Any:
-    return _io.open_safetensors(path, WEIGHTS_FILE)
+    return _io.open_safetensors(path, WEIGHTS_FILE, _fail)
 
 
 def _get(f: Any, key: str) -> torch.Tensor:
-    return _io.get_tensor(f, key, WEIGHTS_FILE)
+    return _io.get_tensor(f, key, WEIGHTS_FILE, _fail)
 
 
 def _identity(t: torch.Tensor) -> torch.Tensor:

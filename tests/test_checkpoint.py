@@ -18,8 +18,8 @@ from safetensors import safe_open
 from torch import nn
 
 import arah
+from arah import _io, tensor_id
 from arah import checkpoint as ckpt
-from arah import tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.checkpoint import FORMAT, Manifest, VerifyReport, load, save, verify
 from arah.claims import Claim, Status, exact
@@ -773,17 +773,20 @@ class Big(arah.Module):
 def test_big_model_save_streams_in_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     m = Big()  # 1e7 float32 parameters, 40 MB
     monkeypatch.setattr(tensor_id, "CHUNK_BYTES", 1 << 20)
-    sizes: list[int] = []
-    real = ckpt._byte_chunks
+    walks: list[list[int]] = []  # digest() walks the bytes through the same function
+    real = tensor_id.byte_chunks
 
     def counting(t: torch.Tensor) -> Iterator[memoryview]:
+        walk: list[int] = []
+        walks.append(walk)
         for chunk in real(t):
-            sizes.append(chunk.nbytes)
+            walk.append(chunk.nbytes)
             yield chunk
 
-    monkeypatch.setattr(ckpt, "_byte_chunks", counting)
+    monkeypatch.setattr(tensor_id, "byte_chunks", counting)
     save(m, tmp_path / "c")
-    assert max(sizes) <= 1 << 20
+    assert max(max(w) for w in walks if w) <= 1 << 20
+    sizes = walks[-1]  # the writer's walk is the last one
     assert sum(sizes) == m.w.numel() * m.w.element_size()
     assert len(sizes) == -(-sum(sizes) // (1 << 20))
     fresh = Big()
@@ -1089,7 +1092,7 @@ def test_invalid_paths_raise_checkpoint_error(tmp_path: Path) -> None:
 
 
 def test_header_limit_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ckpt, "ST_MAX_HEADER_BYTES", 64)
+    monkeypatch.setattr(_io, "ST_MAX_HEADER_BYTES", 64)
     with pytest.raises(CheckpointError, match="safetensors header would be"):
         save(Net(), tmp_path / "c")
     assert os.listdir(tmp_path) == []
