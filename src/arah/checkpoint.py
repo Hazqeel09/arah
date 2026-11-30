@@ -706,44 +706,7 @@ def _check_version(version: str) -> None:
 
 
 def _compare_schema(saved: dict[str, dict[str, Any]], live: dict[str, dict[str, Any]]) -> None:
-    if set(saved) != set(live):
-        raise CheckpointError(
-            "the model's tensors differ from the checkpoint's: only in the checkpoint "
-            f"{sorted(set(saved) - set(live))}, only in the model "
-            f"{sorted(set(live) - set(saved))} (tied tensors are named by their first name)",
-            code="checkpoint.mismatch",
-            path="parameter_schema",
-        )
-    for name, m in live.items():  # model order
-        s = saved[name]
-        if s["kind"] != m["kind"]:
-            raise CheckpointError(
-                f"{name!r}: kind differs: checkpoint {s['kind']!r}, model {m['kind']!r}",
-                code="checkpoint.mismatch",
-                path=name,
-            )
-        if s["dtype"] != m["dtype"]:
-            raise CheckpointError(
-                f"{name!r}: dtype differs: checkpoint {s['dtype']!r}, model {m['dtype']!r}",
-                code="checkpoint.mismatch",
-                path=name,
-                hint=f"if the checkpoint was saved after arah.cast(model, torch.{s['dtype']}), "
-                f"call arah.cast(model, torch.{s['dtype']}) on this model first, then load",
-            )
-        if s["shape"] != m["shape"]:
-            raise CheckpointError(
-                f"{name!r}: shape differs: checkpoint {tuple(s['shape'])}, model "
-                f"{tuple(m['shape'])}",
-                code="checkpoint.mismatch",
-                path=name,
-            )
-        if set(s["aliases"]) != set(m["aliases"]):
-            raise CheckpointError(
-                f"{name!r}: tied aliases differ: checkpoint {sorted(s['aliases'])}, model "
-                f"{sorted(m['aliases'])}; tie the model's tensors as the checkpoint does",
-                code="checkpoint.mismatch",
-                path=name,
-            )
+    _io.compare_schema(saved, live, source="checkpoint")
 
 
 def _check_user_code(keys: tuple[str, ...]) -> None:

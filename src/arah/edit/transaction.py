@@ -217,6 +217,18 @@ class _Prepared:
     """Whether the gradient hooks need a re-sync (parameters or requires_grad changed)."""
 
 
+def _check_attached(model: nn.Module, tracker: Tracker) -> str:
+    """Return ``tracker.branch`` if attached, else refuse detached HEAD with ``edit.untracked``."""
+    if tracker.branch is None:
+        raise TransactionError(
+            f"{type(model).__name__} is in detached HEAD state at commit {tracker.head}; "
+            "edits require a branch",
+            code="edit.untracked",
+            hint="switch to a branch with arah.switch(model, branch) before editing",
+        )
+    return tracker.branch
+
+
 def _model_class(model: nn.Module) -> str:
     cls = type(model)
     return f"{cls.__module__}:{cls.__qualname__}"
@@ -311,6 +323,7 @@ class Transaction:
     ) -> None:
         self.model = model
         self.tracker = tracker
+        self._branch = _check_attached(model, tracker)
         self.why = why
         self.author_name = author
         self.message = message
@@ -696,6 +709,14 @@ class Transaction:
         tensors), else None after the full record comparison."""
         t = self.tracker
         t._require(self.model)
+        branch = _check_attached(self.model, t)
+        if branch != self._branch:
+            raise TransactionError(
+                f"the model switched from branch {self._branch!r} to {branch!r} while this "
+                "transaction was open",
+                code="edit.out_of_band",
+                hint="open a new transaction after switching branches",
+            )
         if t.dirty:
             raise TransactionError(
                 "a failed rollback left this model in an unknown state",
@@ -839,7 +860,7 @@ class Transaction:
                 stack.push(self._ref_guard(at, commit_oid, prepared, head, ref_moved))
                 # 8. move the branch (a conflict propagates: the stack rolls the model back)
                 store.update_ref(
-                    tracker.branch,
+                    self._branch,
                     commit_oid,
                     expected=head,
                     author=self.author_name,
@@ -918,7 +939,7 @@ class Transaction:
                 moved = True
             else:
                 try:
-                    moved = self._ref_did_move(store, tracker.branch, head, commit_oid)
+                    moved = self._ref_did_move(store, self._branch, head, commit_oid)
                 except Exception:
                     tracker.dirty = True  # the rollback below may undo a commit that happened
                     return False
@@ -1485,6 +1506,7 @@ def edit(
     """
     model = _unwrap(model)
     tracker = tracker_of(model)
+    _check_attached(model, tracker)
     why = check_text(why, "why")
     author = check_text(author, "author")
     if len(author) > AUTHOR_MAX:
