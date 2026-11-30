@@ -20,14 +20,22 @@ from torch import nn
 import arah
 from arah import _fpenv, buffer, weight
 from arah.claims import exact
-from arah.edit.stats import AlarmPolicy, build_changes
+from arah.edit.stats import AlarmPolicy, build_changes, delta_stats, modified_change
 from arah.edit.tracking import track
 from arah.edit.transaction import edit
-from arah.errors import BudgetError, StoreError
+from arah.errors import BudgetError, StoreCorruptError, StoreError
 from arah.history import Diff, TensorDiff, commits, diff, log, show
 from arah.recipe import EvalBudget, Recipe, full, imported, zeros
 from arah.recipe import from_function as from_fn
-from arah.store import Commit, Harness, Store, TensorChange
+from arah.store import (
+    Commit,
+    Harness,
+    RecordObject,
+    Store,
+    TensorChange,
+    TreeEntry,
+    build_trees,
+)
 
 # --------------------------------------------------------------------------- helpers
 
@@ -1021,3 +1029,365 @@ def test_store_lazy_import_keeps_store_clean() -> None:
     code = "import sys, arah.store; assert 'arah.history' not in sys.modules"
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+# --------------------------------------------------------- regression: adjacent vs distant parity
+
+
+def test_diff_adjacent_distant_parity_requires_grad_only(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adjacent diff captures requires_grad-only TreeEntry edits with exact overlay count
+    matching distant and reverse diffs, without materializing or parsing recipes."""
+    model = SmallNet()
+    track(model, store)
+    clock = make_clock()
+
+    with edit(model, "root", author="alice", clock=clock) as tx0:
+        tx0.overlay("b", (0,), full(2.0), why="one overlay")
+    with edit(model, "empty step", author="alice", clock=clock, allow_empty=True) as tx1:
+        pass
+    with edit(model, "flip requires_grad only", author="alice", clock=clock) as tx2:
+        tx2.author("b", weight(tx2.current("b"), requires_grad=False))
+
+    # Adjacent commit has no Changes parts (record unchanged), only a TreeEntry diff.
+    assert store.commit(tx2.commit_id).changes == ()
+
+    def forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("adjacent metadata-only diff must not materialize or parse recipes")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Recipe, "materialize", forbid)
+        mp.setattr(Recipe, "from_json", classmethod(forbid))
+        mp.setattr(Store, "get_tensor", forbid)
+        d_adj = diff(store, tx1.commit_id, tx2.commit_id)
+        d_adj_noval = diff(store, tx1.commit_id, tx2.commit_id, values=False)
+
+    d_dist = diff(store, tx0.commit_id, tx2.commit_id)
+    d_dist_noval = diff(store, tx0.commit_id, tx2.commit_id, values=False)
+    d_rev = diff(store, tx2.commit_id, tx1.commit_id)
+
+    expected = (TensorDiff("b", "record_only", False, (1, 0, 0), None, False),)
+    assert d_adj.tensors == expected
+    assert d_adj_noval.tensors == expected
+    assert d_dist.tensors == expected
+    assert d_dist_noval.tensors == expected
+    assert d_rev.tensors == expected
+
+
+def test_diff_adjacent_distant_parity_tied_aliases_only(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleting a tied alias changes only TreeEntry.aliases; adjacent and distant match."""
+
+    class TiedNet(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = weight(full(1.0, [4, 4]), why="shared", author="alice")
+            self.b = self.a
+
+    model = TiedNet()
+    track(model, store)
+    clock = make_clock()
+
+    with edit(model, "root", author="alice", clock=clock) as tx0:
+        tx0.overlay("a", (0, 0), full(3.0), why="ov1")
+    with edit(model, "empty step", author="alice", clock=clock, allow_empty=True) as tx1:
+        pass
+    with edit(model, "delete tied alias b", author="alice", clock=clock) as tx2:
+        tx2.delete("b")
+
+    assert store.commit(tx2.commit_id).changes == ()
+
+    def forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("adjacent alias-only diff must not materialize or parse recipes")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Recipe, "materialize", forbid)
+        mp.setattr(Recipe, "from_json", classmethod(forbid))
+        mp.setattr(Store, "get_tensor", forbid)
+        d_adj = diff(store, tx1.commit_id, tx2.commit_id)
+        d_adj_noval = diff(store, tx1.commit_id, tx2.commit_id, values=False)
+
+    d_dist = diff(store, tx0.commit_id, tx2.commit_id)
+    d_rev = diff(store, tx2.commit_id, tx1.commit_id)
+
+    expected = (TensorDiff("a", "record_only", False, (1, 0, 0), None, False),)
+    assert d_adj.tensors == expected
+    assert d_adj_noval.tensors == expected
+    assert d_dist.tensors == expected
+    assert d_rev.tensors == expected
+
+
+def test_diff_adjacent_distant_parity_kind_change(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing kind (parameter <-> buffer) with identical shape/dtype sets
+    kind_shape_dtype_changed=True in both adjacent and distant diffs, whether values stay
+    identical (record_only) or change (modified)."""
+
+    class KindNet(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.same_val = weight(full(2.0, [4, 4]), why="init same", author="alice")
+            self.diff_val = weight(full(3.0, [4, 4]), why="init diff", author="alice")
+
+    model = KindNet()
+    track(model, store)
+    clock = make_clock()
+
+    with edit(model, "root", author="alice", clock=clock) as tx0:
+        pass
+    with edit(model, "empty step", author="alice", clock=clock, allow_empty=True) as tx1:
+        pass
+
+    # Build a valid child commit of tx1 where both tensors switch kind from parameter -> buffer
+    # with identical shape/dtype: same_val keeps its exact value, diff_val adds an overlay.
+    c1 = store.commit(tx1.commit_id)
+    flat1 = store.flat_tree(c1.tree)
+    cache = store.import_cache()
+
+    rec_same_old = store.load_record(flat1["same_val"].record, cache)
+    rec_diff_old = store.load_record(flat1["diff_val"].record, cache)
+
+    same_val_t = rec_same_old.recipe.materialize()
+    diff_old_t = rec_diff_old.recipe.materialize()
+    diff_new_recipe = rec_diff_old.recipe.overlay((0, 0), full(10.0), why="bump", author="alice")
+    diff_new_t = diff_new_recipe.materialize()
+
+    rec_same_new = arah.WeightRecord(
+        rec_same_old.recipe,
+        rec_same_old.claims,
+        "buffer",
+        rec_same_old.basis,
+        rec_same_old.citation,
+        rec_same_old.derivation,
+        rec_same_old.origin,
+        arah.digest(same_val_t),
+    )
+    rec_diff_new = arah.WeightRecord(
+        diff_new_recipe,
+        rec_diff_old.claims,
+        "buffer",
+        rec_diff_old.basis,
+        rec_diff_old.citation,
+        rec_diff_old.derivation,
+        rec_diff_old.origin,
+        arah.digest(diff_new_t),
+    )
+    ro_same_oid = store.put_json(RecordObject(rec_same_new.to_json(), pin=None))
+    ro_diff_oid = store.put_json(RecordObject(rec_diff_new.to_json(), pin=None))
+
+    flat2 = {
+        "same_val": TreeEntry(ro_same_oid, "buffer", (4, 4), "float32", (), False),
+        "diff_val": TreeEntry(ro_diff_oid, "buffer", (4, 4), "float32", (), False),
+    }
+    tree2_oid, tree2_objs = build_trees(flat2)
+    for t_obj in tree2_objs:
+        store.put_json(t_obj)
+
+    st_same = delta_stats(same_val_t, same_val_t)
+    st_diff = delta_stats(diff_old_t, diff_new_t)
+    ch_map = {
+        "same_val": modified_change(
+            st_same, alarm=False, overlays={"kept": 0, "added": 0, "removed": 0}
+        ),
+        "diff_val": modified_change(
+            st_diff,
+            alarm=AlarmPolicy().fires(st_diff),
+            overlays={"kept": 0, "added": 1, "removed": 0},
+        ),
+    }
+    ch_parts = build_changes(ch_map)
+    for part in ch_parts:
+        store.put_json(part)
+
+    c2 = Commit(
+        [tx1.commit_id],
+        tree2_oid,
+        c1.model_class,
+        "parameter to buffer",
+        None,
+        "alice",
+        c1.time_ns + 60_000_000_000,
+        dict(c1.environment),
+        store.genesis,
+        c1.gradient,
+        c1.harness,
+        c1.checks,
+        [p.oid for p in ch_parts],
+        (),
+        {},
+    )
+    c2_oid = store.put_json(c2)
+
+    def forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("adjacent diff must not materialize")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Recipe, "materialize", forbid)
+        d_adj = diff(store, tx1.commit_id, c2_oid)
+        d_adj_noval = diff(store, tx1.commit_id, c2_oid, values=False)
+
+    d_dist = diff(store, tx0.commit_id, c2_oid)
+    d_dist_noval = diff(store, tx0.commit_id, c2_oid, values=False)
+
+    assert d_adj.tensors == d_dist.tensors
+    assert d_adj_noval.tensors == d_dist_noval.tensors
+
+    by_name = {td.name: td for td in d_adj.tensors}
+    assert list(by_name) == ["diff_val", "same_val"]
+    assert by_name["same_val"].status == "record_only"
+    assert by_name["same_val"].kind_shape_dtype_changed is True
+    assert by_name["same_val"].stats is None
+    assert by_name["same_val"].alarm is False
+
+    assert by_name["diff_val"].status == "modified"
+    assert by_name["diff_val"].kind_shape_dtype_changed is True
+    assert by_name["diff_val"].stats is not None
+    assert by_name["diff_val"].stats.changed == 1
+    assert by_name["diff_val"].stats.max_abs_delta == 7.0
+    assert by_name["diff_val"].overlays == (0, 1, 0)
+
+
+def test_diff_adjacent_corrupt_omitted_tree_change_raises(store: Store) -> None:
+    """If an adjacent commit's Changes omits a real tree record change, diff raises
+    StoreCorruptError instead of silently dropping it."""
+    model = SmallNet()
+    track(model, store)
+    clock = make_clock()
+    with edit(model, "root", author="alice", clock=clock) as tx0:
+        pass
+    with edit(model, "real edit", author="alice", clock=clock) as tx1:
+        tx1.overlay("w", (0, 0), full(9.0), why="bump")
+
+    c1 = store.commit(tx1.commit_id)
+    # Build a corrupted child commit with c1's new tree but empty changes=[].
+    corrupt_commit = Commit(
+        [tx0.commit_id],
+        c1.tree,
+        c1.model_class,
+        "omitted changes",
+        None,
+        "alice",
+        c1.time_ns + 1_000_000_000,
+        dict(c1.environment),
+        store.genesis,
+        c1.gradient,
+        c1.harness,
+        c1.checks,
+        [],
+        (),
+        {},
+    )
+    bad_oid = store.put_json(corrupt_commit)
+
+    with pytest.raises(StoreCorruptError) as exc:
+        diff(store, tx0.commit_id, bad_oid)
+    assert exc.value.path == bad_oid
+
+
+def test_diff_distant_tampered_unpinned_value_digest_raises(store: Store) -> None:
+    """Distant diff(..., values=True) verifies materialized unpinned tensors against
+    RecordObject.record['value_digest'] and raises StoreCorruptError on mismatch."""
+    model = SmallNet()
+    track(model, store)
+    clock = make_clock()
+    with edit(model, "root", author="alice", clock=clock) as tx0:
+        pass
+    with edit(model, "step 1", author="alice", clock=clock, allow_empty=True) as tx1:
+        pass
+    with edit(model, "step 2", author="alice", clock=clock) as tx2:
+        tx2.overlay("w", (0, 0), full(5.0), why="bump")
+
+    c2 = store.commit(tx2.commit_id)
+    flat2 = store.flat_tree(c2.tree)
+    w_entry = flat2["w"]
+    orig_ro = store.record(w_entry.record)
+    assert orig_ro.pin is None  # default pin="auto" leaves authored recipes unpinned
+
+    # Forge a valid-sha256 RecordObject whose value_digest does not match its recipe output.
+    bad_rec = orig_ro.record
+    bad_rec["value_digest"] = "0" * 64
+    tampered_ro = RecordObject(bad_rec, pin=None)
+    tampered_ro_oid = store.put_json(tampered_ro)
+
+    bad_flat = dict(flat2)
+    bad_flat["w"] = TreeEntry(
+        tampered_ro_oid,
+        w_entry.kind,
+        w_entry.shape,
+        w_entry.dtype,
+        w_entry.aliases,
+        w_entry.requires_grad,
+    )
+    bad_tree_oid, tree_objs = build_trees(bad_flat)
+    for t_obj in tree_objs:
+        store.put_json(t_obj)
+
+    bad_commit = Commit(
+        [tx1.commit_id],
+        bad_tree_oid,
+        c2.model_class,
+        "tampered unpinned digest",
+        None,
+        "alice",
+        c2.time_ns + 1_000_000_000,
+        dict(c2.environment),
+        store.genesis,
+        c2.gradient,
+        c2.harness,
+        c2.checks,
+        list(c2.changes),
+        (),
+        {},
+    )
+    bad_oid = store.put_json(bad_commit)
+
+    # Tampered on the 'new' side:
+    with pytest.raises(StoreCorruptError) as exc_new:
+        diff(store, tx0.commit_id, bad_oid, values=True)
+    assert exc_new.value.path == tampered_ro_oid
+
+    # Tampered on the 'old' side (reverse direction):
+    with pytest.raises(StoreCorruptError) as exc_old:
+        diff(store, bad_oid, tx0.commit_id, values=True)
+    assert exc_old.value.path == tampered_ro_oid
+
+
+def test_show_harness_tools_allowed_empty_vs_none(store: Store) -> None:
+    """show() distinguishes Harness(tools_allowed=()) from Harness(tools_allowed=None) and
+    never renders a blank tools_allowed= field."""
+    model = SmallNet()
+    track(model, store)
+    clock = make_clock(start_sec=1_795_996_800, step_sec=60)
+
+    with edit(model, "unset harness", author="alice", harness=Harness(), clock=clock) as tx0:
+        pass
+    with edit(
+        model,
+        "empty allowlist",
+        author="alice",
+        harness=Harness(tools_allowed=(), forward_passes=0, eval_queries=0),
+        clock=clock,
+        allow_empty=True,
+    ) as tx1:
+        pass
+    with edit(
+        model,
+        "explicit allowlist",
+        author="alice",
+        harness=Harness(tools_allowed=("edit", "inspect"), forward_passes=2, eval_queries=5),
+        clock=clock,
+        allow_empty=True,
+    ) as tx2:
+        pass
+
+    s_none = show(store, tx0.commit_id)
+    s_empty = show(store, tx1.commit_id)
+    s_list = show(store, tx2.commit_id)
+
+    assert "harness: tools_allowed=none forward_passes=none eval_queries=none" in s_none
+    assert "harness: tools_allowed=[] forward_passes=0 eval_queries=0" in s_empty
+    assert "tools_allowed= " not in s_empty
+    assert "harness: tools_allowed=[edit, inspect] forward_passes=2 eval_queries=5" in s_list

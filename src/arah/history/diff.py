@@ -3,13 +3,15 @@
 * Identical subtrees and identical tree entries (record id, kind, shape, dtype, aliases,
   requires_grad) are skipped without parsing their records.
 * Adjacent commits (``b``'s first parent is ``a``) read the stored ``Changes`` parts
-  directly without materializing any tensor (recomputing ``alarm.fires(stats)`` from the
-  stored :class:`~arah.edit.stats.DeltaStats` when a custom :class:`~arah.edit.stats.AlarmPolicy`
-  is given).
+  together with the tree diff (for schema and metadata-only ``TreeEntry`` changes)
+  without materializing any tensor or parsing any recipe (recomputing ``alarm.fires(stats)``
+  from the stored :class:`~arah.edit.stats.DeltaStats` when a custom
+  :class:`~arah.edit.stats.AlarmPolicy` is given).
 * Distant commits (with ``values=True``) validate every unpinned recipe's evaluation budget
   and the aggregate operation cap before evaluating anything, then materialize one tensor
-  pair at a time under a single :func:`arah._fpenv.exact_fp` guard (pinned values come from
-  :meth:`Store.get_tensor` with ``verify=True`` without rebuilding).
+  pair at a time under a single :func:`arah._fpenv.exact_fp` guard, verifying every tensor's
+  shape, dtype and ``value_digest`` (pinned values come from :meth:`Store.get_tensor` with
+  ``verify=True`` without rebuilding).
 """
 
 from __future__ import annotations
@@ -360,30 +362,98 @@ def _diff_adjacent(
     store: Store,
     a_oid: str,
     b_oid: str,
+    a_commit: Commit,
     b_commit: Commit,
     *,
     values: bool,
     alarm: AlarmPolicy | None,
 ) -> Diff:
-    """Use ``b_commit``'s stored ``Changes`` parts directly without materializing anything."""
+    """Use ``b_commit``'s stored ``Changes`` parts and tree diff without materializing."""
     parts = _load_changes_parts(store, b_commit)
-    tensors: list[TensorDiff] = []
+    tree_pairs = _diff_trees(store, a_commit.tree, b_commit.tree)
+    tree_by_name = {name: (ea, eb) for name, ea, eb in tree_pairs}
+    changes_by_name: dict[str, TensorChange] = {}
     for part in parts:
-        for name, tc in part.tensors.items():
-            status: DiffStatus = "removed" if tc.change == "deleted" else tc.change
-            overlays = (tc.overlays["kept"], tc.overlays["added"], tc.overlays["removed"])
-            ksd_changed = tc.change == "modified" and tc.changed is None
-            if not values:
-                tensors.append(TensorDiff(name, status, ksd_changed, overlays, None, False))
-                continue
-            stats = _stats_from_change(tc)
-            if stats is None:
-                fired = False
-            elif alarm is None:
-                fired = tc.alarm
+        changes_by_name.update(part.tensors)
+
+    tensors: list[TensorDiff] = []
+    for name, tc in changes_by_name.items():
+        status: DiffStatus = "removed" if tc.change == "deleted" else tc.change
+        overlays = (tc.overlays["kept"], tc.overlays["added"], tc.overlays["removed"])
+        pair = tree_by_name.get(name)
+        if pair is not None:
+            ea, eb = pair
+            if tc.change == "added" and (ea is not None or eb is None):
+                raise StoreCorruptError(
+                    f"commit {b_oid}: changes mark {name!r} as 'added' but tree diff disagrees",
+                    path=b_oid,
+                    hint="the store commit is inconsistent; run fsck",
+                )
+            if tc.change == "deleted" and (ea is None or eb is not None):
+                raise StoreCorruptError(
+                    f"commit {b_oid}: changes mark {name!r} as 'deleted' but tree diff disagrees",
+                    path=b_oid,
+                    hint="the store commit is inconsistent; run fsck",
+                )
+            if tc.change in ("modified", "record_only") and (ea is None or eb is None):
+                raise StoreCorruptError(
+                    f"commit {b_oid}: changes mark {name!r} as {tc.change!r} "
+                    f"but tree diff disagrees",
+                    path=b_oid,
+                    hint="the store commit is inconsistent; run fsck",
+                )
+            if ea is not None and eb is not None:
+                ksd_changed = ea.kind != eb.kind or ea.shape != eb.shape or ea.dtype != eb.dtype
+                shape_dtype_same = ea.shape == eb.shape and ea.dtype == eb.dtype
+                if not shape_dtype_same and (tc.change != "modified" or tc.changed is not None):
+                    raise StoreCorruptError(
+                        f"commit {b_oid}: changes for {name!r} disagree with tree "
+                        f"shape/dtype change",
+                        path=b_oid,
+                        hint="the store commit is inconsistent; run fsck",
+                    )
             else:
-                fired = alarm.fires(stats)
-            tensors.append(TensorDiff(name, status, ksd_changed, overlays, stats, fired))
+                ksd_changed = False
+        else:
+            ksd_changed = tc.change == "modified" and tc.changed is None
+
+        if not values:
+            tensors.append(TensorDiff(name, status, ksd_changed, overlays, None, False))
+            continue
+        stats = _stats_from_change(tc)
+        if stats is None:
+            fired = False
+        elif alarm is None:
+            fired = tc.alarm
+        else:
+            fired = alarm.fires(stats)
+        tensors.append(TensorDiff(name, status, ksd_changed, overlays, stats, fired))
+
+    for name, ea, eb in tree_pairs:
+        if name in changes_by_name:
+            continue
+        if ea is not None and eb is not None and ea.record == eb.record:
+            if ea.shape != eb.shape or ea.dtype != eb.dtype:
+                raise StoreCorruptError(
+                    f"commit {b_oid}: {name!r} shares record {ea.record} across different "
+                    f"tree shape/dtype ({ea.shape} {ea.dtype} vs {eb.shape} {eb.dtype})",
+                    path=b_oid,
+                    hint="the store commit is inconsistent; run fsck",
+                )
+            ksd_changed = ea.kind != eb.kind or ea.shape != eb.shape or ea.dtype != eb.dtype
+            ro = store.record(ea.record)
+            _, _, ov_list = _recipe_parts(ro)
+            tensors.append(
+                TensorDiff(name, "record_only", ksd_changed, (len(ov_list), 0, 0), None, False)
+            )
+        else:
+            raise StoreCorruptError(
+                f"commit {b_oid}: changes omit tree modification for {name!r}",
+                path=b_oid,
+                hint="the store commit is inconsistent; run fsck",
+            )
+
+    tensors.sort(key=lambda td: td.name)
     return Diff(a_oid, b_oid, tuple(tensors))
 
 
@@ -424,7 +494,15 @@ def _load_or_materialize(
     recipe: Recipe | None,
     budget: EvalBudget | None,
 ) -> torch.Tensor:
+    expected_digest = ro.record["value_digest"]
     if ro.pin is not None:
+        if ro.pin != expected_digest:
+            raise StoreCorruptError(
+                f"record {ro.oid}: pin {ro.pin} does not match recorded value_digest "
+                f"{expected_digest}",
+                path=ro.oid,
+                hint="the store is damaged; run fsck",
+            )
         t = store.get_tensor(ro.pin, verify=True)
     else:
         assert recipe is not None
@@ -436,6 +514,15 @@ def _load_or_materialize(
             path=ro.oid,
             hint="the store is damaged; run fsck",
         )
+    if ro.pin is None:
+        actual_digest = tensor_id.digest(t)
+        if actual_digest != expected_digest:
+            raise StoreCorruptError(
+                f"record {ro.oid}: materialized tensor digest {actual_digest} does not match "
+                f"recorded value_digest {expected_digest}",
+                path=ro.oid,
+                hint="the store record is damaged or drifted; run fsck",
+            )
     return t
 
 
@@ -475,6 +562,13 @@ def _diff_distant(
 
         if ea.record == eb.record:
             # Same record oid, only tree entry metadata (e.g. requires_grad/aliases) changed.
+            if not shape_dtype_same:
+                raise StoreCorruptError(
+                    f"record {ea.record}: shared across different tree shape/dtype for {name!r} "
+                    f"({ea.shape} {ea.dtype} vs {eb.shape} {eb.dtype})",
+                    path=ea.record,
+                    hint="the store is damaged; run fsck",
+                )
             ro = store.record(ea.record)
             _, _, ov_list = _recipe_parts(ro)
             results[name] = TensorDiff(
@@ -506,10 +600,26 @@ def _diff_distant(
         if ro_a.pin is None:
             loaded_a = store.load_record(ea.record, cache)
             rec_a = loaded_a.recipe
+            if rec_a.spec.shape != ea.shape or tensor_id.dtype_name(rec_a.spec.dtype) != ea.dtype:
+                raise StoreCorruptError(
+                    f"record {ea.record}: recipe spec is {rec_a.spec.shape} "
+                    f"{tensor_id.dtype_name(rec_a.spec.dtype)} but tree entry declares "
+                    f"{ea.shape} {ea.dtype}",
+                    path=ea.record,
+                    hint="the store is damaged; run fsck",
+                )
             budget_items.append((f"diff[{name!r}].old", rec_a))
         if ro_b.pin is None:
             loaded_b = store.load_record(eb.record, cache)
             rec_b = loaded_b.recipe
+            if rec_b.spec.shape != eb.shape or tensor_id.dtype_name(rec_b.spec.dtype) != eb.dtype:
+                raise StoreCorruptError(
+                    f"record {eb.record}: recipe spec is {rec_b.spec.shape} "
+                    f"{tensor_id.dtype_name(rec_b.spec.dtype)} but tree entry declares "
+                    f"{eb.shape} {eb.dtype}",
+                    path=eb.record,
+                    hint="the store is damaged; run fsck",
+                )
             budget_items.append((f"diff[{name!r}].new", rec_b))
         work.append(_CompareWork(name, ea, eb, ro_a, ro_b, ksd_changed, ov, rec_a, rec_b))
 
@@ -581,7 +691,7 @@ def diff(
     b_commit = s.commit(b_oid)
 
     if b_commit.parents and b_commit.parents[0] == a_oid:
-        return _diff_adjacent(s, a_oid, b_oid, b_commit, values=values, alarm=alarm)
+        return _diff_adjacent(s, a_oid, b_oid, a_commit, b_commit, values=values, alarm=alarm)
 
     if a_commit.tree == b_commit.tree:
         return Diff(a_oid, b_oid, ())

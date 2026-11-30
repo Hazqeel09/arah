@@ -309,11 +309,12 @@ def show(store: Store, rev: str = "HEAD", *, max_chars: int = 4000) -> str:
 
     # Harness
     h = c.harness
-    tools = (
-        ", ".join(_sanitize_line(t) for t in h.tools_allowed)
-        if h.tools_allowed is not None
-        else "none"
-    )
+    if h.tools_allowed is None:
+        tools = "none"
+    elif not h.tools_allowed:
+        tools = "[]"
+    else:
+        tools = "[" + ", ".join(_sanitize_line(t) for t in h.tools_allowed) + "]"
     fp = "none" if h.forward_passes is None else str(h.forward_passes)
     eq = "none" if h.eval_queries is None else str(h.eval_queries)
     meta.append(f"harness: tools_allowed={tools} forward_passes={fp} eval_queries={eq}")
