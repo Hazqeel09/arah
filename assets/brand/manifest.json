@@ -1,0 +1,34 @@
+{
+  "bytes": 94120,
+  "copy": {
+    "footer": "Open source  \u00b7  Built on PyTorch",
+    "pillars": [
+      "Recipes",
+      "Provenance",
+      "Claims",
+      "Verified checkpoints"
+    ],
+    "subtitle": [
+      "Create and edit AI by writing its weights,",
+      "with LLMs, not training loops."
+    ],
+    "title": "Arah"
+  },
+  "height": 640,
+  "inputs": {
+    "font": {
+      "license": "SIL OFL 1.1",
+      "path": "assets/fonts/InterVariable.ttf",
+      "sha256": "4989b125924991b90d05b2d16e0e388c48f7d5bb8b30539bbf9c755278d0ccaf"
+    },
+    "renderer": {
+      "path": "scripts/render_banner.py",
+      "sha256": "86b85ece9f22e0e3254f4e5578c2c9a2f005d48cf1f19f43f4d45d96d69123c7"
+    }
+  },
+  "output": "assets/brand/arah-social.png",
+  "pillow": "13.0.0",
+  "sha256": "94aca5917a7717f6473de566362e8569f428dd326e58d2265658746b1b188769",
+  "supersample": 3,
+  "width": 1280
+}

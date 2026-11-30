@@ -14,6 +14,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+brand = [
+    "pillow>=12",
+]
 dev = [
     "pytest",
     "hypothesis",
