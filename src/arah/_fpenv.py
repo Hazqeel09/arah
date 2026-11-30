@@ -25,6 +25,7 @@ caught.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -100,6 +101,16 @@ class _Guard:
 
 
 _ACTIVE: ContextVar[_Guard | None] = ContextVar("arah_exact_fp_guard", default=None)
+
+
+def _after_fork_in_child() -> None:
+    """Reset any inherited exact_fp guard in a forked child so it probes its own thread
+    and worker pool afresh."""
+    _ACTIVE.set(None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 @contextmanager

@@ -15,6 +15,7 @@ import copy
 import hashlib
 import inspect
 import math
+import os
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -135,6 +136,27 @@ def _source_sha256(fn: Callable[..., Any], name: str) -> str:
 # only functions a recipe can name are ones this process registered by importing them.
 _FUNCTIONS: dict[str, tuple[Callable[..., Any], str]] = {}
 _FUNCTIONS_LOCK = threading.Lock()
+
+
+def _before_fork() -> None:
+    _FUNCTIONS_LOCK.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _FUNCTIONS_LOCK.release()
+
+
+def _after_fork_in_child() -> None:
+    global _FUNCTIONS_LOCK
+    _FUNCTIONS_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_in_parent,
+        after_in_child=_after_fork_in_child,
+    )
 
 
 def _check_dotted(value: str, what: str) -> None:

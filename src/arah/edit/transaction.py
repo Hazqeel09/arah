@@ -870,6 +870,13 @@ class Transaction:
             }
         else:
             slot_index = _slot_index(model)
+        if fast is None and self._deleted:
+            by_tid = {
+                id(g.first.tensor): g.names[0] for g in _groups(model) if g.record is not None
+            }
+            deleted_canon = {n: by_tid.get(tid, n) for n, (_, _, tid) in self._deleted.items()}
+        else:
+            deleted_canon = {}
         plans, deletes = self._plans(slot_index)
         if not plans and not deletes and head is not None and not self.allow_empty:
             raise TransactionError(
@@ -913,7 +920,7 @@ class Transaction:
                     else:
                         prepared = self._check_and_build(
                             store, plans, at.records, at.old_values(), entry, parent, head,
-                            gradient, slot_index,
+                            gradient, slot_index, deleted_canon,
                         )  # fmt: skip
                 # 7. write, children first
                 for t in prepared.blobs.values():
@@ -1068,6 +1075,7 @@ class Transaction:
         head: str | None,
         gradient: GradientInfo,
         slot_index: _SlotIndex,
+        deleted_canon: dict[str, str],
     ) -> _Prepared:
         """Steps 5 and 6 with every check over the whole model (the root commit, a model
         that changed since the last commit, or ``drift_check="full"``)."""
@@ -1102,11 +1110,12 @@ class Transaction:
         group_of = {id(g.first.tensor): g for g in groups}
         expected: dict[str, WeightRecord] = dict(entry)
         for n, (_, _, tid) in self._deleted.items():
-            prev_rec = expected.pop(n, None)
+            canon = deleted_canon.get(n, n)
+            prev_rec = expected.pop(canon, None)
             surviving = group_of.get(tid)
             if prev_rec is not None and surviving is not None:
-                # Deleting the canonical slot of a tie whose record sits on another slot:
-                # the tensor survives under the tie's new canonical name.
+                # Deleting one slot of a tie (or the canonical slot of a tie whose record
+                # sits on another slot): the tensor survives under its new canonical name.
                 expected[surviving.names[0]] = prev_rec
         bad_names: list[str] = []
         written: dict[str, tuple[_Plan, torch.Tensor | None]] = {}
@@ -1158,14 +1167,15 @@ class Transaction:
             n = str(p.name)
             changed[n], previous[n] = live[g_name], self._previous(n, written, entry)
         for n, (_, _, tid) in self._deleted.items():
+            canon = deleted_canon.get(n, n)
             surviving = group_of.get(tid)
             if surviving is not None:
                 # The tensor survived on another tied slot, keeping its record and claims.
                 g_name = surviving.names[0]
-                prev_rec = entry.get(n) if n in entry else entry.get(g_name)
+                prev_rec = entry.get(canon)
                 changed[g_name], previous[g_name] = live[g_name], prev_rec
             else:
-                changed[n], previous[n] = None, entry.get(n)
+                changed[n], previous[n] = None, entry.get(canon)
         outcomes = self._claims_and_verifiers(changed, previous, built_index)
         # 6. objects
         committed_oids = self.tracker.committed if head is not None else {}

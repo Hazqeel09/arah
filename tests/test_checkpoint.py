@@ -1475,3 +1475,25 @@ def test_import_cache_hit_returns_a_private_clone() -> None:
     assert torch.equal(first.materialize(), blob)
     assert torch.equal(second.materialize(), blob)
     assert first.base._stored().data_ptr() == second.base._stored().data_ptr()
+
+
+def test_load_deeply_nested_json_raises_checkpoint_error(tmp_path: Path) -> None:
+    """Deeply nested JSON in manifest.json or weights.safetensors raises CheckpointError,
+    never raw RecursionError."""
+    import hashlib
+    import struct
+
+    save(Net(), tmp_path / "c1")
+    (tmp_path / "c1" / "manifest.json").write_bytes((b"[" * 20_000) + (b"]" * 20_000))
+    with pytest.raises(CheckpointError, match="not canonical JSON"):
+        load(Net(), tmp_path / "c1")
+
+    save(Net(), tmp_path / "c2")
+    nested = (b"[" * 20_000) + (b"]" * 20_000)
+    raw_st = struct.pack("<Q", len(nested)) + nested
+    (tmp_path / "c2" / "weights.safetensors").write_bytes(raw_st)
+    d = _manifest_dict(tmp_path / "c2")
+    d["weights_sha256"] = hashlib.sha256(raw_st).hexdigest()
+    _write_manifest(tmp_path / "c2", d)
+    with pytest.raises(CheckpointError, match="not a readable safetensors file"):
+        load(Net(), tmp_path / "c2")

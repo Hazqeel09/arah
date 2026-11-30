@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1003,3 +1004,70 @@ def test_import_installs_no_torch_hooks() -> None:
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert out.returncode == 0, out.stderr
     assert out.stdout.startswith("ok")
+
+
+def test_module_to_with_swap_module_params_on_conversion(tmp_path: Path) -> None:
+    """arah.Module.to() succeeds under torch.__future__.set_swap_module_params_on_conversion(True)
+    for both untracked and tracked modules, preserving records, drift checks, cast and hooks."""
+    from arah.drift import DriftEntry, cast, drift_report
+    from arah.edit.tracking import track
+    from arah.store.repo import Store
+
+    class Net(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(1.5, [2, 2]), why="w", author="alice")
+            self.b = buffer(full(0.5, [2]), why="b", author="alice")
+            self.lin = nn.Linear(2, 2, bias=False)
+            author(self, "lin.weight", weight(eye(2), why="lin", author="alice"))
+
+    old_flag = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    try:
+        # 1. Untracked arah.Module (even with a caller-held WeightRecord reference)
+        m = Net()
+        held_rec = records(m)["w"]
+        m.to(torch.float32)  # same dtype: values intact
+        assert m.w.dtype == torch.float32
+        assert m.lin.weight.dtype == torch.float32
+        assert audit(m).ok
+        assert drift_report(m, full=False) == []
+        assert records(m)["w"]._baseline is not None
+        assert records(m)["w"]._baseline.ref is not None
+        assert records(m)["w"]._baseline.ref() is m.w
+        assert held_rec == records(m)["w"]
+
+        # Dtype conversion under swap mode succeeds and reports dtype drift cleanly
+        m.to(torch.float64)
+        assert m.w.dtype == torch.float64
+        assert m.b.dtype == torch.float64
+        assert m.lin.weight.dtype == torch.float64
+        assert set(records(m)) == {"w", "b", "lin.weight"}
+        assert audit(m).ok
+        expected_drift = [
+            DriftEntry("w", "dtype"),
+            DriftEntry("b", "dtype"),
+            DriftEntry("lin.weight", "dtype"),
+        ]
+        assert drift_report(m, full=False) == expected_drift
+        assert drift_report(m, full=True) == expected_drift
+        cast(m, torch.float64)
+        assert drift_report(m, full=False) == []
+
+        # 2. Tracked arah.Module under swap mode preserves records and gradient hooks
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        with Store.init(proj) as s:
+            tm = Net()
+            t = track(tm, s)
+            assert t.hooked == 2
+            tm.to(torch.float64)
+            assert tm.w.dtype == torch.float64
+            assert tm.lin.weight.dtype == torch.float64
+            assert set(records(tm)) == {"w", "b", "lin.weight"}
+            assert t.hooked == 2
+            x = torch.ones(1, 2, dtype=torch.float64)
+            (tm.lin(x @ tm.w + tm.b)).sum().backward()
+            assert t.hook_events == 2
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(old_flag)

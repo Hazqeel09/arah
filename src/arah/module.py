@@ -22,7 +22,7 @@ import sys
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import torch
 from torch import nn
@@ -1367,6 +1367,42 @@ class Module(nn.Module):
         """As ``nn.Module.register_buffer``, but refuses to overwrite an authored name."""
         self._arah_refuse_overwrite(name)
         super().register_buffer(name, tensor, persistent)
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        """As ``nn.Module._apply``, cooperating with PyTorch's
+        ``torch.__future__.set_swap_module_params_on_conversion(True)`` mode.
+
+        ``torch.utils.swap_tensors`` refuses parameters that carry live weak references and
+        discards autograd hooks on the swapped TensorImpl. When swap mode is active, release
+        drift-baseline weak references across the converted subtree (forcing a digest check
+        and fresh baseline on the next :func:`arah.drift`) and, if this module is tracked,
+        temporarily detach and re-sync the tracker's hooks around conversion.
+        """
+        if not torch.__future__.get_swap_module_params_on_conversion():
+            return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
+        mods: Iterable[nn.Module] = self.modules() if recurse else (self,)
+        for mod in mods:
+            recs = mod.__dict__.get(_RECORDS)
+            if recs:
+                for rec in recs.values():
+                    base = rec._baseline
+                    if base is not None and base.ref is not None:
+                        object.__setattr__(base, "ref", None)
+        raw_tracker = self.__dict__.get("_arah_tracker")
+        active = (
+            raw_tracker
+            if raw_tracker is not None
+            and hasattr(raw_tracker, "_detach_for_swap")
+            and raw_tracker.model() is self
+            else None
+        )
+        if active is not None:
+            active._detach_for_swap()
+        try:
+            return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
+        finally:
+            if active is not None:
+                active.sync_hooks(self)
 
     def _arah_refuse_overwrite(self, name: str) -> None:
         recs = self.__dict__.get(_RECORDS)

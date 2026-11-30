@@ -897,3 +897,23 @@ def test_departed_parameter_errs_toward_detected(store: Store) -> None:
     (old * 2).sum().backward()
     old.grad = None
     assert gradient_info(t, m, declared_note=None).label == "unknown"
+
+
+def test_hooked_deterministic_when_replaced_param_address_not_reused(store: Store) -> None:
+    """Replacing a parameter when the allocator does NOT reuse the freed Parameter's address
+    still reports exact t.hooked and prunes the dead entry during prune=False sync."""
+    m = Net()
+    t = track(m, store)
+    old_id = id(m.w)
+    del m.w
+    # Occupy the freed Parameter slot so the replacement gets a distinct id.
+    _pin = nn.Parameter(torch.zeros(3, 3))
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    assert id(m.w) != old_id
+    # Before forward sync, only the surviving live parameter m.b is hooked.
+    assert t.hooked == 1
+    m(X)  # pre-hook runs sync_hooks(prune=False): prunes dead old_id, hooks new m.w
+    assert hook_counts(m.w) == (1, 1)
+    assert t.hooked == 2
+    assert len(t._entries) == 2
+    del _pin

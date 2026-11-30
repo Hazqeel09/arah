@@ -260,13 +260,17 @@ class ModelIndex:
             slot_refs: dict[int, list[tuple[int, str]]] = {}
             names: dict[int, list[str]] = {}
             for attr in ("_parameters", "_buffers"):
+                seen_mods: set[int] = set()
                 for i, f in enumerate(self.modules):
                     mod = f.ref()
                     assert mod is not None
+                    first_visit = id(mod) not in seen_mods
+                    seen_mods.add(id(mod))
                     for local, t in getattr(mod, attr).items():
                         if t is None:
                             continue
-                        slot_refs.setdefault(id(t), []).append((i, local))
+                        if first_visit:
+                            slot_refs.setdefault(id(t), []).append((i, local))
                         n = names.setdefault(id(t), [])
                         q = _qual(f.prefix, local)
                         if q not in n:
