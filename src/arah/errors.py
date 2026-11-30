@@ -87,3 +87,25 @@ class CheckpointBudgetError(CheckpointError, BudgetError):
     """A checkpoint's recipes would exceed their evaluation budget (raised by
     :func:`arah.load` and :func:`arah.verify` before anything is evaluated). It is both a
     :class:`CheckpointError` and a :class:`BudgetError`, so either handler catches it."""
+
+
+class StoreError(ArahError):
+    """A weight store cannot be read or written (codes ``store.*``)."""
+
+
+class StoreConflictError(StoreError):
+    """The store changed under the caller, or an id already exists (code ``store.conflict``)."""
+
+
+class StoreCorruptError(StoreError):
+    """A store's files are damaged or inconsistent (code ``store.corrupt``)."""
+
+
+class TransactionError(ArahError):
+    """An edit transaction was refused or failed (codes ``edit.audit``, ``edit.drift``,
+    ``edit.out_of_band``, ``edit.claims``, ``edit.limits``, ``edit.alarm``, ``edit.empty``,
+    ``edit.untracked``, ``edit.dirty``, ``edit.staging``)."""
+
+
+class RollbackError(TransactionError):
+    """A failed transaction could not be rolled back (code ``edit.rollback_failed``)."""
