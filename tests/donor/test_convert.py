@@ -355,10 +355,11 @@ def test_convert_shared_storage_written_once_and_recorded_in_aliases(
         monkeypatch.setattr(src, "view", spy_view)
         donor_mod.convert(src, dest)
 
-    # Non-canonical shared-storage aliases were never even viewed.
+    # Non-canonical shared-storage aliases were never even viewed; each canonical tensor is
+    # viewed exactly once (single-pass header from descriptor metadata).
     assert "m_mid.weight" not in viewed_names
     assert "z_head.weight" not in viewed_names
-    assert "a_embed.weight" in viewed_names
+    assert sorted(viewed_names) == ["a_embed.weight", "dup_1", "dup_2", "transposed"]
 
     sidecar = canonical_loads(dest.with_suffix(".arah-convert.json").read_text(encoding="utf-8"))
     assert sidecar["aliases"] == {
@@ -502,14 +503,15 @@ def test_convert_unsupported_dtype_and_zero_temp_files(
         def fail_later(name: str, region: object = None) -> torch.Tensor:
             nonlocal calls
             calls += 1
-            # Fail during write_safetensors's data pass (after st_header's 2 calls).
-            if calls == 4:
+            # Fail on the 2nd tensor during the single streaming data pass.
+            if calls == 2:
                 raise RuntimeError("injected mid-stream failure")
             return orig_view(name, region)
 
         monkeypatch.setattr(src, "view", fail_later)
         with pytest.raises(RuntimeError, match="injected mid-stream failure"):
             donor_mod.convert(src, dest_fail)
+        assert calls == 2
         assert src.resident_bytes() == 0
 
     assert not dest_fail.exists()
@@ -701,3 +703,329 @@ def test_convert_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(DonorError) as ei:
         donor_mod.convert(d, tmp_path / "o.safetensors")
     assert ei.value.code == "donor.closed"
+
+
+# ----------------------------------------------------------------------- fix round 1 regressions
+
+
+def test_convert_rejects_reserved_metadata_tensor_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rejects '__metadata__' tensor name (unscoped, root-stripped, and alias-canonical/member)
+    with DonorError(code='donor.invalid') before touching the filesystem."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def forbid_write(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("write_safetensors must not be called for invalid '__metadata__' name")
+
+    monkeypatch.setattr(_io, "write_safetensors", forbid_write)
+
+    # 1. Unscoped '__metadata__'
+    p_unscoped = tmp_path / "unscoped_meta.pt"
+    torch.save({"__metadata__": torch.arange(4, dtype=torch.float32)}, p_unscoped)
+    with donor_mod.open(p_unscoped, budget_bytes=64 * 1024) as src:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "unscoped.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    # 2. Root-stripped '__metadata__' (both via convert(root=...) and pre-scoped donor)
+    p_scoped = tmp_path / "scoped_meta.pt"
+    torch.save(
+        {
+            "state_dict": {"__metadata__": torch.arange(4, dtype=torch.float32)},
+            "other": {"ok": torch.ones(2, dtype=torch.float32)},
+        },
+        p_scoped,
+    )
+    with donor_mod.open(p_scoped, budget_bytes=64 * 1024) as src:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "scoped.safetensors", root="state_dict")
+        assert ei.value.code == "donor.invalid"
+    with donor_mod.open(p_scoped, budget_bytes=64 * 1024, root="state_dict") as src_pre:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src_pre, out_dir / "prescoped.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    # 3. Alias-canonical ('__metadata__' < 'z_alias') and non-canonical ('0_a' < '__metadata__')
+    shared = torch.arange(6, dtype=torch.float32)
+    p_alias_canon = tmp_path / "alias_canon_meta.pt"
+    torch.save({"__metadata__": shared, "z_alias": shared}, p_alias_canon)
+    with donor_mod.open(p_alias_canon, budget_bytes=64 * 1024) as src:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "alias_canon.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    p_alias_member = tmp_path / "alias_member_meta.pt"
+    torch.save({"0_first": shared, "__metadata__": shared}, p_alias_member)
+    with donor_mod.open(p_alias_member, budget_bytes=64 * 1024) as src:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "alias_member.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    assert list(out_dir.iterdir()) == []
+
+
+def test_convert_rejects_lone_surrogate_names_and_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rejects lone surrogates in tensor names, effective_root, excluded_roots, and alias members
+    with DonorError(code='donor.invalid') and zero filesystem writes."""
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def forbid_write(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("write_safetensors must not be called for lone-surrogate names")
+
+    monkeypatch.setattr(_io, "write_safetensors", forbid_write)
+
+    # 1. Lone surrogate in tensor name (high and low surrogates).
+    for idx, bad_name in enumerate(("\ud800", "layer.\udc80.weight")):
+        p = tmp_path / f"surr_name_{idx}.pt"
+        torch.save({bad_name: torch.arange(4, dtype=torch.float32)}, p)
+        with donor_mod.open(p, budget_bytes=64 * 1024) as src:
+            with pytest.raises(DonorError) as ei:
+                donor_mod.convert(src, out_dir / f"surr_{idx}.safetensors")
+            assert ei.value.code == "donor.invalid"
+
+    # 2. Lone surrogate in excluded_roots and in effective_root.
+    p_roots = tmp_path / "surr_roots.pt"
+    torch.save(
+        {
+            "ok": {"w": torch.arange(4, dtype=torch.float32)},
+            "\ud800": {"x": torch.ones(4, dtype=torch.float32)},
+        },
+        p_roots,
+    )
+    with donor_mod.open(p_roots, budget_bytes=64 * 1024) as src:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "excluded_surr.safetensors", root="ok")
+        assert ei.value.code == "donor.invalid"
+
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "effective_surr.safetensors", root="\ud800")
+        assert ei.value.code == "donor.invalid"
+
+    with donor_mod.open(p_roots, budget_bytes=64 * 1024, root="\ud800") as src_pre:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src_pre, out_dir / "prescoped_surr.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    # 3. Lone surrogate in non-canonical alias member.
+    shared = torch.arange(4, dtype=torch.float32)
+    p_alias = tmp_path / "surr_alias.pt"
+    torch.save({"a_clean": shared, "\ud800_alias": shared}, p_alias)
+    with donor_mod.open(p_alias, budget_bytes=64 * 1024) as src:
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "alias_surr.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    assert list(out_dir.iterdir()) == []
+
+
+def test_convert_rejects_lone_surrogate_dest(tmp_path: Path) -> None:
+    """Lone surrogates in dest raise DonorError(code='donor.invalid'), never UnicodeEncodeError."""
+    p = tmp_path / "ok.pt"
+    torch.save({"w": torch.arange(4, dtype=torch.float32)}, p)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    bad_dests: list[str | Path] = [
+        str(out_dir / "bad_\ud800.safetensors"),
+        str(out_dir / "bad_\udc80.safetensors"),
+        Path(str(out_dir / "bad_path_\ud800.safetensors")),
+        Path(str(out_dir / "bad_path_\udc80.safetensors")),
+    ]
+    with donor_mod.open(p, budget_bytes=64 * 1024) as src:
+        for bad_dest in bad_dests:
+            with pytest.raises(DonorError) as ei:
+                donor_mod.convert(src, bad_dest)
+            assert ei.value.code == "donor.invalid"
+
+    assert list(out_dir.iterdir()) == []
+
+
+def test_convert_file_sha256_pinned_to_dir_fd_with_nofollow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """convert() passes a dir_fd O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC opener to _io.file_sha256 and
+    remains pinned to dir_fd even if dest.parent is renamed right before hashing."""
+    p = tmp_path / "pin.pt"
+    tensors = {"w": torch.arange(16, dtype=torch.float32).reshape(4, 4)}
+    torch.save(tensors, p)
+
+    dest_dir = tmp_path / "dest_dir"
+    dest_dir.mkdir()
+    renamed_dir = tmp_path / "renamed_dir"
+    dest = dest_dir / "out.safetensors"
+
+    real_file_sha256 = _io.file_sha256
+    real_os_open = os.open
+    sha_open_calls: list[tuple[Any, int, int | None]] = []
+    saw_opener = False
+
+    def spy_file_sha256(path: Path, *, opener: _io.Opener | None = None) -> str:
+        nonlocal saw_opener
+        assert opener is not None, "convert() must pass dir_fd opener to file_sha256"
+        saw_opener = True
+
+        # Rename dest.parent BEFORE file_sha256 opens the temporary file!
+        dest_dir.rename(renamed_dir)
+        assert not dest_dir.exists()
+
+        def tracking_os_open(
+            file: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            sha_open_calls.append((file, flags, dir_fd))
+            return real_os_open(file, flags, mode, dir_fd=dir_fd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", tracking_os_open)
+            return real_file_sha256(path, opener=opener)
+
+    monkeypatch.setattr(_io, "file_sha256", spy_file_sha256)
+
+    with donor_mod.open(p, budget_bytes=64 * 1024) as src:
+        donor_mod.convert(src, dest)
+
+    assert saw_opener is True
+    assert len(sha_open_calls) == 1
+    opened_name, opened_flags, opened_dir_fd = sha_open_calls[0]
+    assert isinstance(opened_dir_fd, int)
+    assert opened_dir_fd >= 0
+    assert os.sep not in str(opened_name)
+    required_flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    assert (opened_flags & required_flags) == required_flags
+
+    # Because both file_sha256 and os.link stayed pinned to dir_fd, outputs landed in renamed_dir.
+    moved_dest = renamed_dir / "out.safetensors"
+    moved_sc = moved_dest.with_suffix(".arah-convert.json")
+    assert moved_dest.is_file()
+    assert moved_sc.is_file()
+    sc = canonical_loads(moved_sc.read_text(encoding="utf-8"))
+    assert sc["dest_sha256"] == real_file_sha256(moved_dest)
+    assert _leftover_tmps(renamed_dir) == []
+
+
+def test_convert_single_pass_view_per_canonical_tensor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """convert() calls src.view() exactly ONCE per canonical tensor (zero extra header pass)."""
+    shared = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    ckpt = {
+        "a_shared": shared,
+        "z_shared": shared,
+        "scalar": torch.tensor(1.5, dtype=torch.float64),
+        "empty": torch.empty((0, 3), dtype=torch.int16),
+        "weights": torch.arange(6, dtype=torch.float16).reshape(2, 3),
+    }
+    p = tmp_path / "single_pass.pt"
+    torch.save(ckpt, p)
+
+    dest = tmp_path / "single_pass.safetensors"
+    view_counts: dict[str, int] = {}
+
+    with donor_mod.open(p, budget_bytes=64 * 1024) as src:
+        orig_view = src.view
+
+        def spy_view(name: str, region: object = None) -> torch.Tensor:
+            view_counts[name] = view_counts.get(name, 0) + 1
+            return orig_view(name, region)
+
+        monkeypatch.setattr(src, "view", spy_view)
+        donor_mod.convert(src, dest)
+
+    assert view_counts == {
+        "a_shared": 1,
+        "empty": 1,
+        "scalar": 1,
+        "weights": 1,
+    }
+    assert "z_shared" not in view_counts
+
+    sc = canonical_loads(dest.with_suffix(".arah-convert.json").read_text(encoding="utf-8"))
+    with donor_mod.open(dest, digest=sc["dest_sha256"], budget_bytes=64 * 1024) as dst:
+        assert dst.names() == ("a_shared", "empty", "scalar", "weights")
+        assert _same_bits(dst.view("a_shared"), shared)
+        assert _same_bits(dst.view("scalar"), ckpt["scalar"])
+        assert _same_bits(dst.view("empty"), ckpt["empty"])
+        assert _same_bits(dst.view("weights"), ckpt["weights"])
+
+
+def test_convert_rejects_reserved_dollar_f_alias_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A canonical alias named '$f' (reserved in canonical JSON) fails fast with
+    DonorError(code='donor.invalid') BEFORE writing safetensors or viewing any tensors."""
+    shared = torch.arange(8, dtype=torch.float32)
+    p_alias = tmp_path / "dollar_f_alias.pt"
+    torch.save({"$f": shared, "z_alias": shared}, p_alias)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    view_called = 0
+    write_called = 0
+
+    def spy_write(*args: Any, **kwargs: Any) -> str:
+        nonlocal write_called
+        write_called += 1
+        raise AssertionError("write_safetensors must not run when sidecar cannot be encoded")
+
+    with (
+        donor_mod.open(p_alias, budget_bytes=64 * 1024) as src,
+        monkeypatch.context() as mp,
+    ):
+        orig_view = src.view
+
+        def spy_view(name: str, region: object = None) -> torch.Tensor:
+            nonlocal view_called
+            view_called += 1
+            return orig_view(name, region)
+
+        mp.setattr(src, "view", spy_view)
+        mp.setattr(_io, "write_safetensors", spy_write)
+
+        with pytest.raises(DonorError) as ei:
+            donor_mod.convert(src, out_dir / "fail_fast.safetensors")
+        assert ei.value.code == "donor.invalid"
+
+    assert view_called == 0
+    assert write_called == 0
+    assert list(out_dir.iterdir()) == []
+
+    # Standalone (non-aliased) '$f' tensor has empty aliases dict and converts cleanly.
+    p_solo = tmp_path / "dollar_f_solo.pt"
+    torch.save({"$f": shared}, p_solo)
+    solo_dest = out_dir / "solo.safetensors"
+    with donor_mod.open(p_solo, budget_bytes=64 * 1024) as src_solo:
+        donor_mod.convert(src_solo, solo_dest)
+    sc = canonical_loads(solo_dest.with_suffix(".arah-convert.json").read_text(encoding="utf-8"))
+    assert sc["aliases"] == {}
+    with donor_mod.open(solo_dest, digest=sc["dest_sha256"], budget_bytes=64 * 1024) as dst:
+        assert _same_bits(dst.view("$f"), shared)
+
+
+def test_convert_rejects_view_metadata_mismatch_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If src.view() returns a tensor whose (dtype, shape) disagrees with src.info(),
+    convert() fails cleanly with DonorError(code='donor.convert') and leaves zero temp files."""
+    p = tmp_path / "mismatch.pt"
+    torch.save({"w": torch.zeros((2, 3), dtype=torch.float32)}, p)
+    dest = tmp_path / "mismatch.safetensors"
+
+    with donor_mod.open(p, budget_bytes=64 * 1024) as src:
+        monkeypatch.setattr(
+            src,
+            "view",
+            lambda name, region=None: torch.zeros((3, 2), dtype=torch.float32),
+        )
+        with pytest.raises(DonorError, match="changed while") as ei:
+            donor_mod.convert(src, dest)
+        assert ei.value.code == "donor.convert"
+
+    assert not dest.exists()
+    assert not dest.with_suffix(".arah-convert.json").exists()
+    assert _leftover_tmps(tmp_path) == []
