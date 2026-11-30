@@ -308,7 +308,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
     - Value-of-information stopping.
     - A χ²/ESS Goodhart bound on top-k proxy selection.
 11. **Rationale bound to evidence.** `Rationale(author, text, inputs=<digests of the records read>)` ties an LLM's stated reasoning to exactly the inspection and selection records it saw. Every free hyperparameter (k, rank, bits, thresholds) needs either a reason or a guarded sweep record.
-12. **Distillation** is supported only as the explicitly labelled *trained* pathway. Its minimum record is:
+12. **Distillation and short fine-tunes** are supported steps on the labelled *trained* pathway. Its minimum record is:
     - teacher and student-init digests;
     - trainable regions;
     - data and teacher-cache hashes;
