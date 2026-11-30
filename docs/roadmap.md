@@ -97,7 +97,7 @@ Everything in this walkthrough maps to a phase below. Anything that does not fit
 
 ---
 
-## Phase 1: Core (🔨)
+## Phase 1: Core (✅)
 
 Every weight comes from a deterministic, serializable recipe with provenance. Checkpoints verify
 themselves, and hidden training is detected.
@@ -108,15 +108,21 @@ themselves, and hidden training is detected.
 | Strict canonical JSON (exact floats, no silent leniency) | Tampered or non-canonical manifests being accepted | ✅ |
 | Regions: normalized, exact overlap math, outer-product semantics | Ambiguous "which weights did this edit touch" | ✅ |
 | Construction algebra (n-ary add, bounded trees, canonical NaN) | Raw number dumps; unbounded or hostile recipes | ✅ |
-| Block, Kronecker, Givens, DFT, `from_function`, `imported` | Hand-written structured matrices | 🔨 |
-| **Correctly rounded trig in Givens and DFT**, so rebuilds are bit-identical on every machine. NumPy uses SVML on AVX-512 and PyTorch disclaims cross-platform reproducibility. *Beyond current practice.* | "Reproducible" weights that differ by CPU | 🔨 |
-| **Default-deny `@weight_function` registry.** Loading never imports code named in a file. | Recipes that execute arbitrary installed functions on load | 🔨 |
-| Pinned canonical NaN bits for every dtype, on every device (a CUDA f16/bf16 cast gives `0x7fff`, the CPU gives `0x7e00`/`0x7fc0`) | Digests that depend on the device | 🔨 |
+| Block, Kronecker, Givens, DFT, `from_function`, `imported` | Hand-written structured matrices | ✅ |
+| **Correctly rounded trig in Givens and DFT**, so rebuilds are bit-identical on every machine. NumPy uses SVML on AVX-512 and PyTorch disclaims cross-platform reproducibility. *Beyond current practice.* | "Reproducible" weights that differ by CPU | ✅ |
+| **Default-deny `@weight_function` registry.** Loading never imports code named in a file. | Recipes that execute arbitrary installed functions on load | ✅ |
+| Pinned canonical NaN bits for every dtype, on every device (a CUDA f16/bf16 cast gives `0x7fff`, the CPU gives `0x7e00`/`0x7fc0`) | Digests that depend on the device | ✅ |
 | Claims with a status ladder that authors cannot promote themselves; checked/formal are sealed behind verifiers; loaded claims are downgraded | Self-declared "verified" | ✅ |
-| Recipes with ordered overlays and blame; single rounding at the final cast | Lost edit provenance; double rounding | ⬜ |
-| `arah.Module`, `weight()`, `author()`, `audit()`. Every weight records its **basis**: published constant (citation required), derived (derivation required) or author choice. Audit flags state that is not saved with the model. | Arbitrary constants with no rationale; buffers and tables escaping the checkpoint | ⬜ |
-| **Measured** drift detection (version counters plus full hashes) | "Zero training" stated as a hard-coded literal instead of being measured (the audit found exactly this) | ⬜ |
-| Atomic, strict, self-verifying checkpoints (safetensors plus manifest; recipes rebuilt on load) | `strict=False`; checkpoints that cannot reproduce themselves | ⬜ |
+| Recipes with ordered overlays and blame; single rounding at the final cast | Lost edit provenance; double rounding | ✅ |
+| `arah.Module`, `weight()`, `author()`, `audit()`. Every weight records its **basis**: published constant (citation required), derived (derivation required) or author choice. Audit flags state that is not saved with the model. | Arbitrary constants with no rationale; buffers and tables escaping the checkpoint | ✅ |
+| **Measured** drift detection (version counters plus full hashes) | "Zero training" stated as a hard-coded literal instead of being measured (the audit found exactly this) | ✅ |
+| Atomic, strict, self-verifying checkpoints (safetensors plus manifest; recipes rebuilt on load) | `strict=False`; checkpoints that cannot reproduce themselves | ✅ |
+| Overlay ops `set` / `add` / `mul`, each overlay carrying its own claims and basis; `blame_chain` | Phase-2 relative edits would otherwise break the format | ✅ |
+| Origin is three-valued (authored / computed / imported). Unrecorded forward-affecting state fails `audit` | User code or stray tensors passing as "zero training" | ✅ |
+| Evaluation budgets (peak memory, element ops) checked before any rebuild | Hostile checkpoints forcing out-of-memory or hours of CPU | ✅ |
+| Flush-to-zero detected on the calling thread *and* torch's worker pool | Silent zeros from FTZ state inherited by worker threads | ✅ |
+
+Phase 1 passed 10 task reviews and a whole-branch review (831 tests, property-based, shuffled order, CUDA). That review benchmarked a 200M-parameter model: save 1.3 s, load 3.1 s, verify 1.9 s, `audit` 0.09 s, full `drift` 0.34 s. Logged follow-up: `Recipe.materialize` still peaks at several times the tensor size for a single huge tensor; chunked evaluation is next.
 
 ## Phase 2: The authoring loop (⬜)
 
