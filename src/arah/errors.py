@@ -133,3 +133,17 @@ class CertificationError(ArahError):
     ``training_free.invalid``)."""
 
     default_code = "training_free.invalid"
+
+
+class ForwardBudgetError(BudgetError):
+    """A model was asked for more forward passes than its forward budget allows (code
+    ``budget.forward``); raised before the forward that would exceed it."""
+
+    default_code = "budget.forward"
+
+
+class RoleError(ArahError):
+    """A dataset was used in a role it was not registered for, or its role is unknown
+    (codes ``role.*``)."""
+
+    default_code = "role.error"
