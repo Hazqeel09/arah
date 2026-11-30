@@ -20,6 +20,7 @@ from arah.reach import ReachRatio, ReachReport, authored_to_inherited, trace_rea
 from arah.recipe import eye, full, imported
 
 X = torch.tensor([[1.0, -2.0, 3.0], [0.5, 0.25, -1.0]])
+LOG: list[float] = []
 
 
 def _digests(m: nn.Module) -> dict[str, str]:
@@ -40,10 +41,11 @@ class Three(nn.Module):
         self.used = nn.Linear(3, 2)
         self.register_buffer("scale", torch.tensor([2.0, 3.0, 4.0]))
         self.unused = nn.Parameter(torch.ones(3))
-        self.log: list[float] = []
+        # the log lives outside the model: a list on it would be model state that the
+        # forward mutates, which reach tracing refuses
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        self.log.append(float((x * self.scale).abs().mean()))  # read, logged, discarded
+        LOG.append(float((x * self.scale).abs().mean()))  # read, logged, discarded
         return self.used(x)
 
 
@@ -988,3 +990,149 @@ def test_write_invisible_to_every_per_forward_check_is_caught_at_the_end() -> No
         trace_reach(m, lambda: m(X), ablate=False, max_ablations=0)
     assert e.value.code == "reach.mutated"
     assert _state_of(m) == before
+
+
+# ---- fix round 3: mutable Python containers, self-reverting writes, behaviour drift
+
+
+class Mutates(nn.Module):
+    def __init__(self, what: str) -> None:
+        super().__init__()
+        self.lin = nn.Linear(2, 2)
+        self.what = what
+        self.cnt = [0]
+        self.d: dict[str, int] = {}
+        self.t: list[torch.Tensor] = []
+        self.cfg = {"k": 1, "nested": [1, 2, {"deep": (3.5, None, "s")}]}
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.what == "counter":
+            self.cnt[0] += 1
+        elif self.what == "dict":
+            self.d["n"] = len(self.d)
+        elif self.what == "list":
+            self.t.append(x.sum())
+        elif self.what == "deep":
+            self.cfg["nested"][2]["deep"] = (0.0,)  # type: ignore[index]
+        return self.lin(x)
+
+
+@pytest.mark.parametrize("what", ["counter", "dict", "list", "deep"])
+def test_mutable_container_changes_are_refused_and_restored(what: str) -> None:
+    m = Mutates(what).eval()
+    cnt, d, t, cfg = m.cnt, m.d, m.t, m.cfg
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert (m.cnt, m.d, m.t, m.cfg) == (
+        [0],
+        {},
+        [],
+        {"k": 1, "nested": [1, 2, {"deep": (3.5, None, "s")}]},
+    )
+    assert [id(m.cnt), id(m.d), id(m.t), id(m.cfg)] == [id(cnt), id(d), id(t), id(cfg)]
+
+
+def test_behaviour_changing_counter_is_refused() -> None:
+    class Counter(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(2, 2)
+            self.cnt = [0]
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.cnt[0] += 1
+            return self.lin(x) * (1 if self.cnt[0] < 4 else 2)
+
+    m = Counter().eval()
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=5)
+    assert e.value.code == "reach.mutated"
+    assert m.cnt == [0]
+
+
+def test_containers_of_arbitrary_objects_are_refused_up_front() -> None:
+    class Opaque(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(2, 2)
+            self.helpers = [object()]
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("never run")
+
+    m = Opaque()
+    with pytest.raises(ReachError, match="helpers") as e:
+        trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=5)
+    assert e.value.code == "reach.unsupported_state"
+    assert e.value.hint
+
+
+def test_self_reverting_numpy_write_is_refused() -> None:
+    """The reviewer's probe: a numpy view taken before tracing writes ``a`` on one forward
+    and reverts it on the next, so no net change survives to the end."""
+
+    class AB(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Parameter(torch.tensor([1.0, 2.0]))
+            self.b = nn.Parameter(torch.tensor([3.0, 4.0]))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.a * x + self.b * x * 0
+
+    def trial(shift: bool) -> ReachReport:
+        m = AB()
+        x = torch.ones(2)
+        view = m.a.detach().numpy()  # taken before the trace: no escape is seen
+        n = 0
+
+        def run() -> torch.Tensor:
+            nonlocal n
+            n += 1
+            if shift and n >= 3 and n % 2 == 1:
+                view[:] += 1000.0
+            if shift and n >= 4 and n % 2 == 0:
+                view[:] -= 1000.0
+            return m(x)
+
+        return trace_reach(m, run, max_ablations=50)
+
+    clean = trial(False)
+    assert clean.reached == ("a",)
+    assert clean.read_without_effect == ("b",)
+    with pytest.raises(ReachError) as e:
+        trial(True)
+    # the per-ablation batched digest sees the write the forward after it happens
+    assert e.value.code == "reach.mutated"
+
+
+def test_behaviour_drift_outside_the_model_is_caught_by_the_baseline_sandwich() -> None:
+    m = Three()
+    n = 0
+
+    def run() -> torch.Tensor:
+        nonlocal n
+        n += 1
+        return m(X) * (2.0 if n > 6 else 1.0)  # closure state, invisible to any snapshot
+
+    with pytest.raises(ReachError, match="between") as e:
+        trace_reach(m, run, max_ablations=50)
+    assert e.value.code == "reach.drift"
+    n = 0
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, run, max_ablations=50, sandwich_every=2)
+    assert e.value.code == "reach.drift"
+
+
+def test_checks_are_recorded_in_the_report() -> None:
+    m = Three()
+    rep = trace_reach(m, lambda: m(X), max_ablations=50)
+    assert rep.sandwich_every == 16
+    assert rep.large_sample == 0  # no tensor above the small-tensor size
+    rep = trace_reach(m, lambda: m(X), max_ablations=50, sandwich_every=1)
+    assert rep.sandwich_every == 1
+    off = trace_reach(m, lambda: m(X), ablate=False, max_ablations=0)
+    assert off.sandwich_every == 0
+    with pytest.raises(ReachError):
+        trace_reach(m, lambda: m(X), max_ablations=50, sandwich_every=0)

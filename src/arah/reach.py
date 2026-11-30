@@ -39,8 +39,14 @@ it raises. Before ``run``, a snapshot is taken of:
   and identities), the key set of ``vars(mod)`` and the identity of every value in it
   (so a new attribute, a submodule added in ``forward`` or a lazily filled cache is
   seen), the values of its scalars (``int``, ``float``, ``bool``, ``str``, ``None``) by
-  equality (so ``self.n += 1`` and ``self.train()`` are seen), and the contents of its
-  tensor-holding lists and dicts;
+  equality (so ``self.n += 1`` and ``self.train()`` are seen), and every list, tuple,
+  dict or set reachable from a plain attribute, by a bounded deep image: scalars,
+  ``None`` and strings by value, tensors and mutable containers by identity, plus a
+  shallow copy of each mutable container to restore it from. So ``self.cnt[0] += 1``,
+  ``self.d["n"] = ...`` and ``self.t.append(...)`` are seen. A container holding anything
+  else (an arbitrary object) is refused up front with ``reach.unsupported_state``, and so
+  is one nested deeper than 16 or holding more than 100 000 items. torch's own module
+  attributes (hook dicts and the like) are compared by identity only;
 * each watched tensor's storage, offset, shape, strides, dtype, ``requires_grad`` and
   ``_version``, a CPU copy while the total stays within ``snapshot_bytes``, and a digest
   for each tensor that is large or has no copy. Small tensors with a copy are compared
@@ -69,13 +75,31 @@ one. Every way a forward can change a watched tensor's bytes is covered:
 3. an ATen op that writes without declaring it is not refused and may bump no
    version counter. A write outside ATen (a ``.numpy()`` view, a raw pointer, another thread, a
    CUDA graph replay) is not refused either. Each of these is caught by the full check
-   after the forward if the escape went through the traced thread, and otherwise by the
-   final full check. That check restores the model and raises, so no report is returned
-   from a run that changed the model.
+   after the forward if the escape went through the traced thread. Otherwise, after an
+   ablation forward, it is caught by the per-ablation check: one batched hash of every
+   small tensor, the ablated groups, and ``_LARGE_SAMPLE`` large tensors drawn
+   reproducibly from the probe digest (the count is recorded as
+   ``ReachReport.large_sample``). Failing both, it is caught by the final full check.
+   Each check restores the model and raises.
 
-The cost of case 3 being caught late is that the ablation forwards between the write and
-the final check may have run on altered state. Those measurements are then discarded
-along with the run, because the call raises.
+*Behaviour drift.* A write that reverts itself before any check runs, or state outside
+the snapshot (a closure, a global, a numpy view taken before tracing), can still change
+what an ablation forward computes. So the unablated baseline is re-run every
+``sandwich_every`` ablation forwards (default 16, recorded in the report) and once at the
+end. Its output must equal the first baseline bit for bit; the repeat forward requires
+bit-identity, so the declared tolerance is zero. A mismatch raises ``reach.drift``,
+naming the forwards between which it happened. **No report survives a net change or a
+behaviour drift between baseline checks.**
+
+*The remaining blind spot, exactly:*
+
+* a write, a read and a revert of a watched tensor inside one forward, invisible to
+  ATen (through a raw pointer or a view taken before tracing);
+* a change that reverts within one sandwich interval without changing the baseline
+  output at either end of that interval, and without being in a small tensor, an ablated
+  group or the large sample at a per-ablation check.
+
+The verdicts of the ablations inside such an interval may then be wrong.
 
 **Mechanism.** The traced forward pushes two modes for its duration only (``with``;
 nothing is installed at import and nothing global stays behind):
@@ -126,13 +150,15 @@ dropped silently.
 **Overhead** (CPU, measured by ``benchmarks/reach_overhead.py``). For 100 parameter tensors
 (50 small ``Linear`` layers), tracing alone (``ablate=False``) took about 4.3 ms on a
 loaded machine (one full pass, two per-tensor digests). With ablation the cost is the
-forwards themselves; still one full pass, at the end.
+forwards themselves plus one batched hash per ablation forward; still one full pass, at
+the end. The baseline re-run every 16 ablation forwards added 6.6% on 300 groups.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import random
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -161,6 +187,7 @@ from arah.tensor_id import digest
 __all__ = [
     "DEFAULT_SNAPSHOT_BYTES",
     "MEASURED_LABEL",
+    "SANDWICH_EVERY",
     "ForwardAllowance",
     "ReachRatio",
     "ReachReport",
@@ -239,8 +266,16 @@ class ReachReport:
     pointer_only: tuple[str, ...] = ()
     read_unablated: tuple[str, ...] = ()
     error: tuple[str, ...] = ()
+    sandwich_every: int = 0
+    """Ablation forwards between baseline re-runs (0: no ablation ran)."""
+    large_sample: int = 0
+    """Large tensors re-hashed after each ablation forward (see :class:`_Sandwich`)."""
 
     def __post_init__(self) -> None:
+        for name in ("sandwich_every", "large_sample"):
+            v = getattr(self, name)
+            if type(v) is not int or v < 0:
+                raise ReachError(f"ReachReport.{name} must be an int >= 0, got {v!r}")
         seen: set[str] = set()
         for name in _CLASSES:
             names = getattr(self, name)
@@ -453,7 +488,14 @@ class _Held:
 _SMALL_BYTES = 1 << 20
 """Tensors up to this size are hashed together in one batch on a full check."""
 
+_LARGE_SAMPLE = 4
+"""Large tensors re-hashed after each ablation forward (drawn from the probe digest)."""
+
+SANDWICH_EVERY = 16
+"""Default number of ablation forwards between two re-runs of the unablated baseline."""
+
 _SCALARS = (int, float, bool, str, type(None))
+_CONTAINERS = (list, tuple, dict, set, frozenset)
 
 
 def _meta(t: torch.Tensor) -> tuple[Any, ...]:
@@ -483,16 +525,6 @@ def _same(h: _Held) -> bool:
     return torch.equal(_bytes(h.tensor).cpu(), _bytes(h.copy))
 
 
-def _container(v: object) -> bool:
-    if isinstance(v, torch.Tensor):
-        return True
-    if isinstance(v, list | tuple):
-        return any(isinstance(x, torch.Tensor) for x in v)
-    if isinstance(v, dict):
-        return any(isinstance(x, torch.Tensor) for x in v.values())
-    return False
-
-
 def _batch_digest(held: Sequence[_Held]) -> str:
     """One sha256 over the bytes of every small tensor (per device, in a fixed order).
     Shapes, strides and dtypes are checked separately (``_meta``), so bytes suffice."""
@@ -507,16 +539,84 @@ def _batch_digest(held: Sequence[_Held]) -> str:
     return h.hexdigest()
 
 
+_FREEZE_DEPTH = 16
+_FREEZE_ITEMS = 100_000
+"""Bounds on the containers reachable from one module attribute (refused beyond them)."""
+
+Box = list[Any] | dict[Any, Any] | set[Any]
+
+
+def _freeze(
+    v: object,
+    path: str,
+    *,
+    hold: Callable[[str, torch.Tensor], object] | None,
+    boxes: list[tuple[Box, Box]] | None,
+    budget: list[int],
+    depth: int = 0,
+) -> object:
+    """A comparable image of ``v``: scalars by value, tensors and mutable containers by
+    identity plus (recursively) their contents. Snapshotting (``boxes`` given) records each
+    mutable container with a shallow copy so it can be restored; anything that is not a
+    scalar, ``None``, a string, a tensor or a list/tuple/dict/set of those is refused."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > _FREEZE_DEPTH:
+        raise ReachError(
+            f"{path} holds more than {_FREEZE_ITEMS} items or nests deeper than "
+            f"{_FREEZE_DEPTH}; reach tracing cannot snapshot it",
+            code="reach.unsupported_state",
+            path=path,
+            hint="move large Python state off the model, or trace a model without it",
+        )
+    if v is None or isinstance(v, bool | int | str):
+        return (type(v).__name__, v)
+    if isinstance(v, float):
+        return ("float", v.hex())
+    if isinstance(v, torch.Tensor):
+        if hold is not None:
+            hold(path, v)
+        return ("tensor", id(v))
+
+    def sub(x: object, p: str) -> object:
+        return _freeze(x, p, hold=hold, boxes=boxes, budget=budget, depth=depth + 1)
+
+    if isinstance(v, list):
+        if boxes is not None:
+            boxes.append((v, list(v)))
+        return ("list", id(v), tuple(sub(x, f"{path}[{i}]") for i, x in enumerate(v)))
+    if isinstance(v, tuple):
+        return ("tuple", tuple(sub(x, f"{path}[{i}]") for i, x in enumerate(v)))
+    if isinstance(v, dict):
+        if boxes is not None:
+            boxes.append((v, dict(v)))
+        return (
+            "dict",
+            id(v),
+            tuple((sub(k, f"{path} key"), sub(x, f"{path}[{k!r}]")) for k, x in v.items()),
+        )
+    if isinstance(v, set | frozenset):
+        if isinstance(v, set) and boxes is not None:
+            boxes.append((v, set(v)))
+        items = sorted((sub(x, f"{path} item") for x in v), key=repr)
+        return ("set", id(v) if isinstance(v, set) else 0, tuple(items))
+    raise ReachError(
+        f"{path} is a container holding a {type(v).__name__}; reach tracing snapshots only "
+        "scalars, None, strings, tensors and lists, tuples, dicts and sets of them",
+        code="reach.unsupported_state",
+        path=path,
+        hint="keep helper objects off the module (or in a registered submodule), or trace "
+        "a model whose Python state is plain data",
+    )
+
+
 @dataclass
-class _Attr:
-    """A tensor-holding attribute of a module: the object, and a shallow copy of a list or
-    dict so its contents can be put back too."""
+class _Frozen:
+    """A plain-data attribute of a module (list/tuple/dict/set) and its frozen image."""
 
     name: str
     owner: dict[str, Any]
     key: str
-    value: object
-    items: list[Any] | dict[Any, Any] | None
+    image: object
 
 
 @dataclass
@@ -527,7 +627,10 @@ class _Watch:
     """(label, ``vars(mod)``, a shallow copy): attribute keys, identities, scalar values."""
     dicts: list[tuple[str, dict[str, Any], list[tuple[str, Any]]]] = field(default_factory=list)
     """``_parameters`` / ``_buffers`` / ``_modules`` of every module, items in order."""
-    attrs: list[_Attr] = field(default_factory=list)
+    frozen: list[_Frozen] = field(default_factory=list)
+    """Plain-data containers reachable from module attributes, compared by image."""
+    boxes: list[tuple[Box, Box]] = field(default_factory=list)
+    """Every mutable container among them, with a shallow copy to restore it from."""
     grads: list[tuple[str, torch.Tensor, torch.Tensor | None]] = field(default_factory=list)
     index: dict[tuple[str, int], list[_Held]] = field(default_factory=dict)
     cache: dict[tuple[_Layout, int], bool] = field(default_factory=dict)
@@ -579,10 +682,16 @@ class _Watch:
                 diff = {k for k, v in now if not any(k == k2 and v is v2 for k2, v2 in items)}
                 diff |= {k for k, v in items if not any(k == k2 and v is v2 for k2, v2 in now)}
                 out.extend(f"{name}{k}" for k in sorted(diff) or ["(order)"])
-        for a in self.attrs:
-            v = a.owner.get(a.key, _MISSING)
-            if v is not a.value or (a.items is not None and not _same_items(v, a.items)):
-                out.append(a.name)
+        for f in self.frozen:
+            v = f.owner.get(f.key, _MISSING)
+            if v is _MISSING:
+                continue  # reported with the module's attributes
+            try:
+                image = _freeze(v, f.name, hold=None, boxes=None, budget=[_FREEZE_ITEMS])
+            except ReachError:
+                image = _MISSING  # now holds something unsupported: changed
+            if image != f.image:
+                out.append(f.name)
         for name, p, g in self.grads:
             if p.grad is not g:
                 out.append(f"{name}.grad")
@@ -625,16 +734,15 @@ class _Watch:
             if list(d) != list(snap) or any(d.get(k, _MISSING) is not v for k, v in snap.items()):
                 d.clear()
                 d.update(snap)
-        for _, d, items in self.dicts:
+        for _, d, entries in self.dicts:
             d.clear()
-            d.update(items)
-        for a in self.attrs:
-            a.owner[a.key] = a.value
-            if isinstance(a.items, list) and isinstance(a.value, list):
-                a.value[:] = a.items
-            elif isinstance(a.items, dict) and isinstance(a.value, dict):
-                a.value.clear()
-                a.value.update(a.items)
+            d.update(entries)
+        for box, copy in self.boxes:
+            if isinstance(box, list) and isinstance(copy, list):
+                box[:] = copy
+            elif isinstance(box, dict | set):
+                box.clear()
+                box.update(copy)
         with torch.no_grad():
             for _, p, g in self.grads:
                 if p.grad is not g:
@@ -694,18 +802,22 @@ class _Watch:
         if changed:
             self._raise(where, changed)
 
+    def ablation_check(self, where: str, ablated: Sequence[_Group], seed: str) -> None:
+        """After an ablation forward (its groups already restored): the cheap check, then one
+        batched hash of every small tensor, the ablated groups, and a sample of
+        ``_LARGE_SAMPLE`` large tensors drawn reproducibly from ``seed``. A write that the
+        forward made and a later forward reverts is caught here, one forward later at most
+        for small tensors."""
+        self.check(where)
+        large = [h for h in self.held if not h.small]
+        sample = random.Random(seed).sample(large, min(_LARGE_SAMPLE, len(large)))
+        suspects = [g.held for g in ablated if not g.held.small] + sample
+        if _batch_digest(self.held) != self.batch or not all(_same(h) for h in suspects):
+            changed = self.changed(full=True)
+            self._raise(where, changed or [h.name for h in suspects])
+
 
 _MISSING = object()
-
-
-def _same_items(v: object, items: list[Any] | dict[Any, Any]) -> bool:
-    if isinstance(items, list):
-        return (
-            isinstance(v, list)
-            and len(v) == len(items)
-            and all(x is y for x, y in zip(v, items, strict=True))
-        )
-    return isinstance(v, dict) and list(v) == list(items) and all(v[k] is items[k] for k in items)
 
 
 def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
@@ -754,6 +866,7 @@ def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
             w.index.setdefault(h.layout.key, []).append(h)
         return h
 
+    internals = frozenset(vars(nn.Module())) | _MODULE_INTERNALS
     for g in _groups(model):
         h = hold(g.names[0], g.first.tensor)
         grp = _Group(g.names[0], tuple(g.names), h)
@@ -766,14 +879,10 @@ def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
             d = getattr(mod, dname)
             w.dicts.append((label, d, list(d.items())))
         for k, v in vars(mod).items():
-            if k in _MODULE_INTERNALS or not _container(v):
+            if k in internals or k.startswith("_arah") or not isinstance(v, _CONTAINERS):
                 continue
-            items: list[Any] | dict[Any, Any] | None = None
-            if isinstance(v, list):
-                items = list(v)
-            elif isinstance(v, dict):
-                items = dict(v)
-            w.attrs.append(_Attr(f"{label}{k}", mod.__dict__, k, v, items))
+            image = _freeze(v, f"{label}{k}", hold=hold, boxes=w.boxes, budget=[_FREEZE_ITEMS])
+            w.frozen.append(_Frozen(f"{label}{k}", mod.__dict__, k, image))
         for name, t in _loose_tensor_items(prefix, mod):
             hold(name, t)
     for grp in w.groups:
@@ -1044,6 +1153,7 @@ def _check_args(
     groups: object,
     allowance: object,
     snapshot_bytes: object,
+    sandwich_every: object,
 ) -> None:
     if not isinstance(model, nn.Module):
         raise ReachError(f"model must be an nn.Module, got {type(model).__name__}")
@@ -1065,6 +1175,8 @@ def _check_args(
         raise ReachError(f"allowance must have spend() -> bool, got {type(allowance).__name__}")
     if type(snapshot_bytes) is not int or snapshot_bytes < 0:
         raise ReachError(f"snapshot_bytes must be an int >= 0, got {snapshot_bytes!r}")
+    if type(sandwich_every) is not int or sandwich_every < 1:
+        raise ReachError(f"sandwich_every must be an int >= 1, got {sandwich_every!r}")
 
 
 def trace_reach(
@@ -1077,6 +1189,7 @@ def trace_reach(
     groups: Sequence[str] | None = None,
     allowance: ForwardAllowance | None = None,
     snapshot_bytes: int = DEFAULT_SNAPSHOT_BYTES,
+    sandwich_every: int = SANDWICH_EVERY,
 ) -> ReachReport:
     """Trace which of ``model``'s parameters and buffers ``run()`` reads, and with
     ``ablate`` which of those change its output (see the module docstring).
@@ -1088,15 +1201,29 @@ def trace_reach(
     after the traced one (the determinism check and the blind-spot flip take one each,
     then one or two per group), ``deadline`` is a ``time.monotonic()`` time after which
     none starts, and ``allowance`` is an outside budget consulted per forward.
-    ``snapshot_bytes`` bounds the CPU copies kept to restore the model.
+    ``snapshot_bytes`` bounds the CPU copies kept to restore the model. ``sandwich_every``
+    is the number of ablation forwards between re-runs of the unablated baseline (also
+    re-run once at the end); those re-runs are integrity checks, not charged to the budget.
 
     The model comes back byte-identical, or :class:`~arah.errors.ReachError` is raised.
     """
-    _check_args(model, run, ablate, max_ablations, deadline, groups, allowance, snapshot_bytes)
+    _check_args(
+        model,
+        run,
+        ablate,
+        max_ablations,
+        deadline,
+        groups,
+        allowance,
+        snapshot_bytes,
+        sandwich_every,
+    )
     model = _unwrap(model)
     watch = _watch(model, snapshot_bytes)
     try:
-        report = _trace(watch, run, ablate, max_ablations, deadline, groups, allowance)
+        report = _trace(
+            watch, run, ablate, max_ablations, deadline, groups, allowance, sandwich_every
+        )
     except BaseException as exc:
         changed = watch.changed(full=True)
         lost = watch.restore() if changed else []
@@ -1128,6 +1255,7 @@ def _trace(
     deadline: float | None,
     names: Sequence[str] | None,
     allowance: ForwardAllowance | None,
+    sandwich_every: int,
 ) -> ReachReport:
     by_alias = {n: g for g in watch.groups for n in g.names}
     if names is not None:
@@ -1172,9 +1300,10 @@ def _trace(
             "torch.use_deterministic_algorithms(True)",
         )
     watch.check("the repeated forward")
+    sandwich = _Sandwich(watch, run, base, sandwich_every, inputs_digest)
     if flippable:
         moved = _ablate_flip(watch, flippable, run, base)
-        watch.check("the blind-spot flip")
+        sandwich.after("the blind-spot flip", flippable)
         if moved != "same":
             raise ReachError(
                 "the output depends on weights the tracer saw nothing read; the trace has a "
@@ -1197,7 +1326,7 @@ def _trace(
                 outcomes.append(_ablate_zero(watch, g, run, base))
             else:
                 outcomes.append(_ablate_flip(watch, [g], run, base))
-            watch.check("an ablated forward")
+            sandwich.after(f"the ablation of {g.name}", [g])
             if outcomes[-1] == "changed":
                 break
         if "changed" in outcomes:
@@ -1210,6 +1339,7 @@ def _trace(
             verdict[id(g)] = "read_without_effect" if g.read else "pointer_only"
         if exhausted:
             break
+    sandwich.finish()
 
     def of(kind: str) -> tuple[str, ...]:
         def default(g: _Group) -> str:
@@ -1231,4 +1361,54 @@ def _trace(
         pointer_only=of("pointer_only"),
         read_unablated=unablated,
         error=of("error"),
+        sandwich_every=sandwich_every,
+        large_sample=min(_LARGE_SAMPLE, sum(not h.small for h in watch.held)),
     )
+
+
+@dataclass
+class _Sandwich:
+    """Checks after every ablation forward, and re-runs of the unablated baseline.
+
+    Each ablation forward is followed by :meth:`_Watch.ablation_check`. Every ``every``
+    ablation forwards, and once at the end, the unablated forward is run again. Its output
+    must equal the first baseline bit for bit (the tolerance the repeat forward measured
+    is zero), or ``reach.drift`` names the forwards between which behaviour changed.
+    """
+
+    watch: _Watch
+    run: Callable[[], Output]
+    base: tuple[str, ...]
+    every: int
+    seed: str
+    forward: int = 2
+    """Forwards run so far: the traced one and the repeat."""
+    last_good: int = 2
+    since: int = 0
+
+    def after(self, where: str, ablated: Sequence[_Group]) -> None:
+        self.forward += 1
+        self.watch.ablation_check(where, ablated, f"{self.seed}:{self.forward}")
+        self.since += 1
+        if self.since >= self.every:
+            self.baseline()
+
+    def baseline(self) -> None:
+        self.forward += 1
+        out = _forward(self.watch, self.run)
+        self.watch.check("a baseline re-run")
+        if out != self.base:
+            raise ReachError(
+                f"the unablated output drifted between forward {self.last_good} (its last "
+                f"match) and forward {self.forward}: state outside the snapshot (a closure, "
+                "a global, a view taken before tracing) changed behaviour, so every verdict "
+                "in that interval is untrustworthy",
+                code="reach.drift",
+                hint="make run and the model stateless across calls, then trace again",
+            )
+        self.last_good = self.forward
+        self.since = 0
+
+    def finish(self) -> None:
+        if self.since:
+            self.baseline()

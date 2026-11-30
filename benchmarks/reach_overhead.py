@@ -79,9 +79,32 @@ def bench(layers: int, width: int, batch: int, *, ablate_runs: int) -> str:
     )
 
 
+def sandwich_overhead(layers: int = 150, width: int = 16, runs: int = 3) -> str:
+    """Full ablation of ``2 * layers`` groups with the baseline re-run every 16 ablation
+    forwards, against re-running it only once at the end."""
+    m = nn.Sequential(*[nn.Linear(width, width) for _ in range(layers)]).eval()
+    x = torch.randn(8, width)
+
+    def run() -> torch.Tensor:
+        return m(x)
+
+    def with_every(k: int) -> float:
+        return _median(
+            lambda: trace_reach(m, run, max_ablations=4 * layers + 4, sandwich_every=k), runs
+        )
+
+    with torch.no_grad():
+        t16, t_end = with_every(16), with_every(10**9)
+    return (
+        f"sandwich on {2 * layers} groups: every 16 = {t16 * 1e3:.0f}ms, end only = "
+        f"{t_end * 1e3:.0f}ms, overhead {100 * (t16 / t_end - 1):+.1f}%"
+    )
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     _install_counters()
     print(bench(50, 1, 8, ablate_runs=5))
     print(bench(50, 16, 8, ablate_runs=5))
     print(bench(150, 16, 8, ablate_runs=3))
+    print(sandwich_overhead())

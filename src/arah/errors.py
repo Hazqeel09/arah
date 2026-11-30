@@ -123,8 +123,9 @@ class TransactionError(ArahError):
 
 class ReachError(ArahError):
     """Reach tracing was refused or its result cannot be trusted (codes ``reach.invalid``
-    (a bad argument), ``reach.unsupported``, ``reach.mutated``, ``reach.nondeterministic``,
-    ``reach.budget``, ``reach.blind_spot``; default ``reach.invalid``)."""
+    (a bad argument), ``reach.unsupported``, ``reach.unsupported_state``, ``reach.mutated``,
+    ``reach.nondeterministic``, ``reach.drift``, ``reach.budget``, ``reach.blind_spot``;
+    default ``reach.invalid``)."""
 
     default_code = "reach.invalid"
 
