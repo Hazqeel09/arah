@@ -298,7 +298,7 @@ The items below make each of those failures detectable, or impossible.
     - A written component validated on one generator's outputs gets a **claimable scope** limited to that generator until it is validated across generators.
 20. **Shift is checked before evaluation.** arah checks covariate shift between tiers on several declared covariates (sequence length, recency, family and similarity metrics), not one.
     - With disjoint support on any covariate, the TV-shift envelope makes development numbers vacuous for the evaluation tier, and arah reports exactly that.
-    - Weighted-conformal intervals are refused below an effective sample size of about 10, following the ESS barrier.
+    - Weighted-conformal intervals are refused when the effective sample size n_eff < 1/α (the Kish-ESS triviality barrier, Lean-verified in `../solved` entry 20); a non-trivial interval is guaranteed only at n_eff ≥ 1/α². Shift is also bounded with a Wasserstein-1 interval (exactly checkable whatever solver produced the transport plan) through a Lipschitz bound, which stays informative under disjoint support where the TV envelope is vacuous.
     - Shift found becomes a finding, not a footnote.
 21. **The certified configuration must equal the shipped configuration.** Every claim binds the digest of the exact configuration it measured: recipes, constants and selector settings. If the shipped model's digest differs, the claim does not carry over. Re-tuned constants make a new configuration that needs its own evidence.
 22. **Stability gates run before any claim.**

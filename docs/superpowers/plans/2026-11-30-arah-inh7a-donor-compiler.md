@@ -729,3 +729,23 @@ Tests:
 - `test_stats_uses_exact_module`: grep-style, so stats has no private exact helpers left;
 - `test_f64_rms_exact_against_fraction`;
 - `test_cpu_cuda_stats_identical`.
+
+## Amendments from the `../solved` update (2026-11-30)
+
+These come from the owner's Lean-verified catalogue, entries 20–39. They bind the tasks named.
+
+- **A, Tasks 8 and 10 (correctness).** Task 8 certifies the error of `q·s`, but Task 10 dequantizes into the *activation* dtype. In fp16 or bf16, `q·s` can carry up to 18 significant bits for INT8 with an fp16 scale, so it gets rounded, and the certified error would not describe the weights actually multiplied. To fix this:
+  - Every format carries a `compute_dtype`.
+  - The exact error is computed against the value rounded into that dtype.
+  - Task 10 tests that the runtime dequantized block equals the certified value bit for bit.
+  - The quantizer gets a half-step error-ceiling test (`quantization_and_widening`). It catches fp16 scales that underflow to subnormal or zero, which happens for a row max below about 7.8e-3.
+- **B, Task 1.** `spectral_upper` is `min(√(‖Δ‖₁‖Δ‖∞), ‖Δ‖_F)`. On quantization error, the Schur bound alone was 8.5–21× the true norm. A ΔᵀΔ variant is tighter, but it needs a `rigorous-float` evidence label, so it is deferred.
+- **D, Task 9.** The partition certificate stays about weights only. It gains a theorem-link field and a `runtime_effective` flag, which is set when A's bit-for-bit runtime check passed.
+- **E, Task 14.**
+  - Every best-of-K number gets a winner's-curse deflation: E[max] ≤ σ√(2 ln K), or σ√(K−1) with no distribution assumption. This covers the oracle arm, the capture fraction and selection scores.
+  - Low-rank candidates come from one SVD per tensor, which gives the Eckart–Young error floor at every rank. The floor is approximate, because the singular values are floats.
+  - Arms are chosen by a strict-Pareto check plus Chebyshev scalarization and hypervolume. Weighted sums are never used, since they provably miss non-convex Pareto points.
+- **F, Task 11.** `DoFLedger.fitted` accepts a fractional df, i.e. the effective degrees of freedom of a ridge fit, df(λ). Panels expose their selection count K for E's deflation.
+- **G, Task 12.** Ablations are never pooled: reach is too common for pooling to pay off, and pooled zeroing can cancel.
+- **H, 7b note.** `widen_replicate` is value-exact over ℝ, but not bit-exact in floats, even for power-of-two splits. Label it accordingly.
+- **Test oracle.** The `solved` Python package (pure `Fraction`) is a small-case test oracle for arah's bounds. It is not a runtime dependency.
