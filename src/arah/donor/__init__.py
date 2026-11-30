@@ -7,6 +7,8 @@ Public entry points:
   :class:`Donor` handle.
 * :class:`Donor`, :class:`DonorExposure`, :class:`RootSummary`, :class:`AliasGroup`,
   :class:`AliasReport`, :class:`TensorInfo`, :class:`WalkBudget`.
+* :class:`ImportedLazy`, :func:`imported_lazy`, :class:`DonorResolver`: lazy recipe
+  constructions backed by pinned donor handles.
 
 The format readers live in private modules: :mod:`arah.donor._safetensors`,
 :mod:`arah.donor._pickle`, and :mod:`arah.donor._torchzip`. They describe where every
@@ -29,6 +31,7 @@ from arah.donor.handle import (
     RootSummary,
     open,
 )
+from arah.donor.lazy import DonorResolver, ImportedLazy, imported_lazy
 
 __all__ = [
     "AliasGroup",
@@ -38,9 +41,12 @@ __all__ = [
     "DonorExposure",
     "DonorFormat",
     "DonorLoader",
+    "DonorResolver",
     "ExposedKind",
+    "ImportedLazy",
     "RootSummary",
     "TensorInfo",
     "WalkBudget",
+    "imported_lazy",
     "open",
 ]

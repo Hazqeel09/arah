@@ -8,14 +8,20 @@ their own kinds; ``covered_kinds()`` must equal ``registered_kinds()``.
 
 from __future__ import annotations
 
+import atexit
 import itertools
 import math
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
 from hypothesis import strategies as st
+from safetensors.torch import save_file
 
+from arah.donor import Donor, DonorResolver, ImportedLazy, imported_lazy
+from arah.donor import open as open_donor
 from arah.recipe import (
     Add,
     Construction,
@@ -153,6 +159,63 @@ def _imported(draw: Draw, shape: Shape) -> Construction | None:
     return imported(t.to(dtype).reshape(shape), draw(st.sampled_from(["test", "blob:x"])))
 
 
+_STRATEGY_DONOR: Donor | None = None
+_STRATEGY_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _get_strategy_donor() -> Donor:
+    global _STRATEGY_DONOR, _STRATEGY_TMPDIR
+    if _STRATEGY_DONOR is None:
+        _STRATEGY_TMPDIR = tempfile.TemporaryDirectory(prefix="arah-strat-donor-")
+        path = Path(_STRATEGY_TMPDIR.name) / "bank.safetensors"
+        gen = torch.Generator().manual_seed(20261130)
+        tensors = {
+            "s0_f32": torch.tensor(1.25, dtype=torch.float32),
+            "s1_f32": torch.randn((4,), generator=gen, dtype=torch.float32),
+            "s1_i32": torch.tensor([-7, 0, 19, 42], dtype=torch.int32),
+            "s2_f16": torch.randn((4, 4), generator=gen, dtype=torch.float32).to(torch.float16),
+            "s2_bf16": torch.randn((4, 4), generator=gen, dtype=torch.float32).to(torch.bfloat16),
+            "s2_f64": torch.randn((4, 4), generator=gen, dtype=torch.float64),
+            "s3_f32": torch.randn((4, 4, 4), generator=gen, dtype=torch.float32),
+            "s3_bool": torch.randint(0, 2, (4, 4, 4), generator=gen, dtype=torch.uint8).bool(),
+        }
+        save_file(tensors, str(path))
+        _STRATEGY_DONOR = open_donor(path, digest=None, budget_bytes=16 * 1024 * 1024)
+
+        def _cleanup() -> None:
+            global _STRATEGY_DONOR, _STRATEGY_TMPDIR
+            if _STRATEGY_DONOR is not None:
+                _STRATEGY_DONOR.close()
+                _STRATEGY_DONOR = None
+            if _STRATEGY_TMPDIR is not None:
+                _STRATEGY_TMPDIR.cleanup()
+                _STRATEGY_TMPDIR = None
+
+        atexit.register(_cleanup)
+    return _STRATEGY_DONOR
+
+
+_BANK_BY_RANK: dict[int, tuple[str, ...]] = {
+    0: ("s0_f32",),
+    1: ("s1_f32", "s1_i32"),
+    2: ("s2_f16", "s2_bf16", "s2_f64"),
+    3: ("s3_f32", "s3_bool"),
+}
+
+
+def _imported_lazy(draw: Draw, shape: Shape) -> Construction | None:
+    rank = len(shape)
+    if rank not in _BANK_BY_RANK or any(d > 4 for d in shape):
+        return None
+    donor = _get_strategy_donor()
+    name = draw(st.sampled_from(_BANK_BY_RANK[rank]))
+    full_shape = donor.info(name).shape
+    if shape == full_shape and draw(st.booleans()):
+        return imported_lazy(donor, name)
+    key = tuple(slice(0, d) for d in shape)
+    return imported_lazy(donor, name, key)
+
+
 LeafBuilder = Callable[[Draw, Shape], Construction | None]
 NodeBuilder = Callable[[Draw, Shape, int], Construction | None]
 
@@ -168,6 +231,7 @@ LEAF_BUILDERS: dict[str, LeafBuilder] = {
     "dft": _dft,
     "from_function": _from_function,
     "imported": _imported,
+    "imported_lazy": _imported_lazy,
 }
 
 
@@ -265,13 +329,16 @@ NODE_BUILDERS: dict[str, NodeBuilder] = {
 
 
 def import_resolver(c: Construction) -> Callable[[str], torch.Tensor]:
-    """A ``resolve_import`` serving every ``imported`` tensor in ``c`` (copies, by digest)."""
+    """A ``resolve_import`` serving every ``imported`` and ``imported_lazy`` node in ``c``."""
     store: dict[str, torch.Tensor] = {}
+    donors: dict[str, Donor] = {}
     todo = [c]
     while todo:
         node = todo.pop()
         if isinstance(node, Imported):
             store[node.tensor_digest] = node.tensor.clone()
+        elif isinstance(node, ImportedLazy):
+            donors[node.donor_digest] = node._donor()
         todo.extend(node.children())
 
     def resolve(key: str) -> torch.Tensor:
@@ -279,6 +346,8 @@ def import_resolver(c: Construction) -> Callable[[str], torch.Tensor]:
             raise AssertionError(f"resolver asked for unknown digest {key}")
         return store[key].clone()
 
+    if donors:
+        return DonorResolver(donors, resolver=resolve)
     return resolve
 
 

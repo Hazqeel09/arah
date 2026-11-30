@@ -71,7 +71,14 @@ _ORIGINS = ("authored", "computed", "imported")
 
 
 def _is_imported(recipe: Recipe) -> bool:
-    return any(isinstance(node, Imported) for node in recipe.nodes())
+    lazy_mod = sys.modules.get("arah.donor.lazy")
+    lazy_cls = getattr(lazy_mod, "ImportedLazy", None) if lazy_mod is not None else None
+    for node in recipe.nodes():
+        if isinstance(node, Imported):
+            return True
+        if isinstance(lazy_cls, type) and isinstance(node, lazy_cls):
+            return True
+    return False
 
 
 def origin_of(recipe: Recipe) -> Origin:

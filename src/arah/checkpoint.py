@@ -70,10 +70,14 @@ import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
+
+if TYPE_CHECKING:
+    from arah.donor.handle import Donor
+    from arah.donor.lazy import DonorResolver
 
 import arah
 from arah import _io
@@ -798,7 +802,11 @@ def _check_layout(f: Any, manifest: Manifest) -> None:
 
 
 def load(
-    model: nn.Module, path: str | os.PathLike[str], *, budget: EvalBudget | None = None
+    model: nn.Module,
+    path: str | os.PathLike[str],
+    *,
+    budget: EvalBudget | None = None,
+    donors: DonorResolver | Mapping[str, Donor] | Sequence[Donor] | None = None,
 ) -> Manifest:
     """Load the checkpoint at ``path`` into ``model`` in place; return its manifest.
 
@@ -862,7 +870,7 @@ def load(
         f = _open_weights(root / WEIGHTS_FILE)
         with f:
             _check_layout(f, manifest)
-            plans = _check_records(f, model, manifest, groups, budget)
+            plans = _check_records(f, model, manifest, groups, budget, donors=donors)
             for name, p in plans:  # every check passed: write
                 p.values = _get(f, name)
                 if digest(p.values) != manifest.records[name]["value_digest"]:
@@ -920,6 +928,8 @@ def _check_records(
     manifest: Manifest,
     groups: dict[str, _Group],
     budget: EvalBudget | None,
+    *,
+    donors: DonorResolver | Mapping[str, Donor] | Sequence[Donor] | None = None,
 ) -> list[tuple[str, _Plan]]:
     """Parse and check every record (nothing is evaluated), check every record's budget,
     then rebuild each recipe and compare it with the stored tensor."""
@@ -930,7 +940,16 @@ def _check_records(
             raise _fail("imports", f"a recipe needs imported blob {dg}, which is not listed")
         return _get(f, key)
 
-    blobs = ImportCache(resolve)  # recipes sharing a blob share one canonical copy
+    if donors is None:
+        blobs: ImportCache = ImportCache(resolve)  # recipes sharing a blob share one canonical copy
+    else:
+        from arah.donor.lazy import DonorResolver
+
+        try:
+            source = donors.donors if isinstance(donors, DonorResolver) else donors
+            blobs = DonorResolver(source, resolver=resolve)
+        except ArahError as exc:
+            raise _fail("donors", str(exc)) from None
     used: set[str] = set()
     functions: set[str] = set()
     index = _slot_index(model)

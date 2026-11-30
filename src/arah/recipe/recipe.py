@@ -51,12 +51,16 @@ from __future__ import annotations
 
 import math
 import operator
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
+
+if TYPE_CHECKING:
+    from arah.donor.lazy import ImportedLazy
 
 from arah._canonical import canonical_digest, canonical_dumps
 from arah._fpenv import exact_fp
@@ -285,7 +289,13 @@ class Recipe(_CanonicalEq):
             raise RecipeError(f"Recipe.of needs a Construction, got {type(source).__name__}")
         s = source.shape(None if shape is None else check_shape(shape, "Recipe.of shape"))
         if dtype is None:
-            dtype = source.spec.dtype if isinstance(source, Imported) else torch.float32
+            lazy = _as_imported_lazy(source)
+            if isinstance(source, Imported):
+                dtype = source.spec.dtype
+            elif lazy is not None:
+                dtype = lazy.spec.dtype
+            else:
+                dtype = torch.float32
         return cls(TensorSpec(s, dtype), source, why, author)
 
     def with_overlay(self, overlay: Overlay) -> Recipe:
@@ -360,9 +370,10 @@ class Recipe(_CanonicalEq):
             out.extend(o.construction.free_constants())
         return tuple(out)
 
-    def blame(self, index: tuple[int, ...]) -> tuple[int, Overlay] | None:
+    def blame(self, index: tuple[int, ...]) -> tuple[int, Overlay] | str | None:
         """``(position, overlay)`` of the last overlay (of any op) that touched element
-        ``index``, or None if no overlay did (the base set it).
+        ``index``, else a donor provenance string (``donor:<digest[:12]>/<name>[region]``)
+        when the base is an :class:`~arah.donor.ImportedLazy`, else None.
 
         ``index`` is a tuple of ints, one per axis; negative entries count from the end like
         Python indexing. Out-of-range or malformed indices raise ``RegionError``. For every
@@ -372,6 +383,9 @@ class Recipe(_CanonicalEq):
         for i in range(len(self.overlays) - 1, -1, -1):
             if self.overlays[i].region.contains(idx):
                 return i, self.overlays[i]
+        lazy = _as_imported_lazy(self.base)
+        if lazy is not None:
+            return _donor_blame(lazy)
         return None
 
     def blame_chain(self, index: tuple[int, ...]) -> list[tuple[int, Overlay]]:
@@ -464,19 +478,30 @@ class Recipe(_CanonicalEq):
         for o in self.overlays:
             ops[o.op] += 1
         counts = " ".join(f"{k}={v}" for k, v in ops.items())
+        lazy_base = _as_imported_lazy(self.base)
+        base_desc = (
+            f"{self.base.kind} {_donor_blame(lazy_base)}"
+            if lazy_base is not None
+            else f"{self.base.kind} ({node_count(self.base)} nodes)"
+        )
         head = [
             f"recipe {list(self.spec.shape)} {dtype_name(self.spec.dtype)} "
             f"portable={self.portable}",
-            f"base: {self.base.kind} ({node_count(self.base)} nodes) by "
-            f"{_clip(self.author, 40)}: {_clip(self.why, 120)}",
+            f"base: {base_desc} by {_clip(self.author, 40)}: {_clip(self.why, 120)}",
             f"overlays: {len(self.overlays)} ({counts})",
         ]
         lines = [_clip(line, max_chars // 4) for line in head]
         used = sum(len(line) + 1 for line in lines)
         n = len(self.overlays)
         for i, o in enumerate(self.overlays):
+            lazy_ov = _as_imported_lazy(o.construction)
+            ov_desc = (
+                f"{o.construction.kind} {_donor_blame(lazy_ov)}"
+                if lazy_ov is not None
+                else o.construction.kind
+            )
             line = _clip(
-                f"[{i}] {o.op} {_region_text(o.region)} <- {o.construction.kind} by "
+                f"[{i}] {o.op} {_region_text(o.region)} <- {ov_desc} by "
                 f"{_clip(o.author, 40)} ({o.basis.value}): {_clip(o.why, 120)}",
                 max_chars // 4,
             )
@@ -622,6 +647,22 @@ class Recipe(_CanonicalEq):
                 )
             out.append(i % d)
         return tuple(out)
+
+
+def _as_imported_lazy(node: Construction) -> ImportedLazy | None:
+    """Return ``node`` as :class:`~arah.donor.ImportedLazy` if it is one, without importing."""
+    mod = sys.modules.get("arah.donor.lazy")
+    if mod is None:
+        return None
+    cls = getattr(mod, "ImportedLazy", None)
+    if isinstance(cls, type) and isinstance(node, cls):
+        return node  # type: ignore[return-value]
+    return None
+
+
+def _donor_blame(lazy: ImportedLazy) -> str:
+    suffix = "" if lazy.region is None else _region_text(lazy.region)
+    return f"donor:{lazy.donor_digest[:12]}/{lazy.name}{suffix}"
 
 
 def _clip(text: str, n: int) -> str:
