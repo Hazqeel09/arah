@@ -44,6 +44,7 @@ Extension points for EVAL (roadmap items 7, 13 to 23), which are deliberately no
 from __future__ import annotations
 
 import builtins
+import dis
 import fcntl
 import hashlib
 import inspect
@@ -432,8 +433,13 @@ def _code_fingerprint(code: types.CodeType) -> list[Any]:
     return [[_const_fingerprint(c) for c in code.co_consts], list(code.co_names)]
 
 
+_GLOBAL_LOADS = frozenset({"LOAD_GLOBAL", "LOAD_NAME", "LOAD_FROM_DICT_OR_GLOBALS"})
+
+
 def _all_names(code: types.CodeType) -> list[str]:
-    names = list(code.co_names)
+    """The global names the code (and every nested function in it) loads: operands of
+    ``LOAD_GLOBAL`` / ``LOAD_NAME`` only, so attribute names (``.strip``) are not globals."""
+    names = [str(ins.argval) for ins in dis.get_instructions(code) if ins.opname in _GLOBAL_LOADS]
     for c in code.co_consts:
         if isinstance(c, types.CodeType):
             names.extend(_all_names(c))
@@ -490,12 +496,13 @@ class Canonicalizer:
     The ledger records ``name`` (the function's module and qualified name) and ``digest``,
     and a ledger file is only loaded with the same canonicalizer. The digest covers the
     function's source text, its constants (``co_consts``, nested functions included), its
-    default arguments, and every global it references (``co_names``): modules and callables
+    default arguments, and every global it loads (``LOAD_GLOBAL`` operands): modules and callables
     by qualified name, immutable values (str, int, float, bytes, bool, None, tuples,
     frozensets, compiled regexes) by value. A canonicalizer that references a mutable global
     value (a dict, list or set) or has a mutable default is refused, because the value could
     change after the digest is taken. The digest does **not** cover the code of helpers it
-    calls: editing a helper changes item identity without changing the digest.
+    calls (callable helpers are recorded by qualified name only): editing a helper changes
+    item identity without changing the digest.
     Canonicalizers must therefore be self-contained (standard-library calls are fine). The
     function must be a named module-level or class-level function whose source is available.
     """
@@ -605,7 +612,9 @@ class RoleLabel:
     chain just before the label), ``queries_total`` (all queries recorded then), the panel's
     ``exposed_items`` then (always 0 for an issued label), the ledger's ``provenance``,
     whether the panel was ``anchored`` (registered inside the anchored prefix, before every
-    decision) and the ``anchor`` head that prefix ends at (None unless anchored).
+    decision), the ``anchor`` head that prefix ends at and the load's ``latest`` head (both
+    None unless anchored), and a ``note`` saying why an anchored panel was not ``held-out``
+    when a repair blocked it.
     ``retracted`` turns true, with the decision ids in ``retracted_by``, once a later
     decision query reads any item of the panel.
 
@@ -624,6 +633,8 @@ class RoleLabel:
     provenance: Provenance
     anchored: bool
     anchor: str | None = None
+    latest: str | None = None
+    note: str | None = None
     retracted: bool = False
     retracted_by: tuple[str, ...] = ()
 
@@ -698,6 +709,7 @@ def _block_line(prev: str, encs: list[str], head: str) -> bytes:
 _TAIL_RE = re.compile(rb',"head":"([0-9a-f]{64})","prev":"[0-9a-f]{64}"\}\n\Z')
 _TAIL_BYTES = 256
 _HEADER_MAX = 4096
+_EMPTY_DIGEST = hashlib.sha256(b"").hexdigest()
 
 
 _EVENT_FIELDS: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -716,6 +728,8 @@ _EVENT_FIELDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "provenance",
             "anchored",
             "anchor",
+            "latest",
+            "note",
         ),
     ),
     "repair": ("x", ("dropped_bytes", "dropped_digest")),
@@ -848,8 +862,11 @@ class ExposureLedger:
         self._provenance: Provenance = "session"
         self._anchor_events: int | None = None  # events inside the anchored prefix
         self._anchor: str | None = None
-        self._heads = bytearray(bytes.fromhex(self._head))  # head after 0, 1, ... events
         self._repairs: list[tuple[int, str]] = []
+        self._lossy_repairs: list[int] = []  # event indices of repairs that dropped bytes
+        self._latest: str | None = None
+        self._latest_events: int | None = None
+        self._heads = bytearray(bytes.fromhex(self._head))  # head after 0, 1, ... events
         self._bases: dict[Path, tuple[str, int]] = {}  # per file: (head, events) last synced
         self._held: Path | None = None
         self._lock = threading.RLock()
@@ -1163,7 +1180,9 @@ class ExposureLedger:
         * a ``loaded`` ledger gives ``held-out`` only when the panel is anchored (registered
           inside the prefix that :meth:`load`'s ``digest=`` pins, and before every decision
           query) and the donor claims no exposure (``claimed-none``) with evidence and a
-          training cutoff, and ``earliest_item_date`` is after that cutoff;
+          training cutoff, ``earliest_item_date`` is after that cutoff, and no repair that
+          dropped bytes lies at or after the anchor unless the load's ``latest=`` head comes
+          after it (otherwise ``fresh-to-author``, with the reason in ``note``);
         * in every other case, including no donor information (``unknown``), it gives
           ``fresh-to-author``.
         """
@@ -1209,11 +1228,20 @@ class ExposureLedger:
                     "not help)",
                 )
             anchored = self._anchored(ref.name)
+            blocking = self._unvouched_repair(self._anchor_events, self._latest_events)
+            note = None
+            if anchored and blocking is not None:
+                note = (
+                    f"a repair after the anchor (event {blocking}) dropped bytes of an "
+                    "interrupted append, which may have held decisions; load with latest= (a "
+                    "head recorded after the repair) to vouch for the log"
+                )
             value: ExposureLabel
             if self._provenance != "loaded":
                 value = "session-unverified"
             elif (
                 anchored
+                and blocking is None
                 and exposed == "claimed-none"
                 and evidence
                 and cutoff is not None
@@ -1233,9 +1261,21 @@ class ExposureLedger:
                 provenance=self._provenance,
                 anchored=anchored,
                 anchor=self._anchor if anchored else None,
+                latest=self._latest if anchored else None,
+                note=note,
             )
             self._record_label(result)
             return result
+
+    def _unvouched_repair(self, anchor_events: int | None, latest_events: int | None) -> int | None:
+        """The event index of the first lossy repair at or after the anchor that no
+        ``latest`` head covers (a head after it), or None."""
+        if anchor_events is None:
+            return None
+        for r in self._lossy_repairs:
+            if r >= anchor_events and (latest_events is None or latest_events <= r):
+                return r
+        return None
 
     def _record_label(self, lab: RoleLabel) -> None:
         self._labels.append(_LabelRecord(lab, len(self._queries)))
@@ -1251,6 +1291,8 @@ class ExposureLedger:
                 "provenance": lab.provenance,
                 "anchored": lab.anchored,
                 "anchor": lab.anchor,
+                "latest": lab.latest,
+                "note": lab.note,
             }
         )
 
@@ -1301,14 +1343,20 @@ class ExposureLedger:
             self._replay_label(e)
         elif op == "repair":
             d = _exact_keys(e, {"op", "dropped_bytes", "dropped_digest"}, "a repair event")
-            if type(d["dropped_bytes"]) is not int or d["dropped_bytes"] < 1:
-                raise RoleError("a repair event must record a positive dropped_bytes")
+            if type(d["dropped_bytes"]) is not int or d["dropped_bytes"] < 0:
+                raise RoleError("a repair event must record dropped_bytes >= 0")
             _check_hex(d["dropped_digest"], "repair dropped_digest")
+            if d["dropped_bytes"] == 0 and d["dropped_digest"] != _EMPTY_DIGEST:
+                raise RoleError("a lossless repair must record the digest of no bytes")
             self._record_repair(d["dropped_bytes"], d["dropped_digest"])
         else:
             raise RoleError(f"unknown exposure ledger event {e!r}")
 
     def _record_repair(self, dropped_bytes: int, dropped_digest: str) -> None:
+        """Record a repair: ``dropped_bytes == 0`` means a lossless one (a missing final
+        newline restored); otherwise the dropped fragment's size and sha256."""
+        if dropped_bytes:
+            self._lossy_repairs.append(len(self._encs))
         self._repairs.append((dropped_bytes, dropped_digest))
         self._emit(
             {"op": "repair", "dropped_bytes": dropped_bytes, "dropped_digest": dropped_digest}
@@ -1360,8 +1408,19 @@ class ExposureLedger:
                 raise forged("its anchor is not a head of the chain before it")
             if at >= a or (self._first_query is not None and at >= self._first_query):
                 raise forged("the panel is not registered inside the anchor, before every decision")
-        elif d["anchor"] is not None:
-            raise forged("an unanchored label records an anchor")
+        elif d["anchor"] is not None or d["latest"] is not None:
+            raise forged("an unanchored label records an anchor or a latest head")
+        if d["note"] is not None and not isinstance(d["note"], str):
+            raise forged("note must be a str or None")
+        latest_events = None
+        if d["latest"] is not None:
+            latest_events = self._head_index(_check_hex(d["latest"], "label latest"))
+            if latest_events is None:
+                raise forged("its latest head is not a head of the chain before it")
+        if d["anchored"]:
+            blocking = self._unvouched_repair(a, latest_events)
+            if d["label"] == "held-out" and blocking is not None:
+                raise forged("held-out after an unvouched repair (no latest head covers it)")
         self._record_label(
             RoleLabel(
                 panel=name,
@@ -1373,6 +1432,8 @@ class ExposureLedger:
                 provenance=d["provenance"],
                 anchored=d["anchored"],
                 anchor=d["anchor"],
+                latest=d["latest"],
+                note=d["note"],
             )
         )
 
@@ -1503,6 +1564,8 @@ class ExposureLedger:
         led._provenance = "loaded"
         led._anchor_events = anchor
         led._anchor = digest
+        led._latest = latest
+        led._latest_events = None if latest is None else led._head_index(latest)
         led._bases[p] = (led._head, len(led._encs))
         return led
 
@@ -1519,17 +1582,24 @@ class ExposureLedger:
         *,
         canonicalize: Canonicalizer | Callable[[bytes], bytes] | None = None,
     ) -> str:
-        """Drop an incomplete last line left by an interrupted append, and return the new head.
+        """Mend a last line left incomplete by an interrupted append, and return the new head.
 
-        Only a final fragment that does not end in ``}\\n`` and holds no other line break is
-        dropped; everything before it must load cleanly. A ``repair`` event recording the
-        dropped byte count and sha256 is appended, and the file is replaced atomically under
-        the writer lock. Anything else (nothing torn, a torn header, damage earlier in the
-        file) is refused (code ``role.repair`` or ``role.corrupt``).
+        The final fragment (after the last ``}\\n``, holding no other line break) is handled
+        in one of two ways, and everything before it must load cleanly:
 
-        The events in the dropped fragment are lost: a decision whose save was interrupted
-        must be recorded again. The repair event changes nothing before it, so a panel
-        anchored before the repair keeps its anchor.
+        * a complete block that only lost its final newline is validated as the next link of
+          the chain and kept: the newline is restored (lossless; recorded as a repair that
+          dropped 0 bytes). A complete line that is not a valid next block is refused
+          (``role.corrupt``) and the file is not changed;
+        * an incomplete fragment is dropped, and a repair event records its byte count and
+          sha256. The events in it are lost: a decision whose save was interrupted must be
+          recorded again.
+
+        The file is replaced atomically under the writer lock. Anything else (nothing torn,
+        a torn header, damage earlier in the file) is refused (``role.repair`` or
+        ``role.corrupt``). Because dropped bytes may have held a decision, a lossy repair at
+        or after a load's anchor blocks ``held-out`` (see :meth:`label`) unless the load's
+        ``latest=`` head lies after the repair.
         """
         p = _real(path)
         with _flock(p):
@@ -1553,9 +1623,19 @@ class ExposureLedger:
                     path=str(p),
                 )
             led = cls._load(p, canonicalize=canonicalize, digest=None, latest=None, data=data[:cut])
-            prev = led._head
-            led._record_repair(len(torn), hashlib.sha256(torn).hexdigest())
-            new = data[:cut] + _block_line(prev, led._encs[-1:], led._head)
+            try:
+                complete = isinstance(json.loads(torn), dict)
+            except (UnicodeDecodeError, ValueError):
+                complete = False
+            if complete:
+                # a whole block that lost only its final newline: validate it, never drop it
+                led._load_block(p, data[:cut].count(b"\n") + 1, torn + b"\n")
+                prev, kept = led._head, data + b"\n"
+                led._record_repair(0, _EMPTY_DIGEST)
+            else:
+                prev, kept = led._head, data[:cut]
+                led._record_repair(len(torn), hashlib.sha256(torn).hexdigest())
+            new = kept + _block_line(prev, led._encs[-1:], led._head)
             tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
             try:
                 write_bytes(tmp, new)

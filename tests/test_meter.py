@@ -1205,3 +1205,90 @@ def test_panel_selection_k() -> None:
     with pytest.raises(RoleError, match="candidates"):
         led.query(sel, "bad", 2, candidates=0)
     assert ExposureLedger.from_json(led.to_json()).exposure(sel) == exp
+
+
+# --- fix round 4: lossless newline repair, repair blocks held-out, LOAD_GLOBAL names ------
+
+
+def _anchored_with_decision(tmp_path: Path) -> tuple[Path, str, DatasetRef, DatasetRef]:
+    ids, sel_ids = _items("e1"), _items("s1")
+    ev, sel = _ref("ev", "evaluation", ids), _ref("sel", "selection", sel_ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    seed.register(sel, sel_ids)
+    path = tmp_path / "l.jsonl"
+    anchor = seed.save(path)
+    seed.query(ev, "peek", 1, unseal="audit")  # a decision that exposes the panel
+    seed.save(path)
+    return path, anchor, ev, sel
+
+
+def test_repair_restores_a_missing_newline_without_dropping(tmp_path: Path) -> None:
+    path, anchor, ev, _ = _anchored_with_decision(tmp_path)
+    good = path.read_bytes()
+    path.write_bytes(good[:-1])  # the decision block lost only its final newline
+    head = ExposureLedger.repair(path)
+    assert path.read_bytes().startswith(good)
+    led = ExposureLedger.load(path, digest=anchor, latest=head)
+    assert led.repairs == ((0, hashlib.sha256(b"").hexdigest()),)
+    with pytest.raises(RoleError) as ei:  # the decision survived: the panel stays exposed
+        led.label(ev, _BEST, earliest_item_date=_LATE)
+    assert ei.value.code == "role.exposed"
+
+
+def test_repair_refuses_a_complete_line_that_is_not_the_next_block(tmp_path: Path) -> None:
+    path, _, _, _ = _anchored_with_decision(tmp_path)
+    lines = path.read_bytes().splitlines(keepends=True)
+    bad = lines[-1][:-1].replace(b'"peek"', b'"poke"')  # complete JSON, wrong chain head
+    damaged = b"".join(lines[:-1]) + bad
+    path.write_bytes(damaged)
+    with pytest.raises(RoleError) as ei:
+        ExposureLedger.repair(path)
+    assert ei.value.code == "role.corrupt"
+    assert path.read_bytes() == damaged  # nothing changed
+
+
+def test_lossy_repair_after_the_anchor_blocks_held_out_without_latest(tmp_path: Path) -> None:
+    ids, sel_ids = _items("e1"), _items("s1")
+    ev, sel = _ref("ev", "evaluation", ids), _ref("sel", "selection", sel_ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    seed.register(sel, sel_ids)
+    path = tmp_path / "l.jsonl"
+    anchor = seed.save(path)
+    good = path.read_bytes()
+    path.write_bytes(good + b'{"events":[["q","peek","selection","ev","all","audit",')  # torn
+    head = ExposureLedger.repair(path)
+    without = ExposureLedger.load(path, digest=anchor)
+    lab = without.label(ev, _BEST, earliest_item_date=_LATE)
+    assert (lab.label, lab.anchored) == ("fresh-to-author", True)
+    assert lab.note is not None
+    assert "repair" in lab.note
+    with_latest = ExposureLedger.load(path, digest=anchor, latest=head)
+    lab2 = with_latest.label(ev, _BEST, earliest_item_date=_LATE)
+    assert (lab2.label, lab2.latest, lab2.note) == ("held-out", head, None)
+    # a latest head from before the repair does not cover it
+    old = ExposureLedger.load(path, digest=anchor, latest=anchor)
+    assert old.label(ev, _BEST, earliest_item_date=_LATE).label == "fresh-to-author"
+    # both labels replay; a forged held-out after the unvouched repair does not
+    with_latest.save(path)
+    assert [x.label for x in ExposureLedger.load(path).labels()] == ["held-out"]
+    forger = ExposureLedger.load(path)
+    _forge(forger, anchor=anchor, label="held-out")
+    forger.save(path)
+    with pytest.raises(RoleError, match="unvouched repair") as ei:
+        ExposureLedger.load(path)
+    assert ei.value.code == "role.corrupt"
+
+
+strip: dict[str, int] = {}  # a mutable module global that shares a name with str.strip
+
+
+def canon_strip(content: bytes) -> bytes:
+    """Only calls the .strip() method; never reads the module global ``strip``."""
+    return content.strip()
+
+
+def test_attribute_names_are_not_globals() -> None:
+    Canonicalizer(canon_strip)  # not blocked by the mutable global named strip
+    assert len(Canonicalizer(canon_strip).digest) == 64
