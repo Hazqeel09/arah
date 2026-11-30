@@ -1,10 +1,46 @@
 """Donors: pretrained third-party checkpoints that arah reads, never executes.
 
-The format readers live in private modules: :mod:`arah.donor._safetensors` (safetensors
-headers and shard indexes), :mod:`arah.donor._pickle` (a restricted pickle walker that
-never imports or calls anything a pickle names) and :mod:`arah.donor._torchzip` (torch zip
-checkpoints and TorchScript archives, read as zip plus data). They describe where every
-tensor's bytes are; they never load a tensor.
+Public entry points:
+
+* :func:`open`: open a safetensors file, sharded safetensors index/sequence, torch zip
+  checkpoint, or TorchScript archive as a lazy, digest-pinned, memory-budgeted
+  :class:`Donor` handle.
+* :class:`Donor`, :class:`DonorExposure`, :class:`RootSummary`, :class:`AliasGroup`,
+  :class:`AliasReport`, :class:`TensorInfo`, :class:`WalkBudget`.
+
+The format readers live in private modules: :mod:`arah.donor._safetensors`,
+:mod:`arah.donor._pickle`, and :mod:`arah.donor._torchzip`. They describe where every
+tensor's bytes are without executing code or loading tensor payloads.
 """
 
 from __future__ import annotations
+
+from arah.donor._pickle import WalkBudget
+from arah.donor._safetensors import TensorInfo
+from arah.donor.handle import (
+    AliasGroup,
+    AliasKind,
+    AliasReport,
+    Donor,
+    DonorExposure,
+    DonorFormat,
+    DonorLoader,
+    ExposedKind,
+    RootSummary,
+    open,
+)
+
+__all__ = [
+    "AliasGroup",
+    "AliasKind",
+    "AliasReport",
+    "Donor",
+    "DonorExposure",
+    "DonorFormat",
+    "DonorLoader",
+    "ExposedKind",
+    "RootSummary",
+    "TensorInfo",
+    "WalkBudget",
+    "open",
+]
