@@ -41,6 +41,7 @@ import numpy as np
 import torch
 
 from arah._canonical import canonical_dumps
+from arah._fpenv import check_gradual_underflow
 from arah._nan import canonicalize_nan
 from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
 
@@ -359,7 +360,8 @@ class Construction(ABC):
         """Return the value at the resolved ``shape`` (float64, CPU, contiguous).
 
         :meth:`evaluate` never mutates it (NaN canonicalization is out of place), so it may
-        share storage with data the construction holds.
+        share storage with data the construction holds; :meth:`evaluate` may then return
+        that storage, and every caller that writes must clone first.
         """
 
     @abstractmethod
@@ -443,16 +445,22 @@ class Construction(ABC):
 
     @final
     def evaluate(self, shape: Shape) -> torch.Tensor:
-        """Return the value as a new float64, CPU, contiguous tensor of exactly ``shape``.
+        """Return the value as a float64, CPU, contiguous tensor of exactly ``shape``.
 
         ``shape`` is required (pass ``c.shape(None)`` for an intrinsically shaped
         construction) and must agree with :meth:`shape`. Every NaN in the result is the
         canonical quiet NaN (``0x7ff8000000000000``), whatever produced it, so values are
         bit-identical across platforms and JSON round trips.
 
-        Allocation failures (a shape too large for memory) propagate as torch's own
-        ``RuntimeError``; bounding sizes is the loader's size policy, not this method's.
+        Ownership: the result may share storage with data the construction holds (see
+        :meth:`_evaluate`), so treat it as read-only; clone it before writing into it.
+
+        Raises :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed to
+        zero on the calling thread (see :mod:`arah._fpenv`). Allocation failures (a shape too
+        large for memory) propagate as torch's own ``RuntimeError``; bounding sizes is the
+        loader's size policy, not this method's.
         """
+        check_gradual_underflow()
         if shape is None:
             raise RecipeError(
                 "evaluate needs the resolved shape; use c.evaluate(c.shape(None)) for a "

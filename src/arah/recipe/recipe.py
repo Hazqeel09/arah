@@ -28,23 +28,27 @@ first offending element (row-major) and its value is raised when:
   ``float8_e5m2fnuz``) meets an infinity. An infinity into a dtype that has infinities is
   kept, because it is the authored value and not a saturation.
 
-Memory: materialization holds one float64 buffer of the full shape (plus, while it runs,
-each overlay's own evaluation and the cast result). Lazy or streamed materialization of
-huge recipes is a later phase.
+The cast rules live in :func:`arah.recipe._cast.cast_exact`.
+
+Memory: one float64 buffer of the full shape, plus, while it runs, each overlay's own
+evaluation and the cast result. With overlays present the base value is cloned once before
+overlays are written into it, because :meth:`Construction.evaluate` may return storage
+the construction holds; so the peak briefly holds two float64 buffers. Lazy or streamed
+materialization of huge recipes is a later phase.
 """
 
 from __future__ import annotations
 
-import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+import numpy as np
 import torch
 
 from arah._canonical import canonical_digest, canonical_dumps
-from arah._nan import canonicalize_nan
+from arah._fpenv import check_gradual_underflow
 from arah.errors import (
     ArahError,
     AuthoringError,
@@ -53,36 +57,24 @@ from arah.errors import (
     RecipeError,
     RegionError,
 )
-from arah.recipe.base import Construction, ImportResolver
+from arah.recipe._cast import cast
+from arah.recipe.base import Construction, ImportResolver, check_shape
 from arah.recipe.base import from_json as construction_from_json
 from arah.recipe.base import to_json as construction_to_json
 from arah.recipe.external import Imported
-from arah.region import Index, Region, Slice
-from arah.tensor_id import TensorSpec, dtype_name
+from arah.region import Region, compress
+from arah.tensor_id import TensorSpec
 
-__all__ = ["FORMAT", "Overlay", "Recipe"]
+__all__ = ["FORMAT", "SHADOW_MAX_CELLS", "Overlay", "Recipe"]
 
 FORMAT = "arah-recipe-v1"
 """Value of the ``"format"`` key of a serialized recipe."""
 
+SHADOW_MAX_CELLS = 2**24
+"""Largest atom grid :meth:`Recipe.shadowed_fully` builds (one bool per cell)."""
+
 _RECIPE_KEYS = frozenset({"format", "spec", "base", "why", "author", "overlays"})
 _OVERLAY_KEYS = frozenset({"region", "construction", "why", "author"})
-
-# Float dtypes that have no infinity: an infinite value cannot be stored in them.
-_NO_INF = frozenset(
-    getattr(torch, n)
-    for n in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2fnuz")
-    if hasattr(torch, n)
-)
-# Float dtypes whose float64 cast torch rounds twice (through float32).
-_NARROW = frozenset(
-    {torch.float16, torch.bfloat16}
-    | {
-        getattr(torch, n)
-        for n in ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz")
-        if hasattr(torch, n)
-    }
-)
 
 
 def _check_text(value: object, what: str) -> str:
@@ -241,7 +233,7 @@ class Recipe(_CanonicalEq):
         """
         if not isinstance(source, Construction):
             raise RecipeError(f"Recipe.of needs a Construction, got {type(source).__name__}")
-        s = source.shape(None if shape is None else tuple(shape))
+        s = source.shape(None if shape is None else check_shape(shape, "Recipe.of shape"))
         if dtype is None:
             if not isinstance(source, Imported):
                 raise RecipeError(
@@ -270,8 +262,11 @@ class Recipe(_CanonicalEq):
 
     @property
     def portable(self) -> bool:
-        """True iff no ``user_code`` node is present (values then match on every machine)."""
-        return "user_code" not in self.flags
+        """True iff the tree has no flag at all (no ``transcendental``, no ``user_code``).
+
+        Only then is a rebuild guaranteed bit-identical on every machine.
+        """
+        return not self.flags
 
     def blame(self, index: tuple[int, ...]) -> Overlay | None:
         """The overlay that set element ``index``, or None if the base did.
@@ -298,25 +293,48 @@ class Recipe(_CanonicalEq):
     def shadowed_fully(self) -> list[int]:
         """Indices of dead overlays: every element of their region is rewritten later.
 
-        Computed exactly from the region selectors (never per element), so it is cheap for
-        huge regions. An overlay with an empty region writes nothing and is reported too.
-        The cost grows with the number of later overlays that overlap one another, not with
-        the number of elements.
+        Exact and never per element: the regions are coordinate-compressed into a grid of
+        disjoint atoms (:func:`arah.region.compress`), then a painter's pass runs from the
+        last overlay to the first and each overlay claims the atoms nobody later claimed.
+        An overlay is dead iff it claims none; one with an empty region writes nothing and
+        is reported too. Work is polynomial in the number of selectors. A grid of more than
+        :data:`SHADOW_MAX_CELLS` atoms (for example slices with many coprime steps over a
+        huge axis) raises :class:`~arah.errors.RecipeError`.
         """
-        boxes = [o.region.axes for o in self.overlays]
-        return [i for i, b in enumerate(boxes) if _uncovered(b, boxes[i + 1 :]) == 0]
+        try:
+            grid, members = compress(
+                [o.region for o in self.overlays], self.spec.shape, max_cells=SHADOW_MAX_CELLS
+            )
+        except RegionError as e:
+            raise RecipeError(f"shadowed_fully cannot analyse this recipe exactly: {e}") from None
+        claimed = np.zeros(grid, dtype=np.bool_)
+        dead: list[int] = []
+        for j in reversed(range(len(members))):
+            atoms = members[j]
+            if any(a.size == 0 for a in atoms):
+                dead.append(j)
+                continue
+            key = np.ix_(*atoms) if atoms else ()
+            if bool(claimed[key].all()):
+                dead.append(j)
+            else:
+                claimed[key] = True
+        return sorted(dead)
 
     # ---- values
 
     def materialize(self) -> torch.Tensor:
         """Evaluate the recipe: a new CPU tensor of ``spec`` with ``requires_grad=False``.
 
-        See the module docstring for the exact rounding, refusal and NaN rules.
+        See the module docstring for the exact rounding, refusal and NaN rules. Raises
+        :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed to zero on
+        the calling thread (:mod:`arah._fpenv`).
         """
+        check_gradual_underflow()
         shape = self.spec.shape
         buf = self.base.evaluate(shape)
-        # evaluate may share storage with data a construction holds; own the buffer before
-        # writing into it or handing it out.
+        # evaluate may return storage a construction holds (its documented contract); clone
+        # once before writing overlays, and never hand that storage out (cast copies).
         owned = False
         if self.overlays:
             buf = buf.clone()
@@ -324,7 +342,7 @@ class Recipe(_CanonicalEq):
         for o in self.overlays:
             block = o.region.shape(shape)
             buf[o.region.apply(buf)] = o.construction.evaluate(block)
-        out = _cast(buf, self.spec.dtype, copy=not owned)
+        out = cast(buf, self.spec.dtype, copy=not owned)
         out.requires_grad_(False)
         return out
 
@@ -381,165 +399,6 @@ class Recipe(_CanonicalEq):
                 )
             out.append(i % d)
         return tuple(out)
-
-
-# --------------------------------------------------------------------------- casting
-
-
-def _first(mask: torch.Tensor) -> tuple[int, ...] | None:
-    """Row-major index of the first True element of ``mask``, or None."""
-    flat = mask.reshape(-1)
-    hits = flat.nonzero()
-    if hits.numel() == 0:
-        return None
-    pos = int(hits[0, 0])
-    out: list[int] = []
-    for d in reversed(mask.shape):
-        out.append(pos % d)
-        pos //= d
-    return tuple(reversed(out))
-
-
-def _refuse(buf: torch.Tensor, mask: torch.Tensor, dtype: torch.dtype, why: str) -> None:
-    idx = _first(mask)
-    if idx is None:
-        return
-    v = float(buf[idx].item()) if buf.dim() else float(buf.item())
-    raise RecipeError(
-        f"element {idx} = {v.hex()} ({v!r}) {why} {dtype_name(dtype)}; arah never rounds or "
-        "saturates silently: change the authored value or choose another dtype"
-    )
-
-
-def _overflow_mask(buf: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Finite values that round to nearest beyond the largest finite value of ``dtype``."""
-    fmax = torch.finfo(dtype).max
-    _m, e = math.frexp(fmax)
-    ulp = math.ldexp(torch.finfo(dtype).eps, e - 1)
-    limit = fmax + ulp / 2  # exact in float64 for every supported dtype
-    mag = buf.abs()
-    over = mag > limit
-    if (fmax / ulp) % 2 == 1:  # a tie at the limit goes to the even neighbour beyond fmax
-        over |= mag == limit
-    return over & buf.isfinite()
-
-
-def _round_to_odd_f32(x: torch.Tensor) -> torch.Tensor:
-    """float64 -> float32 rounding to odd; then any rounding to a format with at least two
-    fewer significand bits is correctly rounded (Boldo and Melquiond)."""
-    y = x.to(torch.float32)
-    inexact = x.isfinite() & (y.double() != x)
-    even = (y.view(torch.int32) & 1) == 0
-    fix = inexact & even
-    if bool(fix.any()):
-        toward = torch.where(x > y.double(), float("inf"), float("-inf")).to(torch.float32)
-        y = torch.where(fix, torch.nextafter(y, toward), y)
-    return y
-
-
-def _cast(buf: torch.Tensor, dtype: torch.dtype, *, copy: bool) -> torch.Tensor:
-    if dtype == torch.bool:
-        _refuse(buf, ~((buf == 0) | (buf == 1)), dtype, "is not exactly representable in")
-        return buf.to(dtype)
-    if not dtype.is_floating_point:
-        info = torch.iinfo(dtype)
-        lo, hi_excl = float(info.min), float(info.max) + 1.0  # powers of two: exact
-        ok = buf.isfinite() & (buf == buf.trunc()) & (buf >= lo) & (buf < hi_excl)
-        _refuse(buf, ~ok, dtype, "is not exactly representable in")
-        return buf.to(dtype)
-    if dtype == torch.float64:
-        return canonicalize_nan(buf.clone() if copy else buf)
-    _refuse(buf, _overflow_mask(buf, dtype), dtype, "would overflow")
-    if dtype in _NO_INF:
-        _refuse(buf, buf.isinf(), dtype, "is an infinity, which cannot be stored in")
-    out = _round_to_odd_f32(buf).to(dtype) if dtype in _NARROW else buf.to(dtype)
-    return canonicalize_nan(out)
-
-
-# --------------------------------------------------------------------------- shadowing
-
-
-def _count(ax: Slice | Index) -> int:
-    return ax.count
-
-
-def _slice_inter(a: Slice, b: Slice) -> Slice | None:
-    if a.count == 0 or b.count == 0:
-        return None
-    lo, hi = max(a.start, b.start), min(a.last, b.last)
-    if lo > hi:
-        return None
-    g = math.gcd(a.step, b.step)
-    diff = b.start - a.start
-    if diff % g:
-        return None
-    m = b.step // g
-    t = (diff // g) * pow(a.step // g, -1, m) % m if m > 1 else 0
-    x0 = a.start + a.step * t
-    lcm = a.step // g * b.step
-    first = x0 + -(-(lo - x0) // lcm) * lcm
-    if first > hi:
-        return None
-    n = (hi - first) // lcm + 1
-    if n == 1:
-        return Slice(first, first + 1, 1)
-    return Slice(first, first + (n - 1) * lcm + 1, lcm)
-
-
-def _contains(ax: Slice | Index, v: int) -> bool:
-    if isinstance(ax, Slice):
-        return ax.start <= v < ax.stop and (v - ax.start) % ax.step == 0
-    return v in ax.values  # values are sorted; Index sizes are what is stored anyway
-
-
-def _axis_inter(a: Slice | Index, b: Slice | Index) -> Slice | Index | None:
-    if isinstance(a, Slice) and isinstance(b, Slice):
-        return _slice_inter(a, b)
-    if isinstance(a, Index):
-        vals = tuple(v for v in a.values if _contains(b, v))
-    else:
-        assert isinstance(b, Index)
-        vals = tuple(v for v in b.values if _contains(a, v))
-    return Index(vals) if vals else None
-
-
-Box = tuple[Slice | Index, ...]
-
-
-def _box_inter(a: Box, b: Box) -> Box | None:
-    out: list[Slice | Index] = []
-    for x, y in zip(a, b, strict=True):
-        z = _axis_inter(x, y)
-        if z is None:
-            return None
-        out.append(z)
-    return tuple(out)
-
-
-def _box_size(b: Box) -> int:
-    return math.prod(_count(ax) for ax in b)
-
-
-def _uncovered(box: Box, others: Sequence[Box]) -> int:
-    """Exact number of elements of ``box`` in none of ``others`` (inclusion-exclusion by
-    recursion: |A - (B u R)| = |A - R| - |(A n B) - R|, pruning disjoint and covering
-    boxes)."""
-    size = _box_size(box)
-    if size == 0:
-        return 0
-    parts: list[Box] = []
-    for o in others:
-        x = _box_inter(box, o)
-        if x is None:
-            continue
-        if _box_size(x) == size:  # o covers box
-            return 0
-        parts.append(x)
-    if not parts:
-        return size
-    parts.sort(key=_box_size, reverse=True)
-    head, rest = parts[0], parts[1:]
-    return _uncovered(box, rest) - _uncovered(head, rest)
 
 
 # --------------------------------------------------------------------------- JSON

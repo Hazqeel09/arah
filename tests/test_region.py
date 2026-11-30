@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 
 import numpy as np
@@ -11,7 +12,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from arah.errors import RegionError
-from arah.region import Index, Region, Slice
+from arah.region import Index, Region, Slice, compress
 
 
 def test_negative_indices_normalized() -> None:
@@ -357,3 +358,90 @@ def test_crt_non_coprime_steps_bruteforce(steps: tuple[int, int]) -> None:
             b = Region.parse(slice(sb, None, kb), (dim,))
             expected = bool(set(range(sa, dim, ka)) & set(range(sb, dim, kb)))
             assert a.overlaps(b) == expected, (sa, sb, steps)
+
+
+@st.composite
+def _shape_keys(draw: st.DrawFn, n: int = 2) -> tuple[tuple[int, ...], list[tuple[object, ...]]]:
+    shape = tuple(draw(st.lists(st.integers(0, 6), min_size=0, max_size=3)))
+    k = draw(st.integers(1, n))
+    return shape, [tuple(draw(_axis_key(d)) for d in shape) for _ in range(k)]
+
+
+@settings(max_examples=400, deadline=None)
+@given(_shape_keys(2))
+def test_intersection_and_issubset_match_bruteforce(
+    sk: tuple[tuple[int, ...], list[tuple[object, ...]]],
+) -> None:
+    shape, keys = sk
+    ka, kb = keys[0], keys[-1]
+    ra, rb = Region.parse(ka, shape), Region.parse(kb, shape)
+    ma, mb = _mask(ka, shape), _mask(kb, shape)
+    meet = ra.intersection(rb)
+    assert meet.shape(shape) is not None
+    assert np.array_equal(_region_mask(meet, shape), ma & mb)
+    assert meet.size == int((ma & mb).sum())
+    assert ra.size == int(ma.sum())
+    assert ra.issubset(rb) == bool((~ma | mb).all())
+    assert rb.issubset(ra) == bool((~mb | ma).all())
+    assert ra.issubset(ra)
+
+
+def _region_mask(r: Region, shape: tuple[int, ...]) -> np.ndarray:
+    m = np.zeros(shape, dtype=bool)
+    for idx in np.ndindex(*shape):
+        m[idx] = r.contains(idx)
+    return m
+
+
+def test_box_algebra_huge_and_rank_checks() -> None:
+    n = 10**15
+    a = Region.parse(slice(0, None, 6), (n,))
+    b = Region.parse(slice(3, None, 4), (n,))
+    meet = a.intersection(b)
+    assert meet.size == 0  # even and odd progressions never meet
+    assert not a.overlaps(b)
+    c = Region.parse(slice(0, None, 12), (n,))
+    assert c.issubset(a)
+    assert not a.issubset(c)
+    assert a.intersection(c) == c
+    big_index = Region.parse(list(range(0, 2000, 2)), (n,))
+    assert big_index.issubset(a) is False
+    assert Region.parse(list(range(0, 2000, 6)), (n,)).issubset(a)
+    with pytest.raises(RegionError):
+        a.intersection(Region.parse((0, 0), (2, 2)))
+    with pytest.raises(RegionError):
+        a.issubset("x")  # type: ignore[arg-type]
+
+
+@settings(max_examples=300, deadline=None)
+@given(_shape_keys(5))
+def test_compress_atoms_are_exact(sk: tuple[tuple[int, ...], list[tuple[object, ...]]]) -> None:
+    shape, keys = sk
+    regions = [Region.parse(k, shape) for k in keys]
+    grid, members = compress(regions, shape, max_cells=10**6)
+    assert len(grid) == len(shape)
+    for mem in members:
+        assert all(a.ndim == 1 and (a < g).all() for a, g in zip(mem, grid, strict=True))
+    masks = [_mask(k, shape) for k in keys]
+    for i, j in itertools.product(range(len(regions)), repeat=2):
+        cells_i = [set(a.tolist()) for a in members[i]]
+        cells_j = [set(a.tolist()) for a in members[j]]
+        overlap = all(x & y for x, y in zip(cells_i, cells_j, strict=True))
+        assert overlap == bool((masks[i] & masks[j]).any())
+        empty_i = not masks[i].any()
+        sub = empty_i or all(x <= y for x, y in zip(cells_i, cells_j, strict=True))
+        assert sub == bool((~masks[i] | masks[j]).all())
+
+
+def test_compress_cap_and_bounds() -> None:
+    n = 10**12
+    regions = [Region.parse(slice(0, None, p), (n,)) for p in (1009, 1013, 1019)]
+    with pytest.raises(RegionError, match="atoms"):
+        compress(regions, (n,), max_cells=10**6)
+    with pytest.raises(RegionError, match="cells"):
+        compress([Region.parse(([0, 2], [0, 2]), (4, 4))], (4, 4), max_cells=10)
+    with pytest.raises(RegionError):
+        compress([Region.parse(5, (6,))], (3,), max_cells=10)
+    grid, members = compress([Region(())], (), max_cells=1)
+    assert grid == ()
+    assert members == [()]

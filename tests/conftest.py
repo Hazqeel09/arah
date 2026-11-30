@@ -10,6 +10,8 @@ import torch
 from hypothesis import settings
 from torch.overrides import _get_current_function_mode_stack
 
+from arah._fpenv import gradual_underflow
+
 # CI runs hypothesis derandomized (examples derived from each test, no example database),
 # so a CI failure is reproducible and CI never flakes on a newly found example. Locally the
 # default profile keeps exploring with random seeds. Select explicitly with
@@ -25,3 +27,4 @@ def _no_leaked_torch_state() -> Iterator[None]:
     assert _get_current_function_mode_stack() == [], "a test left a torch function mode active"
     assert torch.get_default_device() == torch.device("cpu"), "a test changed the default device"
     assert torch.get_default_dtype() == torch.float32, "a test changed the default dtype"
+    assert gradual_underflow(), "a test left subnormal flush-to-zero enabled"

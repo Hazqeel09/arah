@@ -13,17 +13,19 @@ product, like ``numpy.ix_``), not numpy's zipped fancy indexing.
 from __future__ import annotations
 
 import bisect
+import itertools
 import math
 import operator
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 from arah.errors import RegionError
 
-__all__ = ["Index", "Region", "Slice"]
+__all__ = ["Index", "Region", "Slice", "compress"]
 
 
 def _as_int(value: object, what: str) -> int:
@@ -139,22 +141,60 @@ def _axis_contains(ax: Axis, i: int) -> bool:
     return pos < len(ax.values) and ax.values[pos] == i
 
 
-def _slices_intersect(a: Slice, b: Slice) -> bool:
+_EMPTY = Slice(0, 0, 1)
+
+
+def _slice_meet(a: Slice, b: Slice) -> Slice:
+    """Exact intersection of two slices (CRT on the two progressions)."""
     if a.count == 0 or b.count == 0:
-        return False
+        return _EMPTY
     lo, hi = max(a.start, b.start), min(a.last, b.last)
     if lo > hi:
-        return False
+        return _EMPTY
     g = math.gcd(a.step, b.step)
     diff = b.start - a.start
     if diff % g:
-        return False
+        return _EMPTY
     m = b.step // g
     t = (diff // g) * pow(a.step // g, -1, m) % m if m > 1 else 0
     x0 = a.start + a.step * t
     lcm = a.step // g * b.step
-    x = x0 + -(-(lo - x0) // lcm) * lcm  # smallest solution >= lo
-    return x <= hi
+    first = x0 + -(-(lo - x0) // lcm) * lcm  # smallest solution >= lo
+    if first > hi:
+        return _EMPTY
+    n = (hi - first) // lcm + 1
+    if n == 1:
+        return Slice(first, first + 1, 1)
+    return Slice(first, first + (n - 1) * lcm + 1, lcm)
+
+
+def _slices_intersect(a: Slice, b: Slice) -> bool:
+    return _slice_meet(a, b).count > 0
+
+
+def _axis_meet(a: Axis, b: Axis) -> Axis:
+    if isinstance(a, Slice) and isinstance(b, Slice):
+        return _slice_meet(a, b)
+    if isinstance(a, Index) and isinstance(b, Index):
+        return Index(tuple(sorted(set(a.values).intersection(b.values))))
+    sl, ix = (a, b) if isinstance(a, Slice) else (b, a)
+    assert isinstance(ix, Index)
+    return Index(tuple(v for v in ix.values if _axis_contains(sl, v)))
+
+
+def _axis_subset(a: Axis, b: Axis) -> bool:
+    """Is every element selected by ``a`` also selected by ``b``?"""
+    if a.count == 0:
+        return True
+    if isinstance(a, Index):
+        return all(_axis_contains(b, v) for v in a.values)  # bisect when b is an Index
+    if isinstance(b, Slice):
+        if not (_axis_contains(b, a.start) and _axis_contains(b, a.last)):
+            return False
+        return a.count == 1 or a.step % b.step == 0
+    if a.count > b.count:  # a slice inside an index list is at most as long as the list
+        return False
+    return all(_axis_contains(b, v) for v in range(a.start, a.stop, a.step))
 
 
 def _axes_intersect(a: Axis, b: Axis) -> bool:
@@ -317,3 +357,122 @@ class Region:
         return all(
             _axis_contains(ax, _as_int(i, "index")) for ax, i in zip(self.axes, index, strict=True)
         )
+
+    @property
+    def size(self) -> int:
+        """Number of selected elements (the product of the per-axis counts)."""
+        return math.prod(_axis_count(ax) for ax in self.axes)
+
+    def _check_rank(self, other: Region) -> None:
+        if not isinstance(other, Region):
+            raise RegionError(f"expected a Region, got {type(other).__name__}")
+        if len(self.axes) != len(other.axes):
+            raise RegionError(
+                f"cannot combine regions of rank {len(self.axes)} and {len(other.axes)}"
+            )
+
+    def intersection(self, other: Region) -> Region:
+        """The exact elementwise intersection (a region; empty axes when they share none)."""
+        self._check_rank(other)
+        return Region(tuple(_axis_meet(a, b) for a, b in zip(self.axes, other.axes, strict=True)))
+
+    def issubset(self, other: Region) -> bool:
+        """Exact test: is every element of this region also in ``other``?"""
+        self._check_rank(other)
+        if self.size == 0:
+            return True
+        return all(_axis_subset(a, b) for a, b in zip(self.axes, other.axes, strict=True))
+
+
+def _axis_atoms(axes: Sequence[Axis], dim: int, max_cells: int, pos: int) -> _Atoms:
+    """Partition ``range(dim)`` into atoms so that every selector is a union of atoms.
+
+    Cut points come from slice bounds and from ``v, v + 1`` for index values, giving
+    elementary intervals; slices with step > 1 are separated by residue modulo the lcm of
+    those steps. An interval no longer than that lcm becomes one atom per element.
+    """
+    cuts = {0, dim}
+    period = 1
+    for ax in axes:
+        if isinstance(ax, Slice):
+            if ax.count:
+                cuts.update((ax.start, ax.stop))
+                if ax.count > 1:
+                    period = math.lcm(period, ax.step)
+        else:
+            for v in ax.values:
+                cuts.update((v, v + 1))
+    points = sorted(c for c in cuts if 0 <= c <= dim)
+    total = sum(min(b - a, period) for a, b in itertools.pairwise(points))
+    if total > max_cells:
+        raise RegionError(
+            f"axis {pos}: the regions split it into {total} atoms (residue period {period}), "
+            f"more than the limit of {max_cells}"
+        )
+    lo: list[np.ndarray] = []
+    hi: list[np.ndarray] = []
+    res: list[np.ndarray] = []
+    for a, b in itertools.pairwise(points):
+        if b - a <= period:
+            xs = np.arange(a, b, dtype=np.int64)
+            lo.append(xs)
+            hi.append(xs + 1)
+            res.append(xs % period)
+        else:
+            rs = np.arange(period, dtype=np.int64)
+            lo.append(np.full(period, a, dtype=np.int64))
+            hi.append(np.full(period, b, dtype=np.int64))
+            res.append(rs)
+    empty = np.zeros(0, dtype=np.int64)
+    return _Atoms(
+        np.concatenate(lo) if lo else empty,
+        np.concatenate(hi) if hi else empty,
+        np.concatenate(res) if res else empty,
+    )
+
+
+@dataclass(frozen=True)
+class _Atoms:
+    lo: np.ndarray
+    hi: np.ndarray
+    res: np.ndarray
+
+    def members(self, ax: Axis) -> np.ndarray:
+        """Indices of the atoms that make up ``ax``."""
+        if isinstance(ax, Slice):
+            if ax.count == 0:
+                return np.zeros(0, dtype=np.int64)
+            step = ax.step if ax.count > 1 else 1
+            hit = (self.lo >= ax.start) & (self.hi <= ax.stop)
+            hit &= (self.res - ax.start % step) % step == 0
+        else:
+            values = np.asarray(ax.values, dtype=np.int64)
+            hit = (self.hi - self.lo == 1) & np.isin(self.lo, values)
+        return np.flatnonzero(hit)
+
+
+def compress(
+    regions: Sequence[Region], shape: Sequence[int], *, max_cells: int
+) -> tuple[tuple[int, ...], list[tuple[np.ndarray, ...]]]:
+    """Coordinate-compress ``regions`` over a tensor of ``shape``.
+
+    Returns the atom-grid shape and, per region, the atom indices it covers on each axis:
+    the region is exactly the cartesian block of those atoms, and distinct atoms are
+    disjoint and nonempty. The work is polynomial in the number of selectors (never per
+    element). Raises :class:`RegionError` if a region does not fit ``shape`` or if the grid
+    would have more than ``max_cells`` cells.
+    """
+    shape = tuple(shape)
+    for r in regions:
+        r.shape(shape)
+    atoms = [
+        _axis_atoms([r.axes[k] for r in regions], d, max_cells, k) for k, d in enumerate(shape)
+    ]
+    grid = tuple(len(a.lo) for a in atoms)
+    if math.prod(grid) > max_cells:
+        raise RegionError(
+            f"the regions split the tensor into an atom grid of shape {grid}, more than the "
+            f"limit of {max_cells} cells"
+        )
+    members = [tuple(a.members(ax) for a, ax in zip(atoms, r.axes, strict=True)) for r in regions]
+    return grid, members

@@ -6,6 +6,7 @@ import bisect
 import dataclasses
 import itertools
 import math
+import time
 from typing import Any
 
 import pytest
@@ -15,7 +16,13 @@ from hypothesis import strategies as st
 
 from arah._canonical import canonical_digest
 from arah._nan import CANONICAL_NAN_BITS
-from arah.errors import ArahError, AuthoringError, RecipeError, RegionError
+from arah.errors import (
+    ArahError,
+    AuthoringError,
+    RecipeError,
+    RegionError,
+    UnsupportedPlatformError,
+)
 from arah.recipe import (
     Overlay,
     Recipe,
@@ -26,6 +33,7 @@ from arah.recipe import (
     literal,
     zeros,
 )
+from arah.recipe._cast import cast_exact
 from arah.region import Region
 from arah.tensor_id import TensorSpec, digest
 
@@ -429,17 +437,22 @@ def test_narrow_cast_is_correctly_rounded_at_every_midpoint(dtype: torch.dtype) 
     lo, hi = vals[:-1], vals[1:]
     mid = (lo + hi) / 2  # exact: adjacent narrow floats are far apart in float64
     tiny = (hi - lo) * 2.0**-30
-    xs = torch.cat([mid, mid + tiny, mid - tiny, lo, hi])
-    lo_even = torch.tensor(
-        [int(b) % 2 == 0 for b in lo.to(dtype).view(_UINT[dtype.itemsize]).to(torch.int64).tolist()]
-    )
+    up = torch.nextafter(mid, torch.full_like(mid, math.inf))  # one float64 ulp off the tie
+    down = torch.nextafter(mid, torch.full_like(mid, -math.inf))
+    xs = torch.cat([mid, mid + tiny, mid - tiny, up, down, lo, hi])
+    uint = _UINT[dtype.itemsize]
+    lo_even = (lo.to(dtype).view(uint).to(torch.int64) % 2) == 0
     tie = torch.where(lo_even, lo, hi)
-    want = torch.cat([tie, hi, lo, lo, hi])
+    want = torch.cat([tie, hi, lo, hi, lo, lo, hi])
+    # A result of zero keeps the sign of the input (formats without -0 have one zero).
+    want = torch.where(want == 0, torch.copysign(torch.zeros_like(want), xs), want)
+    want_bits = want.to(dtype).view(uint)  # exact: every wanted value is representable
     r = Recipe.of(imported(xs, "test"), why="w", author="a", dtype=dtype)
-    got = r.materialize().double()
-    # zeros: -0.0 and 0.0 both mean zero here; compare values, then signs where nonzero
-    bad = (got != want).nonzero()
-    assert bad.numel() == 0, [(xs[i].item(), got[i].item(), want[i].item()) for i in bad[:5, 0]]
+    got_bits = r.materialize().view(uint)
+    bad = (got_bits != want_bits).nonzero()
+    assert bad.numel() == 0, [
+        (xs[i].item(), int(got_bits[i]), int(want_bits[i])) for i in bad[:5, 0].tolist()
+    ]
 
 
 @given(st.floats(allow_nan=False, allow_infinity=False, min_value=-6e4, max_value=6e4))
@@ -675,3 +688,90 @@ def test_overlay_json_roundtrip_and_strict() -> None:
         Overlay.from_json({**o.to_json(), "extra": 1})
     with pytest.raises(RecipeError):
         Overlay.from_json({**o.to_json(), "why": ""})
+
+
+def test_recipe_of_rejects_malformed_shape() -> None:
+    for bad in (5, "ab", (2, -1), (True,), [1.5]):
+        with pytest.raises(RecipeError):
+            Recipe.of(zeros(), why="w", author="a", dtype=F64, shape=bad)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- shadowed_fully scale
+
+
+def test_shadowed_fully_thousand_chained_slices() -> None:
+    n = 1200
+    s = (n + 1,)
+    overlays = [ov(slice(i, i + 2), s, full(float(i))) for i in range(n)]
+    r = rec(s, overlays=overlays)
+    assert r.shadowed_fully() == []
+    # Every overlay is then rewritten by one covering edit.
+    assert r.with_overlay(ov(slice(None), s, full(0.0))).shadowed_fully() == list(range(n))
+
+
+def test_shadowed_fully_overlapping_rectangles_fast() -> None:
+    s = (64, 64)
+    overlays = [
+        ov((slice(i, i + 24), slice(63 - i - 24, 63 - i)), s, full(float(i))) for i in range(40)
+    ]
+    r = rec(s, overlays=overlays)
+    t0 = time.perf_counter()
+    dead = r.shadowed_fully()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0
+    sets = [_elements(o.region, s) for o in r.overlays]
+    assert dead == [i for i, x in enumerate(sets) if x <= set().union(*sets[i + 1 :])]
+
+
+def test_shadowed_fully_grid_cap() -> None:
+    n = 10**12
+    s = (n,)
+    overlays = [ov(slice(0, None, p), s, full(1.0)) for p in (1009, 1013, 1019)]
+    with pytest.raises(RecipeError, match="atoms"):
+        rec(s, overlays=overlays).shadowed_fully()
+
+
+def test_shadowed_fully_residues_within_short_interval() -> None:
+    s = (10,)
+    r = rec(
+        s,
+        overlays=[
+            ov(slice(1, 9, 4), s, full(1.0)),  # 1, 5
+            ov(slice(1, 10, 2), s, full(2.0)),  # 1, 3, 5, 7, 9
+            ov(slice(0, 10, 3), s, full(3.0)),  # 0, 3, 6, 9
+        ],
+    )
+    assert r.shadowed_fully() == [0]
+
+
+# --------------------------------------------------------------------------- environment
+
+
+def test_flush_to_zero_refused() -> None:
+    r = rec((2,), base=full(2.0**-1060), dtype=torch.float32)
+    if not torch.set_flush_denormal(True):
+        pytest.skip("this CPU cannot flush denormals")
+    try:
+        with pytest.raises(UnsupportedPlatformError, match=r"set_flush_denormal\(False\)"):
+            r.materialize()
+        with pytest.raises(UnsupportedPlatformError, match="Ofast"):
+            full(1.0).evaluate((2,))
+        with pytest.raises(UnsupportedPlatformError):
+            cast_exact(torch.zeros(2, dtype=F64), torch.float16)
+    finally:
+        torch.set_flush_denormal(False)
+    assert r.materialize().tolist() == [0.0, 0.0]
+
+
+def test_cast_exact_contract() -> None:
+    t = torch.tensor([1.0, float("nan"), 1 + 2**-8 + 2**-30], dtype=F64)
+    out = cast_exact(t, torch.float64)
+    assert out.data_ptr() != t.data_ptr()
+    assert cast_exact(t, torch.bfloat16)[2].item() == 1 + 2**-7
+    for bad_t in (t.float(), [1.0]):
+        with pytest.raises(RecipeError, match="float64"):
+            cast_exact(bad_t, torch.float16)  # type: ignore[arg-type]
+    with pytest.raises(RecipeError, match="complex"):
+        cast_exact(t, torch.complex64)
+    with pytest.raises(RecipeError):
+        cast_exact(t, "float16")  # type: ignore[arg-type]
