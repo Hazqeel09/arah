@@ -177,13 +177,13 @@ def _float_or_none(f: Fraction) -> float | None:
 
 @given(dyadics)
 def test_round_nearest_matches_fraction(d: Dyadic) -> None:
-    expected = _float_or_none(d.to_fraction())
-    if expected is None:
-        with pytest.raises(CompressionError) as e:
-            d.round_nearest()
-        assert e.value.code == "compress.overflow"
+    exact = d.to_fraction()
+    expected = _float_or_none(exact)
+    got = d.round_nearest()
+    if expected is None:  # IEEE: beyond the finite range rounds to a signed infinity
+        assert got == (math.inf if exact > 0 else -math.inf)
+        assert d.round("nearest") == got
     else:
-        got = d.round_nearest()
         assert got == expected
         assert math.copysign(1.0, got) == math.copysign(1.0, expected)
 
@@ -207,8 +207,7 @@ def test_round_up_never_below(d: Dyadic) -> None:
 def test_round_down_never_above(d: Dyadic) -> None:
     exact = d.to_fraction()
     if exact < -Fraction(F64_MAX):
-        with pytest.raises(CompressionError):
-            d.round_down()
+        assert d.round_down() == -math.inf
         return
     down = d.round_down()
     assert Fraction(down) <= exact
@@ -228,17 +227,19 @@ def test_rounding_edges() -> None:
     assert Dyadic(1, 1024).round_up() == math.inf
     assert Dyadic(1, 1024).round_down() == F64_MAX
     assert Dyadic(-1, 1024).round_up() == -F64_MAX
-    with pytest.raises(CompressionError, match="overflows"):
-        Dyadic(-1, 1024).round_down()
-    with pytest.raises(CompressionError, match="overflows"):
-        Dyadic(1, 1024).round_nearest()
+    assert Dyadic(-1, 1024).round_down() == -math.inf
+    assert Dyadic(1, 1024).round_nearest() == math.inf
+    assert Dyadic(-1, 1024).round_nearest() == -math.inf
+    assert Dyadic(1, 1024).round_up_overflows
     # just below the overflow threshold fmax + ulp/2 rounds to fmax; the tie overflows
     assert (Dyadic.from_float(F64_MAX) + Dyadic(1, 970) - Dyadic(1, 0)).round_nearest() == F64_MAX
+    assert (Dyadic.from_float(F64_MAX) + Dyadic(1, 970)).round_nearest() == math.inf
+    big = Dyadic(1, _exact.DYADIC_MAX_EXP2)
+    assert big.round_up() == math.inf
+    assert big.round_down() == F64_MAX
+    assert Dyadic(1, -_exact.DYADIC_MAX_EXP2).round_up() == TINY
     with pytest.raises(CompressionError):
-        (Dyadic.from_float(F64_MAX) + Dyadic(1, 970)).round_nearest()
-    huge = Dyadic(1, 10**9)
-    assert huge.round_up() == math.inf  # no 10**9-bit shift
-    assert Dyadic(1, -(10**9)).round_up() == TINY
+        Dyadic(1, 0).round("sideways")  # type: ignore[arg-type]
 
 
 @given(dyadics, dyadics)
@@ -265,11 +266,11 @@ def test_ratio_matches_fraction(a: Dyadic, b: Dyadic) -> None:
         return
     q = a.to_fraction() / b.to_fraction()
     expected = _float_or_none(q)
-    if expected is None:
-        with pytest.raises(CompressionError):
-            a.ratio(b)
-        return
     nearest, up = a.ratio(b)
+    if expected is None:  # IEEE: the quotient overflows to a signed infinity
+        assert nearest == (math.inf if q > 0 else -math.inf)
+        assert up == (math.inf if q > 0 else -F64_MAX)
+        return
     assert nearest == expected
     assert math.isinf(up) or Fraction(up) >= q
     assert math.isinf(up) or up == nearest or math.nextafter(up, -math.inf) == nearest
@@ -448,7 +449,7 @@ def test_difference_overflow_refused() -> None:
 
 def test_input_checks() -> None:
     with pytest.raises(CompressionError):
-        exact_sum(torch.ones(2, dtype=torch.float32))
+        exact_sum(torch.ones(2, dtype=torch.complex64))
     with pytest.raises(CompressionError):
         exact_sum([1.0])  # type: ignore[arg-type]
     with pytest.raises(CompressionError):
@@ -466,6 +467,7 @@ def test_input_checks() -> None:
 def test_flush_to_zero_refused_for_float_paths() -> None:
     t = torch.tensor([TINY, 1.0], dtype=torch.float64)
     want = Fraction(TINY) + 1  # Python float arithmetic flushes too: compute first
+    want_mm = Fraction(1, 2**48) + 1
     if not torch.set_flush_denormal(True):
         pytest.skip("this CPU cannot flush denormals")
     try:
@@ -473,8 +475,10 @@ def test_flush_to_zero_refused_for_float_paths() -> None:
         assert exact_sum(t).to_fraction() == want
         with pytest.raises(UnsupportedPlatformError):
             exact_diff(t, t)
-        with pytest.raises(UnsupportedPlatformError):
-            matmul_exact(torch.ones(1, 1, dtype=torch.float16), torch.ones(1, 1).half())
+        # matmul works on integers only (no subnormal ever arises): exact under FTZ too
+        u = torch.tensor([[2.0**-24, 1.0]], dtype=torch.float16)
+        hi, lo = matmul_exact(u, u.t().contiguous())
+        assert Fraction(float(hi)) + Fraction(float(lo)) == want_mm
     finally:
         torch.set_flush_denormal(False)
 
@@ -524,10 +528,12 @@ def _norms_oracle(ref: list[Fraction], approx: list[Fraction], shape: tuple[int,
 def _check_norms(got: ExactNorms, want: dict) -> None:
     for key, value in want.items():
         assert getattr(got, key).to_fraction() == value, key
-    bound = want["l1"] * want["linf"]
+    schur, frob = want["l1"] * want["linf"], want["fro_sq"]
+    bound = min(schur, frob)
     su = got.spectral_upper.to_fraction()
     assert su * su >= bound
     assert su * su <= bound * (1 + Fraction(1, 2**59))
+    assert got.spectral_bound == ("schur" if schur < frob else "frobenius") or schur == frob
 
 
 SHAPES = [(), (0,), (5,), (1, 6), (6, 1), (3, 4), (2, 3, 2), (4, 0), (0, 3)]
@@ -591,8 +597,17 @@ def test_exact_diff_norms_wide_f64(seed: int, shape: tuple[int, ...], tiny: bool
     _check_norms(got, want)
 
 
+# torch.linalg.matrix_norm(ord=2) in float64 returns the largest singular value computed by
+# a backward-stable SVD: sigma_hat = sigma (1 + delta) with |delta| far below 1e-10 for these
+# sizes (a small multiple of n * 2**-53). An exact upper bound B >= sigma therefore satisfies
+# B (1 + 1e-10) >= sigma (1 + 1e-10) >= sigma_hat. The margin only ever enlarges the bound
+# side, so a test failure still proves B < sigma_hat / (1 + 1e-10) <= sigma: a wrong bound.
+SVD_MARGIN = 1 + 1e-10
+
+
 def test_spectral_upper_bounds_true_norm() -> None:
     gen = torch.Generator().manual_seed(1234)
+    won = {"schur": 0, "frobenius": 0}
     for i in range(200):
         rows, cols = (
             int(torch.randint(1, 12, (1,), generator=gen)),
@@ -604,19 +619,42 @@ def test_spectral_upper_bounds_true_norm() -> None:
         )
         norms = exact_diff_norms(ref, approx)
         delta = approx.double() - ref.double()  # exact: the operands' exponents are close
-        true = torch.linalg.matrix_norm(delta, 2).item()
-        assert norms.spectral_upper.round_up() >= true
+        true = torch.linalg.matrix_norm(delta, ord=2).item()
+        assert norms.spectral_upper.round_up() * SVD_MARGIN >= true
+        won[norms.spectral_bound] += 1
         assert norms.fro_sq.round_nearest() == pytest.approx(float((delta**2).sum()), rel=1e-12)
+    assert won["frobenius"] > 0  # random quantization error: Frobenius is usually tighter
+    # tight cases: a single nonzero (both bounds exact) and an all-equal matrix (Schur exact)
+    one = torch.zeros(4, 5, dtype=torch.float64)
+    one[2, 3] = 0.75
+    n = exact_diff_norms(torch.zeros_like(one), one)
+    assert n.spectral_upper == Fraction(3, 4)
+    assert n.spectral_bound == "frobenius"
+    flat = torch.full((3, 4), 0.5, dtype=torch.float64)
+    n = exact_diff_norms(torch.zeros_like(flat), flat)
+    true = torch.linalg.matrix_norm(flat, ord=2).item()
+    assert n.spectral_upper.round_up() * SVD_MARGIN >= true
+    su2 = n.spectral_upper.to_fraction() ** 2  # both bounds are sqrt(3), the true norm
+    assert 3 <= su2 <= 3 * (1 + Fraction(1, 2**59))
 
 
 def test_exact_norms_validation() -> None:
     z = Dyadic(0, 0)
     with pytest.raises(CompressionError):
-        ExactNorms(Dyadic(-1, 0), z, z, z, z)
+        ExactNorms(Dyadic(-1, 0), z, z, z, z, "schur")
     with pytest.raises(CompressionError):
-        ExactNorms(z, z, z, z, 0)  # type: ignore[arg-type]
-    good = ExactNorms(z, z, z, z, z).to_json()
-    for bad in [{**good, "x": good["l1"]}, {k: v for k, v in good.items() if k != "l1"}]:
+        ExactNorms(z, z, z, z, 0, "schur")  # type: ignore[arg-type]
+    with pytest.raises(CompressionError):
+        ExactNorms(z, z, z, z, z, "spectral")  # type: ignore[arg-type]
+    good = ExactNorms(z, z, z, z, z, "frobenius").to_json()
+    assert ExactNorms.from_json(good) == ExactNorms(z, z, z, z, z, "frobenius")
+    for bad in [
+        {**good, "x": good["l1"]},
+        {k: v for k, v in good.items() if k != "l1"},
+        {k: v for k, v in good.items() if k != "spectral_bound"},
+        {**good, "spectral_bound": "svd"},
+        {**good, "spectral_bound": 1},
+    ]:
         with pytest.raises(CanonicalFormError):
             ExactNorms.from_json(bad)
     with pytest.raises(CanonicalFormError):
