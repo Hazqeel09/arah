@@ -48,7 +48,7 @@ import numpy as np
 import torch
 
 from arah._canonical import canonical_digest, canonical_dumps
-from arah._fpenv import check_gradual_underflow
+from arah._fpenv import exact_fp
 from arah.errors import (
     ArahError,
     AuthoringError,
@@ -62,7 +62,7 @@ from arah.recipe.base import Construction, ImportResolver, check_shape
 from arah.recipe.base import from_json as construction_from_json
 from arah.recipe.base import to_json as construction_to_json
 from arah.recipe.external import Imported
-from arah.region import Region, compress
+from arah.region import GridTooLargeError, Index, Region, compress
 from arah.tensor_id import TensorSpec
 
 __all__ = ["FORMAT", "SHADOW_MAX_CELLS", "Overlay", "Recipe"]
@@ -293,30 +293,43 @@ class Recipe(_CanonicalEq):
     def shadowed_fully(self) -> list[int]:
         """Indices of dead overlays: every element of their region is rewritten later.
 
-        Exact and never per element: the regions are coordinate-compressed into a grid of
-        disjoint atoms (:func:`arah.region.compress`), then a painter's pass runs from the
-        last overlay to the first and each overlay claims the atoms nobody later claimed.
-        An overlay is dead iff it claims none; one with an empty region writes nothing and
-        is reported too. Work is polynomial in the number of selectors. A grid of more than
-        :data:`SHADOW_MAX_CELLS` atoms (for example slices with many coprime steps over a
-        huge axis) raises :class:`~arah.errors.RecipeError`.
+        Exact and never per element. Overlays with an empty region write nothing and are
+        dead; an overlay that no later overlay touches is alive. For the rest, the regions
+        involved are coordinate-compressed into a grid of disjoint atoms, merged by
+        membership signature (:func:`arah.region.compress`), and a painter's pass runs from
+        the last overlay to the first, each claiming the atoms nobody later claimed: an
+        overlay is dead iff it claims none. Work is polynomial in the number of selectors.
+        A grid beyond :data:`SHADOW_MAX_CELLS` (for example many coprime slice steps over a
+        huge axis) raises :class:`~arah.errors.RecipeError` naming the axis and overlays.
         """
+        regions = [o.region for o in self.overlays]
+        dead = [i for i, r in enumerate(regions) if r.size == 0]
+        live = [i for i, r in enumerate(regions) if r.size > 0]
+        if len(live) <= 1:
+            return dead
+        candidates, involved = _touch_sets([regions[i] for i in live])
+        if not candidates:
+            return dead
+        chosen = [live[p] for p in sorted(involved)]
         try:
             grid, members = compress(
-                [o.region for o in self.overlays], self.spec.shape, max_cells=SHADOW_MAX_CELLS
+                [regions[i] for i in chosen], self.spec.shape, max_cells=SHADOW_MAX_CELLS
             )
-        except RegionError as e:
-            raise RecipeError(f"shadowed_fully cannot analyse this recipe exactly: {e}") from None
+        except GridTooLargeError as e:
+            where = "the tensor" if e.axis is None else f"axis {e.axis}"
+            drivers = [chosen[p] for p in e.drivers]
+            raise RecipeError(
+                f"shadowed_fully cannot analyse this recipe exactly: {where} splits into "
+                f"{e.atoms} atoms (limit {SHADOW_MAX_CELLS}), driven mostly by overlays "
+                f"{drivers}. Merge those edits into fewer regions with fewer distinct index "
+                "values, or slice steps with a small common multiple"
+            ) from None
+        is_candidate = {live[p] for p in candidates}
         claimed = np.zeros(grid, dtype=np.bool_)
-        dead: list[int] = []
-        for j in reversed(range(len(members))):
-            atoms = members[j]
-            if any(a.size == 0 for a in atoms):
-                dead.append(j)
-                continue
-            key = np.ix_(*atoms) if atoms else ()
-            if bool(claimed[key].all()):
-                dead.append(j)
+        for pos in reversed(range(len(chosen))):
+            key = np.ix_(*members[pos]) if members[pos] else ()
+            if chosen[pos] in is_candidate and bool(claimed[key].all()):
+                dead.append(chosen[pos])
             else:
                 claimed[key] = True
         return sorted(dead)
@@ -330,7 +343,12 @@ class Recipe(_CanonicalEq):
         :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed to zero on
         the calling thread (:mod:`arah._fpenv`).
         """
-        check_gradual_underflow()
+        with exact_fp():  # one FTZ probe on entry and one on exit for the whole recipe
+            out = self._materialize()
+        out.requires_grad_(False)
+        return out
+
+    def _materialize(self) -> torch.Tensor:
         shape = self.spec.shape
         buf = self.base.evaluate(shape)
         # evaluate may return storage a construction holds (its documented contract); clone
@@ -342,9 +360,7 @@ class Recipe(_CanonicalEq):
         for o in self.overlays:
             block = o.region.shape(shape)
             buf[o.region.apply(buf)] = o.construction.evaluate(block)
-        out = cast(buf, self.spec.dtype, copy=not owned)
-        out.requires_grad_(False)
-        return out
+        return cast(buf, self.spec.dtype, copy=not owned)
 
     # ---- JSON
 
@@ -478,3 +494,38 @@ def _check_canonical(obj: Overlay | Recipe, d: object, where: str) -> None:
         raise RecipeError(f"{where}: not canonical JSON-able: {e}") from None
     if not same:
         raise RecipeError(f"{where}: JSON is not in canonical form; re-serialize with to_json")
+
+
+# --------------------------------------------------------------------------- shadowing
+
+
+def _bounds(regions: Sequence[Region]) -> tuple[np.ndarray, np.ndarray]:
+    """Per-region, per-axis first and last selected coordinate (regions are nonempty)."""
+    rank = len(regions[0].axes)
+    lo = np.zeros((len(regions), rank), dtype=np.int64)
+    hi = np.zeros((len(regions), rank), dtype=np.int64)
+    for i, r in enumerate(regions):
+        for k, ax in enumerate(r.axes):
+            if isinstance(ax, Index):
+                lo[i, k], hi[i, k] = ax.values[0], ax.values[-1]
+            else:
+                lo[i, k], hi[i, k] = ax.start, ax.last
+    return lo, hi
+
+
+def _touch_sets(regions: Sequence[Region]) -> tuple[list[int], set[int]]:
+    """Positions of nonempty regions some later region overlaps (the only ones that can be
+    dead), and every position needed to decide them: those regions plus each later region
+    whose bounding box meets one of them. Bounding boxes prune pairs first, so sparse
+    recipes cost about one exact overlap test per region."""
+    lo, hi = _bounds(regions)
+    candidates: list[int] = []
+    involved: set[int] = set()
+    for i in range(len(regions) - 1):
+        near = (lo[i + 1 :] <= hi[i]).all(axis=1) & (hi[i + 1 :] >= lo[i]).all(axis=1)
+        later = (np.flatnonzero(near) + i + 1).tolist()
+        if any(regions[i].overlaps(regions[j]) for j in later):
+            candidates.append(i)
+            involved.add(i)
+            involved.update(later)
+    return candidates, involved

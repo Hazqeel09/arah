@@ -25,7 +25,7 @@ import torch
 
 from arah.errors import RegionError
 
-__all__ = ["Index", "Region", "Slice", "compress"]
+__all__ = ["GridTooLargeError", "Index", "Region", "Slice", "compress"]
 
 
 def _as_int(value: object, what: str) -> int:
@@ -384,16 +384,50 @@ class Region:
         return all(_axis_subset(a, b) for a, b in zip(self.axes, other.axes, strict=True))
 
 
-def _axis_atoms(axes: Sequence[Axis], dim: int, max_cells: int, pos: int) -> _Atoms:
+class GridTooLargeError(RegionError):
+    """:func:`compress` would build more atoms than its limit allows.
+
+    ``axis`` is the axis that is split too finely (None if only the whole grid is too
+    big), ``atoms`` its atom count (or the grid's cell count), and ``drivers`` the positions,
+    in the list given to :func:`compress`, of the regions that cut it most.
+    """
+
+    def __init__(
+        self, message: str, *, axis: int | None, atoms: int, drivers: tuple[int, ...]
+    ) -> None:
+        super().__init__(message)
+        self.axis = axis
+        self.atoms = atoms
+        self.drivers = drivers
+
+
+def _drivers(regions: Sequence[Region], axis: int) -> tuple[int, ...]:
+    """Regions that split ``axis`` most: stepped slices first, then the longest index lists."""
+    scored: list[tuple[int, int]] = []
+    for i, r in enumerate(regions):
+        ax = r.axes[axis]
+        if isinstance(ax, Slice):
+            if ax.count > 1 and ax.step > 1:
+                scored.append((-(2**62), i))
+        elif ax.values:
+            scored.append((-len(ax.values), i))
+    return tuple(i for _, i in sorted(scored)[:8])
+
+
+def _axis_atoms(
+    regions: Sequence[Region], axis: int, dim: int, max_cells: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Partition ``range(dim)`` into atoms so that every selector is a union of atoms.
 
     Cut points come from slice bounds and from ``v, v + 1`` for index values, giving
     elementary intervals; slices with step > 1 are separated by residue modulo the lcm of
-    those steps. An interval no longer than that lcm becomes one atom per element.
+    those steps. An interval no longer than that lcm becomes one atom per element. Returns
+    the atoms as ``(lo, hi, residue)`` arrays.
     """
     cuts = {0, dim}
     period = 1
-    for ax in axes:
+    for r in regions:
+        ax = r.axes[axis]
         if isinstance(ax, Slice):
             if ax.count:
                 cuts.update((ax.start, ax.stop))
@@ -405,9 +439,14 @@ def _axis_atoms(axes: Sequence[Axis], dim: int, max_cells: int, pos: int) -> _At
     points = sorted(c for c in cuts if 0 <= c <= dim)
     total = sum(min(b - a, period) for a, b in itertools.pairwise(points))
     if total > max_cells:
-        raise RegionError(
-            f"axis {pos}: the regions split it into {total} atoms (residue period {period}), "
-            f"more than the limit of {max_cells}"
+        drivers = _drivers(regions, axis)
+        raise GridTooLargeError(
+            f"axis {axis}: the regions cut it into {total} atoms (residue period {period}), "
+            f"more than the limit of {max_cells}; the regions cutting it most are {list(drivers)}. "
+            "Use fewer distinct index values or slice steps with a small common multiple",
+            axis=axis,
+            atoms=total,
+            drivers=drivers,
         )
     lo: list[np.ndarray] = []
     hi: list[np.ndarray] = []
@@ -419,36 +458,27 @@ def _axis_atoms(axes: Sequence[Axis], dim: int, max_cells: int, pos: int) -> _At
             hi.append(xs + 1)
             res.append(xs % period)
         else:
-            rs = np.arange(period, dtype=np.int64)
             lo.append(np.full(period, a, dtype=np.int64))
             hi.append(np.full(period, b, dtype=np.int64))
-            res.append(rs)
+            res.append(np.arange(period, dtype=np.int64))
     empty = np.zeros(0, dtype=np.int64)
-    return _Atoms(
-        np.concatenate(lo) if lo else empty,
-        np.concatenate(hi) if hi else empty,
-        np.concatenate(res) if res else empty,
-    )
+    if not lo:
+        return empty, empty, empty
+    return np.concatenate(lo), np.concatenate(hi), np.concatenate(res)
 
 
-@dataclass(frozen=True)
-class _Atoms:
-    lo: np.ndarray
-    hi: np.ndarray
-    res: np.ndarray
-
-    def members(self, ax: Axis) -> np.ndarray:
-        """Indices of the atoms that make up ``ax``."""
-        if isinstance(ax, Slice):
-            if ax.count == 0:
-                return np.zeros(0, dtype=np.int64)
-            step = ax.step if ax.count > 1 else 1
-            hit = (self.lo >= ax.start) & (self.hi <= ax.stop)
-            hit &= (self.res - ax.start % step) % step == 0
-        else:
-            values = np.asarray(ax.values, dtype=np.int64)
-            hit = (self.hi - self.lo == 1) & np.isin(self.lo, values)
-        return np.flatnonzero(hit)
+def _membership(ax: Axis, lo: np.ndarray, hi: np.ndarray, res: np.ndarray) -> np.ndarray:
+    """Boolean mask of the atoms that make up ``ax``."""
+    if isinstance(ax, Slice):
+        if ax.count == 0:
+            return np.zeros(lo.shape, dtype=np.bool_)
+        step = ax.step if ax.count > 1 else 1
+        hit: np.ndarray = (lo >= ax.start) & (hi <= ax.stop)
+        hit &= (res - ax.start % step) % step == 0
+        return hit
+    values = np.asarray(ax.values, dtype=np.int64)
+    out: np.ndarray = (hi - lo == 1) & np.isin(lo, values)
+    return out
 
 
 def compress(
@@ -457,22 +487,53 @@ def compress(
     """Coordinate-compress ``regions`` over a tensor of ``shape``.
 
     Returns the atom-grid shape and, per region, the atom indices it covers on each axis:
-    the region is exactly the cartesian block of those atoms, and distinct atoms are
-    disjoint and nonempty. The work is polynomial in the number of selectors (never per
-    element). Raises :class:`RegionError` if a region does not fit ``shape`` or if the grid
-    would have more than ``max_cells`` cells.
+    each region is exactly the cartesian block of its atoms, and distinct atoms are disjoint
+    and nonempty. Atoms are merged per axis by membership signature (two atoms that every
+    region either contains both of or neither of become one), and atoms no region selects
+    are dropped, so the grid only grows with genuinely distinct pieces. Work is polynomial
+    in the number of selectors, never per element.
+
+    Raises :class:`RegionError` if a region does not fit ``shape``, and
+    :class:`GridTooLargeError` if an axis has more than ``max_cells`` raw atoms, its
+    region-by-atom membership table would exceed ``max_cells`` entries, or the merged grid
+    has more than ``max_cells`` cells.
     """
     shape = tuple(shape)
     for r in regions:
         r.shape(shape)
-    atoms = [
-        _axis_atoms([r.axes[k] for r in regions], d, max_cells, k) for k, d in enumerate(shape)
-    ]
-    grid = tuple(len(a.lo) for a in atoms)
-    if math.prod(grid) > max_cells:
-        raise RegionError(
-            f"the regions split the tensor into an atom grid of shape {grid}, more than the "
-            f"limit of {max_cells} cells"
+    k = len(regions)
+    per_axis: list[list[np.ndarray]] = []
+    grid: list[int] = []
+    for axis, dim in enumerate(shape):
+        lo, hi, res = _axis_atoms(regions, axis, dim, max_cells)
+        if k * len(lo) > max_cells:
+            drivers = _drivers(regions, axis)
+            raise GridTooLargeError(
+                f"axis {axis}: {k} regions over {len(lo)} atoms need a membership table larger "
+                f"than the limit of {max_cells}; the regions cutting it most are "
+                f"{list(drivers)}. Use fewer regions or fewer distinct index values",
+                axis=axis,
+                atoms=len(lo),
+                drivers=drivers,
+            )
+        table = np.zeros((k, len(lo)), dtype=np.bool_)
+        for i, r in enumerate(regions):
+            table[i] = _membership(r.axes[axis], lo, hi, res)
+        table = table[:, table.any(axis=0)]
+        merged = np.unique(table, axis=1) if table.shape[1] else table
+        grid.append(merged.shape[1])
+        per_axis.append([np.flatnonzero(merged[i]) for i in range(k)])
+    cells = math.prod(grid)
+    if cells > max_cells:
+        axis = max(range(len(grid)), key=grid.__getitem__)
+        drivers = _drivers(regions, axis)
+        raise GridTooLargeError(
+            f"the regions split the tensor into an atom grid of shape {tuple(grid)} "
+            f"({cells} cells), more than the limit of {max_cells}; axis {axis} is split most, "
+            f"by regions {list(drivers)}. Use fewer, larger regions",
+            axis=None,
+            atoms=cells,
+            drivers=drivers,
         )
-    members = [tuple(a.members(ax) for a, ax in zip(atoms, r.axes, strict=True)) for r in regions]
-    return grid, members
+    members = [tuple(per_axis[a][i] for a in range(len(shape))) for i in range(k)]
+    return tuple(grid), members

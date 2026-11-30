@@ -41,7 +41,7 @@ import numpy as np
 import torch
 
 from arah._canonical import canonical_dumps
-from arah._fpenv import check_gradual_underflow
+from arah._fpenv import exact_fp
 from arah._nan import canonicalize_nan
 from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
 
@@ -456,18 +456,19 @@ class Construction(ABC):
         :meth:`_evaluate`), so treat it as read-only; clone it before writing into it.
 
         Raises :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed to
-        zero on the calling thread (see :mod:`arah._fpenv`). Allocation failures (a shape too
+        zero on the calling thread, before or after the outermost evaluation (see
+        :mod:`arah._fpenv`). Allocation failures (a shape too
         large for memory) propagate as torch's own ``RuntimeError``; bounding sizes is the
         loader's size policy, not this method's.
         """
-        check_gradual_underflow()
         if shape is None:
             raise RecipeError(
                 "evaluate needs the resolved shape; use c.evaluate(c.shape(None)) for a "
                 "construction with an intrinsic shape"
             )
         s = self.shape(shape)
-        out = self._evaluate(s)
+        with exact_fp():  # probes FTZ on the outermost evaluate only, entry and exit
+            out = self._evaluate(s)
         if not (
             isinstance(out, torch.Tensor)
             and out.dtype == torch.float64

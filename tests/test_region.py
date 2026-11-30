@@ -439,7 +439,7 @@ def test_compress_cap_and_bounds() -> None:
     with pytest.raises(RegionError, match="atoms"):
         compress(regions, (n,), max_cells=10**6)
     with pytest.raises(RegionError, match="cells"):
-        compress([Region.parse(([0, 2], [0, 2]), (4, 4))], (4, 4), max_cells=10)
+        compress([Region.parse((i, i, i), (3, 3, 3)) for i in range(3)], (3, 3, 3), max_cells=20)
     with pytest.raises(RegionError):
         compress([Region.parse(5, (6,))], (3,), max_cells=10)
     grid, members = compress([Region(())], (), max_cells=1)

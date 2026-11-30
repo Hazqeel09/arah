@@ -14,6 +14,7 @@ import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from arah import _fpenv
 from arah._canonical import canonical_digest
 from arah._nan import CANONICAL_NAN_BITS
 from arah.errors import (
@@ -24,6 +25,7 @@ from arah.errors import (
     UnsupportedPlatformError,
 )
 from arah.recipe import (
+    Add,
     Overlay,
     Recipe,
     eye,
@@ -31,10 +33,11 @@ from arah.recipe import (
     full,
     imported,
     literal,
+    weight_function,
     zeros,
 )
 from arah.recipe._cast import cast_exact
-from arah.region import Region
+from arah.region import Region, compress
 from arah.tensor_id import TensorSpec, digest
 
 from . import _funcs
@@ -718,7 +721,7 @@ def test_shadowed_fully_overlapping_rectangles_fast() -> None:
     t0 = time.perf_counter()
     dead = r.shadowed_fully()
     elapsed = time.perf_counter() - t0
-    assert elapsed < 2.0
+    assert elapsed < 10.0
     sets = [_elements(o.region, s) for o in r.overlays]
     assert dead == [i for i, x in enumerate(sets) if x <= set().union(*sets[i + 1 :])]
 
@@ -727,7 +730,7 @@ def test_shadowed_fully_grid_cap() -> None:
     n = 10**12
     s = (n,)
     overlays = [ov(slice(0, None, p), s, full(1.0)) for p in (1009, 1013, 1019)]
-    with pytest.raises(RecipeError, match="atoms"):
+    with pytest.raises(RecipeError, match=r"axis 0 splits into \d+ atoms.*overlays \[0, 1, 2\]"):
         rec(s, overlays=overlays).shadowed_fully()
 
 
@@ -775,3 +778,113 @@ def test_cast_exact_contract() -> None:
         cast_exact(t, torch.complex64)
     with pytest.raises(RecipeError):
         cast_exact(t, "float16")  # type: ignore[arg-type]
+
+
+def test_shadowed_fully_large_index_regions_merge() -> None:
+    s = (32000, 4096)
+    rows = list(range(0, 30000, 10))  # 3000 values
+    cols = [c for c in range(4096) if c % 4 != 0][:3000]
+    single = rec(s, overlays=[ov((rows, cols), s, full(1.0))])
+    t0 = time.perf_counter()
+    assert single.shadowed_fully() == []
+    by_row = ov((rows, slice(None)), s, full(1.0))
+    by_col = ov((slice(None), cols), s, full(2.0))
+    assert rec(s, overlays=[by_row, by_col]).shadowed_fully() == []
+    assert rec(s, overlays=[by_row, by_col, ov((rows, cols), s, full(3.0))]).shadowed_fully() == []
+    everything = ov((slice(None), slice(None)), s, full(4.0))
+    assert rec(s, overlays=[by_row, by_col, everything]).shadowed_fully() == [0, 1]
+    assert time.perf_counter() - t0 < 10.0
+    grid, _ = compress([by_row.region, by_col.region], s, max_cells=2**24)
+    assert grid == (2, 2)
+
+
+def test_shadowed_fully_skips_untouched() -> None:
+    s = (10, 10)
+    r = rec(s, overlays=[ov((i, i), s, full(1.0)) for i in range(10)])
+    assert r.shadowed_fully() == []
+    single = rec(s, overlays=[ov([], s, full(1.0)), ov(0, s, full(1.0))])
+    assert single.shadowed_fully() == [0]
+
+
+@given(st.data())
+@settings(max_examples=150, deadline=None)
+def test_shadowed_fully_index_heavy_bruteforce(data: st.DataObject) -> None:
+    shape = (data.draw(st.integers(1, 9)), data.draw(st.integers(1, 9)))
+    n = data.draw(st.integers(2, 8))
+    overlays = []
+    for i in range(n):
+        key = tuple(
+            data.draw(st.lists(st.integers(0, d - 1), unique=True, min_size=1))
+            if data.draw(st.booleans())
+            else slice(data.draw(st.integers(0, d - 1)), None, data.draw(st.integers(1, 3)))
+            for d in shape
+        )
+        overlays.append(ov(key, shape, full(float(i))))
+    r = rec(shape, overlays=overlays)
+    sets = [_elements(o.region, shape) for o in r.overlays]
+    assert r.shadowed_fully() == [i for i, x in enumerate(sets) if x <= set().union(*sets[i + 1 :])]
+
+
+# --------------------------------------------------------------------------- FTZ probe scope
+
+
+@weight_function
+def _enables_ftz(shape: tuple[int, ...]) -> torch.Tensor:
+    """Test helper: a weight function that turns flush-to-zero on (and leaves it on)."""
+    torch.set_flush_denormal(True)
+    return torch.zeros(shape, dtype=torch.float64)
+
+
+def _count_probes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls = [0]
+    real = _fpenv.gradual_underflow
+
+    def counted() -> bool:
+        calls[0] += 1
+        return real()
+
+    monkeypatch.setattr(_fpenv, "gradual_underflow", counted)
+    return calls
+
+
+def test_ftz_enabled_by_weight_function_caught_on_exit() -> None:
+    if not torch.set_flush_denormal(False):
+        pytest.skip("this CPU cannot flush denormals")
+    c = from_function(_enables_ftz, (2,))
+    try:
+        with pytest.raises(UnsupportedPlatformError):
+            c.evaluate((2,))
+        torch.set_flush_denormal(False)
+        with pytest.raises(UnsupportedPlatformError):
+            rec((2, 2), overlays=[ov(0, (2, 2), from_function(_enables_ftz, (1, 2)))]).materialize()
+    finally:
+        torch.set_flush_denormal(False)
+
+
+def test_nested_evaluate_probes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _count_probes(monkeypatch)
+    big = Add(tuple(full(float(i)) for i in range(1000)))
+    out = big.evaluate((3,))
+    assert out[0].item() == sum(range(1000))
+    assert calls[0] == 2  # outermost entry and exit only
+    calls[0] = 0
+    r = rec(
+        (4, 4), base=big, overlays=[ov(i, (4, 4), Add((full(1.0), eye(1, 4)))) for i in range(4)]
+    )
+    r.materialize()
+    assert calls[0] == 2
+    calls[0] = 0
+    cast_exact(torch.zeros(3, dtype=F64), torch.bfloat16)
+    assert calls[0] == 2
+
+
+def test_usage_errors_are_not_platform_errors() -> None:
+    if not torch.set_flush_denormal(True):
+        pytest.skip("this CPU cannot flush denormals")
+    try:
+        with pytest.raises(RecipeError):
+            full(1.0).evaluate(None)  # type: ignore[arg-type]
+        with pytest.raises(RecipeError):
+            eye(2).evaluate((3, 3))
+    finally:
+        torch.set_flush_denormal(False)

@@ -21,8 +21,8 @@ value):
 * every NaN in a float result is the canonical NaN of its dtype
   (:data:`arah._nan.CANONICAL_NAN_BITS`).
 
-Correct rounding needs gradual underflow; the cast refuses to run with subnormals flushed
-(:mod:`arah._fpenv`).
+Correct rounding needs gradual underflow; :func:`cast_exact` refuses to run with subnormals
+flushed (:mod:`arah._fpenv`).
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import math
 
 import torch
 
-from arah._fpenv import check_gradual_underflow
+from arah._fpenv import exact_fp
 from arah._nan import canonicalize_nan
 from arah.errors import RecipeError
 from arah.tensor_id import dtype_name
@@ -104,9 +104,9 @@ def _round_to_odd_f32(x: torch.Tensor) -> torch.Tensor:
 
 
 def cast(buf: torch.Tensor, dtype: torch.dtype, *, copy: bool) -> torch.Tensor:
-    """:func:`cast_exact` without input checks; ``copy=False`` lets a float64 target alias
+    """:func:`cast_exact` without input checks or FTZ probe (call it inside
+    :func:`arah._fpenv.exact_fp`); ``copy=False`` lets a float64 target alias
     ``buf`` (for callers that already own it)."""
-    check_gradual_underflow()
     if dtype == torch.bool:
         _refuse(buf, ~((buf == 0) | (buf == 1)), dtype, "is not exactly representable in")
         return buf.to(dtype)
@@ -143,4 +143,5 @@ def cast_exact(t64: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     dtype_name(dtype)  # unsupported dtypes raise
     if dtype.is_complex:
         raise RecipeError(f"cast_exact cannot cast real values to complex dtype {dtype}")
-    return cast(t64.detach(), dtype, copy=True)
+    with exact_fp():
+        return cast(t64.detach(), dtype, copy=True)
