@@ -77,18 +77,28 @@ one. Every way a forward can change a watched tensor's bytes is covered:
    CUDA graph replay) is not refused either. Each of these is caught by the full check
    after the forward if the escape went through the traced thread. Otherwise, after an
    ablation forward, it is caught by the per-ablation check: one batched hash of every
-   small tensor, the ablated groups, and ``_LARGE_SAMPLE`` large tensors drawn
-   reproducibly from the probe digest (the count is recorded as
-   ``ReachReport.large_sample``). Failing both, it is caught by the final full check.
-   Each check restores the model and raises.
+   small tensor, the ablated groups, and ``_LARGE_SAMPLE`` (4) large tensors drawn by a
+   generator seeded with the probe digest plus the forward index, so the draw is
+   reproducible (the count is recorded as ``ReachReport.large_sample``). Failing both,
+   it is caught by the final full check. Each check restores the model and raises.
 
 *Behaviour drift.* A write that reverts itself before any check runs, or state outside
 the snapshot (a closure, a global, a numpy view taken before tracing), can still change
 what an ablation forward computes. So the unablated baseline is re-run every
 ``sandwich_every`` ablation forwards (default 16, recorded in the report) and once at the
 end. Its output must equal the first baseline bit for bit; the repeat forward requires
-bit-identity, so the declared tolerance is zero. A mismatch raises ``reach.drift``,
-naming the forwards between which it happened. **No report survives a net change or a
+bit-identity, so the declared tolerance is zero. On a mismatch the baseline is run twice
+more, because one sample can differ by luck under GPU nondeterminism. If the two
+disagree with each other, or both match the first baseline, the run is nondeterministic
+(``reach.nondeterministic``). Only a confirmed, stable baseline that differs from the
+first raises ``reach.drift``, naming the forwards between which it happened.
+
+*Determinism is required.* Every verdict compares outputs bit for bit, so ``run`` must be
+deterministic. Use ``model.eval()``, seed any randomness inside ``run``, and pass
+``deterministic=True``, which runs under ``torch.use_deterministic_algorithms(True)``
+and restores the previous setting on every exit. On CUDA it also requires
+``CUBLAS_WORKSPACE_CONFIG=:4096:8`` (or ``:16:8``), which must be set before CUDA
+initialises; without it the call is refused up front. **No report survives a net change or a
 behaviour drift between baseline checks.**
 
 *The remaining blind spot, exactly:*
@@ -99,7 +109,20 @@ behaviour drift between baseline checks.**
   output at either end of that interval, and without being in a small tensor, an ablated
   group or the large sample at a per-ablation check.
 
-The verdicts of the ablations inside such an interval may then be wrong.
+The verdicts of the ablations inside such an interval may then be wrong. When all L
+watched tensors are large (above 1 MiB), a self-reverting write to one of them that is
+not in the ablated group is caught by the per-ablation check after a given forward with
+probability about 4/L. Otherwise it is caught only by the sandwich, and only if it
+changes the baseline output. Small tensors are hashed every time, so for them the
+window is a single forward.
+
+*Plain-data containers* are compared cheaply after each forward. Each attribute's object
+and each mutable container's items are checked by identity, in order (one C-level scan,
+about 0.7 ms for 90 000 items). Only a container that fails that check is deep-compared.
+This is exact: scalars and tuples are immutable, so a container whose items are the
+same objects, recursively through its mutable children (each checked the same way),
+holds the same values. An item replaced by an equal but distinct object fails the
+identity scan, but the deep comparison then finds no change.
 
 **Mechanism.** The traced forward pushes two modes for its duration only (``with``;
 nothing is installed at import and nothing global stays behind):
@@ -158,6 +181,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import operator
+import os
 import random
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -494,6 +519,13 @@ _LARGE_SAMPLE = 4
 SANDWICH_EVERY = 16
 """Default number of ablation forwards between two re-runs of the unablated baseline."""
 
+_DETERMINISM_HINT = (
+    "pass deterministic=True (torch.use_deterministic_algorithms(True); on CUDA also set "
+    "CUBLAS_WORKSPACE_CONFIG=:4096:8 before CUDA initialises), call model.eval() "
+    "(dropout), and seed any randomness inside run"
+)
+_CUBLAS_CONFIGS = (":4096:8", ":16:8")
+
 _SCALARS = (int, float, bool, str, type(None))
 _CONTAINERS = (list, tuple, dict, set, frozenset)
 
@@ -609,6 +641,20 @@ def _freeze(
     )
 
 
+def _same_box(box: Box, copy: Box) -> bool:
+    """Whether a mutable container still holds exactly the objects of its copy (identity,
+    in order). Sets are not ordered, so they always take the slow path."""
+    if isinstance(box, list) and isinstance(copy, list):
+        return len(box) == len(copy) and all(map(operator.is_, box, copy))
+    if isinstance(box, dict) and isinstance(copy, dict):
+        return (
+            len(box) == len(copy)
+            and all(map(operator.is_, box.keys(), copy.keys()))
+            and all(map(operator.is_, box.values(), copy.values()))
+        )
+    return False
+
+
 @dataclass
 class _Frozen:
     """A plain-data attribute of a module (list/tuple/dict/set) and its frozen image."""
@@ -616,6 +662,8 @@ class _Frozen:
     name: str
     owner: dict[str, Any]
     key: str
+    value: object
+    """The attribute's object when the snapshot was taken."""
     image: object
 
 
@@ -629,8 +677,9 @@ class _Watch:
     """``_parameters`` / ``_buffers`` / ``_modules`` of every module, items in order."""
     frozen: list[_Frozen] = field(default_factory=list)
     """Plain-data containers reachable from module attributes, compared by image."""
-    boxes: list[tuple[Box, Box]] = field(default_factory=list)
-    """Every mutable container among them, with a shallow copy to restore it from."""
+    boxes: list[tuple[int, Box, Box]] = field(default_factory=list)
+    """Every mutable container among them: the index of its ``frozen`` entry, the
+    container, and a shallow copy to compare and restore it from."""
     grads: list[tuple[str, torch.Tensor, torch.Tensor | None]] = field(default_factory=list)
     index: dict[tuple[str, int], list[_Held]] = field(default_factory=dict)
     cache: dict[tuple[_Layout, int], bool] = field(default_factory=dict)
@@ -682,7 +731,12 @@ class _Watch:
                 diff = {k for k, v in now if not any(k == k2 and v is v2 for k2, v2 in items)}
                 diff |= {k for k, v in items if not any(k == k2 and v is v2 for k2, v2 in now)}
                 out.extend(f"{name}{k}" for k in sorted(diff) or ["(order)"])
-        for f in self.frozen:
+        suspect = {
+            i for i, f in enumerate(self.frozen) if f.owner.get(f.key, _MISSING) is not f.value
+        }
+        suspect.update(i for i, box, copy in self.boxes if not _same_box(box, copy))
+        for i in sorted(suspect):
+            f = self.frozen[i]
             v = f.owner.get(f.key, _MISSING)
             if v is _MISSING:
                 continue  # reported with the module's attributes
@@ -737,7 +791,7 @@ class _Watch:
         for _, d, entries in self.dicts:
             d.clear()
             d.update(entries)
-        for box, copy in self.boxes:
+        for _, box, copy in self.boxes:
             if isinstance(box, list) and isinstance(copy, list):
                 box[:] = copy
             elif isinstance(box, dict | set):
@@ -805,7 +859,8 @@ class _Watch:
     def ablation_check(self, where: str, ablated: Sequence[_Group], seed: str) -> None:
         """After an ablation forward (its groups already restored): the cheap check, then one
         batched hash of every small tensor, the ablated groups, and a sample of
-        ``_LARGE_SAMPLE`` large tensors drawn reproducibly from ``seed``. A write that the
+        ``_LARGE_SAMPLE`` large tensors drawn reproducibly from ``seed`` (the probe digest plus
+        the forward index). A write that the
         forward made and a later forward reverts is caught here, one forward later at most
         for small tensors."""
         self.check(where)
@@ -881,8 +936,10 @@ def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
         for k, v in vars(mod).items():
             if k in internals or k.startswith("_arah") or not isinstance(v, _CONTAINERS):
                 continue
-            image = _freeze(v, f"{label}{k}", hold=hold, boxes=w.boxes, budget=[_FREEZE_ITEMS])
-            w.frozen.append(_Frozen(f"{label}{k}", mod.__dict__, k, image))
+            found: list[tuple[Box, Box]] = []
+            image = _freeze(v, f"{label}{k}", hold=hold, boxes=found, budget=[_FREEZE_ITEMS])
+            w.boxes.extend((len(w.frozen), box, copy) for box, copy in found)
+            w.frozen.append(_Frozen(f"{label}{k}", mod.__dict__, k, v, image))
         for name, t in _loose_tensor_items(prefix, mod):
             hold(name, t)
     for grp in w.groups:
@@ -1190,6 +1247,7 @@ def trace_reach(
     allowance: ForwardAllowance | None = None,
     snapshot_bytes: int = DEFAULT_SNAPSHOT_BYTES,
     sandwich_every: int = SANDWICH_EVERY,
+    deterministic: bool = False,
 ) -> ReachReport:
     """Trace which of ``model``'s parameters and buffers ``run()`` reads, and with
     ``ablate`` which of those change its output (see the module docstring).
@@ -1205,6 +1263,15 @@ def trace_reach(
     is the number of ablation forwards between re-runs of the unablated baseline (also
     re-run once at the end); those re-runs are integrity checks, not charged to the budget.
 
+    **Determinism.** Ablation compares outputs bit for bit, so ``run`` must be
+    deterministic: the repeat forward and every baseline re-run check it, and a mismatch
+    is ``reach.nondeterministic`` (``reach.drift`` only when a confirmed, stable baseline
+    differs from the first). ``deterministic=True`` runs everything under
+    ``torch.use_deterministic_algorithms(True)`` and restores the previous setting on every
+    exit. When a watched tensor is on CUDA it also requires ``CUBLAS_WORKSPACE_CONFIG`` to
+    be ``:4096:8`` or ``:16:8``, which must be set before CUDA initialises, and refuses
+    up front otherwise.
+
     The model comes back byte-identical, or :class:`~arah.errors.ReachError` is raised.
     """
     _check_args(
@@ -1218,8 +1285,50 @@ def trace_reach(
         snapshot_bytes,
         sandwich_every,
     )
+    if type(deterministic) is not bool:
+        raise ReachError(f"deterministic must be a bool, got {deterministic!r}")
     model = _unwrap(model)
     watch = _watch(model, snapshot_bytes)
+    if deterministic:
+        _check_cublas(watch)
+    previous = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    if deterministic:
+        torch.use_deterministic_algorithms(True)
+    try:
+        return _trace_restoring(
+            watch, run, ablate, max_ablations, deadline, groups, allowance, sandwich_every
+        )
+    finally:
+        torch.use_deterministic_algorithms(previous[0], warn_only=previous[1])
+
+
+def _check_cublas(watch: _Watch) -> None:
+    if not any(h.tensor.device.type == "cuda" for h in watch.held):
+        return
+    value = os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+    if value not in _CUBLAS_CONFIGS:
+        raise ReachError(
+            f"deterministic=True on CUDA needs CUBLAS_WORKSPACE_CONFIG set to one of "
+            f"{list(_CUBLAS_CONFIGS)}, got {value!r}",
+            code="reach.nondeterministic",
+            hint="set CUBLAS_WORKSPACE_CONFIG=:4096:8 in the environment before CUDA "
+            "initialises (before the first CUDA call of the process)",
+        )
+
+
+def _trace_restoring(
+    watch: _Watch,
+    run: Callable[[], Output],
+    ablate: bool,
+    max_ablations: int,
+    deadline: float | None,
+    groups: Sequence[str] | None,
+    allowance: ForwardAllowance | None,
+    sandwich_every: int,
+) -> ReachReport:
     try:
         report = _trace(
             watch, run, ablate, max_ablations, deadline, groups, allowance, sandwich_every
@@ -1296,8 +1405,7 @@ def _trace(
         raise ReachError(
             "run gave a different output when repeated; ablation needs a bit-deterministic run",
             code="reach.nondeterministic",
-            hint="call model.eval() (dropout), seed any randomness inside run, and enable "
-            "torch.use_deterministic_algorithms(True)",
+            hint=_DETERMINISM_HINT,
         )
     watch.check("the repeated forward")
     sandwich = _Sandwich(watch, run, base, sandwich_every, inputs_digest)
@@ -1398,6 +1506,19 @@ class _Sandwich:
         out = _forward(self.watch, self.run)
         self.watch.check("a baseline re-run")
         if out != self.base:
+            again = []
+            for _ in range(2):  # one sample can match or miss by luck: confirm it
+                self.forward += 1
+                again.append(_forward(self.watch, self.run))
+                self.watch.check("a baseline confirmation")
+            if again[0] != again[1] or again[0] == self.base:
+                raise ReachError(
+                    f"the unablated output varied between re-runs (forwards "
+                    f"{self.forward - 2} to {self.forward}): run is not deterministic, so "
+                    "ablation verdicts cannot be trusted",
+                    code="reach.nondeterministic",
+                    hint=_DETERMINISM_HINT,
+                )
             raise ReachError(
                 f"the unablated output drifted between forward {self.last_good} (its last "
                 f"match) and forward {self.forward}: state outside the snapshot (a closure, "

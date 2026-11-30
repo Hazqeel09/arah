@@ -1136,3 +1136,117 @@ def test_checks_are_recorded_in_the_report() -> None:
     assert off.sandwich_every == 0
     with pytest.raises(ReachError):
         trace_reach(m, lambda: m(X), max_ablations=50, sandwich_every=0)
+
+
+# ---- fix round 4: nondeterminism versus drift, the deterministic flag, large containers
+
+
+def test_noise_on_some_calls_is_nondeterminism_not_drift() -> None:
+    m = Three()
+    n = 0
+
+    def run() -> torch.Tensor:
+        nonlocal n
+        n += 1
+        out = m(X)
+        # forward 8 is the final baseline re-run, 9 and 10 its confirmations: 8 and 10
+        # are noisy, 9 is clean, so the re-runs disagree among themselves
+        return out + 1e-3 if n in (8, 10) else out
+
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, run, max_ablations=50)
+    assert e.value.code == "reach.nondeterministic"
+    assert e.value.hint is not None
+    assert "use_deterministic_algorithms" in e.value.hint
+    assert "stateless" not in e.value.hint
+
+
+def test_stable_drift_is_still_drift() -> None:
+    m = Three()
+    n = 0
+
+    def run() -> torch.Tensor:
+        nonlocal n
+        n += 1
+        return m(X) * (2.0 if n > 6 else 1.0)  # stable once it has drifted
+
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, run, max_ablations=50)
+    assert e.value.code == "reach.drift"
+
+
+def test_deterministic_flag_is_set_and_restored() -> None:
+    m = Three()
+    assert not torch.are_deterministic_algorithms_enabled()
+    seen: list[bool] = []
+
+    def run() -> torch.Tensor:
+        seen.append(torch.are_deterministic_algorithms_enabled())
+        return m(X)
+
+    trace_reach(m, run, max_ablations=50, deterministic=True)
+    assert seen
+    assert all(seen)
+    assert not torch.are_deterministic_algorithms_enabled()
+
+    def boom() -> torch.Tensor:
+        raise RuntimeError("forward failed")
+
+    with pytest.raises(RuntimeError):
+        trace_reach(m, boom, max_ablations=50, deterministic=True)
+    assert not torch.are_deterministic_algorithms_enabled()
+
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        trace_reach(m, lambda: m(X), max_ablations=50, deterministic=True)
+        assert torch.are_deterministic_algorithms_enabled()
+        assert torch.is_deterministic_algorithms_warn_only_enabled()
+    finally:
+        torch.use_deterministic_algorithms(False)
+    with pytest.raises(ReachError):
+        trace_reach(m, lambda: m(X), max_ablations=50, deterministic=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.cuda
+def test_deterministic_on_cuda_needs_the_cublas_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    m = Three().cuda()
+    x = X.cuda()
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    with pytest.raises(ReachError, match="CUBLAS_WORKSPACE_CONFIG") as e:
+        trace_reach(m, lambda: m(x), max_ablations=50, deterministic=True)
+    assert e.value.code == "reach.nondeterministic"
+    assert not torch.are_deterministic_algorithms_enabled()
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    assert trace_reach(m, lambda: m(x), max_ablations=50, deterministic=True).reached
+
+
+class BigList(nn.Module):
+    def __init__(self, what: str) -> None:
+        super().__init__()
+        self.lin = nn.Linear(2, 2)
+        self.big = list(range(90_000))
+        self.what = what
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.what == "same_length":
+            self.big[45_000] = -1  # same identity, same length: still a change
+        elif self.what == "equal_copy":
+            self.big[89_999] = int(str(89_999))  # a distinct but equal int: no change
+        return self.lin(x)
+
+
+def test_large_container_in_place_change_is_caught() -> None:
+    m = BigList("same_length").eval()
+    with pytest.raises(ReachError, match="big") as e:
+        trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert m.big[45_000] == 45_000
+
+
+def test_equal_but_distinct_scalar_is_not_a_change() -> None:
+    m = BigList("equal_copy").eval()
+    assert trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=8).reached

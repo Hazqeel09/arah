@@ -10,6 +10,7 @@ per-tensor digests it computes.
 from __future__ import annotations
 
 import statistics
+import sys
 import time
 from collections.abc import Callable
 
@@ -101,6 +102,69 @@ def sandwich_overhead(layers: int = 150, width: int = 16, runs: int = 3) -> str:
     )
 
 
+def container_overhead(items: int = 90_000, runs: int = 5) -> str:
+    """A model holding a plain list of ``items`` ints, traced with ablation, against the
+    same model without it."""
+
+    class Holder(nn.Module):
+        def __init__(self, n: int) -> None:
+            super().__init__()
+            self.lin = nn.Linear(2, 2)
+            self.big = list(range(n))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lin(x)
+
+    x = torch.ones(1, 2)
+    times = []
+    for n in (items, 0):
+        m = Holder(n).eval()
+        times.append(_median(lambda m=m: trace_reach(m, lambda: m(x), max_ablations=8), runs))
+    return (
+        f"{items}-item list: trace_reach {times[0] * 1e3:.0f}ms against {times[1] * 1e3:.0f}ms "
+        "without it (one deep freeze at the snapshot, an identity scan per forward)"
+    )
+
+
+def large_sample_overhead(n: int = 50, mib: int = 64) -> str:
+    """Per-ablation cost of re-hashing ``_LARGE_SAMPLE`` large tensors, on ``n`` buffers of
+    ``mib`` MiB each (snapshot copies off, so they are digested). Needs about ``n * mib``
+    MiB of memory."""
+    m = nn.Module()
+    m.lin = nn.Linear(4, 4)
+    for i in range(n):
+        m.register_buffer(f"big{i}", torch.randn(mib * (1 << 20) // 4))
+    x = torch.randn(2, 4)
+
+    def run() -> torch.Tensor:
+        return m.lin(x)
+
+    checks: list[float] = []
+    real = reach._Watch.ablation_check
+
+    def timed(self: reach._Watch, where: str, ablated: object, seed: str) -> None:
+        start = time.perf_counter()
+        real(self, where, ablated, seed)  # type: ignore[arg-type]
+        checks.append(time.perf_counter() - start)
+
+    reach._Watch.ablation_check = timed  # type: ignore[method-assign]
+    try:
+        start = time.perf_counter()
+        rep = trace_reach(
+            m, run, max_ablations=20, groups=["lin.weight", "lin.bias"], snapshot_bytes=0
+        )
+        total = time.perf_counter() - start
+    finally:
+        reach._Watch.ablation_check = real  # type: ignore[method-assign]
+    fwd = _median(run, 50)
+    per = statistics.median(checks)
+    return (
+        f"{n} x {mib} MiB large tensors: trace_reach {total:.1f}s, {len(checks)} ablation "
+        f"checks, each {per * 1e3:.0f}ms (sample of {rep.large_sample}) against a "
+        f"{fwd * 1e6:.0f}us forward"
+    )
+
+
 if __name__ == "__main__":
     torch.manual_seed(0)
     _install_counters()
@@ -108,3 +172,6 @@ if __name__ == "__main__":
     print(bench(50, 16, 8, ablate_runs=5))
     print(bench(150, 16, 8, ablate_runs=3))
     print(sandwich_overhead())
+    print(container_overhead())
+    if "--large" in sys.argv:
+        print(large_sample_overhead())
