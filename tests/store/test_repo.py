@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -12,6 +13,8 @@ import textwrap
 import threading
 import time
 import warnings
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -989,7 +992,7 @@ def test_failure_after_the_ref_moved_keeps_the_reflog(
     def boom(path: Path) -> None:
         raise OSError("fsync failed")
 
-    monkeypatch.setattr(repo_mod._io, "fsync_dir", boom)
+    monkeypatch.setattr(repo_mod, "_fsync_dir", boom)
 
     def run() -> None:
         if op == "update":
@@ -1023,7 +1026,7 @@ def test_interrupt_after_the_ref_moved_keeps_the_reflog(
     def interrupt(path: Path) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(repo_mod._io, "fsync_dir", interrupt)
+    monkeypatch.setattr(repo_mod, "_fsync_dir", interrupt)
     with pytest.raises(KeyboardInterrupt) as ei:
         s.update_ref("main", c, expected=b, author="a", message="m")
     monkeypatch.undo()
@@ -1080,15 +1083,21 @@ def test_lock_is_not_inherited_across_fork(tmp_path: Path) -> None:
     (a,) = chain(s, 1)
     b = make_commit(s, (a,))
 
-    def child_refuses() -> int:
-        try:
-            with s.locked():
-                return 1
-        except StoreError as e:
-            return 0 if e.code == "store.forked" else 2
+    def child_waits() -> int:  # the parent holds the flock: the child waits like anyone
+        s.lock_timeout = 0.2
+        other = Store.open(tmp_path / "proj")  # also a second instance in the child
+        other.lock_timeout = 0.2
+        codes = []
+        for store in (s, other):
+            try:
+                with store.locked():
+                    return 1
+            except StoreError as e:
+                codes.append(e.code)
+        return 0 if codes == ["store.locked", "store.locked"] else 2
 
     with s.locked():
-        assert _fork(child_refuses) == 0
+        assert _fork(child_waits) == 0
 
     def child_updates() -> int:  # an instance forked while unlocked works in the child
         s.update_ref("main", b, expected=a, author="child", message="m")
@@ -1174,3 +1183,353 @@ def test_reflog_reads_a_bounded_tail(tmp_path: Path) -> None:
         s.reflog("main", limit=repo_mod.REFLOG_MAX_LIMIT + 1)
     with pytest.raises(StoreError):
         s.update_ref("main", a, expected=a, author="a", message="m" * (repo_mod.MESSAGE_MAX + 1))
+
+
+# --------------------------------------------------------------------------- fix round 2
+
+
+def _relink_dir(path: Path, outside: Path) -> Path:
+    """Move directory ``path`` aside and put a symlink to ``outside`` (a copy holding the
+    same valid content) in its place; return where the real directory went."""
+    import shutil
+
+    shutil.copytree(path, outside, symlinks=True)
+    aside = path.with_name(path.name + "-real")
+    path.rename(aside)
+    path.symlink_to(outside)
+    return aside
+
+
+def _restore_dir(path: Path, aside: Path) -> None:
+    path.unlink()
+    aside.rename(path)
+
+
+def test_symlinked_intermediate_directories_everywhere(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    s.create_branch("team/x", a, author="a")
+    t = torch.arange(5.0)
+    toid = s.put_tensor(t)
+    out = tmp_path / "outside"
+    out.mkdir()
+    r = s.root
+
+    def check(rel: str, ops: list[Callable[[], object]]) -> None:
+        aside = _relink_dir(r / rel, out / rel.replace("/", "_"))
+        try:
+            for op in ops:
+                with pytest.raises(StoreCorruptError, match="symlink"):
+                    op()
+        finally:
+            _restore_dir(r / rel, aside)
+
+    fresh = lambda: Store.open(tmp_path / "proj")  # noqa: E731 (no cache)
+    check("refs", [s.branches, lambda: s.resolve("main")])
+    check("refs/heads", [s.branches, s.head, lambda: s.resolve("team/x")])
+    check("refs/heads/team", [lambda: s.resolve("team/x"), s.branches])
+    check(
+        "logs/refs/heads/team",
+        [
+            lambda: s.reflog("team/x"),
+            lambda: s.update_ref("team/x", b, expected=a, author="a", message="m"),
+            lambda: s.delete_branch("team/x", expected=a, author="a"),
+        ],
+    )
+    check("objects", [lambda: fresh().commit(a), lambda: s.get_tensor(toid)])
+    check(
+        f"objects/json/{a[:2]}",
+        [lambda: fresh().commit(a), lambda: s.has_json(a), lambda: s.resolve(a[:10])],
+    )
+    check(
+        f"objects/tensor/{toid[:2]}",
+        [lambda: s.get_tensor(toid), lambda: s.has_tensor(toid), lambda: s.put_tensor(t)],
+    )
+    check("tmp", [lambda: s.put_json(Changes({"w": _change()}))])
+    assert s.branches() == {"main": b, "team/x": a}
+    # nothing new was written outside: every outside file is one the copies made
+    assert not [p for p in out.rglob("*") if "tmp" in p.name and p.is_file()]
+
+
+def _change() -> Any:
+    from arah.store.objects import TensorChange
+
+    return TensorChange(
+        "added", 1, None, None, None, None, False, {"kept": 0, "added": 0, "removed": 0}
+    )
+
+
+@pytest.mark.parametrize("k", range(1, 9))
+def test_directory_swapped_for_symlink_mid_operation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, k: int
+) -> None:
+    """A directory is swapped for a symlink to an outside copy (holding a different valid
+    ref) just before the k-th os.open of the operation: arah reads and writes only inside
+    the store, or refuses."""
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    s.create_branch("team/x", a, author="a")
+    c = make_commit(s, (a,))
+    team = s.root / "refs" / "heads" / "team"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x").write_bytes(f"{b}\n".encode())
+    snapshot = sorted(p.read_bytes() for p in outside.rglob("*") if p.is_file())
+
+    real_open = os.open
+    calls = [0]
+
+    def hooked(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        calls[0] += 1
+        if calls[0] == k:
+            team.rename(team.with_name("team-real"))
+            team.symlink_to(outside)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", hooked)
+    try:
+        got = s.resolve("team/x")
+    except StoreCorruptError:
+        got = None
+    assert got in (a, None)
+    calls[0] = -(10**9)  # no second swap
+    monkeypatch.undo()
+    if team.is_symlink():
+        _restore_dir(team, team.with_name("team-real"))
+
+    calls[0] = 0
+    monkeypatch.setattr(os, "open", hooked)
+    with suppress(StoreError):
+        s.update_ref("team/x", c, expected=a, author="a", message="race")
+    monkeypatch.undo()
+    assert sorted(p.read_bytes() for p in outside.rglob("*") if p.is_file()) == snapshot
+    if team.is_symlink():
+        _restore_dir(team, team.with_name("team-real"))
+    assert s.branches()["team/x"] in (a, c)
+
+
+def _ref_dir(s: Store) -> Path:
+    return s.root / "refs" / "heads"
+
+
+def _log_dir(s: Store) -> Path:
+    return s.root / "logs" / "refs" / "heads"
+
+
+LEFTOVERS: dict[str, Callable[[Store, str], None]] = {
+    # create, crashed after making the log directories
+    "empty_log_dirs": lambda s, c: (_log_dir(s) / "a").mkdir(),
+    # create, crashed after appending the log line (no ref yet)
+    "orphan_log": lambda s, c: (
+        (_log_dir(s) / "a").mkdir(),
+        (_log_dir(s) / "a" / "b").write_text(f"{ZERO} {c} 1 x\tm\n"),
+    ),
+    # create, crashed after making the ref directories
+    "empty_ref_dirs": lambda s, c: (
+        (_log_dir(s) / "a").mkdir(),
+        (_log_dir(s) / "a" / "b").write_text(f"{ZERO} {c} 1 x\tm\n"),
+        (_ref_dir(s) / "a").mkdir(),
+    ),
+    # create, crashed after writing the temporary ref
+    "stray_tmp_ref": lambda s, c: (
+        (_ref_dir(s) / "a").mkdir(),
+        (_ref_dir(s) / "a" / "b.tmp-0123456789abcdef").write_text(f"{c}\n"),
+    ),
+    # delete, crashed after unlinking the ref (log and directories left)
+    "deleted_ref_only": lambda s, c: (
+        (_log_dir(s) / "a").mkdir(),
+        (_log_dir(s) / "a" / "b").write_text(f"{ZERO} {c} 1 x\tm\n"),
+        (_ref_dir(s) / "a").mkdir(),
+    ),
+    # delete, crashed before pruning
+    "unpruned_dirs": lambda s, c: ((_log_dir(s) / "a").mkdir(), (_ref_dir(s) / "a").mkdir()),
+    # an orphan log at the plain name blocks only the nested name
+    "orphan_plain_log": lambda s, c: (_log_dir(s) / "a").write_text(f"{ZERO} {c} 1 x\tm\n"),
+}
+
+
+@pytest.mark.parametrize("state", sorted(LEFTOVERS))
+@pytest.mark.parametrize("name", ["a", "a/b"])
+def test_crash_leftovers_never_block_a_name(tmp_path: Path, state: str, name: str) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    LEFTOVERS[state](s, c)
+    s.create_branch(name, c, author="a")
+    assert s.branches() == {"main": c, name: c}
+    log = s.reflog(name, limit=100)
+    assert len(log) == 1  # an orphan line never joins the new branch's history
+    assert log[0].old is None
+    s.delete_branch(name, expected=c, author="a")
+    assert s.branches() == {"main": c}
+    other = "a/b" if name == "a" else "a"
+    s.create_branch(other, c, author="a")
+    assert s.branches() == {"main": c, other: c}
+
+
+@pytest.mark.parametrize("where", ["log_dirs", "append", "ref_dirs", "replace"])
+def test_interrupted_create_then_plain_and_nested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+
+    class Crash(Exception):
+        pass
+
+    def crash(*a: Any, **k: Any) -> Any:
+        raise Crash
+
+    real_at = Store._at
+    if where == "log_dirs":
+
+        @contextmanager
+        def at(self: Store, parts: Any, *, create: bool) -> Any:
+            if create and tuple(parts[:3]) == ("logs", "refs", "heads") and len(parts) > 3:
+                with real_at(self, parts, create=True):
+                    pass
+                raise Crash
+            with real_at(self, parts, create=create) as fds:
+                yield fds
+
+        monkeypatch.setattr(Store, "_at", at)
+    elif where == "append":
+        monkeypatch.setattr(repo_mod, "_append_log", crash)
+    elif where == "ref_dirs":
+
+        @contextmanager
+        def at2(self: Store, parts: Any, *, create: bool) -> Any:
+            if create and tuple(parts[:2]) == ("refs", "heads") and len(parts) > 2:
+                with real_at(self, parts, create=True):
+                    pass
+                raise Crash
+            with real_at(self, parts, create=create) as fds:
+                yield fds
+
+        monkeypatch.setattr(Store, "_at", at2)
+    else:
+        monkeypatch.setattr(repo_mod.os, "replace", crash)
+    with pytest.raises(Crash):
+        s.create_branch("a/b", c, author="a")
+    monkeypatch.undo()
+    assert s.branches() == {"main": c}
+    s.create_branch("a", c, author="a")
+    s.delete_branch("a", expected=c, author="a")
+    s.create_branch("a/b", c, author="a")
+    assert len(s.reflog("a/b")) == 1
+
+
+def test_interrupted_delete_then_plain_and_nested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    s.create_branch("a/b", c, author="a")
+
+    def boom(fd: int) -> None:
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(repo_mod, "_fsync_dir", boom)  # right after the ref is unlinked
+    with pytest.raises(StoreError) as ei:
+        s.delete_branch("a/b", expected=c, author="a")
+    monkeypatch.undo()
+    assert ei.value.code == "store.durability"
+    assert (_log_dir(s) / "a" / "b").exists()  # the log and directories are left behind
+    s.create_branch("a", c, author="a")
+    assert len(s.reflog("a")) == 1
+    s.delete_branch("a", expected=c, author="a")
+    s.create_branch("a/b", c, author="a")
+    assert len(s.reflog("a/b")) == 1
+
+
+def test_layout_problems_are_store_errors(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    # A real (non-leftover) file where a directory must go: a log of an existing branch
+    # cannot be removed, so the error is store.layout, never a raw OSError.
+    (_ref_dir(s) / "x").mkdir()
+    (_ref_dir(s) / "x" / "junk").write_text("not a ref")
+    with pytest.raises(StoreError) as ei:
+        s.create_branch("x", c, author="a")
+    assert not isinstance(ei.value, OSError)
+    assert ei.value.code == "store.invalid_name"
+    # A file where a store directory must be: store.layout, never a raw OSError.
+    (s.root / "tmp").rmdir()
+    (s.root / "tmp").write_text("in the way")
+    with pytest.raises(StoreError) as ei:
+        s.put_json(Changes({"w": _change()}))
+    assert ei.value.code == "store.layout"
+
+
+def test_full_disk_while_appending_the_reflog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+    log = _log_dir(s) / "main"
+    before = log.read_bytes()
+    real_write = os.write
+
+    def half_then_full(fd: int, data: Any) -> int:
+        n = real_write(fd, bytes(data[: len(data) // 2]))
+        if n:
+            monkeypatch.setattr(os, "write", enospc)
+        return n
+
+    def enospc(fd: int, data: Any) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "write", half_then_full)
+    with pytest.raises(StoreError) as ei:
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    monkeypatch.undo()
+    assert ei.value.code == "store.io"
+    assert log.read_bytes() == before
+    assert s.branches()["main"] == b
+    assert a
+
+
+def test_reflog_tail_scan_is_bounded(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    log = _log_dir(s) / "main"
+    with open(log, "ab") as f:
+        f.write(b"y" * (repo_mod._SCAN_MAX + 10))  # no newline: not a torn line any more
+    with pytest.raises(StoreCorruptError, match="without a newline"):
+        s.reflog("main")
+    c = make_commit(s, (b,))
+    with pytest.raises(StoreCorruptError, match="without a newline"):
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    assert s.branches()["main"] == b
+    assert a
+
+
+def test_cleanup_failure_never_replaces_the_original_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    _a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+
+    def replace_fails(*a: Any, **k: Any) -> None:
+        raise OSError("replace failed")
+
+    def undo_fails(*a: Any, **k: Any) -> None:
+        raise OSError("truncate failed")
+
+    monkeypatch.setattr(repo_mod.os, "replace", replace_fails)
+    monkeypatch.setattr(repo_mod, "_truncate_at", undo_fails)
+    with pytest.raises(OSError, match="replace failed") as ei:
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    monkeypatch.undo()
+    assert any("truncate failed" in n for n in ei.value.__notes__)
+    assert s.branches()["main"] == b
+
+
+def test_closed_store_refuses(tmp_path: Path) -> None:
+    with new_store(tmp_path) as s:
+        (a,) = chain(s, 1)
+    with pytest.raises(StoreError) as ei:
+        s.head()
+    assert ei.value.code == "store.closed"
+    assert a

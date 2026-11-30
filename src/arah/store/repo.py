@@ -20,10 +20,14 @@ parses every object back from its bytes before writing (arah never writes an obj
 cannot read); reading checks the file's size against the format's cap before reading it
 and the sha256 of the bytes against the id.
 
-**No symlinks, no special files.** Every file in the store is opened with ``O_NOFOLLOW``
-(and ``O_NONBLOCK``, so a FIFO cannot hang an open) and must be a regular file by
-``fstat``; every directory between ``.arah`` and a file is checked with ``lstat`` and
-must be a real directory. Anything else is :class:`~arah.errors.StoreCorruptError`.
+**No symlinks, no special files, no check-then-use gap.** A :class:`Store` holds a
+descriptor of ``.arah`` (opened ``O_DIRECTORY | O_NOFOLLOW``) and reaches every file one
+component at a time: each directory is opened relative to its parent's descriptor with
+``O_DIRECTORY | O_NOFOLLOW``, and each file relative to its directory with ``O_NOFOLLOW |
+O_NONBLOCK`` (a FIFO cannot hang an open), then checked to be a regular file by ``fstat``.
+Creating, renaming and unlinking also go through the parent descriptors. Swapping a
+directory for a symlink at any moment therefore never redirects arah outside the store: a
+symlink or a special file is :class:`~arah.errors.StoreCorruptError`.
 
 **Refs** change only by compare-and-swap under an exclusive ``fcntl.flock`` on ``LOCK``,
 with ``git update-ref`` old-value semantics: the caller names the value it expects
@@ -31,18 +35,21 @@ with ``git update-ref`` old-value semantics: the caller names the value it expec
 :class:`~arah.errors.StoreConflictError`. The kernel drops a flock when its holder dies
 (even by SIGKILL), so a crashed process never leaves the store locked; a holder that hangs
 makes the others give up after :attr:`Store.lock_timeout` seconds (``store.locked``). A
-lock taken in one process is never trusted in a forked child (``store.forked``).
+forked child never inherits its parent's hold: it waits for the flock like any other
+process.
 
 An update appends its reflog line (fsynced) before it renames the ref into place. A
 failure before the rename takes the line back; a failure after it (fsyncing the
 directory) leaves the ref moved and the line kept, and raises ``store.durability``
 naming the new value. Branch names may be ``/``-separated (``run-7/island-3``); as in git,
 a name cannot be both a branch and a directory of branches. Deleting a branch deletes its
-reflog (as git does).
+reflog (as git does). What a crash can leave on a branch's path (empty directories, stray
+``.tmp-`` ref files, a reflog with no ref) never blocks the name: creating a branch removes
+it under the lock.
 
-**Platform.** POSIX only: ``fcntl.flock``, ``O_NOFOLLOW`` and directory fsync. Windows
-is not supported; importing this module there raises
-:class:`~arah.errors.UnsupportedPlatformError`.
+**Platform.** POSIX only: ``fcntl.flock``, ``O_NOFOLLOW``, ``dir_fd`` system calls,
+``/dev/fd`` and directory fsync. Windows is not supported; importing this module there
+raises :class:`~arah.errors.UnsupportedPlatformError`.
 
 * NFS: ``flock`` over NFS is emulated with byte-range locks on Linux and may not work on
   every server; atomic rename and fsync semantics are best-effort there. Keep a store on a
@@ -57,14 +64,15 @@ is not supported; importing this module there raises
 reflog line whose ``new`` is not the ref's value (as in git), and these stray temporary
 names may be left behind: ``tmp/<name>-<16 hex>``, ``refs/heads/**/<name>.tmp-<16 hex>``,
 ``HEAD.tmp-<16 hex>`` and, next to the store, ``.arah.init-<16 hex>``; plus empty
-directories under ``refs/heads`` and ``logs/refs/heads``.
+directories and reflogs without a ref under ``refs/heads`` and ``logs/refs/heads``.
 
 Error codes (all :class:`~arah.errors.StoreError`): ``store.invalid`` (a bad argument),
 ``store.invalid_name`` (a branch name), ``store.not_found``, ``store.exists``,
 ``store.wrong_type`` (an object of another type than asked for), ``store.unborn`` (HEAD's
 branch has no commit yet), ``store.bad_revision``, ``store.ambiguous``, ``store.head``,
-``store.locked``, ``store.forked``, ``store.durability``, ``store.unsupported_format``,
-``store.conflict`` and ``store.corrupt``.
+``store.locked``, ``store.layout`` (a file or directory is in the way), ``store.io`` (a
+write failed, e.g. disk full), ``store.durability``, ``store.closed``,
+``store.unsupported_format``, ``store.conflict`` and ``store.corrupt``.
 """
 
 from __future__ import annotations
@@ -77,8 +85,8 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -122,11 +130,13 @@ except ImportError as _e:  # Windows: no flock
     ) from _e
 
 __all__ = [
+    "AUTHOR_MAX",
     "BRANCH_RE",
     "CACHE_MAX_BYTES",
     "CACHE_MAX_ENTRIES",
     "FORMAT",
     "LOCK_TIMEOUT",
+    "MESSAGE_MAX",
     "REFLOG_MAX_LIMIT",
     "STORE_DIR",
     "Head",
@@ -160,7 +170,11 @@ LOCK_TIMEOUT = 60.0
 """Default seconds to wait for the store lock before raising ``store.locked``."""
 
 AUTHOR_MAX = 1024
+"""Most characters of a reflog author."""
+
 MESSAGE_MAX = 4096
+"""Most characters of a reflog message."""
+
 REFLOG_MAX_LIMIT = 1000
 """Most reflog entries one :meth:`Store.reflog` call returns."""
 
@@ -168,8 +182,11 @@ REFLOG_MAX_LIMIT = 1000
 # character, escapes included), with separators.
 _LINE_MAX = 64 + 1 + 64 + 1 + 20 + 1 + 4 * AUTHOR_MAX + 1 + 4 * MESSAGE_MAX + 1
 
-# Never follow a symlink as the last path component, never block on a FIFO, never leak
-# the descriptor into a child process.
+# Longest stretch scanned backwards for the end of the last complete reflog line; a valid
+# tail (at most one torn line) is far shorter.
+_SCAN_MAX = 1024 * 1024
+
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _SAFE = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _READ = os.O_RDONLY | _SAFE
 _RW_CREATE = os.O_RDWR | os.O_CREAT | _SAFE
@@ -187,21 +204,27 @@ _GENESIS_KEYS = frozenset({"created_ns", "id"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _PINS = ("auto", "all")
 _REFLOG_LINE = re.compile(r"([0-9a-f]{64}) ([0-9a-f]{64}) (0|[1-9][0-9]{0,19}) ([^\t]*)\t(.*)")
+_REFS = ("refs", "heads")
+_LOGS = ("logs", "refs", "heads")
+_LAYOUT_ERRORS = (IsADirectoryError, NotADirectoryError, FileExistsError)
 
 _T = TypeVar("_T", RecordObject, TreeObject, Commit, Changes)
 
-# Per thread: the store roots (st_dev, st_ino) whose flock this thread holds, through any
-# Store instance. Lets a second instance in the same thread fail at once instead of
-# waiting for a lock its own thread holds. Holds nothing outside a `locked()` block.
+# Per thread and per process: the store roots (st_dev, st_ino) whose flock this thread
+# holds, through any Store instance. Lets a second instance in the same thread fail at once
+# instead of waiting for a lock its own thread holds. Keyed by pid, so a forked child (which
+# copies the thread's state) ignores its parent's entries and waits for the flock like any
+# other process. Holds nothing outside a `locked()` block; no at-fork hooks.
 _held = threading.local()
 
 
 def _held_keys() -> set[tuple[int, int]]:
-    keys: set[tuple[int, int]] | None = getattr(_held, "keys", None)
-    if keys is None:
-        keys = set()
-        _held.keys = keys
-    return keys
+    by_pid: dict[int, set[tuple[int, int]]] | None = getattr(_held, "by_pid", None)
+    pid = os.getpid()
+    if by_pid is None or pid not in by_pid:
+        by_pid = {pid: set()}  # entries of another pid (a parent) are dropped
+        _held.by_pid = by_pid
+    return by_pid[pid]
 
 
 # --------------------------------------------------------------------------- errors
@@ -221,6 +244,15 @@ def _not_found(message: str, path: str | None = None, hint: str | None = None) -
     return StoreError(message, code="store.not_found", path=path, hint=hint)
 
 
+def _layout(message: str, path: str | None = None) -> StoreError:
+    return StoreError(
+        message,
+        code="store.layout",
+        path=path,
+        hint="a leftover file or directory is in the way; run fsck, or remove it by hand",
+    )
+
+
 def _fail_corrupt_at(oid: str) -> _io.Fail:
     def fail(where: str, message: str) -> StoreCorruptError:
         return _corrupt(f"tensor object {oid}: {message}", path=oid)
@@ -237,42 +269,94 @@ def _require_posix(action: str) -> ModuleType:
     return _fcntl
 
 
-# --------------------------------------------------------------------------- file helpers
+# --------------------------------------------------------------------------- fd helpers
 
 
-def _open_regular(path: Path, flags: int, what: str, oid: str | None = None) -> int | None:
-    """Open ``path`` with ``flags`` (which include O_NOFOLLOW and O_NONBLOCK) and return
-    the descriptor of a regular file; None if it does not exist. A symlink, FIFO, socket,
-    device or directory is :class:`StoreCorruptError`."""
+def _fsync_dir(fd: int) -> None:
+    """fsync an open directory so its entries are durable."""
+    os.fsync(fd)
+
+
+def _mode(dfd: int, name: str) -> int | None:
+    """The mode of ``name`` in directory ``dfd`` (symlinks not followed), None if absent."""
     try:
-        fd = os.open(path, flags, 0o644)
+        return os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return None
+
+
+def _open_dir(dfd: int, name: str, where: str, *, create: bool) -> int | None:
+    """Open directory ``name`` in ``dfd`` (never through a symlink). Missing: None, or
+    created (fsyncing ``dfd``) with ``create``. A regular file in the way: None, or
+    ``store.layout`` with ``create``. A symlink or a special file: corruption."""
+    try:
+        return os.open(name, _DIR, dir_fd=dfd)
+    except FileNotFoundError:
+        if not create:
+            return None
+    except OSError as e:
+        if e.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+        mode = _mode(dfd, name)
+        if mode is not None and stat.S_ISLNK(mode):
+            raise _corrupt(f"{where} is a symlink; arah never follows one") from None
+        if mode is not None and stat.S_ISREG(mode):
+            if not create:
+                return None
+            raise _layout(f"{where} is a file, so it cannot hold a directory", where) from None
+        raise _corrupt(f"{where} must be a directory") from None
+    try:
+        os.mkdir(name, 0o755, dir_fd=dfd)
+    except FileExistsError:
+        pass  # created concurrently: open it below
+    else:
+        _fsync_dir(dfd)
+    fd = _open_dir(dfd, name, where, create=False)
+    if fd is None:
+        raise _layout(f"{where} vanished while it was being created", where)
+    return fd
+
+
+def _open_file(
+    dfd: int, name: str, flags: int, what: str, oid: str | None = None, *, dir_ok: bool = False
+) -> int | None:
+    """Open file ``name`` in ``dfd`` with ``flags`` (which hold O_NOFOLLOW and O_NONBLOCK)
+    and return the descriptor of a regular file; None if it does not exist (or, with
+    ``dir_ok``, is a directory). A symlink or a special file is corruption."""
+    try:
+        fd = os.open(name, flags, 0o644, dir_fd=dfd)
     except FileNotFoundError:
         return None
     except OSError as e:
         if e.errno == errno.ELOOP:
-            raise _corrupt(f"{what} at {path} is a symlink; arah never follows one", oid) from None
-        if e.errno in (errno.EISDIR, errno.ENXIO, errno.ENOTDIR):
-            raise _corrupt(f"{what} at {path} is not a regular file", oid) from None
+            raise _corrupt(f"{what} is a symlink; arah never follows one", oid) from None
+        if e.errno == errno.EISDIR:
+            if dir_ok:
+                return None
+            raise _layout(f"{what} is a directory", oid) from None
+        if e.errno == errno.ENXIO:
+            raise _corrupt(f"{what} is not a regular file", oid) from None
         raise
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise _corrupt(f"{what} at {path} is not a regular file", oid)
+        mode = os.fstat(fd).st_mode
     except BaseException:
         os.close(fd)
         raise
-    return fd
-
-
-def _read_bounded(path: Path, limit: int, what: str, oid: str | None = None) -> bytes | None:
-    """The bytes of regular file ``path`` (never through a symlink), or None if it does not
-    exist. A file bigger than ``limit`` is refused from its size alone, unread."""
-    fd = _open_regular(path, _READ, what, oid)
-    if fd is None:
+    if stat.S_ISREG(mode):
+        return fd
+    os.close(fd)
+    if dir_ok and stat.S_ISDIR(mode):
         return None
+    raise _corrupt(f"{what} is not a regular file", oid)
+
+
+def _read_fd(fd: int, limit: int, what: str, oid: str | None = None) -> bytes:
+    """Read a whole regular file and close ``fd``; a file bigger than ``limit`` is refused
+    from its size alone, unread."""
     try:
         st = os.fstat(fd)
         if st.st_size > limit:
-            raise _corrupt(f"{what} at {path} is {st.st_size} bytes, more than {limit}", oid)
+            raise _corrupt(f"{what} is {st.st_size} bytes, more than {limit}", oid)
         parts: list[bytes] = []
         remaining = st.st_size + 1  # one more, to see a file that grew
         while remaining > 0:
@@ -285,8 +369,35 @@ def _read_bounded(path: Path, limit: int, what: str, oid: str | None = None) -> 
     finally:
         os.close(fd)
     if len(data) != st.st_size:
-        raise _corrupt(f"{what} at {path} changed size while it was read", oid)
+        raise _corrupt(f"{what} changed size while it was read", oid)
     return data
+
+
+def _opener(dfd: int, mode: int) -> _io.Opener:
+    """An ``open()`` opener creating files in directory ``dfd`` (never through a symlink)."""
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dfd)
+
+    return opener
+
+
+def _unlink(name: str, dfd: int) -> None:
+    with suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=dfd)
+
+
+def _cleanup(e: BaseException, steps: Sequence[Callable[[], None]]) -> None:
+    """Run cleanup ``steps`` after ``e``; a step that fails is noted on ``e`` (which the
+    caller re-raises), never raised in its place."""
+    for step in steps:
+        try:
+            step()
+        except BaseException as u:
+            e.add_note(f"arah: cleanup after this error also failed: {type(u).__name__}: {u}")
+
+
+# --------------------------------------------------------------------------- text helpers
 
 
 def _escape(s: str) -> str:
@@ -364,6 +475,11 @@ def _prefixes(name: str) -> list[str]:
     return ["/".join(parts[: i + 1]) for i in range(len(parts))]
 
 
+def _loc(base: tuple[str, ...], branch: str) -> tuple[tuple[str, ...], str]:
+    *dirs, leaf = branch.split("/")
+    return (*base, *dirs), leaf
+
+
 def _project_dir(project_dir: object) -> Path:
     """The absolute project directory (checkpoint's path rules: a text path, no NUL)."""
     if not isinstance(project_dir, str | os.PathLike):
@@ -377,6 +493,43 @@ def _project_dir(project_dir: object) -> Path:
     if not p.is_dir():
         raise _invalid(f"project directory {p} does not exist or is not a directory", str(p))
     return p
+
+
+def _open_root(root: Path) -> int:
+    """A descriptor of the store directory ``root`` (never through a symlink)."""
+    try:
+        return os.open(root, _DIR)
+    except FileNotFoundError:
+        raise _not_found(
+            f"no arah store at {root}", str(root), hint="create one with Store.init"
+        ) from None
+    except OSError as e:
+        # O_DIRECTORY | O_NOFOLLOW on a symlink fails with ELOOP or ENOTDIR by platform.
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            if root.is_symlink():
+                raise _corrupt(
+                    f"{root} is a symlink; arah never opens a store through one"
+                ) from None
+            raise _corrupt(f"{root} is not a directory") from None
+        raise
+
+
+def _read_root_file(root_fd: int, name: str, what: str) -> bytes | None:
+    fd = _open_file(root_fd, name, _READ, f"{STORE_DIR}/{name} ({what})")
+    return None if fd is None else _read_fd(fd, _SMALL, f"{STORE_DIR}/{name}")
+
+
+def _read_json_file(root_fd: int, name: str) -> dict[str, Any]:
+    data = _read_root_file(root_fd, name, f"the store {name} file")
+    if data is None:
+        raise _corrupt(f"{STORE_DIR}/{name} is missing")
+    try:
+        d = canonical_loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ArahError) as e:
+        raise _corrupt(f"{STORE_DIR}/{name} is not canonical JSON: {e}") from None
+    if type(d) is not dict:
+        raise _corrupt(f"{STORE_DIR}/{name} must hold a JSON object")
+    return d
 
 
 # --------------------------------------------------------------------------- values
@@ -409,9 +562,10 @@ class RefLogEntry:
 class Store:
     """A weight store rooted at ``<project>/.arah`` (see the module docstring).
 
-    Construct with :meth:`init`, :meth:`open` or :meth:`discover`. One instance may be
-    shared by threads; several processes may use one store at once (ref updates serialize
-    on the store's lock).
+    Construct with :meth:`init`, :meth:`open` or :meth:`discover`; :meth:`close` (or a
+    ``with`` block, or garbage collection) releases its descriptor of ``.arah``. One
+    instance may be shared by threads; several processes may use one store at once (ref
+    updates serialize on the store's lock).
 
     Parsed JSON objects are cached per instance (least recently used first out), bounded to
     :data:`CACHE_MAX_ENTRIES` objects and :data:`CACHE_MAX_BYTES` canonical bytes. Caching
@@ -422,12 +576,14 @@ class Store:
     """Seconds to wait for the store lock before ``store.locked`` (default
     :data:`LOCK_TIMEOUT`); one deadline covers both the thread lock and the flock."""
 
-    def __init__(self, root: Path, genesis: str, pin: str) -> None:
-        """Internal: use :meth:`open`, :meth:`init` or :meth:`discover`."""
+    def __init__(self, root: Path, root_fd: int, genesis: str, pin: str) -> None:
+        """Internal: use :meth:`open`, :meth:`init` or :meth:`discover`. Takes ownership
+        of ``root_fd``, a descriptor of ``root`` opened ``O_DIRECTORY | O_NOFOLLOW``."""
+        self._root_fd = root_fd
         self._root = root
         self._genesis = genesis
         self._pin = pin
-        st = os.stat(root)
+        st = os.fstat(root_fd)
         self._key = (st.st_dev, st.st_ino)
         self.lock_timeout = LOCK_TIMEOUT
         self._cache: OrderedDict[str, StoreObject] = OrderedDict()
@@ -436,10 +592,30 @@ class Store:
         self._thread_lock = threading.RLock()
         self._lock_depth = 0
         self._pid = os.getpid()
-        self._lock_pid = 0
 
     def __repr__(self) -> str:
         return f"Store({str(self._root)!r})"
+
+    def close(self) -> None:
+        """Release the descriptor of ``.arah``; the instance cannot be used afterwards."""
+        fd, self._root_fd = self._root_fd, -1
+        if fd >= 0:
+            os.close(fd)
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if getattr(self, "_root_fd", -1) >= 0:
+            self.close()
+
+    def _fd(self) -> int:
+        if self._root_fd < 0:
+            raise StoreError(f"{self!r} is closed", code="store.closed", hint="open it again")
+        return self._root_fd
 
     # ----------------------------------------------------------------- construction
 
@@ -511,53 +687,20 @@ class Store:
             if staging.exists():
                 _rmtree(staging)
             raise
-        return cls(target, genesis, pin)
+        return cls(target, _open_root(target), genesis, pin)
 
     @classmethod
     def open(cls, project_dir: str | os.PathLike[str]) -> Store:
         """Open the store at ``<project_dir>/.arah``. Its ``format`` must be
         ``arah-store-v1`` (a newer one raises ``store.unsupported_format``)."""
-        project = _project_dir(project_dir)
-        root = project / STORE_DIR
-        if root.is_symlink():
-            raise _corrupt(f"{root} is a symlink; arah never opens a store through a symlink")
-        if not root.exists():
-            raise _not_found(
-                f"no arah store at {root}", str(root), hint="create one with Store.init"
-            )
-        if not root.is_dir():
-            raise _corrupt(f"{root} is not a directory")
-        fmt = _read_bounded(root / "format", _SMALL, "the store format file")
-        if fmt is None:
-            raise _corrupt(f"{root} has no format file (not a store, or init was interrupted)")
-        if fmt != _FORMAT_BYTES:
-            if _FORMAT_RE.fullmatch(fmt):
-                raise StoreError(
-                    f"{root} has format {fmt.decode().strip()!r}; this arah reads {FORMAT!r}",
-                    code=UNSUPPORTED_FORMAT,
-                    path=str(root),
-                    hint="upgrade arah: the store was written by a newer version",
-                )
-            raise _corrupt(f"{root}/format must hold {FORMAT!r}, got {fmt[:80]!r}")
-        g = _read_json_file(root / "genesis", "genesis")
-        if set(g) != _GENESIS_KEYS:
-            raise _corrupt(f"{root}/genesis needs exactly the keys {sorted(_GENESIS_KEYS)}")
-        created, gid = g["created_ns"], g["id"]
-        if type(created) is not int or created < 0 or type(gid) is not str:
-            raise _corrupt(f"{root}/genesis has invalid values")
-        if not _HEX32.fullmatch(gid):
-            raise _corrupt(f"{root}/genesis id must be 32 lowercase hex characters")
-        c = _read_json_file(root / "config", "config")
-        if set(c) != {"pin"} or type(c["pin"]) is not str:
-            raise _corrupt(f"{root}/config must be exactly {{'pin': 'auto' | 'all'}}")
-        if c["pin"] not in _PINS:
-            raise StoreError(
-                f"{root}/config has pin {c['pin'][:80]!r}, which this arah does not know",
-                code=UNSUPPORTED_FORMAT,
-                path=str(root),
-                hint="upgrade arah: the store was written by a newer version",
-            )
-        return cls(root, gid, c["pin"])
+        root = _project_dir(project_dir) / STORE_DIR
+        fd = _open_root(root)
+        try:
+            gid, pin = _check_store(root, fd)
+            return cls(root, fd, gid, pin)
+        except BaseException:
+            os.close(fd)
+            raise
 
     @classmethod
     def discover(cls, start: str | os.PathLike[str] = ".") -> Store:
@@ -590,40 +733,49 @@ class Store:
         """``"auto"`` or ``"all"``: which values commits store (see :meth:`init`)."""
         return self._pin
 
-    # ----------------------------------------------------------------- paths
+    # ----------------------------------------------------------------- traversal
 
-    def _dirs(self, path: Path, *, create: bool) -> bool:
-        """Check (``create``: make, fsyncing each new one's parent) every directory between
-        the store root and ``path``'s parent. Each must be a real directory: a symlink or a
-        special file is corruption. Without ``create``, a missing directory or a regular
-        file in the way (``a`` is a branch, ``a/b`` is asked for) returns False."""
-        cur = self._root
-        for part in path.parent.relative_to(self._root).parts:
-            cur = cur / part
-            try:
-                st = os.lstat(cur)
-            except FileNotFoundError:
-                if not create:
-                    return False
-                try:
-                    os.mkdir(cur)
-                except FileExistsError:
-                    st = os.lstat(cur)
-                else:
-                    _io.fsync_dir(cur.parent)
-                    continue
-            if stat.S_ISLNK(st.st_mode):
-                raise _corrupt(f"{cur} is a symlink; arah never follows one inside the store")
-            if not stat.S_ISDIR(st.st_mode):
-                if create or not stat.S_ISREG(st.st_mode):
-                    raise _corrupt(f"{cur} must be a directory")
+    @contextmanager
+    def _at(self, parts: Sequence[str], *, create: bool) -> Iterator[list[int] | None]:
+        """Descriptors ``[root, root/p0, root/p0/p1, ...]`` of directory ``.arah/parts``,
+        each opened relative to the one before (see :func:`_open_dir`); None when a
+        directory is missing (or a file is in the way) and ``create`` is false. All but the
+        root are closed when the block ends."""
+        fds = [self._fd()]
+        try:
+            for i, name in enumerate(parts):
+                where = f"{STORE_DIR}/{'/'.join(parts[: i + 1])}"
+                fd = _open_dir(fds[-1], name, where, create=create)
+                if fd is None:
+                    break
+                fds.append(fd)
+            yield fds if len(fds) == len(parts) + 1 else None
+        finally:
+            for fd in fds[1:]:
+                os.close(fd)
+
+    def _read_at(
+        self,
+        parts: Sequence[str],
+        name: str,
+        limit: int,
+        what: str,
+        oid: str | None = None,
+        *,
+        dir_ok: bool = False,
+    ) -> bytes | None:
+        with self._at(parts, create=False) as fds:
+            if fds is None:
+                return None
+            fd = _open_file(fds[-1], name, _READ, what, oid, dir_ok=dir_ok)
+            return None if fd is None else _read_fd(fd, limit, what, oid)
+
+    def _regular_at(self, parts: Sequence[str], name: str) -> bool:
+        with self._at(parts, create=False) as fds:
+            if fds is None:
                 return False
-        return True
-
-    def _read_file(self, path: Path, limit: int, what: str, oid: str | None = None) -> bytes | None:
-        if not self._dirs(path, create=False):
-            return None
-        return _read_bounded(path, limit, what, oid)
+            mode = _mode(fds[-1], name)
+            return mode is not None and stat.S_ISREG(mode)
 
     # ----------------------------------------------------------------- lock
 
@@ -634,23 +786,16 @@ class Store:
         Re-entrant within a thread on one instance. Other threads of this instance wait on
         a thread lock, other processes on the flock, both within one :attr:`lock_timeout`
         deadline (then ``store.locked``). A second instance of the same store in the same
-        thread raises ``store.locked`` at once (waiting would deadlock); a forked child
-        refuses a lock its parent holds (``store.forked``). The kernel releases the flock
-        when the holder exits or is killed.
+        thread raises ``store.locked`` at once (waiting would never end). A forked child
+        does not inherit a hold: it waits for the flock like any other process. The kernel
+        releases the flock when the holder exits or is killed.
         """
         flock = _require_posix("lock the store")
         deadline = time.monotonic() + self.lock_timeout
         pid = os.getpid()
-        if self._lock_depth > 0 and self._lock_pid != pid:
-            raise StoreError(
-                f"the lock of {self._root} was taken by process {self._lock_pid}, the parent "
-                f"of this forked process {pid}; a lock is never inherited across fork",
-                code="store.forked",
-                path=str(self._root / "LOCK"),
-                hint="open a new Store in the child (Store.open) after the parent's block ends",
-            )
-        if self._pid != pid:  # a forked child: the parent's thread lock state is not ours
+        if self._pid != pid:  # a forked child: the parent's lock state is not ours
             self._thread_lock = threading.RLock()
+            self._lock_depth = 0
             self._pid = pid
         if not self._thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise self._locked_error()
@@ -671,7 +816,7 @@ class Store:
                     path=str(self._root / "LOCK"),
                     hint="use the instance that holds the lock",
                 )
-            fd = _open_regular(self._root / "LOCK", _RW_CREATE, "the store lock file")
+            fd = _open_file(self._fd(), "LOCK", _RW_CREATE, f"{STORE_DIR}/LOCK")
             assert fd is not None  # O_CREAT
             try:
                 delay = 0.001
@@ -686,7 +831,6 @@ class Store:
                         delay = min(delay * 2, 0.05)
                 held.add(self._key)
                 self._lock_depth = 1
-                self._lock_pid = pid
                 try:
                     yield
                 finally:
@@ -702,30 +846,37 @@ class Store:
             f"the store {self._root} stayed locked for {self.lock_timeout} s",
             code="store.locked",
             path=str(self._root / "LOCK"),
-            hint="another arah process is updating refs; retry, or stop the stuck process",
+            hint="another process (or thread) holds the store lock; retry, or stop it",
         )
 
     # ----------------------------------------------------------------- JSON objects
 
-    def _json_path(self, oid: str) -> Path:
-        return self._root / "objects" / "json" / oid[:2] / oid[2:]
+    @staticmethod
+    def _json_loc(oid: str) -> tuple[tuple[str, ...], str]:
+        return ("objects", "json", oid[:2]), oid[2:]
 
-    def _tensor_path(self, oid: str) -> Path:
-        return self._root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    @staticmethod
+    def _tensor_loc(oid: str) -> tuple[tuple[str, ...], str]:
+        return ("objects", "tensor", oid[:2]), f"{oid[2:]}.safetensors"
 
-    def _install(self, final: Path, write: Callable[[Path], object]) -> None:
-        """Write via ``write(tmp_path)`` into ``tmp/``, then rename onto ``final`` (atomic)
-        and fsync its directory. The temporary file is removed on any failure."""
-        tmp = self._root / "tmp" / f"{final.name[:16]}-{secrets.token_hex(8)}"
-        try:
-            write(tmp)
-            os.chmod(tmp, 0o444)  # objects are immutable
-            self._dirs(final, create=True)
-            os.replace(tmp, final)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        _io.fsync_dir(final.parent)
+    def _install(
+        self, parts: Sequence[str], name: str, write: Callable[[str, _io.Opener], object]
+    ) -> None:
+        """Write via ``write(tmp_name, opener)`` into ``tmp/`` (created read-only), then
+        rename onto ``.arah/parts/name`` (atomic) and fsync its directory. The temporary
+        file is removed on any failure."""
+        tmp = f"{name[:16]}-{secrets.token_hex(8)}"
+        with self._at(("tmp",), create=True) as t, self._at(parts, create=True) as d:
+            assert t is not None
+            assert d is not None
+            tmp_fd, dir_fd = t[-1], d[-1]
+            try:
+                write(tmp, _opener(tmp_fd, 0o444))
+                os.replace(tmp, name, src_dir_fd=tmp_fd, dst_dir_fd=dir_fd)
+            except BaseException as e:
+                _cleanup(e, [lambda: _unlink(tmp, tmp_fd)])
+                raise
+            _fsync_dir(dir_fd)
 
     def put_json(self, obj: StoreObject) -> str:
         """Store ``obj`` (a record, tree, commit or changes object) and return its id.
@@ -748,27 +899,21 @@ class Store:
                 code="store.invalid",
                 path=oid,
             ) from None
-        final = self._json_path(oid)
-        if not self._intact(final, data):
-            self._install(final, lambda p: _io.write_bytes(p, data))
+        parts, name = self._json_loc(oid)
+        try:
+            intact = self._read_at(parts, name, len(data), f"object {oid}", oid) == data
+        except StoreCorruptError:
+            intact = False  # replaced below (the rename replaces a symlink, not its target)
+        if not intact:
+            self._install(parts, name, lambda n, op: _io.write_bytes(Path(n), data, op))
         self._remember(oid, parsed, len(data))
         return oid
 
-    def _intact(self, path: Path, data: bytes) -> bool:
-        """Whether ``path`` holds exactly ``data`` (missing, different or not a regular
-        file: False)."""
-        try:
-            return self._read_file(path, len(data), "object") == data
-        except StoreCorruptError:
-            return False
-
     def has_json(self, oid: str) -> bool:
-        """Whether a JSON object file ``oid`` exists (its content is not checked)."""
+        """Whether a JSON object file ``oid`` exists (its content is not checked; a
+        symlinked directory on the way is corruption)."""
         _check_oid(oid)
-        try:
-            return stat.S_ISREG(os.lstat(self._json_path(oid)).st_mode)
-        except (FileNotFoundError, NotADirectoryError):
-            return False
+        return self._regular_at(*self._json_loc(oid))
 
     def get_json(self, oid: str) -> StoreObject:
         """The object ``oid``, parsed and verified (the sha256 of its bytes is ``oid``).
@@ -789,7 +934,8 @@ class Store:
                 self._cache.move_to_end(oid)
         if hit is None:
             limit = OBJECT_MAX_BYTES if expect is None else FORMAT_MAX_BYTES[expect.FORMAT]
-            data = self._read_file(self._json_path(oid), limit, f"object {oid}", oid)
+            parts, name = self._json_loc(oid)
+            data = self._read_at(parts, name, limit, f"object {oid}", oid)
             if data is None:
                 raise _not_found(f"object {oid} is not in the store", oid)
             hit = parse_object(data, oid)
@@ -833,57 +979,55 @@ class Store:
         entries: list[_io.Entry] = [("tensor", lambda: t, oid)]
         header, _ = _io.st_header(entries, _io.fail_store)
         size = 8 + len(header) + t.numel() * t.element_size()
-        final = self._tensor_path(oid)
-        if self._dirs(final, create=False):
-            try:
-                st = os.lstat(final)
-            except FileNotFoundError:
-                pass
-            else:
-                if stat.S_ISREG(st.st_mode) and st.st_size == size:
-                    return oid
-                if stat.S_ISDIR(st.st_mode):
-                    try:
-                        os.rmdir(final)
-                    except OSError:
-                        raise _corrupt(
-                            f"tensor object {oid} is a non-empty directory", oid
-                        ) from None
-        self._install(final, lambda p: _io.write_safetensors(p, entries, _io.fail_store))
+        parts, name = self._tensor_loc(oid)
+        with self._at(parts, create=False) as fds:
+            if fds is not None:
+                try:
+                    st = os.stat(name, dir_fd=fds[-1], follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISREG(st.st_mode) and st.st_size == size:
+                        return oid
+                    if stat.S_ISDIR(st.st_mode):
+                        try:
+                            os.rmdir(name, dir_fd=fds[-1])
+                        except OSError:
+                            raise _corrupt(
+                                f"tensor object {oid} is a non-empty directory", oid
+                            ) from None
+        self._install(
+            parts, name, lambda n, op: _io.write_safetensors(Path(n), entries, _io.fail_store, op)
+        )
         return oid
 
     def has_tensor(self, oid: str) -> bool:
-        """Whether tensor blob ``oid`` exists (its content is not checked)."""
+        """Whether tensor blob ``oid`` exists (its content is not checked; a symlinked
+        directory on the way is corruption)."""
         _check_oid(oid)
-        try:
-            return stat.S_ISREG(os.lstat(self._tensor_path(oid)).st_mode)
-        except (FileNotFoundError, NotADirectoryError):
-            return False
+        return self._regular_at(*self._tensor_loc(oid))
 
     def get_tensor(self, oid: str, *, verify: bool = True) -> torch.Tensor:
         """Tensor blob ``oid``, on the CPU.
 
         The file must hold exactly one tensor, key ``"tensor"``, with arah's safetensors
         metadata; with ``verify`` (the default) its digest must be ``oid``. A missing blob
-        raises ``store.not_found``, a damaged one (or a symlink or special file at its
+        raises ``store.not_found``, a damaged one (or a symlink or special file on its
         path) :class:`StoreCorruptError`.
         """
         _check_oid(oid)
         if type(verify) is not bool:
             raise _invalid(f"verify must be a bool, got {verify!r:.40}")
-        path = self._tensor_path(oid)
+        parts, name = self._tensor_loc(oid)
         what = f"tensor object {oid}"
-        fd = _open_regular(path, _READ, what, oid) if self._dirs(path, create=False) else None
+        with self._at(parts, create=False) as fds:
+            fd = None if fds is None else _open_file(fds[-1], name, _READ, what, oid)
         if fd is None:
-            raise _not_found(f"tensor object {oid} is not in the store", oid)
+            raise _not_found(f"{what} is not in the store", oid)
         fail = _fail_corrupt_at(oid)
         try:
-            pinned = os.fstat(fd)
-            with _io.open_safetensors(path, what, fail) as f:
-                # safetensors opens by path: make sure it opened the file we checked.
-                now = os.lstat(path)
-                if (now.st_dev, now.st_ino) != (pinned.st_dev, pinned.st_ino):
-                    raise fail("", "was replaced while it was being opened")
+            # safetensors opens by path: /dev/fd/N is exactly the file this fd checked.
+            with _io.open_safetensors(Path(f"/dev/fd/{fd}"), what, fail) as f:
                 keys = list(f.keys())
                 if keys != ["tensor"]:
                     raise fail("", f"must hold exactly the key 'tensor', got {keys[:8]}")
@@ -898,22 +1042,10 @@ class Store:
 
     # ----------------------------------------------------------------- refs and HEAD
 
-    def _ref_path(self, branch: str) -> Path:
-        return self._root / "refs" / "heads" / branch
-
-    def _log_path(self, branch: str) -> Path:
-        return self._root / "logs" / "refs" / "heads" / branch
-
     def _read_ref(self, branch: str) -> str | None:
-        path = self._ref_path(branch)
-        if not self._dirs(path, create=False):
-            return None
-        try:
-            if stat.S_ISDIR(os.lstat(path).st_mode):
-                return None  # a directory of branches (``a`` when ``a/b`` exists)
-        except FileNotFoundError:
-            return None
-        data = _read_bounded(path, _SMALL, f"branch {branch!r}")
+        parts, name = _loc(_REFS, branch)
+        # A directory at the name is a directory of branches (``a`` when ``a/b`` exists).
+        data = self._read_at(parts, name, _SMALL, f"branch {branch!r}", dir_ok=True)
         if data is None:
             return None
         text = data.decode("ascii", errors="replace")
@@ -923,7 +1055,7 @@ class Store:
 
     def _read_head(self) -> tuple[str | None, str | None]:
         """(branch, detached commit): exactly one is set."""
-        data = _read_bounded(self._root / "HEAD", _SMALL, "HEAD")
+        data = _read_root_file(self._fd(), "HEAD", "HEAD")
         if data is None:
             raise _corrupt(f"{self._root} has no HEAD file")
         text = data.decode("utf-8", errors="replace")
@@ -958,7 +1090,7 @@ class Store:
         else:
             branch = check_branch(target)
             text = f"{_REF_PREFIX}{branch}\n"
-        with self.locked():
+        with self.locked(), _as_layout_error("HEAD"):
             unborn_head = self._read_head()[0] == branch
             if branch is not None and self._read_ref(branch) is None and not unborn_head:
                 raise _not_found(
@@ -966,68 +1098,47 @@ class Store:
                     branch,
                     hint="create it with create_branch first",
                 )
-            head = self._root / "HEAD"
-            self._rename_in(head, text.encode("utf-8"))
-            self._after_move(
-                f"HEAD DID move to {text.strip()!r}", lambda: _io.fsync_dir(head.parent)
-            )
-
-    def _rename_in(self, final: Path, data: bytes, undo: Callable[[], None] | None = None) -> None:
-        """Write ``data`` to a temporary file next to ``final`` (fsynced) and rename it onto
-        ``final``. On any failure the temporary file is removed and ``undo`` runs."""
-        tmp = final.with_name(f"{final.name}.tmp-{secrets.token_hex(8)}")
-        try:
-            _io.write_bytes(tmp, data)
-            os.replace(tmp, final)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            if undo is not None:
-                undo()
-            raise
-
-    @staticmethod
-    def _after_move(moved: str, finish: Callable[[], None]) -> None:
-        """Run ``finish`` (durability work after a ref already moved). A failure there
-        cannot be undone: it raises ``store.durability`` saying what moved; an interrupt
-        (not an Exception) is re-raised with that note added."""
-        try:
-            finish()
-        except Exception as e:
-            raise StoreError(
-                f"{moved}, but making it durable failed: {type(e).__name__}: {e}",
-                code="store.durability",
-                hint="the change is visible now but may not survive a power loss; check the "
-                "disk, then run fsck",
-            ) from e
-        except BaseException as e:
-            e.add_note(f"arah: {moved} (its reflog line is kept); it may not be durable yet")
-            raise
+            root = self._fd()
+            _replace_at(root, "HEAD", text.encode("utf-8"))
+            _after_move(f"HEAD DID move to {text.strip()!r}", lambda: _fsync_dir(root))
 
     def _all_branches(self) -> list[str]:
-        """Every branch name with a ref file (nested directories walked; a symlink or a
-        special file is corruption; temporary ``.tmp-`` files are skipped)."""
-        heads = self._root / "refs" / "heads"
+        """Every branch name with a ref file (nested directories walked through
+        descriptors; a symlink or a special file is corruption; temporary ``.tmp-`` files
+        and empty directories are skipped)."""
         out: list[str] = []
-        stack: list[tuple[Path, str]] = [(heads, "")]
-        while stack:
-            d, prefix = stack.pop()
-            with os.scandir(d) as it:
-                for e in it:
-                    name = f"{prefix}{e.name}"
-                    if e.is_symlink():
-                        raise _corrupt(f"{e.path} is a symlink; refs are never symlinks")
-                    if ".tmp-" in e.name:
-                        continue  # a ref update in progress (or one a crash left behind)
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append((Path(e.path), f"{name}/"))
-                        continue
-                    if not e.is_file(follow_symlinks=False):
-                        raise _corrupt(f"{e.path} is not a regular file")
+
+        def walk(dfd: int, prefix: str) -> None:
+            with os.scandir(dfd) as it:
+                entries = [(e.name, e.is_symlink(), e.is_dir(follow_symlinks=False),
+                            e.is_file(follow_symlinks=False)) for e in it]  # fmt: skip
+            for ename, is_link, is_dir, is_file in sorted(entries):
+                where = f"{STORE_DIR}/refs/heads/{prefix}{ename}"
+                if is_link:
+                    raise _corrupt(f"{where} is a symlink; refs are never symlinks")
+                if ".tmp-" in ename:
+                    continue  # a ref update in progress (or one a crash left behind)
+                if is_dir:
+                    sub = _open_dir(dfd, ename, where, create=False)
+                    if sub is None:
+                        continue  # removed meanwhile
                     try:
-                        check_branch(name)
-                    except StoreError:
-                        raise _corrupt(f"{heads} holds {name!r}, not a branch name") from None
-                    out.append(name)
+                        walk(sub, f"{prefix}{ename}/")
+                    finally:
+                        os.close(sub)
+                    continue
+                if not is_file:
+                    raise _corrupt(f"{where} is not a regular file")
+                try:
+                    check_branch(f"{prefix}{ename}")
+                except StoreError:
+                    raise _corrupt(f"{where} is not a branch name") from None
+                out.append(f"{prefix}{ename}")
+
+        with self._at(_REFS, create=False) as fds:
+            if fds is None:
+                raise _corrupt(f"{self._root}/refs/heads is missing")
+            walk(fds[-1], "")
         return out
 
     def branches(self) -> dict[str, str | None]:
@@ -1041,7 +1152,10 @@ class Store:
 
     def _check_new_name(self, name: str) -> None:
         """A new branch may not differ only in case from a branch (or branch directory),
-        and may not be a directory of branches or sit inside a branch (as in git)."""
+        and may not be a directory of branches or sit inside a branch (as in git). Then
+        what a crash left on its path is removed (the caller holds the lock): empty
+        directories and stray ``.tmp-`` files under ``refs/heads``, and reflogs without a
+        ref under ``logs/refs/heads``."""
         existing = self._all_branches()
         head = self._read_head()[0]
         if head is not None and head not in existing:
@@ -1066,6 +1180,48 @@ class Store:
         for p in _prefixes(name)[:-1]:
             if p.casefold() in branch_keys:
                 raise _bad_name(name, f"would sit inside branch {p!r} (as in git)")
+        segs = name.split("/")
+        self._clear_leftovers(_REFS, segs, lambda n: ".tmp-" in n)
+        self._clear_leftovers(_LOGS, segs, lambda n: True)
+
+    def _clear_leftovers(
+        self, base: tuple[str, ...], segs: list[str], removable: Callable[[str], bool]
+    ) -> None:
+        """Remove crash leftovers on the path of branch ``segs`` under ``base``: a
+        ``removable`` file at a prefix or at the name, and the subtree at the name when it
+        holds only ``removable`` files and directories. Anything else raises
+        ``store.layout``."""
+        with self._at(base, create=False) as fds:
+            if fds is None:
+                raise _corrupt(f"{STORE_DIR}/{'/'.join(base)} is missing")
+            dfd = fds[-1]
+            opened: list[int] = []
+            try:
+                for i, seg in enumerate(segs):
+                    where = f"{STORE_DIR}/{'/'.join((*base, *segs[: i + 1]))}"
+                    mode = _mode(dfd, seg)
+                    if mode is None:
+                        return
+                    if stat.S_ISREG(mode) and removable(seg):
+                        _unlink(seg, dfd)
+                        _fsync_dir(dfd)
+                        return
+                    if stat.S_ISDIR(mode):
+                        if i == len(segs) - 1:
+                            _remove_tree(dfd, seg, where, removable)
+                            return
+                        sub = _open_dir(dfd, seg, where, create=False)
+                        if sub is None:
+                            return
+                        opened.append(sub)
+                        dfd = sub
+                        continue
+                    if stat.S_ISLNK(mode):
+                        raise _corrupt(f"{where} is a symlink; arah never follows one")
+                    raise _layout(f"{where} is in the way of the new branch", where)
+            finally:
+                for fd in opened:
+                    os.close(fd)
 
     def update_ref(
         self, branch: str, new: str, *, expected: str | None, author: str, message: str
@@ -1076,10 +1232,12 @@ class Store:
         raises :class:`~arah.errors.StoreConflictError` naming both ids, and nothing
         changes. ``new`` must be an existing commit; ``author`` is at most
         :data:`AUTHOR_MAX` and ``message`` :data:`MESSAGE_MAX` characters. Under the store
-        lock: the reflog line is appended and fsynced, then the ref is written to a
-        temporary file, fsynced and renamed into place, then its directory is fsynced. A
-        failure before the rename takes the reflog line back; one after it raises
-        ``store.durability`` (the ref did move).
+        lock: the reflog's directories are prepared and its line appended and fsynced, then
+        the ref's directories are prepared and the ref written to a temporary file, fsynced
+        and renamed into place, then its directory is fsynced. A failure before the rename
+        takes the reflog line back; one after it raises ``store.durability`` (the ref did
+        move). A full disk raises ``store.io``; a file or directory in the way
+        ``store.layout``.
         """
         _require_posix("update a ref")
         check_branch(branch)
@@ -1089,21 +1247,37 @@ class Store:
         author = _field(author, "author", AUTHOR_MAX)
         message = _field(message, "message", MESSAGE_MAX)
         self.commit(new)
-        with self.locked():
+        with self.locked(), _as_layout_error(branch):
             current = self._cas(branch, expected)
             if current is None:
                 self._check_new_name(branch)
             line = (
                 f"{current or _ZERO} {new} {time.time_ns()} {_escape(author)}\t{_escape(message)}\n"
             ).encode()
-            ref, log = self._ref_path(branch), self._log_path(branch)
-            self._dirs(ref, create=True)
-            self._dirs(log, create=True)
-            size = self._append_log(log, line)
-            self._rename_in(ref, f"{new}\n".encode(), undo=lambda: _truncate(log, size))
-            self._after_move(
-                f"branch {branch!r} DID move to {new}", lambda: _io.fsync_dir(ref.parent)
-            )
+            lparts, lname = _loc(_LOGS, branch)
+            rparts, rname = _loc(_REFS, branch)
+            with self._at(lparts, create=True) as ld:
+                assert ld is not None
+                log_fd = ld[-1]
+                size = _append_log(log_fd, lname, line, f"reflog of {branch!r}")
+
+                def undo() -> None:
+                    _truncate_at(log_fd, lname, size)
+
+                moved = False
+                try:
+                    with self._at(rparts, create=True) as rd:
+                        assert rd is not None
+                        ref_fd = rd[-1]
+                        _replace_at(ref_fd, rname, f"{new}\n".encode())
+                        moved = True
+                        _after_move(
+                            f"branch {branch!r} DID move to {new}", lambda: _fsync_dir(ref_fd)
+                        )
+                except BaseException as e:
+                    if not moved:
+                        _cleanup(e, [undo])
+                    raise
 
     def _cas(self, branch: str, expected: str | None) -> str | None:
         current = self._read_ref(branch)
@@ -1115,30 +1289,6 @@ class Store:
                 hint="another writer moved it; re-read the branch and retry from its commit",
             )
         return current
-
-    def _append_log(self, log: Path, line: bytes) -> int:
-        """Append ``line`` (fsynced) and return the log's size before it. A torn last line
-        (its writer died mid-append, so its ref update never happened) is dropped first."""
-        fd = _open_regular(log, _RW_CREATE, "a reflog")
-        assert fd is not None  # O_CREAT
-        try:
-            size = os.fstat(fd).st_size
-            if size == 0:
-                _io.fsync_dir(log.parent)
-            else:
-                keep = _last_newline_end(fd, size)
-                if keep != size:
-                    os.ftruncate(fd, keep)
-                    size = keep
-            os.lseek(fd, size, os.SEEK_SET)
-            view = memoryview(line)
-            while view:
-                n = os.write(fd, view)
-                view = view[n:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        return size
 
     def create_branch(self, name: str, start: str | None = None, *, author: str) -> str:
         """Create branch ``name`` at revision ``start`` (HEAD's commit when None) and return
@@ -1157,13 +1307,14 @@ class Store:
 
     def delete_branch(self, name: str, *, expected: str, author: str) -> None:
         """Delete branch ``name`` if it is at ``expected`` (compare-and-swap), with its
-        reflog (as git does). HEAD's own branch cannot be deleted (``store.head``). A
-        failure after the ref file is gone raises ``store.durability``."""
+        reflog (as git does), and prune the directories that leaves empty. HEAD's own
+        branch cannot be deleted (``store.head``). The reflog's path is checked before the
+        ref is touched; a failure after the ref file is gone raises ``store.durability``."""
         _require_posix("delete a branch")
         check_branch(name)
         _check_oid(expected, "expected")
         _field(author, "author", AUTHOR_MAX)
-        with self.locked():
+        with self.locked(), _as_layout_error(name):
             if self._read_head()[0] == name:
                 raise StoreError(
                     f"branch {name!r} is checked out (HEAD points at it)",
@@ -1172,31 +1323,28 @@ class Store:
                     hint="switch HEAD to another branch first",
                 )
             self._cas(name, expected)
-            ref, log = self._ref_path(name), self._log_path(name)
-            os.unlink(ref)
+            lparts, lname = _loc(_LOGS, name)
+            rparts, rname = _loc(_REFS, name)
+            with self._at(lparts, create=False) as ld, self._at(rparts, create=False) as rd:
+                lmode = None if ld is None else _mode(ld[-1], lname)
+                if lmode is not None and stat.S_ISLNK(lmode):
+                    raise _corrupt(f"the reflog of {name!r} is a symlink; arah never follows one")
+                if lmode is not None and not stat.S_ISREG(lmode):
+                    raise _layout(f"the reflog of {name!r} is not a regular file", name)
+                if rd is None:
+                    raise _corrupt(f"branch {name!r} vanished under the lock")
+                os.unlink(rname, dir_fd=rd[-1])
 
-            def finish() -> None:
-                _io.fsync_dir(ref.parent)
-                if self._dirs(log, create=False):
-                    log.unlink(missing_ok=True)
-                    _io.fsync_dir(log.parent)
-                    self._prune(log.parent, self._root / "logs" / "refs" / "heads")
-                self._prune(ref.parent, self._root / "refs" / "heads")
+                def finish() -> None:
+                    assert rd is not None
+                    _fsync_dir(rd[-1])
+                    if ld is not None:
+                        _unlink(lname, ld[-1])
+                        _fsync_dir(ld[-1])
+                        _prune(ld, lparts, len(_LOGS))
+                    _prune(rd, rparts, len(_REFS))
 
-            self._after_move(f"branch {name!r} WAS deleted (it was {expected})", finish)
-
-    @staticmethod
-    def _prune(d: Path, stop: Path) -> None:
-        """Remove empty directories from ``d`` up to (not including) ``stop``."""
-        while d != stop:
-            try:
-                os.rmdir(d)
-            except OSError as e:
-                if e.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
-                    return
-                raise
-            _io.fsync_dir(d.parent)
-            d = d.parent
+                _after_move(f"branch {name!r} WAS deleted (it was {expected})", finish)
 
     def reflog(self, branch: str, limit: int = 50) -> list[RefLogEntry]:
         """The last ``limit`` (at most :data:`REFLOG_MAX_LIMIT`) updates of ``branch``,
@@ -1206,8 +1354,9 @@ class Store:
         if type(limit) is not int or not 1 <= limit <= REFLOG_MAX_LIMIT:
             raise _invalid(f"limit must be an int in [1, {REFLOG_MAX_LIMIT}], got {limit!r:.40}")
         where = f"reflog of {branch!r}"
-        log = self._log_path(branch)
-        fd = _open_regular(log, _READ, where) if self._dirs(log, create=False) else None
+        parts, name = _loc(_LOGS, branch)
+        with self._at(parts, create=False) as fds:
+            fd = None if fds is None else _open_file(fds[-1], name, _READ, where, dir_ok=True)
         if fd is None:
             return []
         try:
@@ -1298,19 +1447,18 @@ class Store:
         return oid
 
     def _resolve_prefix(self, prefix: str) -> str:
-        shard = self._root / "objects" / "json" / prefix[:2]
         rest = prefix[2:]
-        if not self._dirs(shard / "x", create=False):
-            names: list[str] = []
-        else:
-            try:
-                names = [
-                    n
-                    for n in os.listdir(shard)
-                    if n.startswith(rest) and len(n) == 62 and HEX64_RE.fullmatch(prefix[:2] + n)
-                ]
-            except FileNotFoundError:
-                names = []
+        names: list[str] = []
+        with self._at(("objects", "json", prefix[:2]), create=False) as fds:
+            if fds is not None:
+                with os.scandir(fds[-1]) as it:
+                    names = [
+                        e.name
+                        for e in it
+                        if e.name.startswith(rest)
+                        and len(e.name) == 62
+                        and HEX64_RE.fullmatch(prefix[:2] + e.name)
+                    ]
         if not names:
             raise StoreError(
                 f"no object id starts with {prefix!r}", code="store.bad_revision", path=prefix
@@ -1399,12 +1547,126 @@ class Store:
             raise _corrupt(f"record {oid} does not load: {e}", oid) from None
 
 
-# --------------------------------------------------------------------------- helpers
+# --------------------------------------------------------------------------- ref helpers
 
 
-def _truncate(log: Path, size: int) -> None:
-    """Cut ``log`` back to ``size`` bytes (taking back a reflog line), fsynced."""
-    fd = _open_regular(log, os.O_WRONLY | _SAFE, "a reflog")
+def _check_store(root: Path, fd: int) -> tuple[str, str]:
+    """Check ``format``, ``genesis`` and ``config``; return (genesis id, pin)."""
+    fmt = _read_root_file(fd, "format", "the store format file")
+    if fmt is None:
+        raise _corrupt(f"{root} has no format file (not a store, or init was interrupted)")
+    if fmt != _FORMAT_BYTES:
+        if _FORMAT_RE.fullmatch(fmt):
+            raise StoreError(
+                f"{root} has format {fmt.decode().strip()!r}; this arah reads {FORMAT!r}",
+                code=UNSUPPORTED_FORMAT,
+                path=str(root),
+                hint="upgrade arah: the store was written by a newer version",
+            )
+        raise _corrupt(f"{root}/format must hold {FORMAT!r}, got {fmt[:80]!r}")
+    g = _read_json_file(fd, "genesis")
+    if set(g) != _GENESIS_KEYS:
+        raise _corrupt(f"{root}/genesis needs exactly the keys {sorted(_GENESIS_KEYS)}")
+    created, gid = g["created_ns"], g["id"]
+    if type(created) is not int or created < 0 or type(gid) is not str:
+        raise _corrupt(f"{root}/genesis has invalid values")
+    if not _HEX32.fullmatch(gid):
+        raise _corrupt(f"{root}/genesis id must be 32 lowercase hex characters")
+    c = _read_json_file(fd, "config")
+    if set(c) != {"pin"} or type(c["pin"]) is not str:
+        raise _corrupt(f"{root}/config must be exactly {{'pin': 'auto' | 'all'}}")
+    if c["pin"] not in _PINS:
+        raise StoreError(
+            f"{root}/config has pin {c['pin'][:80]!r}, which this arah does not know",
+            code=UNSUPPORTED_FORMAT,
+            path=str(root),
+            hint="upgrade arah: the store was written by a newer version",
+        )
+    return gid, c["pin"]
+
+
+@contextmanager
+def _as_layout_error(name: str) -> Iterator[None]:
+    """Turn a raw "is a directory / not a directory / exists" OS error from a ref
+    operation into ``store.layout``."""
+    try:
+        yield
+    except _LAYOUT_ERRORS as e:
+        raise _layout(f"updating {name!r}: {type(e).__name__}: {e}", name) from e
+
+
+def _replace_at(dfd: int, name: str, data: bytes) -> None:
+    """Write ``data`` to a temporary file in directory ``dfd`` (fsynced) and rename it onto
+    ``name``. On failure the temporary file is removed (a cleanup failure is noted on the
+    original error, never raised in its place)."""
+    tmp = f"{name}.tmp-{secrets.token_hex(8)}"
+    try:
+        _io.write_bytes(Path(tmp), data, _opener(dfd, 0o644))
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException as e:
+        _cleanup(e, [lambda: _unlink(tmp, dfd)])
+        raise
+
+
+def _after_move(moved: str, finish: Callable[[], None]) -> None:
+    """Run ``finish`` (durability work after a ref already moved). A failure there cannot
+    be undone: it raises ``store.durability`` saying what moved; an interrupt (not an
+    Exception) is re-raised with that note added."""
+    try:
+        finish()
+    except Exception as e:
+        raise StoreError(
+            f"{moved}, but making it durable failed: {type(e).__name__}: {e}",
+            code="store.durability",
+            hint="the change is visible now but may not survive a power loss; check the "
+            "disk, then run fsck",
+        ) from e
+    except BaseException as e:
+        e.add_note(f"arah: {moved} (its reflog line is kept); it may not be durable yet")
+        raise
+
+
+def _append_log(dfd: int, name: str, line: bytes, where: str) -> int:
+    """Append ``line`` (fsynced) to reflog ``name`` in directory ``dfd`` and return its size
+    before. A torn last line (its writer died mid-append, so its ref update never
+    happened) is dropped first. A failed write is cut back and raises ``store.io``."""
+    fd = _open_file(dfd, name, _RW_CREATE, where)
+    if fd is None:  # O_CREAT cannot miss; a directory here is EISDIR (store.layout)
+        raise _layout(f"{where} could not be created", where)
+    size: int | None = None
+    try:
+        size = os.fstat(fd).st_size
+        if size == 0:
+            _fsync_dir(dfd)
+        else:
+            keep = _last_newline_end(fd, size, where)
+            if keep != size:
+                os.ftruncate(fd, keep)
+                size = keep
+        os.lseek(fd, size, os.SEEK_SET)
+        view = memoryview(line)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    except OSError as e:
+        if size is not None:
+            cut = size
+            _cleanup(e, [lambda: os.ftruncate(fd, cut)])
+        raise StoreError(
+            f"cannot write {where}: {type(e).__name__}: {e}",
+            code="store.io",
+            path=where,
+            hint="nothing changed; check free disk space and permissions, then retry",
+        ) from e
+    finally:
+        os.close(fd)
+    return size
+
+
+def _truncate_at(dfd: int, name: str, size: int) -> None:
+    """Cut reflog ``name`` back to ``size`` bytes (taking back a line), fsynced."""
+    fd = _open_file(dfd, name, os.O_WRONLY | _SAFE, "a reflog")
     if fd is None:
         return
     try:
@@ -1414,23 +1676,56 @@ def _truncate(log: Path, size: int) -> None:
         os.close(fd)
 
 
-def _read_json_file(path: Path, what: str) -> dict[str, Any]:
-    data = _read_bounded(path, _SMALL, f"the store {what} file")
-    if data is None:
-        raise _corrupt(f"{path} is missing")
+def _prune(fds: list[int], parts: Sequence[str], keep: int) -> None:
+    """Remove the empty directories ``parts[keep:]`` from the deepest up (``fds[i]`` is the
+    descriptor of the parent of ``parts[i]``)."""
+    for i in range(len(parts) - 1, keep - 1, -1):
+        try:
+            os.rmdir(parts[i], dir_fd=fds[i])
+        except OSError as e:
+            if e.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                return
+            raise
+        _fsync_dir(fds[i])
+
+
+def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[str], bool]) -> None:
+    """Remove directory ``name`` in ``dfd`` with its subdirectories and ``removable`` files;
+    any other entry raises ``store.layout`` (a symlink: corruption)."""
+    sub = _open_dir(dfd, name, where, create=False)
+    if sub is None:
+        return
     try:
-        d = canonical_loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ArahError) as e:
-        raise _corrupt(f"{path} is not canonical JSON: {e}") from None
-    if type(d) is not dict:
-        raise _corrupt(f"{path} must hold a JSON object")
-    return d
+        with os.scandir(sub) as it:
+            entries = [
+                (e.name, e.is_symlink(), e.is_dir(follow_symlinks=False),
+                 e.is_file(follow_symlinks=False)) for e in it
+            ]  # fmt: skip
+        for ename, is_link, is_dir, is_file in entries:
+            w = f"{where}/{ename}"
+            if is_link:
+                raise _corrupt(f"{w} is a symlink; arah never follows one")
+            if is_dir:
+                _remove_tree(sub, ename, w, removable)
+            elif is_file and removable(ename):
+                _unlink(ename, sub)
+            else:
+                raise _layout(f"{w} is in the way of the new branch", w)
+        _fsync_dir(sub)
+    finally:
+        os.close(sub)
+    os.rmdir(name, dir_fd=dfd)
+    _fsync_dir(dfd)
 
 
-def _last_newline_end(fd: int, size: int) -> int:
-    """The offset just past the last newline of the file (0 if it has none)."""
+def _last_newline_end(fd: int, size: int, where: str) -> int:
+    """The offset just past the last newline of the file (0 if the file has none at all).
+    Scans back at most :data:`_SCAN_MAX` bytes: a longer stretch without a newline is
+    corruption (left for fsck to trim)."""
     pos = size
     while pos > 0:
+        if size - pos >= _SCAN_MAX:
+            raise _corrupt(f"{where} ends in more than {_SCAN_MAX} bytes without a newline")
         start = max(0, pos - _TAIL_BLOCK)
         block = os.pread(fd, pos - start, start)
         i = block.rfind(b"\n")
@@ -1446,7 +1741,7 @@ def _tail_lines(fd: int, limit: int, where: str) -> list[bytes]:
     ``(limit + 1) * _LINE_MAX`` bytes plus one block: a longer stretch without enough
     newlines holds an over-long line, which is corruption."""
     size = os.fstat(fd).st_size
-    end = _last_newline_end(fd, size)
+    end = _last_newline_end(fd, size, where)
     budget = (limit + 1) * _LINE_MAX
     chunks: list[bytes] = []
     pos = end
@@ -1464,6 +1759,9 @@ def _tail_lines(fd: int, limit: int, where: str) -> list[bytes]:
     if pos > 0:
         lines = lines[1:]  # the first piece may be a partial line
     return lines[-limit:]
+
+
+# --------------------------------------------------------------------------- misc helpers
 
 
 def _construction_kinds(recipe: object) -> set[str]:

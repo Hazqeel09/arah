@@ -121,6 +121,9 @@ Entry = tuple[str, Callable[[], torch.Tensor], str]
 Fail = Callable[[str, str], ArahError]
 """Builds the error to raise for a problem: ``fail(where, message)``."""
 
+Opener = Callable[[str, int], int]
+"""An ``opener`` for :func:`open`: ``(name, flags) -> fd``."""
+
 
 def fail_checkpoint(where: str, message: str) -> CheckpointError:
     """The default :data:`Fail`: a ``checkpoint.invalid`` error located at ``where``.
@@ -331,15 +334,19 @@ def st_header(entries: list[Entry], fail: Fail = fail_checkpoint) -> tuple[bytes
     return hb, [x[1] for x in typed]
 
 
-def write_safetensors(path: Path, entries: list[Entry], fail: Fail = fail_checkpoint) -> str:
+def write_safetensors(
+    path: Path, entries: list[Entry], fail: Fail = fail_checkpoint, opener: Opener | None = None
+) -> str:
     """Write a safetensors file tensor by tensor; return the sha256 of the whole file.
+
+    ``opener`` is passed to :func:`open` (the store opens relative to a directory fd).
 
     Refuses an existing ``path`` (opened ``"xb"``). Problems (an oversize header, a tensor
     whose digest changed while writing) raise ``fail('', message)``.
     """
     hb, entries = st_header(entries, fail)
     h = hashlib.sha256()
-    with open(path, "xb") as f:
+    with open(path, "xb", opener=opener) as f:
 
         def put(b: bytes | memoryview) -> None:
             f.write(b)
@@ -362,9 +369,10 @@ def write_safetensors(path: Path, entries: list[Entry], fail: Fail = fail_checkp
     return h.hexdigest()
 
 
-def write_bytes(path: Path, data: bytes) -> None:
-    """Write ``data`` to a new file ``path`` (refusing an existing one) and fsync it."""
-    with open(path, "xb") as f:
+def write_bytes(path: Path, data: bytes, opener: Opener | None = None) -> None:
+    """Write ``data`` to a new file ``path`` (refusing an existing one) and fsync it;
+    ``opener`` is passed to :func:`open`."""
+    with open(path, "xb", opener=opener) as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
