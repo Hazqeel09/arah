@@ -405,15 +405,115 @@ def _make_record(
     )
 
 
-def _drop_alias_records(root: nn.Module, t: torch.Tensor, owner: nn.Module, local: str) -> None:
-    """Remove the records of every other slot under ``root`` that holds the object ``t``."""
-    for mod in root.modules():
-        recs = mod.__dict__.get(_RECORDS)
-        if not recs:
-            continue
+# ---- alias index
+#
+# Finding every slot that holds one tensor object needs a walk of the whole model. Doing
+# that on every author() call made authoring N tensors one at a time O(N^2), so each root
+# keeps a lazily built index ``id(tensor) -> slots``. It is rebuilt when
+#
+# * any parameter, buffer or submodule was registered anywhere since it was built (torch's
+#   global registration hooks bump ``_STRUCTURE[0]``; ``setattr``, ``register_*``,
+#   ``add_module`` and ``load_state_dict(assign=True)`` all fire them), or
+# * the tensor being written is not indexed at the slot being written (it was put there
+#   without a hook, for example by ``module.to()`` replacing a buffer), or
+# * an indexed alias slot no longer resolves: each entry keeps its module path, which is
+#   re-walked from the root (O(depth)), so removed or moved submodules are noticed.
+#
+# Entries hold only weak references (to tensors and modules), and the index lives in a
+# module-level WeakKeyDictionary keyed by the root, so nothing is added to the model
+# (deepcopy and pickle are unaffected). A new alias slot written straight into a module's
+# private ``_parameters``/``_buffers`` dict, bypassing every hook, is not seen until the next
+# rebuild; such a stale record is still loud (drift reports it).
+
+_STRUCTURE = [0]
+
+
+def _structure_changed(*_: object) -> None:
+    """Global registration hook: invalidate every alias index."""
+    _STRUCTURE[0] += 1
+
+
+_HOOKS = (
+    torch.nn.modules.module.register_module_parameter_registration_hook(_structure_changed),
+    torch.nn.modules.module.register_module_buffer_registration_hook(_structure_changed),
+    torch.nn.modules.module.register_module_module_registration_hook(_structure_changed),
+)
+
+_Slots = list[tuple[str, "weakref.ref[nn.Module]", str]]
+
+
+@dataclass
+class _AliasIndex:
+    generation: int
+    by_id: dict[int, tuple[weakref.ref[torch.Tensor], _Slots]]
+
+    def slots(self, t: torch.Tensor) -> _Slots | None:
+        entry = self.by_id.get(id(t))
+        if entry is None or entry[0]() is not t:
+            return None
+        return entry[1]
+
+
+_ALIAS_INDEX: weakref.WeakKeyDictionary[nn.Module, _AliasIndex] = weakref.WeakKeyDictionary()
+
+
+def _build_alias_index(root: nn.Module) -> _AliasIndex:
+    by_id: dict[int, tuple[weakref.ref[torch.Tensor], _Slots]] = {}
+    for path, mod in root.named_modules():
+        mref = weakref.ref(mod)
         for name, v in [*mod._parameters.items(), *mod._buffers.items()]:
-            if v is t and not (mod is owner and name == local):
-                recs.pop(name, None)
+            if v is None:
+                continue
+            entry = by_id.get(id(v))
+            if entry is None:
+                entry = (weakref.ref(v), [])
+                by_id[id(v)] = entry
+            entry[1].append((path, mref, name))
+    index = _AliasIndex(_STRUCTURE[0], by_id)
+    _ALIAS_INDEX[root] = index
+    return index
+
+
+def _at_path(root: nn.Module, path: str) -> nn.Module | None:
+    mod: nn.Module | None = root
+    for part in path.split(".") if path else ():
+        mod = mod._modules.get(part) if mod is not None else None
+    return mod
+
+
+def _alias_slots(
+    root: nn.Module, t: torch.Tensor, owner: nn.Module, local: str
+) -> list[tuple[nn.Module, str]]:
+    """Every slot under ``root`` holding the object ``t``, other than ``owner.local``.
+
+    Cost is proportional to the number of aliases (and the module depth), except when the
+    index has to be rebuilt.
+    """
+    for attempt in range(2):
+        index = _ALIAS_INDEX.get(root)
+        if attempt or index is None or index.generation != _STRUCTURE[0]:
+            index = _build_alias_index(root)
+        slots = index.slots(t) or []
+        found = False
+        out: list[tuple[nn.Module, str]] = []
+        stale = False
+        for path, mref, name in slots:
+            mod = mref()
+            if mod is None or _at_path(root, path) is not mod:
+                stale = True
+                break
+            if mod is owner and name == local:
+                found = True
+                continue
+            slot = _slot(mod, name)
+            if slot is not None and slot[1] is t:
+                out.append((mod, name))
+        if found and not stale:
+            return out
+    raise AuthoringError(
+        f"{type(owner).__name__}.{local} is not a parameter or buffer under the given root "
+        f"{type(root).__name__}; pass the model that contains it as root="
+    )
 
 
 def install_record(
@@ -426,7 +526,7 @@ def install_record(
     citation: str | None = None,
     derivation: str | None = None,
     *,
-    root: nn.Module | None = None,
+    root: nn.Module,
 ) -> WeightRecord:
     """Write ``recipe`` into ``owner``'s existing ``local_name`` in place and record it.
 
@@ -435,9 +535,11 @@ def install_record(
     shape and dtype must equal ``kind`` and ``recipe.spec``. Sets the drift baseline and
     returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch.
 
-    A tied tensor gets exactly one record: the records of every other slot holding the same
-    object under ``root`` (default: ``owner``) are dropped. Pass the model as ``root`` so
-    ties across submodules are found.
+    ``root`` (required) is the model that contains ``owner``. A tied tensor gets exactly one
+    record: the records of every other slot under ``root`` holding the same object are
+    dropped. ``owner`` must be ``root`` or one of its submodules, else
+    :class:`~arah.errors.AuthoringError`. Per call the alias lookup costs about the number
+    of aliases, so authoring a model tensor by tensor is linear.
     """
     slot = _slot(owner, local_name)
     if slot is None:
@@ -462,11 +564,16 @@ def install_record(
         )
     b, c, d = _check_basis(basis, citation, derivation)
     claims_t = _check_claims(claims)
+    root = _unwrap(root)
+    aliases = _alias_slots(root, t, owner, local_name)  # validates owner is under root
     values = recipe.materialize()
     with torch.no_grad():
         t.copy_(values)
     rec = _make_record(recipe, claims_t, kind, b, c, d, t, digest(values))
-    _drop_alias_records(owner if root is None else _unwrap(root), t, owner, local_name)
+    for mod, name in aliases:
+        recs = mod.__dict__.get(_RECORDS)
+        if recs:
+            recs.pop(name, None)
     _records_of(owner)[local_name] = rec
     return rec
 

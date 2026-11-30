@@ -26,7 +26,15 @@ import torch
 from torch import nn
 
 from arah.errors import AuthoringError, DriftError
-from arah.module import _RECORDS, WeightRecord, _groups, _qual, _slot, _unwrap
+from arah.module import (
+    _RECORDS,
+    WeightRecord,
+    _groups,
+    _qual,
+    _slot,
+    _structure_changed,
+    _unwrap,
+)
 from arah.recipe import Recipe
 from arah.tensor_id import TensorSpec, digest
 
@@ -105,6 +113,13 @@ def cast(model: nn.Module, dtype: torch.dtype) -> None:
     at the recipe's dtype or after a conversion, raises :class:`~arah.errors.DriftError`
     and nothing is changed: cast never discards a change silently. All values are
     computed before any tensor is touched, so a refused cast changes nothing.
+
+    The new values are materialized with :func:`arah.recipe._cast.cast_exact` rules, so a
+    recipe value that does not fit ``dtype`` raises :class:`~arah.errors.RecipeError`. That
+    includes the case of a model already passed through ``module.half()`` whose values
+    overflowed to inf there: the conversion check accepts it (it is exactly what ``half()``
+    produces), and cast then refuses to store an overflow; re-author those weights or
+    choose a wider dtype.
     """
     if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
         raise AuthoringError(f"cast needs a floating torch.dtype, got {dtype!r}")
@@ -160,3 +175,4 @@ def _replace_buffer(model: nn.Module, old: torch.Tensor, new: torch.Tensor) -> N
         for k, b in mod._buffers.items():
             if b is old:
                 mod._buffers[k] = new
+    _structure_changed()  # a direct slot write fires no registration hook

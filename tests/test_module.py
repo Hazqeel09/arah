@@ -300,7 +300,9 @@ def test_install_record_in_place() -> None:
     lin = nn.Linear(2, 2)
     p = lin.weight
     r = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float32, shape=(2, 2))
-    rec = install_record(lin, "weight", r, (), "parameter", Basis.author_choice, None, None)
+    rec = install_record(
+        lin, "weight", r, (), "parameter", Basis.author_choice, None, None, root=lin
+    )
     assert lin.weight is p
     assert torch.equal(p, torch.full((2, 2), 0.5))
     assert lin._arah_records["weight"] is rec
@@ -308,10 +310,12 @@ def test_install_record_in_place() -> None:
     assert rec.version == p._version
     assert rec.data_ptr == p.data_ptr()
     with pytest.raises(AuthoringError, match="kind"):
-        install_record(lin, "weight", r, (), "buffer", Basis.author_choice, None, None)
+        install_record(lin, "weight", r, (), "buffer", Basis.author_choice, None, None, root=lin)
     r64 = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float64, shape=(2, 2))
     with pytest.raises(AuthoringError, match="dtype"):
-        install_record(lin, "weight", r64, (), "parameter", Basis.author_choice, None, None)
+        install_record(
+            lin, "weight", r64, (), "parameter", Basis.author_choice, None, None, root=lin
+        )
 
 
 def test_nested_modules_qualified_names() -> None:
@@ -693,7 +697,7 @@ def test_install_record_drops_alias_records_under_owner() -> None:
     m.a = weight(eye(2), why="identity", author="alice")
     m.b = m.a
     r = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float32, shape=(2, 2))
-    install_record(m, "b", r, (), "parameter")
+    install_record(m, "b", r, (), "parameter", root=m)
     assert list(m._arah_records) == ["b"]
     assert records(m)["a"].recipe == r
 
@@ -789,3 +793,78 @@ def test_compiled_module_names_are_unwrapped() -> None:
     assert drift(c) == []
     author(c, "proj", weight(zeros(), why="off", author="alice", shape=(8, 5)))
     assert records(m)["proj"].recipe.why == "off"
+
+
+def test_install_record_requires_root_containing_owner() -> None:
+    lin = nn.Linear(2, 2)
+    r = Recipe.of(eye(2), why="identity", author="alice", dtype=torch.float32)
+    with pytest.raises(TypeError):
+        install_record(lin, "weight", r, (), "parameter")  # type: ignore[call-arg]
+    with pytest.raises(AuthoringError, match="root"):
+        install_record(lin, "weight", r, (), "parameter", root=nn.Linear(2, 2))
+    assert records(lin) == {}
+
+
+def _author_all(n: int) -> float:
+    import time
+
+    m = nn.Module()
+    for i in range(n):
+        m.register_parameter(f"p{i}", nn.Parameter(torch.zeros(1)))
+    decl = weight(zeros(), why="off", author="alice", shape=(1,))
+    start = time.perf_counter()
+    for i in range(n):
+        author(m, f"p{i}", decl)
+    elapsed = time.perf_counter() - start
+    assert len(records(m)) == n
+    return elapsed
+
+
+def test_authoring_tensor_by_tensor_is_linear() -> None:
+    _author_all(500)  # warm up
+    small = _author_all(5_000)
+    large = _author_all(20_000)
+    # linear predicts 4x, quadratic 16x; the bound leaves room for timing noise
+    assert large / small < 9, (small, large)
+
+
+def test_tie_correctness_after_structural_changes() -> None:
+    class LM(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(3, 3)
+            self.head = nn.Linear(3, 3, bias=False)
+            self.head.weight = self.emb.weight
+
+    m = LM()
+    author(m, "head.weight", weight(eye(3), why="one", author="alice"))  # builds the index
+    # a new tie added after the index was built (registration hooks invalidate it)
+    m.extra = nn.Linear(3, 3, bias=False)
+    m.extra.weight = m.emb.weight
+    author(m, "extra.weight", weight(full(2.0), why="two", author="alice", shape=(3, 3)))
+    assert "weight" not in m.head._arah_records
+    assert list(records(m)) == ["emb.weight"]
+    assert aliases(m) == {"emb.weight": ("head.weight", "extra.weight")}
+    # a removed submodule (no hook fires) keeps its own record: it is no longer under m
+    head = m.head
+    author(m, "head.weight", weight(full(3.0), why="three", author="alice", shape=(3, 3)))
+    del m.head
+    author(m, "emb.weight", weight(full(4.0), why="four", author="alice", shape=(3, 3)))
+    assert head._arah_records["weight"].recipe.why == "three"
+    assert "weight" not in m.extra._arah_records
+    assert records(m)["emb.weight"].recipe.why == "four"
+    # a moved submodule is found at its new path
+    m.moved = nn.Module()
+    m.moved.inner = head
+    author(m, "extra.weight", weight(eye(3), why="five", author="alice"))
+    assert "weight" not in head._arah_records
+    assert "weight" not in m.emb._arah_records
+    # a buffer replaced without a hook (module.to) is re-indexed
+    m.register_buffer("buf", torch.zeros(2))
+    author(m, "buf", buffer(zeros(), why="zero", author="alice", shape=(2,)))
+    m.to(torch.float64)
+    author(m, "buf", buffer(full(1.0), why="one", author="alice", shape=(2,)))
+    assert records(m)["buf"].recipe.spec.dtype == torch.float64
+    from arah.drift import drift
+
+    assert drift(m) == ["emb.weight"]  # .to(float64) changed its dtype; buf was re-authored
