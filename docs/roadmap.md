@@ -261,6 +261,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
    - `select(candidates, signal=…, rule=…, controls=…)` produces a `SelectionRecord` holding:
      - the donor digest and the unit grammar;
      - **every** candidate's signal value, not only the winners, so the rule can be re-run;
+     - **every** candidate's measured *outcome*, so the selection reports capture fraction against random-pick and oracle-pick arms (see "lessons from a real inheritance breakthrough");
      - the rule's source hash;
      - the calibration-data hash;
      - forward and backward pass counts;
