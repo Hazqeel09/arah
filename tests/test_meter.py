@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
 
-from arah._canonical import canonical_dumps, canonical_loads
+from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
 from arah.errors import ArahError, BudgetError, ForwardBudgetError, RoleError
 from arah.meter import (
     DatasetRef,
     DoFLedger,
     ExposureLedger,
     ForwardMeter,
+    RoleLabel,
     check_roles,
     item_digest,
     items_digest,
@@ -229,6 +235,10 @@ def test_role_overlaps_refused() -> None:
     refused(
         "role.holdout", _ref("ho", "holdout", [*ho_ids, sel_ids[0]]), sel, ho=[*ho_ids, sel_ids[0]]
     )
+    # holdout shared with evaluation
+    refused(
+        "role.holdout", _ref("ho", "holdout", [*ho_ids, ev_ids[0]]), ev, ho=[*ho_ids, ev_ids[0]]
+    )
     # one dataset registered under two roles
     refused("role.conflict", _ref("x", "holdout", ho_ids), _ref("x", "selection", ho_ids), x=ho_ids)
 
@@ -245,6 +255,12 @@ def test_check_roles_item_ids_must_match_refs() -> None:
 # --- exposure ledger ---------------------------------------------------------------------
 
 
+def _durable(led: ExposureLedger, path: Path) -> ExposureLedger:
+    """Save ``led`` to ``path`` and read it back: the only way to a ``loaded`` ledger."""
+    led.save(path)
+    return ExposureLedger.load(path, canonicalize=led.canonicalizer)
+
+
 def test_ledger_counts_per_decision() -> None:
     ids = _items("a", "b", "c", "d")
     sel = _ref("sel", "selection", ids)
@@ -254,18 +270,20 @@ def test_ledger_counts_per_decision() -> None:
     led.query(sel, "pick-format", 4)
     led.query(sel, "tune-scale", 2, kind="tuning", items=ids[:2])
     led.query(sel, "arch", 4, kind="design")
-    assert led.counts(sel) == {"arch": 1, "pick-format": 2, "tune-scale": 1}
+    led.query(sel, "fit-scale", 1, kind="calibration", items=ids[3:])
+    assert led.counts(sel) == {"arch": 1, "fit-scale": 1, "pick-format": 2, "tune-scale": 1}
     exp = led.exposure(sel)
     assert exp.exposed_items == 4
-    assert exp.queries == 4
-    assert exp.max_item_queries == 4  # items a and b fed every decision
-    assert exp.decisions == ("arch", "pick-format", "tune-scale")
+    assert exp.queries == 5
+    assert exp.max_item_queries == 4  # items a and b fed four queries
+    assert exp.decisions == ("arch", "fit-scale", "pick-format", "tune-scale")
     q = led.queries[2]
-    assert (q.decision, q.kind, q.panel, q.items) == (
+    assert (q.decision, q.kind, q.panel, q.items, q.unseal) == (
         "tune-scale",
         "tuning",
         "sel",
         frozenset(ids[:2]),
+        None,
     )
 
 
@@ -286,6 +304,8 @@ def test_query_must_name_the_items_it_read() -> None:
         led.query(_ref("other", "selection", ids[:1]), "d", 1)
     with pytest.raises(RoleError, match="decision"):
         led.query(sel, "", 3)
+    with pytest.raises(RoleError, match="unseal"):
+        led.query(sel, "d", 3, unseal="")
     assert led.queries == ()
 
 
@@ -299,51 +319,105 @@ def test_register_checks_items_and_names() -> None:
     with pytest.raises(RoleError) as ei:
         led.register(_ref("p", "evaluation", _items("a")), _items("a"))
     assert ei.value.code == "role.conflict"
+    assert len(led.to_json()["events"]) == 1
 
 
-def test_unknown_exposure_never_held_out() -> None:
-    ids = _items("e1", "e2", "e3")
+def test_sealed_panels_refuse_decision_queries(tmp_path: Path) -> None:
+    ev_ids, ho_ids = _items("e1", "e2"), _items("h1", "h2")
+    ev, ho = _ref("ev", "evaluation", ev_ids), _ref("ho", "holdout", ho_ids)
+    led = ExposureLedger()
+    led.register(ev, ev_ids)
+    led.register(ho, ho_ids)
+    for ref in (ev, ho):
+        for kind in ("selection", "tuning", "design", "calibration"):
+            with pytest.raises(RoleError) as ei:
+                led.query(ref, "peek", 2, kind=kind)  # type: ignore[arg-type]
+            assert ei.value.code == "role.sealed"
+    # re-bundling sealed items into a selection panel does not get around the seal
+    sneaky = _ref("sneaky", "selection", [ho_ids[0], *_items("s1")])
+    led.register(sneaky, [ho_ids[0], *_items("s1")])
+    with pytest.raises(RoleError) as ei2:
+        led.query(sneaky, "tune", 2, kind="tuning")
+    assert ei2.value.code == "role.sealed"
+    assert "'ho'" in str(ei2.value)
+    assert led.queries == ()
+    # an explicit reason unseals, is recorded, and exposes the items
+    led.query(ho, "final-check", 2, kind="selection", unseal="one-off audit requested by owner")
+    assert led.queries[0].unseal == "one-off audit requested by owner"
+    assert led.exposure(ho).exposed_items == 2
+    back = _durable(led, tmp_path / "l.json")
+    assert back.queries[0].unseal == "one-off audit requested by owner"
+
+
+def test_session_ledger_never_issues_held_out_or_fresh(tmp_path: Path) -> None:
+    """A fresh in-memory ledger knows nothing of earlier decisions, so it cannot vouch."""
+    ids = _items("e1", "e2")
     ev = _ref("ev", "evaluation", ids)
     led = ExposureLedger()
     led.register(ev, ids)
+    best = _Exposure("claimed-none", "2020-01-01", evidence="audited data card")
+    lab = led.label(ev, best, earliest_item_date="2026-01-01")
+    assert isinstance(lab, RoleLabel)
+    assert (lab.label, lab.provenance, lab.role) == ("session-unverified", "session", "evaluation")
+    # from_json is not a durable load either
+    assert ExposureLedger.from_json(led.to_json()).provenance == "session"
+    loaded = _durable(led, tmp_path / "l.json")
+    assert loaded.provenance == "loaded"
+    lab2 = loaded.label(ev, best, earliest_item_date="2026-01-01")
+    assert (lab2.label, lab2.provenance) == ("held-out", "loaded")
+    assert (lab2.queries_total, lab2.exposed_items) == (0, 0)
+    before = loaded.to_json()
+    before["events"] = before["events"][:-1]
+    assert lab2.ledger_digest == canonical_digest(before)
+
+
+def test_unknown_exposure_never_held_out(tmp_path: Path) -> None:
+    ids = _items("e1", "e2", "e3")
+    ev = _ref("ev", "evaluation", ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    led = _durable(seed, tmp_path / "l.json")
+
+    def lab(*a: object, **k: str) -> str:
+        return led.label(ev, *a, **k).label  # type: ignore[arg-type]
+
     late = "2026-06-01"
-    assert led.label(ev) == "fresh-to-author"  # no donor information: unknown
-    assert led.label(ev, _Exposure(), earliest_item_date=late) == "fresh-to-author"
-    assert (
-        led.label(
-            ev, _Exposure("claimed-overlap", "2025-01-01", evidence="card"), earliest_item_date=late
-        )
-        == "fresh-to-author"
-    )
+    assert lab() == "fresh-to-author"  # no donor information: unknown
+    assert lab(_Exposure(), earliest_item_date=late) == "fresh-to-author"
+    overlap = _Exposure("claimed-overlap", "2025-01-01", evidence="card")
+    assert lab(overlap, earliest_item_date=late) == "fresh-to-author"
     # claimed-none without evidence, without a cutoff, without dates, or with old items
-    assert led.label(ev, _Exposure("claimed-none", "2025-01-01"), earliest_item_date=late) == (
+    assert lab(_Exposure("claimed-none", "2025-01-01"), earliest_item_date=late) == (
         "fresh-to-author"
     )
-    assert (
-        led.label(ev, _Exposure("claimed-none", None, evidence="card"), earliest_item_date=late)
-        == "fresh-to-author"
+    assert lab(_Exposure("claimed-none", None, evidence="card"), earliest_item_date=late) == (
+        "fresh-to-author"
     )
     none = _Exposure("claimed-none", "2025-01-01", evidence="model card section 4")
-    assert led.label(ev, none) == "fresh-to-author"
-    assert led.label(ev, none, earliest_item_date="2024-12-31") == "fresh-to-author"
-    assert led.label(ev, none, earliest_item_date="2025-01-01") == "fresh-to-author"
-    assert led.label(ev, none, earliest_item_date="2025-01-02") == "held-out"
+    assert lab(none) == "fresh-to-author"
+    assert lab(none, earliest_item_date="2024-12-31") == "fresh-to-author"
+    assert lab(none, earliest_item_date="2025-01-01") == "fresh-to-author"
+    assert lab(none, earliest_item_date="2025-01-02") == "held-out"
     with pytest.raises(RoleError, match="date"):
         led.label(ev, none, earliest_item_date="June 2026")
     with pytest.raises(RoleError, match="exposed"):
         led.label(ev, _Exposure("maybe"))
 
 
-def test_case_study_rebundled_tuning_items_refused() -> None:
+def test_case_study_rebundled_tuning_items_refused(tmp_path: Path) -> None:
     """A 5-item tuning panel queried 39 times; 4 of its items reappear inside a
     'generalization' panel. The new panel inherits their exposure and cannot be labelled."""
     tune_ids = _items("t1", "t2", "t3", "t4", "t5")
     tune = _ref("tuning-panel", "selection", tune_ids)
-    led = ExposureLedger()
-    led.register(tune, tune_ids)
+    seed = ExposureLedger()
+    seed.register(tune, tune_ids)
     for i in range(39):
-        led.query(tune, f"tune-constant-{i % 3}", 5, kind="tuning")
+        seed.query(tune, f"tune-constant-{i % 3}", 5, kind="tuning")
+    path = tmp_path / "ledger.json"
+    seed.save(path)
 
+    # a later session (new process, new object) loads the durable history
+    led = ExposureLedger.load(path)
     gen_ids = [*tune_ids[:4], *_items("g1", "g2", "g3", "g4", "g5", "g6")]
     gen = _ref("generalization", "evaluation", gen_ids)
     led.register(gen, gen_ids)
@@ -360,6 +434,10 @@ def test_case_study_rebundled_tuning_items_refused() -> None:
         assert ei.value.code == "role.exposed"
         assert "4 of 10 items" in str(ei.value)
         assert "tune-constant-0" in str(ei.value)
+    # the generalization panel now seals its items: more tuning on them is refused
+    with pytest.raises(RoleError) as sealed:
+        led.query(tune, "tune-constant-0", 5, kind="tuning")
+    assert sealed.value.code == "role.sealed"
 
     # check_roles refuses the same reuse statically
     with pytest.raises(RoleError) as ei2:
@@ -373,7 +451,7 @@ def test_case_study_rebundled_tuning_items_refused() -> None:
     # the fresh remainder is labellable
     fresh = _ref("fresh-only", "evaluation", gen_ids[4:])
     led.register(fresh, gen_ids[4:])
-    assert led.label(fresh, best_case, earliest_item_date="2026-01-01") == "held-out"
+    assert led.label(fresh, best_case, earliest_item_date="2026-01-01").label == "held-out"
 
 
 def test_renamed_item_keeps_exposure() -> None:
@@ -394,6 +472,78 @@ def test_renamed_item_keeps_exposure() -> None:
     assert ei.value.code == "role.exposed"
 
 
+def canonical_json_item(content: bytes) -> bytes:
+    """Test canonicalizer: JSON items re-serialized with sorted keys and no whitespace."""
+    return json.dumps(json.loads(content), sort_keys=True, separators=(",", ":")).encode()
+
+
+def test_reordered_json_escapes_raw_identity_but_not_a_canonicalizer(tmp_path: Path) -> None:
+    seen = json.dumps({"q": "2+2", "a": "4"}).encode()
+    reordered = json.dumps({"a": "4", "q": "2+2"}).encode()
+    best = _Exposure("claimed-none", "2020-01-01", evidence="card")
+
+    def run(led: ExposureLedger, path: Path) -> ExposureLedger:
+        tid = [led.item_digest(seen)]
+        tune = _ref("tune", "selection", tid)
+        led.register(tune, tid)
+        led.query(tune, "tune", 1, kind="tuning")
+        led = _durable(led, path)
+        eid = [led.item_digest(reordered)]
+        led.register(_ref("eval", "evaluation", eid), eid)
+        return led
+
+    raw = run(ExposureLedger(), tmp_path / "raw.json")
+    ev = _ref("eval", "evaluation", [raw.item_digest(reordered)])
+    assert raw.label(ev, best, earliest_item_date="2026-01-01").label == "held-out"  # escaped
+
+    canon = run(ExposureLedger(canonicalize=canonical_json_item), tmp_path / "canon.json")
+    ev2 = _ref("eval", "evaluation", [canon.item_digest(reordered)])
+    with pytest.raises(RoleError) as ei:
+        canon.label(ev2, best, earliest_item_date="2026-01-01")
+    assert ei.value.code == "role.exposed"
+
+    spec = canon.to_json()["canonicalize"]
+    assert spec["name"] == f"{__name__}.canonical_json_item"
+    assert len(spec["digest"]) == 64
+    for wrong in (None, canonical_json_item_other):
+        with pytest.raises(RoleError) as ei2:
+            ExposureLedger.load(tmp_path / "canon.json", canonicalize=wrong)
+        assert ei2.value.code == "role.canonicalize"
+    with pytest.raises(RoleError) as ei3:
+        ExposureLedger(canonicalize=lambda b: b)
+    assert ei3.value.code == "role.canonicalize"
+    with pytest.raises(RoleError) as ei4:
+        ExposureLedger(similarity=object())  # type: ignore[arg-type]
+    assert ei4.value.code == "role.similarity"
+
+
+def canonical_json_item_other(content: bytes) -> bytes:
+    """A different canonicalizer (different name and source)."""
+    return content.strip()
+
+
+def test_labels_recorded_and_retracted_by_later_queries(tmp_path: Path) -> None:
+    ids = _items("e1", "e2")
+    ev = _ref("ev", "evaluation", ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    led = _durable(seed, tmp_path / "l.json")
+    first = led.label(ev)
+    assert (first.label, first.retracted) == ("fresh-to-author", False)
+    assert led.labels(ev) == (first,)
+    led.query(ev, "late-tune", 1, kind="tuning", items=ids[:1], unseal="owner asked to tune")
+    (after,) = led.labels(ev)
+    assert (after.retracted, after.retracted_by) == (True, ("late-tune",))
+    assert (after.label, after.panel) == (first.label, first.panel)
+    # recorded durably, and the retraction is re-derived after a reload
+    led.save(tmp_path / "l.json")
+    again = ExposureLedger.load(tmp_path / "l.json")
+    assert again.labels() == (after,)
+    with pytest.raises(RoleError) as ei:
+        again.label(ev)
+    assert ei.value.code == "role.exposed"
+
+
 def test_selection_panels_are_never_labelled() -> None:
     ids = _items("a")
     for role in ("selection", "calibration"):
@@ -408,23 +558,136 @@ def test_selection_panels_are_never_labelled() -> None:
 def test_ledger_json_roundtrip_strict() -> None:
     ids = _items("a", "b", "c")
     sel = _ref("sel", "selection", ids)
+    ev_ids = _items("e")
     led = ExposureLedger()
     led.register(sel, ids)
     led.query(sel, "d1", 3)
     led.query(sel, "d2", 1, kind="design", items=ids[:1])
+    led.register(_ref("ev", "evaluation", ev_ids), ev_ids)
+    led.label(_ref("ev", "evaluation", ev_ids))
     d = canonical_loads(canonical_dumps(led.to_json()))
     back = ExposureLedger.from_json(d)
     assert back.to_json() == led.to_json()
     assert back.counts(sel) == led.counts(sel)
+    assert back.labels() == led.labels()
+    events = d["events"]
+    query = events[1]
     with pytest.raises(RoleError):
         ExposureLedger.from_json({**d, "extra": 1})
     with pytest.raises(RoleError):
         ExposureLedger.from_json({**d, "version": "arah-exposure-v0"})
-    bad_query = {**d["queries"][0], "items": [*d["queries"][0]["items"], item_digest(b"zz")]}
-    with pytest.raises(RoleError):
-        ExposureLedger.from_json({**d, "queries": [bad_query]})
-    with pytest.raises(RoleError):
-        ExposureLedger.from_json({**d, "queries": [{**d["queries"][0], "kind": "report"}]})
+    for bad in (
+        {**query, "items": [*query["items"], item_digest(b"zz")]},
+        {**query, "kind": "report"},
+        {**query, "extra": 1},
+        {"op": "forget"},
+        {**events[-1], "exposed_items": 2},
+        {**events[-1], "label": "held_out"},
+        {**events[-1], "queries_total": 7},
+    ):
+        i = events.index(query) if "decision" in bad else len(events) - 1
+        with pytest.raises(RoleError):
+            ExposureLedger.from_json({**d, "events": [*events[:i], bad, *events[i + 1 :]]})
+
+
+def test_load_refuses_tampering_and_pins_digest(tmp_path: Path) -> None:
+    ids = _items("a")
+    sel = _ref("sel", "selection", ids)
+    led = ExposureLedger()
+    led.register(sel, ids)
+    path = tmp_path / "l.json"
+    pinned = led.save(path)
+    assert ExposureLedger.load(path, digest=pinned).provenance == "loaded"
+    with pytest.raises(RoleError) as ei:
+        ExposureLedger.load(path, digest="0" * 64)
+    assert ei.value.code == "role.corrupt"
+    text = path.read_text()
+    path.write_text(text.replace('"op":"register"', '"op":"register" '))
+    with pytest.raises(RoleError) as ei2:
+        ExposureLedger.load(path)
+    assert ei2.value.code == "role.corrupt"
+    doc = json.loads(text)
+    doc["ledger"]["events"] = []
+    path.write_text(json.dumps(doc, sort_keys=True, separators=(",", ":")))
+    with pytest.raises(RoleError, match="pinned digest"):
+        ExposureLedger.load(path)
+    with pytest.raises(RoleError) as ei3:
+        ExposureLedger.load(tmp_path / "missing.json")
+    assert ei3.value.code == "role.io"
+    # a fresh session ledger cannot overwrite an existing durable file
+    led.save(tmp_path / "other.json")
+    with pytest.raises(RoleError) as ei4:
+        ExposureLedger().save(tmp_path / "other.json")
+    assert ei4.value.code == "role.conflict"
+
+
+def test_concurrent_writers_without_lock_conflict(tmp_path: Path) -> None:
+    ids = _items("a", "b")
+    sel = _ref("sel", "selection", ids)
+    seed = ExposureLedger()
+    seed.register(sel, ids)
+    path = tmp_path / "l.json"
+    seed.save(path)
+    a, b = ExposureLedger.load(path), ExposureLedger.load(path)
+    a.query(sel, "a", 2)
+    a.save(path)
+    b.query(sel, "b", 2)
+    with pytest.raises(RoleError) as ei:
+        b.save(path)
+    assert ei.value.code == "role.conflict"
+    assert ExposureLedger.load(path).counts(sel) == {"a": 1}
+
+
+def test_locked_cycle_saves_only_on_success(tmp_path: Path) -> None:
+    ids = _items("a")
+    sel = _ref("sel", "selection", ids)
+    seed = ExposureLedger()
+    seed.register(sel, ids)
+    path = tmp_path / "l.json"
+    seed.save(path)
+    with ExposureLedger.locked(path) as led:
+        assert led.provenance == "loaded"
+        led.query(sel, "kept", 1)
+        led.save(path)  # re-entrant: does not deadlock on the held lock
+        led.query(sel, "kept-too", 1)
+
+    def aborted() -> None:
+        with ExposureLedger.locked(path) as led2:
+            led2.query(sel, "dropped", 1)
+            raise RuntimeError("abort")
+
+    with pytest.raises(RuntimeError, match="abort"):
+        aborted()
+    assert ExposureLedger.load(path).counts(sel) == {"kept": 1, "kept-too": 1}
+
+
+_WORKER = """
+import sys
+from arah.meter import DatasetRef, ExposureLedger, item_digest
+path, tag, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ids = [item_digest(f"i{k}".encode()) for k in range(4)]
+sel = DatasetRef.of("sel", "selection", ids)
+for _ in range(n):
+    with ExposureLedger.locked(path) as led:
+        led.query(sel, tag, 4)
+"""
+
+
+def test_locked_cycle_across_processes(tmp_path: Path) -> None:
+    ids = _items(*(f"i{k}" for k in range(4)))
+    sel = _ref("sel", "selection", ids)
+    seed = ExposureLedger()
+    seed.register(sel, ids)
+    path = tmp_path / "l.json"
+    seed.save(path)
+    procs = [
+        subprocess.Popen([sys.executable, "-c", _WORKER, str(path), f"p{t}", "15"])
+        for t in range(4)
+    ]
+    assert [p.wait(timeout=120) for p in procs] == [0, 0, 0, 0]
+    led = ExposureLedger.load(path)
+    assert led.counts(sel) == {f"p{t}": 15 for t in range(4)}
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
 
 def test_ledger_concurrent_queries_counted_exactly() -> None:
@@ -446,7 +709,18 @@ def test_ledger_concurrent_queries_counted_exactly() -> None:
         th.join()
     assert led.counts(sel) == {f"d{t}": 250 for t in range(8)}
     assert led.exposure(sel).max_item_queries == 2000
-    assert len(led.to_json()["queries"]) == 2000
+    assert len(led.to_json()["events"]) == 2001
+
+
+def test_label_refuses_impossible_dates() -> None:
+    ids = _items("a")
+    ev = _ref("ev", "evaluation", ids)
+    led = ExposureLedger()
+    led.register(ev, ids)
+    with pytest.raises(RoleError, match="date"):
+        led.label(ev, earliest_item_date="2026-13-40")
+    with pytest.raises(RoleError, match="date"):
+        led.label(ev, _Exposure("claimed-none", "20250101", evidence="card"))
 
 
 # --- degrees-of-freedom ledger -----------------------------------------------------------
@@ -459,8 +733,9 @@ def test_dof_underdetermined() -> None:
     led.fitted("scale")
     assert led.dof == 21
     assert led.verdict(4.0) == "underdetermined"
-    assert led.verdict(21) == "determined"
+    assert led.verdict(21) == "underdetermined"  # interpolation is not determination
     assert led.verdict(20.5) == "underdetermined"
+    assert led.verdict(21.5) == "determined"
     assert DoFLedger().verdict(0) == "determined"
 
 
@@ -482,8 +757,6 @@ def test_dof_ledger_refuses_bad_entries() -> None:
 
 
 def test_dof_numpy_values_coerced_and_odd_types_refused() -> None:
-    import numpy as np
-
     led = DoFLedger()
     led.author_choice("a", np.float64(0.25), "from the reference")
     led.author_choice("b", np.int64(7), "from the reference")
@@ -493,12 +766,23 @@ def test_dof_numpy_values_coerced_and_odd_types_refused() -> None:
         led.author_choice("c", [1, 2], "a list is not a constant")  # type: ignore[arg-type]
 
 
-def test_label_refuses_impossible_dates() -> None:
-    ids = _items("a")
-    ev = _ref("ev", "evaluation", ids)
-    led = ExposureLedger()
-    led.register(ev, ids)
-    with pytest.raises(RoleError, match="date"):
-        led.label(ev, earliest_item_date="2026-13-40")
-    with pytest.raises(RoleError, match="date"):
-        led.label(ev, _Exposure("claimed-none", "20250101", evidence="card"))
+def test_dof_json_roundtrip_strict() -> None:
+    led = DoFLedger()
+    led.author_choice("nan-default", float("nan"), "upstream default")
+    led.author_choice("tiny", 1e-300, "upstream default")
+    led.author_choice("flag", True, "upstream default")
+    led.fitted("scale")
+    d = canonical_loads(canonical_dumps(led.to_json()))
+    back = DoFLedger.from_json(d)
+    assert canonical_dumps(back.to_json()) == canonical_dumps(led.to_json())
+    assert back.dof == 4
+    for bad in (
+        {**d, "extra": 1},
+        {**d, "version": "v0"},
+        {**d, "fitted": ["scale", "scale"]},
+        {**d, "author_choices": [{"name": "x", "value": 1}]},
+        {**d, "author_choices": [{"name": "x", "value": [1], "why": "w"}]},
+        [],
+    ):
+        with pytest.raises(RoleError):
+            DoFLedger.from_json(bad)
