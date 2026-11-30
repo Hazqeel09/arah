@@ -112,3 +112,10 @@ __all__ = [
     "weight_function",
     "zeros",
 ]
+
+# Register the built-in `imported_lazy` construction kind without eagerly importing
+# POSIX-specific donor handle modules or `arah.store`.
+import importlib as _importlib
+
+_importlib.import_module("arah.donor.lazy")
+del _importlib

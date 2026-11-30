@@ -16,17 +16,17 @@ from __future__ import annotations
 
 import hmac
 import math
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass
 from types import MappingProxyType
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
 from arah import tensor_id
 from arah._util import HEX64_RE
-from arah.donor.handle import Donor
-from arah.errors import ArahError, DonorDigestError, DonorError, RecipeError
+from arah.errors import ArahError, DonorDigestError, DonorError, RecipeError, RegionError
 from arah.recipe.base import (
     Construction,
     FieldError,
@@ -39,6 +39,9 @@ from arah.recipe.external import ImportCache, _check_exact
 from arah.region import Region
 from arah.tensor_id import TensorSpec
 
+if TYPE_CHECKING:
+    from arah.donor.handle import Donor
+
 __all__ = [
     "DonorResolver",
     "ImportedLazy",
@@ -48,6 +51,38 @@ __all__ = [
 _WIDE_INTS = frozenset({torch.int64, torch.uint64})
 
 
+def _donor_cls() -> type[Donor]:
+    """Import :class:`arah.donor.handle.Donor` lazily to keep module import platform-neutral."""
+    from arah.donor.handle import Donor as _Donor
+
+    return _Donor
+
+
+def _check_donor_open(donor: Donor) -> None:
+    """Fail fast with ``donor.closed`` when ``donor`` is a closed handle."""
+    if getattr(donor, "_closed", False):
+        donor._check_open()
+
+
+def _clear_exc_frames(exc: BaseException) -> None:
+    """Clear unwound frame locals on ``exc`` and its cause/context chain.
+
+    Ensures a donor mmap view cannot stay pinned in a traceback frame while an exception
+    object is alive inside a caller's ``except`` block.
+    """
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if cur.__traceback__ is not None:
+            traceback.clear_frames(cur.__traceback__)
+        stack.append(cur.__cause__)
+        stack.append(cur.__context__)
+
+
 def _check_hex64(value: object, field: str) -> str:
     if type(value) is not str or not HEX64_RE.fullmatch(value):
         raise FieldError(field, f"{field} must be 64 lowercase hex characters, got {value!r}")
@@ -55,10 +90,10 @@ def _check_hex64(value: object, field: str) -> str:
 
 
 def _check_tensor_name(value: object, field: str = "name") -> str:
-    if type(value) is not str or not value or not value.strip() or "\x00" in value:
+    if type(value) is not str or "\x00" in value:
         raise FieldError(
             field,
-            f"{field} must be a non-empty string without NUL bytes, got {value!r}",
+            f"{field} must be a string without NUL bytes, got {value!r}",
         )
     try:
         value.encode("utf-8")
@@ -105,18 +140,20 @@ class DonorResolver(ImportCache):
             )
         validated: dict[str, Donor] = {}
         if isinstance(donors, Mapping):
+            donor_cls = _donor_cls() if donors else None
             for key, d in donors.items():
                 if type(key) is not str:
                     raise DonorError(
                         f"DonorResolver mapping keys must be str digests, got {type(key).__name__}",
                         code="donor.invalid",
                     )
-                if not isinstance(d, Donor):
+                if donor_cls is None or not isinstance(d, donor_cls):
                     raise DonorError(
                         f"DonorResolver value for key {key!r} must be a Donor, "
                         f"got {type(d).__name__}",
                         code="donor.invalid",
                     )
+                _check_donor_open(d)
                 if not HEX64_RE.fullmatch(key) or not hmac.compare_digest(key, d.digest):
                     raise DonorDigestError(
                         f"DonorResolver key {key!r} does not match donor.digest {d.digest!r}",
@@ -126,13 +163,22 @@ class DonorResolver(ImportCache):
                     )
                 validated[key] = d
         elif isinstance(donors, Sequence):
+            donor_cls = _donor_cls() if donors else None
             for i, d in enumerate(donors):
-                if not isinstance(d, Donor):
+                if donor_cls is None or not isinstance(d, donor_cls):
                     raise DonorError(
                         f"DonorResolver donors[{i}] must be a Donor, got {type(d).__name__}",
                         code="donor.invalid",
                     )
+                _check_donor_open(d)
                 dg = d.digest
+                if type(dg) is not str or not HEX64_RE.fullmatch(dg):
+                    raise DonorDigestError(
+                        f"DonorResolver donors[{i}].digest must be 64 lowercase hex characters, "
+                        f"got {dg!r}",
+                        code="donor.digest",
+                        path=f"donors[{i}]",
+                    )
                 existing = validated.get(dg)
                 if existing is not None and existing is not d:
                     raise DonorError(
@@ -169,7 +215,8 @@ class DonorResolver(ImportCache):
         """Return the registered :class:`Donor` pinned to ``digest``.
 
         Raises :class:`~arah.errors.DonorDigestError` if ``digest`` is malformed, missing,
-        or disagrees with the handle's digest.
+        or disagrees with the handle's digest, or :class:`~arah.errors.DonorError`
+        (``donor.closed``) if the handle has been closed.
         """
         if type(digest) is not str or not HEX64_RE.fullmatch(digest):
             raise DonorDigestError(
@@ -188,6 +235,7 @@ class DonorResolver(ImportCache):
                     "and register it in DonorResolver"
                 ),
             )
+        _check_donor_open(d)
         if not hmac.compare_digest(d.digest, digest):
             raise DonorDigestError(
                 f"registered donor handle digest {d.digest!r} does not match expected {digest!r}",
@@ -255,17 +303,48 @@ class ImportedLazy(Construction):
                 "build one with imported_lazy(donor, name, region) or deserialize via "
                 "from_json(..., resolve_import=DonorResolver(...))",
             )
-        if not isinstance(donor, Donor):
+        if not isinstance(donor, _donor_cls()):
             raise FieldError(
                 "donor",
                 f"ImportedLazy donor must be a Donor, got {type(donor).__name__}",
             )
+        _check_donor_open(donor)
         if not hmac.compare_digest(donor.digest, self.donor_digest):
             raise DonorDigestError(
                 f"bound donor digest {donor.digest!r} does not match pinned "
                 f"donor_digest {self.donor_digest!r}",
                 code="donor.digest",
                 path="donor",
+            )
+        try:
+            info = donor.info(self.name)
+        except DonorError as e:
+            if e.code == "donor.closed":
+                raise
+            raise FieldError("name", str(e)) from None
+        if info.dtype.is_complex:
+            raise FieldError(
+                "spec",
+                f"donor tensor {self.name!r} has complex dtype {info.dtype}: complex "
+                "tensors cannot be recipe values (recipes are real-valued); split into real "
+                "and imaginary parts separately",
+            )
+        if self.region is None:
+            out_shape = info.shape
+        else:
+            try:
+                out_shape = self.region.shape(info.shape)
+            except RegionError as e:
+                raise FieldError("region", str(e)) from None
+        try:
+            actual_spec = TensorSpec(out_shape, info.dtype)
+        except ArahError as e:
+            raise FieldError("spec", str(e)) from None
+        if actual_spec != self.spec:
+            raise FieldError(
+                "spec",
+                f"donor tensor {self.name!r} has spec {actual_spec.to_json()} "
+                f"but imported_lazy pins {self.spec.to_json()}",
             )
         object.__setattr__(self, "_donor_handle", donor)
 
@@ -324,6 +403,9 @@ class ImportedLazy(Construction):
                 )
             _check_exact(val, f"donor tensor {self.name!r}")
             return val.to(torch.float64, copy=True, memory_format=torch.contiguous_format)
+        except BaseException as exc:
+            _clear_exc_frames(exc)
+            raise
         finally:
             del val
 
@@ -399,6 +481,35 @@ class ImportedLazy(Construction):
                 hint="pass resolve_import=arah.donor.DonorResolver([donor, ...]) to from_json",
             )
         donor = r.resolve_import.donor(donor_dg)
+        try:
+            info = donor.info(name)
+        except DonorError as e:
+            if e.code == "donor.closed":
+                raise
+            raise r.error("name", str(e)) from None
+        if info.dtype.is_complex:
+            raise r.error(
+                "spec",
+                f"donor tensor {name!r} has complex dtype {info.dtype}: complex tensors cannot "
+                "be recipe values (recipes are real-valued)",
+            )
+        if region is None:
+            out_shape = info.shape
+        else:
+            try:
+                out_shape = region.shape(info.shape)
+            except RegionError as e:
+                raise r.error("region", str(e)) from None
+        try:
+            actual_spec = TensorSpec(out_shape, info.dtype)
+        except ArahError as e:
+            raise r.error("spec", str(e)) from None
+        if actual_spec != spec:
+            raise r.error(
+                "spec",
+                f"donor tensor {name!r} has spec {actual_spec.to_json()} "
+                f"but imported_lazy pins {spec.to_json()}",
+            )
         return {
             "donor_digest": donor_dg,
             "name": name,
@@ -417,16 +528,23 @@ def imported_lazy(donor: Donor, name: str, region: object = None) -> ImportedLaz
     exact float64 representability (refusing complex tensors and 64-bit integers with
     ``|v| >= 2**53``), and drops the view immediately so no tensor bytes stay resident.
     """
-    if not isinstance(donor, Donor):
+    if not isinstance(donor, _donor_cls()):
         raise DonorError(
             f"imported_lazy needs a Donor handle, got {type(donor).__name__}",
             code="donor.invalid",
         )
-    if type(name) is not str or not name or not name.strip() or "\x00" in name:
+    if type(name) is not str or "\x00" in name:
         raise DonorError(
-            f"tensor name must be a non-empty string without NUL bytes, got {name!r}",
+            f"tensor name must be a string without NUL bytes, got {name!r}",
             code="donor.invalid",
         )
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DonorError(
+            "tensor name contains a lone surrogate; must be valid UTF-8",
+            code="donor.invalid",
+        ) from None
     info = donor.info(name)
     if info.dtype.is_complex:
         raise RecipeError(
@@ -446,6 +564,9 @@ def imported_lazy(donor: Donor, name: str, region: object = None) -> ImportedLaz
         _check_exact(val, f"donor tensor {name!r}")
         spec = TensorSpec(tuple(val.shape), val.dtype)
         dg = tensor_id.digest(val)
+    except BaseException as exc:
+        _clear_exc_frames(exc)
+        raise
     finally:
         del val
 
