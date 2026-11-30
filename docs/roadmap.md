@@ -32,7 +32,7 @@ Every phase below is one part of a single loop. Training has a fixed shape: data
 |---|---|---|
 | Random initialisation | **Written structure**: recipes, inherited donor parts, compiled programs, exact math | Phases 1, 5, 7 |
 | Loss on a batch | **Contracts plus a three-tier evaluation**: practice, gate and a sealed holdout | Phases 3, 8 |
-| Gradient | **Located feedback.** Which region, unit or constant causes which failures, measured by forward-only attribution, ablation and probes, and written as fix-it errors the LLM can act on | Phases 3, 7, 8 |
+| Gradient | **Located feedback (Phase 8b).** Which region, unit or constant causes which failures, measured by forward-only attribution, ablation and probes, and written as fix-it errors the LLM can act on | Phases 3, 7, 8 |
 | Optimizer step | **A proposed edit with a reason**: an overlay (set, add or mul), a transplant, growth, or a closed-form solve that arah computes and labels as *fitted* | Phases 2, 7 |
 | Early stopping, regularisation, model selection | **Anytime-valid gates against matched-noise controls**, a capacity diagnosis, selection-deflated curves, and value-of-information stopping | Phases 3, 8, capacity |
 | Loss curve | **Honest curves**: gate best-so-far against the control band, with sealed-holdout markers | Phase 8 |
@@ -390,6 +390,72 @@ Licensing is out of scope. The project using arah owns license compliance for it
       - Y with X is non-inferior to a frontier model with a naive harness on the sealed holdout;
       - it beats random search on each task;
       - its false-commit rate on null tasks is no higher than the frontier's.
+
+## Phase 8b: Located feedback, the part that replaces the gradient (⬜)
+
+**Goal.** Tell the LLM *where* the errors are, *which* units, regions or constants cause them, *which numbers are right*, and *which need tuning, in which direction and by about how much*. Do it with forward-only causal measurement and closed-form math, not gradient descent.
+
+**Evidence.**
+- Locating the error is what matters. Given an error's location, LLMs fix far more: +43.9 points, against +20.4 with a random location ([Tyen et al.](https://arxiv.org/abs/2311.08516)).
+- Several candidate locations beat one. [FLARE](https://arxiv.org/abs/2606.03852) took DeepSeek-V4-Flash from 76.6 to 89.7 on LiveCodeBench by searching 10 candidate locations instead of one. The same study found no evidence that small models gain more (Qwen3-8B got worse).
+- LLM-written critique was the *worst* feedback type tested ([FeedbackEval](https://arxiv.org/abs/2504.06939)). So **arah computes the feedback; the LLM does not write it**.
+- We found no tool that gives a weight-writing LLM located feedback with controls and multiple-testing correction. The pieces exist separately; arah combines them. *Beyond current practice.*
+
+**Design (`arah.feedback`).**
+
+1. **Findings, not prose.**
+   - Each epoch, arah emits ranked findings, one per line, each with:
+     - a location;
+     - an effect size with an interval;
+     - the matched control;
+     - an e-value;
+     - stability across a split;
+     - a suggested edit family;
+     - what was already tried there.
+   - Showing what was already tried counters models' resistance to feedback ([2506.11930](https://arxiv.org/abs/2506.11930)).
+   - Proposals cite the findings they address (`addresses="F9"`), and arah tracks which kinds of finding actually lead to committed edits.
+2. **Forward-only causal measurement is the core.**
+   - Methods: activation patching, mean and resample ablation, and Shapley values over ablations.
+   - Gradient approximations such as attribution patching only decide what to test first. The [MIB benchmark](https://arxiv.org/abs/2504.13151) shows they approximate causal effects poorly, so a gradient-only finding stays unconfirmed until an ablation confirms it.
+   - Faulty units are found by **group testing over pooled ablations**: pooling pays only below about 31% prevalence, and at least log₂C(N,d) tests are needed (formal catalogue). Each hit is then confirmed alone.
+3. **"Is this number right?"**
+   - For every constant that is the author's choice or fitted, arah takes paired central differences per practice item, under an anytime-valid confidence sequence on slope and curvature.
+   - The verdict is one of: *tune up*, *tune down*, *locally optimal at resolution h*, *unused*, or *inconclusive*, with an approximate step size and its interval.
+   - Cost: 2 forward passes per constant per item.
+   - Published or derived constants, and anything under an exact contract, are reported by contract status instead.
+4. **arah does the numeric tuning; the LLM never types tuned numbers.** The LLM *requests* an operation and arah runs it, recording it as *fitted* with its degrees of freedom. Available operations:
+   - a guarded 1-D sweep;
+   - a ridge head, with the penalty chosen by exact leave-one-out, as RanPAC does ([2307.02251](https://arxiv.org/abs/2307.02251));
+   - OBS-style layer reconstruction from activation covariance ([OBC](https://arxiv.org/abs/2208.11580));
+   - bias correction ([Nagel et al.](https://arxiv.org/abs/1906.04721)).
+
+   A **fitted-degrees-of-freedom ledger** shows the expected spurious fit accumulated across the run, so overfitting by stacking fits is visible. MEMIT-style edits are split: the closed-form update is *fitted*, and gradient-optimised targets are *gradient-informed*.
+5. **Zeroth-order methods only where they are cheap.**
+   - They are used for single constants and small regions.
+   - MeZO needed about 100× the steps of fine-tuning ([2305.17333](https://arxiv.org/abs/2305.17333)). Repeated evolution-strategies updates count as *training* ([2509.24372](https://arxiv.org/abs/2509.24372)) and are not allowed.
+   - arah keeps only one-off low-rank probes that test whether a region has *any* improving direction.
+6. **Capacity and overfitting without training curves.** Signals used:
+   - a probe ceiling: a closed-form probe on cached activations, compared with the current head;
+   - learning curves over practice-set size for fitted parts;
+   - effective rank of activations;
+   - dead units;
+   - the practice–gate gap;
+   - the effect of reverting each committed edit.
+
+   These feed `diagnose_capacity`.
+7. **Every signal is validated before the LLM sees it.**
+   - Matched random, permutation and placebo controls.
+   - e-BH across the findings in an epoch.
+   - Split-half stability.
+   - Sensitivity to the ablation method.
+   - Selection-deflated effects (Goodhart bounds).
+   - A check that a smooth stand-in metric points the same way as the true metric (the surrogate-paradox cone) before it is used to choose a direction.
+
+   Slice discovery proposes *hypotheses*. The best 2022 method recovered only 36% of planted slices ([Domino](https://arxiv.org/abs/2203.14960)), so a slice must be confirmed on held-back practice data before it becomes a finding.
+8. **Budget and isolation.**
+   - Feedback gets a fixed share of each epoch's forward passes, for example 25%. The preflight planner reports how many units and constants that share can decide.
+   - Feedback runs on *practice* data only, split into a finding half and a confirming half. The gate and the sealed holdout never feed findings.
+9. **arah-bench measures it.** A "no feedback" arm runs at matched forward passes, and null tasks count false findings. Whether this closes the mid-tier gap on weight-space tasks is still unmeasured, and arah reports that honestly.
 
 ## Cross-cutting: written models must not stay too small
 
