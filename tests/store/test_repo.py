@@ -64,7 +64,6 @@ def new_store(tmp_path: Path, **kw: Any) -> Store:
 
 def make_commit(store: Store, parents: tuple[str, ...] = (), why: str = "edit") -> str:
     store.put_json(TreeObject({}))
-    changes = store.put_json(Changes({}))
     c = Commit(
         parents,
         EMPTY_TREE_OID,
@@ -78,7 +77,7 @@ def make_commit(store: Store, parents: tuple[str, ...] = (), why: str = "edit") 
         GradientInfo("unknown", 0, (), 0, None, True),
         Harness(),
         CheckResults(True, "full", (), (), "record"),
-        changes,
+        (),  # nothing changed: no changes parts
         (),
         {},
     )
@@ -265,7 +264,7 @@ def test_put_json_round_trips_through_parse(
         raise StoreCorruptError("cannot read back", path=oid)
 
     monkeypatch.setattr(repo_mod, "parse_object", refuse)
-    changes = Changes({})
+    changes = Changes({"w": _change()})
     with pytest.raises(StoreError):
         s.put_json(changes)
     assert not s.has_json(changes.oid)
@@ -1254,9 +1253,7 @@ def test_symlinked_intermediate_directories_everywhere(tmp_path: Path) -> None:
 def _change() -> Any:
     from arah.store.objects import TensorChange
 
-    return TensorChange(
-        "added", 1, None, None, None, None, False, {"kept": 0, "added": 0, "removed": 0}
-    )
+    return TensorChange("added", 1, *(None,) * 7, False, {"kept": 0, "added": 0, "removed": 0})
 
 
 SWAP_STEPS = range(1, 16)
@@ -1990,11 +1987,12 @@ def test_directory_at_a_json_object_path_is_replaced(tmp_path: Path) -> None:
     p.mkdir(parents=True)
     assert s.put_json(obj) == obj.oid
     assert p.read_bytes() == obj.to_bytes()
-    q = _json_path(s, Changes({}).oid)
+    other = Changes({"v": _change()})
+    q = _json_path(s, other.oid)
     q.mkdir(parents=True)
     (q / "inside").write_text("x")
     with pytest.raises(StoreCorruptError, match="non-empty directory"):
-        s.put_json(Changes({}))
+        s.put_json(other)
 
 
 # --------------------------------------------------------------------------- fix round 4

@@ -115,8 +115,9 @@ class StoreCorruptError(StoreError):
 class TransactionError(ArahError):
     """An edit transaction was refused or failed (codes ``edit.audit``, ``edit.drift``,
     ``edit.out_of_band``, ``edit.claims``, ``edit.limits``, ``edit.alarm``, ``edit.empty``,
-    ``edit.untracked``, ``edit.dirty``, ``edit.staging``, ``edit.tracked`` (already tracked
-    elsewhere), ``edit.invalid`` (a bad argument); default ``edit.error``)."""
+    ``edit.untracked``, ``edit.dirty``, ``edit.staging``, ``edit.stats`` (bad statistics input
+    or policy), ``edit.tracked`` (already tracked elsewhere), ``edit.invalid`` (a bad
+    argument); default ``edit.error``)."""
 
     default_code = "edit.error"
 

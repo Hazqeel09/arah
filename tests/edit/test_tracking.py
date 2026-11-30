@@ -35,7 +35,6 @@ from arah.edit.tracking import (
 from arah.errors import TransactionError
 from arah.recipe import eye, full, zeros
 from arah.store import (
-    Changes,
     CheckResults,
     Commit,
     GradientInfo,
@@ -97,7 +96,7 @@ def commit_model(store: Store, model: nn.Module, branch: str = "main") -> str:
         GradientInfo("unknown", 0, (), 0, None, True),
         Harness(),
         CheckResults(True, "full", (), (), "record"),
-        store.put_json(Changes({})),
+        (),  # nothing changed: a commit with no tensor changes lists no changes parts
         (),
         {},
     )
