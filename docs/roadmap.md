@@ -11,6 +11,19 @@ Each item below names the **failure it prevents** and the **evidence** behind it
 
 Status legend: ✅ done · 🔨 in progress · ⬜ planned.
 
+## Lineage, and what is actually new
+
+- **Networks that write networks' weights are old.** Schmidhuber's 1991 *fast weight programmers* had a slow network learn to program another network's weights through outer products ([overview](https://people.idsia.ch/~juergen/fast-weight-programmer-1991-transformer.html)). Linear Transformers have been shown to be fast weight programmers ([Schlag, Irie & Schmidhuber 2021](https://arxiv.org/abs/2102.11174)). Compilers such as Tracr and ALTA write weights from programs. arah does not claim the idea.
+- **What is new is the programmer and its accountability.** An LLM, a person or a mathematical derivation now writes the weights, through recipes that a human or tool can read. arah's contribution is the engineering that makes those weights trustworthy:
+  - provenance down to the region of a weight;
+  - claims the author cannot promote themselves;
+  - bit-identical rebuilds;
+  - detection of hidden training;
+  - honest evaluation with controls;
+  - theorem links that are actually checked.
+
+  None of the systems above provides this layer.
+
 ---
 
 ## Phase 1: Core (🔨)
@@ -109,10 +122,24 @@ This phase replaces the training loop with an inspect → propose → check → 
 
 **What these methods share.** Both work at inference time in **activation space**, and both rely on quantities fitted from data: means, rotations, least-squares maps and layer choices. Neither changes weights. Both papers are explicit that they are empirical, and the blog's scale formula as published reads inverted relative to its stated goal.
 
+**Prior art, credited honestly.** The core alignment math is not new, and arah should not present it as new:
+
+- [Bansal, Nakkiran & Barak 2021](https://arxiv.org/abs/2106.07682) introduced **model stitching**: a small stitch layer, trained by gradient descent, joins two networks. Independently trained networks stitch with little loss. That paper also notes that a learned 1×1 stitcher can be folded into the neighbouring weights. [Mai et al., CVPR 2026](https://zheda-mai.github.io/Model-Stitch/) extends stitching to vision foundation models.
+- [Moschella et al., ICLR 2023](https://arxiv.org/abs/2209.15430) introduced **relative representations**. Each embedding is described by its cosine similarity to a set of anchor points, which needs no fitted map and is invariant to rotation and rescaling.
+- [Maiorca et al., NeurIPS 2023](https://arxiv.org/abs/2311.00664) gave **closed-form latent translation** from parallel anchors (least squares, orthogonal Procrustes via SVD). They found the transformation "mostly orthogonal".
+- [Achara et al. 2026](https://arxiv.org/abs/2602.06205) aligned **N models at once** through a shared universe space, using generalized Procrustes analysis.
+- [Bakker & Louizos 2026](https://arxiv.org/abs/2610.28366) moved **probes between LLMs** through anchored relative representations, with no learned map.
+- [Latent Cache Flow 2026](https://arxiv.org/abs/2605.22863) learns a translation between LLM KV caches. It is gradient-trained and marked *patent pending*; arah will not implement it.
+
+Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** (functional transfer of facts and capabilities, chaining, the similarity-versus-function gap). The closed-form map itself is prior art.
+
 **What arah adds:**
 
 1. **Alignment as a provenance-carrying fitted artifact.**
-   - `arah.align` implements the published closed-form maps: Procrustes with scale, whitened rotation, low-rank least squares, and the unpaired Wasserstein Procrustes.
+   - `arah.align` implements the published closed-form maps:
+     - pairwise: Procrustes with scale, whitened rotation, low-rank least squares, and the unpaired Wasserstein Procrustes;
+     - **N-model generalized Procrustes**, so that any pair map is the composition Ωₘ Ωₙᵀ through one universe and is consistent by construction;
+     - **relative representations**, which use anchors and no fitted map, and are recorded as *derived* once the anchor set is pinned by hash.
    - Each fit is a sealed record: digests of both checkpoints, layer pair, token position, fit-data hash, centering means, and the full hyperparameter search history. Dev-set queries are counted by the holdout guard.
    - Its origin is **fitted**, so it can never pass as written weights.
    - The scale is derived from its stated objective and checked by a contract. It is not copied from the blog's rendered formula.
