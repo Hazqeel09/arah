@@ -89,6 +89,8 @@ from __future__ import annotations
 import threading
 import weakref
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, cast
 
 import torch
@@ -97,6 +99,7 @@ from torch.utils.hooks import RemovableHandle
 
 from arah._io import model_schema
 from arah.drift import drift_report
+from arah.edit._index import ModelIndex
 from arah.errors import ArahError, StoreError, TransactionError
 from arah.module import WeightRecord, _groups, _unwrap, records
 from arah.store.objects import GRAD_PRESENT_MAX, GradientInfo, RecordObject, TreeEntry
@@ -104,6 +107,7 @@ from arah.store.repo import Store, check_branch
 
 __all__ = [
     "STALE_GRAD_HINT",
+    "CommittedState",
     "Tracker",
     "assert_matches_committed",
     "gradient_info",
@@ -116,6 +120,23 @@ __all__ = [
 ]
 
 _TRACKER = "_arah_tracker"
+
+
+@dataclass(frozen=True)
+class CommittedState:
+    """What a tracker knows about its branch, replaced whole by every commit.
+
+    * ``head``: the commit the model last matched (None while the branch is unborn);
+    * ``committed``: ``{name: (record, record object id)}`` at ``head`` (read-only);
+    * ``index``: the model's fingerprint right after that commit
+      (:class:`~arah.edit._index.ModelIndex`), or None when it is not known (after
+      :func:`track`, or a copy), which makes the next commit check everything.
+    """
+
+    head: str | None
+    committed: Mapping[str, tuple[WeightRecord, str]]
+    index: ModelIndex | None = None
+
 
 STALE_GRAD_HINT = (
     "arah never clears .grad: a .grad left from earlier gradient work keeps the label "
@@ -162,9 +183,8 @@ class Tracker:
     """
 
     branch: str
-    head: str | None
-    committed: dict[str, tuple[WeightRecord, str]]
     dirty: bool
+    needs_sync: bool
     model: _ModelRef
 
     def __init__(
@@ -172,14 +192,16 @@ class Tracker:
         store: Store | None,
         branch: str,
         head: str | None,
-        committed: dict[str, tuple[WeightRecord, str]],
+        committed: Mapping[str, tuple[WeightRecord, str]],
         model: _ModelRef,
     ) -> None:
         self._store = store
         self.branch = branch
-        self.head = head
-        self.committed = committed
+        self._state = CommittedState(head, MappingProxyType(dict(committed)))
         self.dirty = False
+        self.needs_sync = False
+        """Set when re-syncing the gradient hooks failed after a commit; the next edit
+        re-syncs them first."""
         self.model = model
         self._lock = threading.Lock()  # the counters
         self._sync_lock = threading.Lock()  # the hook tables (forward may run in threads)
@@ -202,6 +224,23 @@ class Tracker:
 
     def __repr__(self) -> str:
         return f"Tracker(branch={self.branch!r}, head={self.head!r}, dirty={self.dirty})"
+
+    @property
+    def state(self) -> CommittedState:
+        """The committed state (head, records and model index), one immutable object:
+        a commit replaces it in a single assignment, so readers never see a head with
+        another commit's records."""
+        return self._state
+
+    @property
+    def head(self) -> str | None:
+        """The branch's commit the model last matched (None while the branch is unborn)."""
+        return self._state.head
+
+    @property
+    def committed(self) -> Mapping[str, tuple[WeightRecord, str]]:
+        """``{name: (record, record object id)}`` as of :attr:`head` (read-only)."""
+        return self._state.committed
 
     # ---- fields
 
@@ -332,15 +371,35 @@ class Tracker:
         model: nn.Module,
         head: str | None,
         committed: Mapping[str, tuple[WeightRecord, str]],
+        *,
+        index: ModelIndex | None = None,
+        sync: bool = True,
     ) -> None:
-        """Record a successful commit: the new ``head`` and ``committed`` state, ``dirty``
-        cleared, counters reset, and hooks re-synced for parameters added since."""
+        """Record a successful commit.
+
+        First, in one assignment, the new :class:`CommittedState` (``head``, ``committed``
+        and the model ``index`` the next commit compares against); ``dirty`` is cleared.
+        Then the gradient counters are reset and (``sync``) the hooks re-synced for
+        parameters added since. Those two steps come after the commit is recorded: if one
+        fails, :attr:`needs_sync` is set (the next edit re-syncs first) and the error
+        propagates, but the new state stays.
+        """
         model = self._require(model)
-        self.head = head
-        self.committed = dict(committed)
+        frozen = (
+            committed
+            if isinstance(committed, MappingProxyType)
+            else MappingProxyType(dict(committed))
+        )
+        self._state = CommittedState(head, frozen, index)
         self.dirty = False
-        self.reset_gradient_counters()
-        self.sync_hooks(model)
+        try:
+            self.reset_gradient_counters()
+            if sync:
+                self.sync_hooks(model)
+        except BaseException:
+            self.needs_sync = True
+            raise
+        self.needs_sync = False
 
 
 class _SyncHook:

@@ -994,6 +994,18 @@ class _Atomic:
                 out[s.step] = s.old_values
         return out
 
+    def keep(self) -> None:
+        """Make the applied batch final: drop the snapshots and close, so leaving the with
+        block never rolls back, whatever it raises (the commit point of a transaction).
+        Idempotent once kept; :class:`~arah.errors.AuthoringError` if the batch was not
+        applied or was rolled back."""
+        if self._state == "closed":
+            return
+        if self._state != "applied":
+            raise AuthoringError(f"{self.name}: nothing to keep (the apply is {self._state})")
+        self._snaps = None
+        self._state = "closed"
+
     def rollback(self, reason: str) -> None:
         """Undo the whole applied batch (a failed check, a lost ref update).
 

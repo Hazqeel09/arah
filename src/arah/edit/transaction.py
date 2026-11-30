@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import math
 import time
+import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -92,6 +93,7 @@ from arah.module import (
     Kind,
     WeightDecl,
     WeightRecord,
+    _Atomic,
     _atomic,
     _Group,
     _groups,
@@ -300,6 +302,7 @@ class Transaction:
         self._commit_id: str | None = None
         self._changes: Mapping[str, TensorChange] | None = None
         self._parts: tuple[Changes, ...] = ()
+        self._notes: list[str] = []
 
     def __repr__(self) -> str:
         return (
@@ -334,13 +337,21 @@ class Transaction:
         self.commit_id  # noqa: B018  # raises before a commit
         return self._parts
 
+    @property
+    def notes(self) -> tuple[str, ...]:
+        """What went wrong after the commit point without undoing the commit (for example
+        re-syncing the gradient hooks failed; each note is also issued as a
+        ``RuntimeWarning``)."""
+        return tuple(self._notes)
+
     # ---- context manager
 
     def __enter__(self) -> Transaction:
         if self._state != "new":
             raise _invalid("a transaction can be entered only once; open a new one with edit()")
         self._entry_checks()
-        self._entry = records(self.model)
+        if self.tracker.head is None:  # an unborn branch compares with the entry state
+            self._entry = records(self.model)
         self._state = "open"
         return self
 
@@ -353,7 +364,8 @@ class Transaction:
         try:
             self._commit()
         except BaseException:
-            self._state = "failed"
+            # Past the commit point the commit stands, whatever was raised after it.
+            self._state = "failed" if self._commit_id is None else "committed"
             raise
         self._state = "committed"
 
@@ -624,6 +636,9 @@ class Transaction:
                 code="edit.dirty",
                 hint="restore it (arah.checkout, or a checkpoint) before editing",
             )
+        if t.needs_sync:  # a hook re-sync failed after the last commit: retry it first
+            t.sync_hooks(self.model)
+            t.needs_sync = False
         if t.head is not None:
             assert_matches_committed(t, self.model)
 
@@ -714,6 +729,9 @@ class Transaction:
                 for obj in prepared.objects:
                     store.put_json(obj)
                 commit_oid = store.put_json(prepared.commit)
+                # From here a failure may come after the ref moved: the guard (run first
+                # when the stack unwinds) re-reads the branch and keeps the commit if so.
+                stack.push(self._ref_guard(at, commit_oid, prepared))
                 # 8. move the branch (a conflict propagates: the stack rolls the model back)
                 store.update_ref(
                     tracker.branch,
@@ -722,18 +740,75 @@ class Transaction:
                     author=self.author_name,
                     message=_subject(self.why, head is None),
                 )
+                at.keep()  # THE COMMIT POINT: the model keeps the new state from here on
+                # 9. the transaction's results, then the tracker
+                self._finish(commit_oid, prepared)
         except BaseException as e:
-            if _rollback_failed(e):
+            if self._commit_id is None and _rollback_failed(e):
                 tracker.dirty = True
             raise
-        # 9. the tracker
-        tracker.mark_committed(model, commit_oid, prepared.committed)
-        self._commit_id = commit_oid
+
+    def _ref_guard(
+        self, at: _Atomic, commit_oid: str, prepared: _Prepared
+    ) -> Callable[[type[BaseException] | None, BaseException | None, object], bool]:
+        """An exit callback for the failure paths after the commit's objects are written.
+
+        If the branch is at ``commit_oid`` (the ref moved before the failure: a
+        ``store.durability`` error after the rename, or an interrupt anywhere after it), the
+        commit happened: keep the model's new state, finish the bookkeeping, and let the
+        error propagate (with a note). Otherwise the stack rolls the model back. If the
+        branch cannot be read, the model's state is unknown and the tracker is marked
+        ``dirty``."""
+        tracker, store = self.tracker, self.tracker.store
+
+        def guard(
+            exc_type: type[BaseException] | None, exc: BaseException | None, tb: object
+        ) -> bool:
+            if exc is None:
+                return False
+            try:
+                moved = store.branches().get(tracker.branch) == commit_oid
+            except Exception:
+                tracker.dirty = True  # the rollback below may undo a commit that happened
+                return False
+            if not moved:
+                return False
+            at.keep()
+            self._finish(commit_oid, prepared)
+            if isinstance(exc, StoreError) and exc.code == "store.durability":
+                exc.add_note(
+                    f"arah: commit {commit_oid} is recorded (the branch points at it and the "
+                    "model and tracker keep it), but it may not be durable until the store's "
+                    "directories are synced"
+                )
+            else:
+                exc.add_note(f"arah: commit {commit_oid} is recorded; the model keeps it")
+            return False
+
+        return guard
+
+    def _finish(self, commit_oid: str, prepared: _Prepared) -> None:
+        """After the commit point (idempotent): the transaction's results first, then the
+        tracker's new state in one assignment, then counters and hooks, whose failure is
+        a note (a warning), never a failed commit."""
+        if self._commit_id is not None:
+            return
         merged: dict[str, TensorChange] = {}
         for part in prepared.parts:
             merged.update(part.tensors)
         self._changes = MappingProxyType(merged)
         self._parts = prepared.parts
+        self._commit_id = commit_oid
+        try:
+            self.tracker.mark_committed(self.model, commit_oid, prepared.committed)
+        except Exception as e:
+            note = (
+                f"commit {commit_oid} is recorded, but updating the tracker's gradient "
+                f"counters or hooks failed ({type(e).__name__}: {e}); they are re-synced at "
+                "the next edit"
+            )
+            self._notes.append(note)
+            warnings.warn(note, RuntimeWarning, stacklevel=4)
 
     def _check_and_build(
         self,

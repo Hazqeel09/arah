@@ -19,7 +19,7 @@ import arah
 from arah import _fpenv, author, buffer, weight
 from arah.claims import exact
 from arah.drift import drift
-from arah.edit import transaction
+from arah.edit import tracking, transaction
 from arah.edit.checks import (
     CommitLimits,
     VerifierResult,
@@ -33,6 +33,7 @@ from arah.errors import (
     AuthoringError,
     RollbackError,
     StoreConflictError,
+    StoreError,
     TransactionError,
 )
 from arah.recipe import from_function as from_fn
@@ -916,3 +917,118 @@ def test_cuda_model_commit(store: Store) -> None:
     with pytest.raises(TransactionError):
         run()
     assert_state(m, before)
+
+
+# --------------------------------------------------------------------------- the commit point
+
+
+def _assert_committed(store: Store, m: nn.Module, value: float) -> None:
+    """The model kept the new bits, the tracker follows the branch, and editing goes on."""
+    assert m.w[0, 0].item() == value
+    head = store.branches()["main"]
+    assert tracker_of(m).head == head
+    assert not tracker_of(m).dirty
+    assert (
+        store.flat_tree(store.commit(head or "").tree)["w"].record
+        == (tracker_of(m).committed["w"][1])
+    )
+    with m.edit("next", author="a") as tx:
+        tx.overlay("w", (3, 3), full(9.0), why="go on")
+    assert store.branches()["main"] == tx.commit_id
+
+
+@pytest.mark.parametrize("failure", ["durability", "interrupt"])
+def test_failure_after_the_ref_moved_keeps_the_commit(
+    store: Store, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    m = tracked(store)
+    real = Store.update_ref
+
+    def moved_then_failed(self: Store, *a: Any, **k: Any) -> None:
+        real(self, *a, **k)
+        if failure == "durability":
+            raise StoreError("simulated directory fsync failure", code="store.durability")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Store, "update_ref", moved_then_failed)
+    expected = StoreError if failure == "durability" else KeyboardInterrupt
+    with pytest.raises(expected) as e, m.edit("x", author="a") as tx:
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+    monkeypatch.undo()
+    assert tx.state == "committed"
+    assert tx.commit_id == store.branches()["main"]
+    if failure == "durability":
+        assert any("recorded" in n and "durable" in n for n in e.value.__notes__)
+    _assert_committed(store, m, 5.0)
+
+
+def _interrupt_after_update_ref(m: nn.Module, k: int, value: float) -> tuple[bool, str]:
+    """Commit one overlay, raising KeyboardInterrupt at the ``k``-th line event of
+    ``Transaction._commit`` after ``update_ref`` returned. Returns (fired, commit id)."""
+    real = Store.update_ref
+    state = {"returned": False, "seen": 0, "fired": False}
+
+    def tracing_update_ref(self: Store, *a: Any, **kw: Any) -> None:
+        real(self, *a, **kw)
+        state["returned"] = True
+
+    def tracer(frame: Any, event: str, arg: Any) -> Any:
+        if frame.f_code is not transaction.Transaction._commit.__code__:
+            return None
+        if event == "line" and state["returned"] and not state["fired"]:
+            if state["seen"] == k:
+                state["fired"] = True
+                raise KeyboardInterrupt
+            state["seen"] += 1
+        return tracer
+
+    Store.update_ref = tracing_update_ref  # type: ignore[method-assign]
+    sys.settrace(tracer)
+    try:
+        with m.edit(f"line {k}", author="a") as tx:
+            tx.overlay("w", (0, 0), full(value), why="x")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.settrace(None)
+        Store.update_ref = real  # type: ignore[method-assign]
+    assert state["returned"]
+    return bool(state["fired"]), tx.commit_id
+
+
+def test_interrupt_at_every_line_after_update_ref(store: Store) -> None:
+    m = tracked(store)
+    k = 0
+    while True:
+        fired, commit = _interrupt_after_update_ref(m, k, float(10 + k))
+        assert commit == store.branches()["main"], k
+        assert m.w[0, 0].item() == float(10 + k), k
+        assert tracker_of(m).head == commit, k
+        assert not tracker_of(m).dirty, k
+        if not fired:
+            break
+        k += 1
+    assert k >= 2  # at least the commit point and the bookkeeping were interrupted
+    _assert_committed(store, m, float(10 + k))
+
+
+def test_hook_sync_failure_after_the_commit_is_a_note(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = tracked(store)
+
+    def broken(self: Any, model: nn.Module, *, prune: bool = True) -> None:
+        raise RuntimeError("hooks are broken")
+
+    with pytest.warns(RuntimeWarning, match="hooks are broken"), m.edit("x", author="a") as tx:  # noqa: PT031
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+        monkeypatch.setattr(tracking.Tracker, "sync_hooks", broken)  # after the entry checks
+    monkeypatch.undo()
+    assert tx.state == "committed"
+    assert any("hooks are broken" in n for n in tx.notes)
+    assert tracker_of(m).head == tx.commit_id == store.branches()["main"]
+    assert tracker_of(m).needs_sync
+    with m.edit("next", author="a") as tx2:
+        tx2.overlay("w", (1, 1), full(5.0), why="x")
+    assert not tracker_of(m).needs_sync
+    assert tx2.notes == ()
