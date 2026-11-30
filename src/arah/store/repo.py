@@ -40,18 +40,22 @@ makes the others give up after :attr:`Store.lock_timeout` seconds (``store.locke
 flock its parent holds alive after the parent releases it; and only the forking thread
 survives in the child, so a thread lock another thread held at the fork would stay held
 forever. The first :class:`Store` a process creates installs one process-level hook,
-``os.register_at_fork``. In the child it closes the LOCK descriptors the parent's stores
-held or were taking (dropping only the child's reference) and marks them not held, and it
-gives every live store (and the module) fresh thread locks, a running-operation count of
-the forking thread's own operations only, and an empty cache. The child then waits for the
-flock like any other process. Nothing is installed on import, nor in a process that never
-creates a store.
+``os.register_at_fork``, without taking any lock. In the child it closes the LOCK
+descriptors the parent's stores held, were taking or were releasing (dropping only the
+child's reference; a descriptor number is closed only while it still names LOCK) and marks
+them not held, and it gives every live store fresh thread locks, a running-operation count
+of the forking thread's own operations only, and an empty cache. The child then waits for
+the flock like any other process. Nothing is installed on import, nor in a process that
+never creates a store.
 
-An update appends its reflog line (fsynced) before it renames the ref into place. A
-failure before the rename takes the line back; a failure after it (fsyncing the
-directory) leaves the ref moved and the line kept, and raises ``store.durability``
-naming the new value. Branch names may be ``/``-separated (``run-7/island-3``); as in git,
-a name cannot be both a branch and a directory of branches. Deleting a branch deletes its
+An update appends its reflog line (fsynced) before it renames the ref into place; a new
+branch's first line is written whole into ``tmp/`` and renamed into place instead, so a
+crash never leaves an empty or torn reflog at its final name. A failure or an interrupt
+before the ref's rename takes the line back (it is re-raised, never swallowed); a failure
+after it (fsyncing the directory) leaves the ref moved and the line kept, and raises
+``store.durability`` naming the new value. Branch names may be ``/``-separated
+(``run-7/island-3``); as in git, a name cannot be both a branch and a directory of
+branches. Deleting a branch deletes its
 reflog (as git does). What a crash can leave on a branch's path (empty directories, stray
 ``.tmp-`` ref files, a reflog with no ref) never blocks the name: creating a branch removes
 it under the lock. Only what arah itself writes is removed: a reflog counts only if it
@@ -251,12 +255,9 @@ _TMP_REF_RE = re.compile(rf"{_SEGMENT}\.tmp-[0-9a-f]{{16}}")
 # other process. Holds nothing outside a `locked()` block.
 _held = threading.local()
 
-# For the at-fork hook (see the module docstring), registered once, by the first Store
-# created in the process (never on import). _LIVE: every open Store; _LOCKED: the Stores
-# whose LOCK descriptor this process holds (or is taking: tracked before the flock call).
+# For the at-fork hooks (see the module docstring), registered by the first Store created
+# in the process (never on import). _LIVE: every open Store.
 _LIVE: weakref.WeakSet[Store] = weakref.WeakSet()
-_LOCKED: weakref.WeakSet[Store] = weakref.WeakSet()
-_FORK_HOOK = threading.Lock()
 _fork_hook_installed = False
 _fork_generation = 0  # bumped in the parent before every fork
 
@@ -267,30 +268,26 @@ def _before_fork() -> None:
 
 
 def _after_fork_in_child() -> None:
-    """In a forked child (only the forking thread survives): make every lock and counter
-    that another thread of the parent may have held at the fork usable again, and close
-    the LOCK descriptors inherited from the parent's stores (the parent's flocks stay with
-    the parent)."""
-    global _FORK_HOOK, _fork_hook_installed
-    _FORK_HOOK = threading.Lock()
-    _fork_hook_installed = True  # this hook ran, so it is registered in the child too
-    for s in list(_LOCKED):
-        fd, s._lock_fd = s._lock_fd, -1
-        if fd >= 0:
-            os.close(fd)
-    _LOCKED.clear()
-    for s in list(_LIVE):
+    """In a forked child (only the forking thread survives): close every LOCK descriptor
+    inherited from the parent's stores (the parent's flocks stay with the parent), then
+    make every lock and counter another thread of the parent may have held usable again.
+    Idempotent: running it twice (a duplicate registration) changes nothing more."""
+    stores = list(_LIVE)
+    for s in stores:
+        s._drop_inherited_lock()
+    for s in stores:
         s._after_fork()
 
 
 def _install_fork_hook() -> None:
+    """Register the at-fork hooks once. Lock-free (a lock here could itself be held by a
+    thread that does not exist in a forked child): the flag is set after registering, so
+    two threads racing here may both register, which is harmless (the hooks are
+    idempotent)."""
     global _fork_hook_installed
-    if _fork_hook_installed:  # checked first, so the module lock is taken only until then
-        return
-    with _FORK_HOOK:
-        if not _fork_hook_installed:
-            os.register_at_fork(before=_before_fork, after_in_child=_after_fork_in_child)
-            _fork_hook_installed = True
+    if not _fork_hook_installed:
+        os.register_at_fork(before=_before_fork, after_in_child=_after_fork_in_child)
+        _fork_hook_installed = True
 
 
 def _held_keys() -> set[tuple[int, int]]:
@@ -726,6 +723,7 @@ class Store:
         self._thread_lock = threading.RLock()
         self._lock_depth = 0
         self._lock_fd = -1
+        self._lock_key: tuple[int, int] | None = None  # (st_dev, st_ino) of LOCK when held
         self._pid = os.getpid()
         self._state = threading.Lock()  # guards _root_fd, _closing and _inflight
         self._closing = False
@@ -733,6 +731,22 @@ class Store:
         self._local = threading.local()  # per thread: nesting depth of _rootfd
         _install_fork_hook()
         _LIVE.add(self)
+
+    def _drop_inherited_lock(self) -> None:
+        """In a forked child: close the child's copy of this store's LOCK descriptor and
+        mark it not held. The parent may have been releasing it at the fork (closed, but
+        not yet marked): the number is closed only if it still names the LOCK file
+        recorded at acquire (a closed number is EBADF, a reused one another file); no
+        failure here ever stops the rest of the at-fork reset."""
+        fd, key, self._lock_fd = self._lock_fd, self._lock_key, -1
+        if fd < 0:
+            return
+        try:
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == key:
+                os.close(fd)
+        except OSError:
+            pass  # EBADF: the parent had already closed it
 
     def _after_fork(self) -> None:
         """In a forked child (from the at-fork hook): fresh locks, and only the forking
@@ -1053,22 +1067,19 @@ class Store:
             finally:
                 self._lock_depth = 0
                 held.discard(self._key)
-                _LOCKED.discard(self)
-                fd, self._lock_fd = self._lock_fd, -1
-                if fd >= 0:  # -1 in a child whose at-fork hook already closed it
-                    os.close(fd)  # closing the only descriptor releases the flock
+                self._release_lock_fd()
         finally:
             thread_lock.release()
 
     def _acquire_flock(self, flock: ModuleType, deadline: float) -> None:
         """Open ``LOCK`` and take the flock before ``deadline``, as ``self._lock_fd``.
 
-        The descriptor is tracked as held (``_lock_fd`` and ``_LOCKED``) before the first
-        flock call, so a fork at any moment after the flock succeeds finds it and the child
-        drops its copy; on failure it is untracked and closed. A fork by another thread
-        between the open and the tracking (the parent's fork generation moved) could leave
-        an untracked copy in a child, which would keep the flock alive: that descriptor is
-        closed unused and the open repeated."""
+        The descriptor is tracked as held (``_lock_fd``, with the file's identity in
+        ``_lock_key``) before the first flock call, so a fork at any moment after the flock
+        succeeds finds it and the child drops its copy; on failure it is released. A fork by
+        another thread between the open and the tracking (the parent's fork generation
+        moved) could leave an untracked copy in a child, which would keep the flock alive:
+        that descriptor is closed unused and the open repeated."""
         while True:
             generation = _fork_generation
             try:
@@ -1077,13 +1088,16 @@ class Store:
             except OSError as e:
                 raise _os_error(e, "open the store lock") from e
             assert fd is not None  # O_CREAT
+            try:
+                st = os.fstat(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            self._lock_key = (st.st_dev, st.st_ino)
             self._lock_fd = fd
-            _LOCKED.add(self)
             if _fork_generation == generation:
                 break
-            _LOCKED.discard(self)
-            self._lock_fd = -1
-            os.close(fd)
+            self._release_lock_fd()
         try:
             delay = 0.001
             while True:
@@ -1098,11 +1112,19 @@ class Store:
                 except OSError as e:
                     raise _os_error(e, "lock the store") from e
         except BaseException:
-            _LOCKED.discard(self)
-            own, self._lock_fd = self._lock_fd, -1
-            if own >= 0:
-                os.close(own)
+            self._release_lock_fd()
             raise
+
+    def _release_lock_fd(self) -> None:
+        """Close the LOCK descriptor (releasing the flock), then mark it not held. In this
+        order a fork at any moment still finds it tracked: the child's at-fork hook closes
+        its copy if it is still the LOCK file (see :meth:`_drop_inherited_lock`)."""
+        fd = self._lock_fd
+        if fd >= 0:  # -1 in a child whose at-fork hook already closed it
+            try:
+                os.close(fd)  # closing the only descriptor releases the flock
+            finally:
+                self._lock_fd = -1
 
     def _locked_error(self) -> StoreError:
         return StoreError(
@@ -1488,12 +1510,13 @@ class Store:
         raises :class:`~arah.errors.StoreConflictError` naming both ids, and nothing
         changes. ``new`` must be an existing commit; ``author`` is at most
         :data:`AUTHOR_MAX` and ``message`` :data:`MESSAGE_MAX` characters. Under the store
-        lock: the reflog's directories are prepared and its line appended and fsynced, then
+        lock: the reflog's directories are prepared and its line appended and fsynced (a
+        new reflog's first line: written in tmp/, fsynced and renamed into place), then
         the ref's directories are prepared and the ref written to a temporary file, fsynced
-        and renamed into place, then its directory is fsynced. A failure before the rename
-        takes the reflog line back; one after it raises ``store.durability`` (the ref did
-        move). A full disk raises ``store.io``; a file or directory in the way
-        ``store.layout``.
+        and renamed into place, then its directory is fsynced. A failure (or an interrupt,
+        then re-raised) before the rename takes the reflog line back; one after it raises
+        ``store.durability`` (the ref did move). A full disk raises ``store.io``; a file or
+        directory in the way ``store.layout``.
         """
         _require_posix("update a ref")
         check_branch(branch)
@@ -1515,13 +1538,35 @@ class Store:
             with self._at(lparts, create=True) as ld:
                 assert ld is not None
                 log_fd = ld[-1]
-                size = _append_log(log_fd, lname, line, f"reflog of {branch!r}")
+                # The reflog's size before this line, recorded before any byte of it is
+                # written (0: this update creates the reflog), so any failure or interrupt
+                # from here on can take the line back.
+                before: list[int] = []
+                moved = False
 
                 def undo() -> None:
-                    _truncate_at(log_fd, lname, size)
+                    if not before:
+                        return  # nothing was written
+                    if current != new:
+                        try:
+                            now = self._read_ref(branch)
+                        except StoreError:
+                            now = None  # unreadable (the failure itself): it did not move
+                        if now == new:
+                            return  # the ref did move (an interrupt right after the rename)
+                    _truncate_at(log_fd, lname, before[0])
 
-                moved = False
                 try:
+                    if _mode(log_fd, lname) is None:
+                        # The first line (a new branch: the cleanup above proved the path
+                        # free) is written whole into tmp/ and renamed into place, so a
+                        # crash never leaves an empty or torn reflog at its final name.
+                        before.append(0)
+                        with self._at(("tmp",), create=True) as t:
+                            assert t is not None
+                            _create_log(t[-1], log_fd, lname, line)
+                    else:
+                        _append_log(log_fd, lname, line, f"reflog of {branch!r}", before)
                     with self._at(rparts, create=True) as rd:
                         assert rd is not None
                         ref_fd = rd[-1]
@@ -1892,33 +1937,55 @@ def _after_move(moved: str, finish: Callable[[], None]) -> None:
         raise
 
 
-def _append_log(dfd: int, name: str, line: bytes, where: str) -> int:
-    """Append ``line`` (fsynced) to reflog ``name`` in directory ``dfd`` and return its size
-    before. A torn last line (its writer died mid-append, so its ref update never
-    happened) is dropped first. A failed write is cut back and raises ``store.io``."""
-    fd = _open_file(dfd, name, _RW_CREATE, where)
-    if fd is None:  # O_CREAT cannot miss; a directory here is EISDIR (store.layout)
-        raise _layout(f"{where} could not be created", where)
-    size: int | None = None
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def _create_log(tmp_fd: int, dfd: int, name: str, line: bytes) -> None:
+    """Create reflog ``name`` in directory ``dfd`` holding just ``line``: written to a new
+    file in ``tmp/`` (directory ``tmp_fd``, named ``<name>-<16 hex>`` like every staged
+    object) and fsynced, renamed into place, then ``dfd`` fsynced. The caller holds the
+    lock and has proven the name free. The final name never holds less than the whole
+    line; a crash leaves at most a stray file in ``tmp/``, removed on any failure here."""
+    tmp = f"{name[:16]}-{secrets.token_hex(8)}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _SAFE, 0o644, dir_fd=tmp_fd)
+        try:
+            _write_all(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, name, src_dir_fd=tmp_fd, dst_dir_fd=dfd)
+    except BaseException as e:
+        _cleanup(e, [lambda: _unlink(tmp, tmp_fd)])
+        raise
+    _fsync_dir(dfd)
+
+
+def _append_log(dfd: int, name: str, line: bytes, where: str, before: list[int]) -> None:
+    """Append ``line`` (fsynced) to the existing reflog ``name`` in directory ``dfd``. A
+    torn last line (its writer died mid-append, so its ref update never happened) is
+    dropped first. The size before the line goes into ``before`` before any byte of it
+    is written, so the caller can take it back after any failure or interrupt. A failed
+    write raises ``store.io``."""
+    fd = _open_file(dfd, name, os.O_RDWR | _SAFE, where)
+    if fd is None:
+        raise _layout(f"{where} vanished under the lock", where)
     try:
         size = os.fstat(fd).st_size
-        if size == 0:
-            _fsync_dir(dfd)
-        else:
+        if size:
             keep = _last_newline_end(fd, size, where)
             if keep != size:
                 os.ftruncate(fd, keep)
                 size = keep
+        before.append(size)
         os.lseek(fd, size, os.SEEK_SET)
-        view = memoryview(line)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
+        _write_all(fd, line)
         os.fsync(fd)
     except OSError as e:
-        if size is not None:
-            cut = size
-            _cleanup(e, [lambda: _truncate_at(dfd, name, cut)])
         raise StoreError(
             f"cannot write {where}: {type(e).__name__}: {e}",
             code="store.io",
@@ -1927,7 +1994,6 @@ def _append_log(dfd: int, name: str, line: bytes, where: str) -> int:
         ) from e
     finally:
         os.close(fd)
-    return size
 
 
 def _truncate_at(dfd: int, name: str, size: int) -> None:

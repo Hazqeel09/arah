@@ -1546,6 +1546,7 @@ def test_interrupted_create_then_plain_and_nested(
         monkeypatch.setattr(Store, "_at", at)
     elif where == "append":
         monkeypatch.setattr(repo_mod, "_append_log", crash)
+        monkeypatch.setattr(repo_mod, "_create_log", crash)  # a new reflog's first line
     elif where == "ref_dirs":
 
         @contextmanager
@@ -2086,41 +2087,37 @@ def test_every_strict_prefix_of_a_valid_line_is_a_torn_tail(tmp_path: Path) -> N
         os.close(fd)
 
 
-FORK_WHILE_HOOK_LOCK_HELD = """
-import os, sys, threading, time, warnings
+FORK_HOOK_REGISTERED_TWICE = """
+import os, sys, time, warnings
 warnings.simplefilter("ignore", DeprecationWarning)
+calls = []
+real = os.register_at_fork
+def spy(**kw):
+    calls.append(kw)
+    return real(**kw)
+os.register_at_fork = spy
 from arah.store import repo
 from arah.store.repo import Store
 
 d, a, b = sys.argv[1:4]
+assert not hasattr(repo, "_FORK_HOOK"), "registration needs no lock"
 s = Store.open(d)
+repo._fork_hook_installed = False  # as if two threads raced to register
+other = Store.open(d)
+mine = [c for c in calls if getattr(c.get("after_in_child"), "__module__", "") == "arah.store.repo"]
+assert len(mine) == 2, mine
 with s.locked():
-    pass
-held, release = threading.Event(), threading.Event()
-
-def hold():
-    with repo._FORK_HOOK:
-        held.set()
-        release.wait(60)
-
-th = threading.Thread(target=hold)
-th.start()
-assert held.wait(30)
-pid = os.fork()
-if pid == 0:
-    code = 1
-    try:
-        t0 = time.monotonic()
-        s.lock_timeout = 2.0
-        with s.locked():
-            pass
-        other = Store.open(d)
-        other.lock_timeout = 2.0
-        other.update_ref("main", b, expected=a, author="child", message="m")
-        assert repo._FORK_HOOK.acquire(timeout=2.0), "the hook lock is still held"
-        code = 0 if time.monotonic() - t0 < 6.0 else 2
-    finally:
-        os._exit(code)
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:  # both callbacks ran in this child: the second must be harmless
+            t0 = time.monotonic()
+            s.lock_timeout = 5.0
+            s.update_ref("main", b, expected=a, author="child", message="m")
+            s.close()
+            code = 0 if time.monotonic() - t0 < 6.0 else 2
+        finally:
+            os._exit(code)
 deadline = time.monotonic() + 30
 while True:
     done, status = os.waitpid(pid, os.WNOHANG)
@@ -2132,10 +2129,58 @@ while True:
         print("child hung")
         sys.exit(1)
     time.sleep(0.01)
-release.set()
-th.join()
-assert Store.open(d).branches()["main"] == b
+other.lock_timeout = 2.0
+with other.locked():
+    pass
+assert other.branches()["main"] == b
 print("ok" if os.waitstatus_to_exitcode(status) == 0 else f"child exit {status}")
+"""
+
+FORK_WHILE_RELEASING_THE_LOCK = """
+import os, signal, sys, time, warnings
+warnings.simplefilter("ignore", DeprecationWarning)
+from arah.store.repo import Store
+
+d, a, b = sys.argv[1:4]
+lock_ino = os.stat(os.path.join(d, ".arah", "LOCK")).st_ino
+children = []
+armed = [True]
+real_close = os.close
+
+def forking_close(fd):
+    # Fork at the moment the LOCK descriptor is being released, before it is closed.
+    if armed[0]:
+        try:
+            ino = os.fstat(fd).st_ino
+        except OSError:
+            ino = None
+        if ino == lock_ino:
+            armed[0] = False  # the child's own at-fork hook closes it too
+            pid = os.fork()
+            if pid == 0:
+                time.sleep(60)
+                os._exit(0)
+            children.append(pid)
+    return real_close(fd)
+
+s = Store.open(d)
+os.close = forking_close
+try:
+    with s.locked():
+        pass
+finally:
+    os.close = real_close
+assert children, "no fork happened"
+try:
+    other = Store.open(d)
+    other.lock_timeout = 2.0
+    other.update_ref("main", b, expected=a, author="parent", message="m")
+    print("ok")
+except Exception as e:
+    print(f"locked out while the child sleeps: {e}")
+finally:
+    os.kill(children[0], signal.SIGKILL)
+    os.waitpid(children[0], 0)
 """
 
 FORK_WHILE_INSIDE_ROOTFD = """
@@ -2204,13 +2249,20 @@ print("ok" if os.waitstatus_to_exitcode(status) == 0 else f"child exit {status}"
 """
 
 
-@pytest.mark.parametrize("script", ["hook_lock_held", "inside_rootfd"])
+SCRIPTS = {
+    "registered_twice": FORK_HOOK_REGISTERED_TWICE,
+    "releasing_the_lock": FORK_WHILE_RELEASING_THE_LOCK,
+    "inside_rootfd": FORK_WHILE_INSIDE_ROOTFD,
+}
+
+
+@pytest.mark.parametrize("script", sorted(SCRIPTS))
 def test_fork_while_another_thread_holds_a_store_lock(tmp_path: Path, script: str) -> None:
     s = new_store(tmp_path)
     (a,) = chain(s, 1)
     b = make_commit(s, (a,))
     s.close()
-    code = FORK_WHILE_HOOK_LOCK_HELD if script == "hook_lock_held" else FORK_WHILE_INSIDE_ROOTFD
+    code = SCRIPTS[script]
     out = subprocess.run(
         [sys.executable, "-c", code, str(tmp_path / "proj"), a, b],
         capture_output=True,
@@ -2324,7 +2376,8 @@ def _swap_at_nth_open(
         mp.setattr(os, "open", hooked)
         with pytest.raises(StoreCorruptError, match="symlink"):
             op(fresh, ctx)
-    assert seen[0] == nth, f"{rel} was opened {seen[0]} times, expected {nth}"
+    # the swap happened (a failed update may open it again to check the ref did not move)
+    assert seen[0] >= nth, f"{rel} was opened {seen[0]} times, expected {nth}"
     _restore_dir(target, aside)
     assert _files(outside) == before, "the outside copy was written"
     unchanged(Store.open(project), ctx)
@@ -2402,3 +2455,132 @@ def test_swap_at_a_later_open_tmp(tmp_path: Path) -> None:
         lambda s, c: s.put_tensor(t),
         lambda s, c: _expect(not s.has_tensor(oid), oid),
     )
+
+
+# --------------------------------------------------------------------------- fix round 5
+
+
+def test_interrupt_while_writing_the_first_reflog_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    real_write = os.write
+
+    def half_then_interrupt(fd: int, data: Any) -> int:
+        monkeypatch.setattr(os, "write", interrupt)
+        return real_write(fd, bytes(data[: max(1, len(data) // 2)]))
+
+    def interrupt(fd: int, data: Any) -> int:
+        raise KeyboardInterrupt
+
+    for name in ("n", "team/n"):
+        monkeypatch.setattr(os, "write", half_then_interrupt)
+        with pytest.raises(KeyboardInterrupt):  # re-raised, never swallowed
+            s.create_branch(name, c, author="a")
+        monkeypatch.undo()
+        assert name not in s.branches()
+        assert not (_log_dir(s) / name).exists()  # nothing at the reflog's final name
+        assert s.create_branch(name, c, author="a") == c  # the retry is never blocked
+        assert [e.old for e in s.reflog(name)] == [None]
+
+
+def test_interrupt_while_appending_a_reflog_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    _a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+    log = _log_dir(s) / "main"
+    before = log.read_bytes()
+    real_write = os.write
+
+    def half_then_interrupt(fd: int, data: Any) -> int:
+        monkeypatch.setattr(os, "write", interrupt)
+        return real_write(fd, bytes(data[: len(data) // 2]))
+
+    def interrupt(fd: int, data: Any) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "write", half_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    monkeypatch.undo()
+    assert log.read_bytes() == before  # the half line was taken back
+    assert s.branches()["main"] == b
+    s.update_ref("main", c, expected=b, author="a", message="m")
+    assert len(s.reflog("main")) == 3
+
+
+CRASH_SWEEP = r"""
+import os, re, signal, sys, warnings
+warnings.simplefilter("ignore", DeprecationWarning)
+from arah.store import repo
+from arah.store.repo import Store
+
+d, c = sys.argv[1:3]
+root = os.path.join(d, ".arah")
+log = os.path.join(root, "logs", "refs", "heads", "n", "b")
+TMP = re.compile(r"[^/]{1,16}-[0-9a-f]{16}")  # fsck's stray tmp/<name>-<16 hex>
+STEPS = ("open", "write", "fsync", "rename", "replace", "mkdir", "unlink", "ftruncate")
+
+def check_log():
+    # Absent, or whole valid lines: never empty, torn or NUL-filled at its final name.
+    if not os.path.lexists(log):
+        return
+    data = open(log, "rb").read()
+    assert data.endswith(b"\n"), data
+    lines = data[:-1].split(b"\n")
+    assert lines and all(repo._reflog_line_ok(x) for x in lines), data
+
+k = 0
+while True:
+    k += 1
+    pid = os.fork()
+    if pid == 0:
+        calls = [0]
+        def wrap(name):
+            real = getattr(os, name)
+            def f(*a, **kw):
+                calls[0] += 1
+                if calls[0] == k:
+                    os.kill(os.getpid(), signal.SIGKILL)  # die before this step
+                return real(*a, **kw)
+            return f
+        s = Store.open(d)
+        for name in STEPS:
+            setattr(os, name, wrap(name))
+        s.create_branch("n/b", c, author="a")
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    finished = os.waitstatus_to_exitcode(status) == 0
+    assert finished or os.waitstatus_to_exitcode(status) == -signal.SIGKILL, status
+    check_log()
+    for name in os.listdir(os.path.join(root, "tmp")):
+        assert TMP.fullmatch(name), name  # only names fsck's tmp rule removes
+        os.unlink(os.path.join(root, "tmp", name))
+    s = Store.open(d)
+    if "n/b" not in s.branches():
+        s.create_branch("n/b", c, author="a")  # the retry always succeeds
+    check_log()
+    assert [e.old for e in s.reflog("n/b")] == [None]
+    s.delete_branch("n/b", expected=c, author="a")
+    s.close()
+    if finished:
+        break
+print(f"ok {k}")
+"""
+
+
+def test_crash_at_any_step_of_a_branch_creation(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    s.close()
+    out = subprocess.run(
+        [sys.executable, "-c", CRASH_SWEEP, str(tmp_path / "proj"), c],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert out.stdout.startswith("ok "), (out.stdout, out.stderr)
+    assert int(out.stdout.split()[1]) > 10  # every step of the creation was a crash point
