@@ -45,10 +45,18 @@ commit probes torch's worker pool for flush-to-zero once (plus once more on exit
 code ran: a ``from_function`` recipe or a verifier other than the default), whatever the
 number of tensors. The guard closes before anything is written to the store.
 
-**Cost.** A commit walks the model a few times (records, audit, a full drift digest of
-every tensor unless ``drift_check="fast"``), holds every new value and a CPU copy of every
-overwritten value at once, and writes only the changed records, the trees on their paths
-and two small objects (plus blobs for pinned or imported values).
+**Cost.** With the default ``drift_check="full"`` a commit walks the whole model (audit,
+records, a digest of every tensor, every tree level). With ``drift_check="fast"`` and a model
+that still matches the fingerprint its last commit left (:mod:`arah.edit._index`: one pass
+of identity and integer comparisons, about 15 ms at 90,000 tensors), the work is
+proportional to the staged tensors: their values and statistics, their records, the trees
+on their paths (rebuilt from the parent's with :func:`~arah.store.objects.update_trees`) and
+two small objects; untouched tensors are never re-digested, re-audited or re-serialised.
+See :meth:`Transaction._check_and_build_fast` for why that stays sound, and what only
+``"full"`` sees (writes through ``.data`` or numpy, which bump no version counter). A model
+that changed since its last commit, a root commit, or a delete of one name of a tie take
+the whole-model path. Either way a commit holds every new value and a CPU copy of every
+overwritten value at once.
 """
 
 from __future__ import annotations
@@ -59,17 +67,20 @@ import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
+from operator import attrgetter, is_
 from types import MappingProxyType
 from typing import Any, Literal
 
 import torch
 from torch import nn
 
-from arah import _io
+from arah import _io, tensor_id
 from arah._fpenv import exact_fp
 from arah.basis import Basis, check_basis, check_claims, check_text
 from arah.claims import Claim
 from arah.drift import drift_report
+from arah.edit._index import ModelIndex
 from arah.edit.checks import (
     ClaimVerifier,
     CommitLimits,
@@ -96,7 +107,6 @@ from arah.module import (
     WeightRecord,
     _Atomic,
     _atomic,
-    _Group,
     _groups,
     _Plan,
     _plan,
@@ -124,6 +134,7 @@ from arah.store.objects import (
     VerifierOutcome,
     build_trees,
     check_extensions,
+    update_trees,
 )
 from arah.store.repo import AUTHOR_MAX, MESSAGE_MAX, Store
 
@@ -136,6 +147,8 @@ _SUBJECT_CUT = " [cut: the commit holds the full text]"
 """Appended to a reflog subject that had to be shortened (never cut silently)."""
 
 _NO_OVERLAYS: Mapping[str, int] = MappingProxyType({"kept": 0, "added": 0, "removed": 0})
+_is_none = partial(is_, None)
+_grad = attrgetter("grad")
 
 Op = Literal["overlay", "replace", "author", "delete"]
 
@@ -183,13 +196,18 @@ class _Pending:
 
 @dataclass
 class _Prepared:
-    """Everything a checked commit writes (built under the floating-point guard)."""
+    """Everything a checked commit writes (built under the floating-point guard), and the
+    tracker state it leads to."""
 
     blobs: dict[str, torch.Tensor]
     objects: list[RecordObject | TreeObject | Changes]
     commit: Commit
     parts: tuple[Changes, ...]
-    committed: dict[str, tuple[WeightRecord, str]]
+    committed: Mapping[str, tuple[WeightRecord, str]]
+    index: ModelIndex
+    """The model's fingerprint after the commit (the next commit's fast path)."""
+    sync: bool
+    """Whether the gradient hooks need a re-sync (parameters or requires_grad changed)."""
 
 
 def _model_class(model: nn.Module) -> str:
@@ -214,6 +232,12 @@ def _overlay_counts(old: Recipe | None, new: Recipe | None) -> dict[str, int]:
             break
         kept += 1
     return {"kept": kept, "added": len(new.overlays) - kept, "removed": len(old.overlays) - kept}
+
+
+def _deleted_change(prev: WeightRecord) -> TensorChange:
+    return TensorChange(
+        "deleted", math.prod(prev.recipe.spec.shape), *(None,) * 7, False, _NO_OVERLAYS
+    )
 
 
 def _subject(why: str, root: bool) -> str:
@@ -352,7 +376,7 @@ class Transaction:
     def __enter__(self) -> Transaction:
         if self._state != "new":
             raise _invalid("a transaction can be entered only once; open a new one with edit()")
-        self._entry_checks()
+        self._entry_checks(at_enter=True)
         if self.tracker.head is None:  # an unborn branch compares with the entry state
             self._entry = records(self.model)
         self._state = "open"
@@ -382,8 +406,15 @@ class Transaction:
             )
 
     def _slot_index(self) -> _SlotIndex:
+        """The slot table for staging: the committed fingerprint's when the model still
+        matches it (no model walk), else a fresh walk. Staging only validates; the exit
+        resolves every plan again."""
         if self._index is None:
-            self._index = _slot_index(self.model)
+            fp = self.tracker.state.index
+            if fp is not None and fp.matches(self.model):
+                self._index = fp.structure(self.model).slots
+            else:
+                self._index = _slot_index(self.model)
         return self._index
 
     def _target(self, name: object) -> tuple[str, nn.Module, str, torch.Tensor, Kind]:
@@ -641,7 +672,10 @@ class Transaction:
 
     # ---- the commit
 
-    def _entry_checks(self) -> None:
+    def _entry_checks(self, *, at_enter: bool = False) -> ModelIndex | None:
+        """Refuse a dirty or diverged model. Returns the committed fingerprint when the
+        model still matches it exactly (one cheap pass; see :mod:`arah.edit._index`), else
+        None after the full record comparison."""
         t = self.tracker
         t._require(self.model)
         if t.dirty:
@@ -653,8 +687,17 @@ class Transaction:
         if t.needs_sync:  # a hook re-sync failed after the last commit: retry it first
             t.sync_hooks(self.model)
             t.needs_sync = False
-        if t.head is not None:
-            assert_matches_committed(t, self.model)
+        if t.head is None:
+            return None
+        index = t.state.index
+        if at_enter and index is not None:
+            # The exit checks again before anything is applied (the body may change the
+            # model anyway), so opening a transaction on a fingerprinted model is free.
+            return None
+        if index is not None and index.matches(self.model):
+            return index  # the very committed tensors and records, unchanged
+        assert_matches_committed(t, self.model)
+        return None
 
     def _entry_records(self) -> dict[str, WeightRecord]:
         """The records the edit starts from (committed, or at entry on an unborn branch)."""
@@ -677,8 +720,7 @@ class Transaction:
                 hint="stage changes with tx.author / tx.overlay / tx.replace / tx.delete",
             )
 
-    def _plans(self) -> tuple[list[_Plan], list[tuple[nn.Module, str]]]:
-        index = _slot_index(self.model)
+    def _plans(self, index: _SlotIndex) -> tuple[list[_Plan], list[tuple[nn.Module, str]]]:
         plans: list[_Plan] = []
         for pend in self._pending.values():
             try:
@@ -702,18 +744,36 @@ class Transaction:
             plans.append(p)
         return plans, [(owner, local) for owner, local, _ in self._deleted.values()]
 
+    def _gradient(self, fast: bool) -> GradientInfo:
+        """The gradient label. On the fast path the ``.grad`` scan runs over the
+        fingerprinted parameters, and names are collected only when one is found."""
+        t, note = self.tracker, self.gradient_note
+        if fast and t.hook_events == 0:
+            index = t.state.index
+            assert index is not None
+            if all(all(map(_is_none, map(_grad, f.ptensors))) for f in index.modules):
+                label = "declared" if note is not None else "unknown"
+                return GradientInfo(label, 0, (), 0, note, t.hooked > 0)  # type: ignore[arg-type]
+        return gradient_info(t, self.model, declared_note=note)
+
     def _commit(self) -> None:
         model, tracker = self.model, self.tracker
         store = tracker.store
-        # 1. entry checks
-        self._entry_checks()
+        # 1. entry checks (the fast path needs a matching fingerprint and drift_check="fast")
+        matched = self._entry_checks()
         head = tracker.head
+        fast = matched if self.drift_check == "fast" else None
+        if fast is not None:
+            slots = fast.structure(model).slots
+            if any(len(slots.get(tid, ())) != 1 for _, _, tid in self._deleted.values()):
+                fast = None  # deleting one name of a tie re-checks the whole model
         if head is None:
             self._check_unborn_entry()
-        entry = self._entry_records()
+        entry = self._entry_records() if fast is None else {}
         parent = entry if head is not None else {}
         # 2. plans
-        plans, deletes = self._plans()
+        slot_index = fast.structure(model).slots if fast is not None else _slot_index(model)
+        plans, deletes = self._plans(slot_index)
         if not plans and not deletes and head is not None and not self.allow_empty:
             raise TransactionError(
                 "nothing is staged, so there is nothing to commit",
@@ -726,7 +786,8 @@ class Transaction:
         user = any("user_code" in p.recipe.flags for p in plans) or any(
             v is not structural_claims for v in self.verifiers
         )
-        gradient = gradient_info(tracker, model, declared_note=self.gradient_note)
+        gradient = self._gradient(fast is not None)
+        rg_before = [p.t.requires_grad for p in plans]
         try:
             with ExitStack() as stack:
                 with exact_fp(user_code=user):
@@ -734,9 +795,16 @@ class Transaction:
                         p.values = p.recipe.materialize(budget=p.budget)
                     # 4. apply (rolled back by the stack on any failure from here on)
                     at = stack.enter_context(_atomic(plans, deletes, name="edit"))
-                    prepared = self._check_and_build(
-                        store, plans, at.records, at.old_values(), entry, parent, head, gradient
-                    )
+                    if fast is not None and head is not None:
+                        prepared = self._check_and_build_fast(
+                            store, plans, at.records, at.old_values(), head, gradient, fast,
+                            rg_before,
+                        )  # fmt: skip
+                    else:
+                        prepared = self._check_and_build(
+                            store, plans, at.records, at.old_values(), entry, parent, head,
+                            gradient, rg_before, slot_index,
+                        )  # fmt: skip
                 # 7. write, children first
                 for t in prepared.blobs.values():
                     store.put_tensor(t)
@@ -814,7 +882,13 @@ class Transaction:
         self._parts = prepared.parts
         self._commit_id = commit_oid
         try:
-            self.tracker.mark_committed(self.model, commit_oid, prepared.committed)
+            self.tracker.mark_committed(
+                self.model,
+                commit_oid,
+                prepared.committed,
+                index=prepared.index,
+                sync=prepared.sync,
+            )
         except Exception as e:
             note = (
                 f"commit {commit_oid} is recorded, but updating the tracker's gradient "
@@ -834,7 +908,11 @@ class Transaction:
         parent: dict[str, WeightRecord],
         head: str | None,
         gradient: GradientInfo,
+        rg_before: list[bool],
+        slot_index: _SlotIndex,
     ) -> _Prepared:
+        """Steps 5 and 6 with every check over the whole model (the root commit, a model
+        that changed since the last commit, or ``drift_check="full"``)."""
         model = self.model
         # 5a. audit
         report = audit(model)
@@ -894,34 +972,14 @@ class Transaction:
         alarms: list[str] = []
         changes: dict[str, TensorChange] = {}
         for name, rec in live.items():
-            prev = parent.get(name)
-            if prev is None:
-                ov = _overlay_counts(None, rec.recipe)
-                numel = math.prod(rec.recipe.spec.shape)
-                changes[name] = TensorChange("added", numel, *(None,) * 7, False, ov)
-                continue
-            if rec is prev or rec == prev:
-                continue
             w = written.get(name)
-            old = None if w is None else w[1]
-            new_values = None if w is None else w[0].values
-            if old is None or new_values is None:
-                raise TransactionError(
-                    f"{name!r} has a new record but no value to compare it with",
-                    code="edit.out_of_band",
-                    path=name,
-                )
-            stats = delta_stats(old, new_values)
-            fired = self.alarm.fires(stats)
-            if fired:
-                alarms.append(name)
-            ov = _overlay_counts(prev.recipe, rec.recipe)
-            changes[name] = modified_change(stats, alarm=fired, overlays=ov)
+            ch = self._change(name, parent.get(name), rec, w, alarms)
+            if ch is not None:
+                changes[name] = ch
         for name, prev in parent.items():
             if name not in live:
-                numel = math.prod(prev.recipe.spec.shape)
-                changes[name] = TensorChange("deleted", numel, *(None,) * 7, False, _NO_OVERLAYS)
-        # 5d. verifiers
+                changes[name] = _deleted_change(prev)
+        # 5d. claims, then verifiers
         changed: dict[str, WeightRecord | None] = {}
         previous: dict[str, WeightRecord | None] = {}
         for g_name, (p, _) in written.items():
@@ -929,7 +987,174 @@ class Transaction:
             changed[n], previous[n] = live[g_name], self._previous(n, written, entry)
         for n in self._deleted:
             changed[n], previous[n] = None, entry.get(n)
-        # No claim disappears unless withdrawn with a reason, whatever the verifiers.
+        outcomes = self._claims_and_verifiers(changed, previous)
+        # 6. objects
+        committed_oids = self.tracker.committed if head is not None else {}
+        oid_of: dict[str, str] = {}
+        blobs: dict[str, torch.Tensor] = {}
+        records_out: dict[str, RecordObject] = {}
+        tensor_of = {g.names[0]: g.first.tensor for g in groups}
+        for name, rec in live.items():
+            known = committed_oids.get(name)
+            if known is not None and (rec is known[0] or rec == known[0]) and name in parent:
+                oid_of[name] = known[1]
+                continue
+            w = written.get(name)
+            values = w[0].values if w is not None else None
+            source = values if values is not None else tensor_of[name]
+            oid_of[name] = self._record_object(store, rec, source, records_out, blobs)
+        schema, _ = _io.model_schema(groups, fail=_schema_fail)
+        flat = {
+            n: TreeEntry(
+                oid_of[n],
+                s["kind"],
+                tuple(s["shape"]),
+                s["dtype"],
+                tuple(s["aliases"]),
+                s["requires_grad"],
+            )
+            for n, s in schema.items()
+        }
+        root, trees = build_trees(flat)
+        committed = {n: (rec, oid_of[n]) for n, rec in live.items()}
+        sync = bool(self._deleted) or any(
+            p.t.requires_grad != rg for p, rg in zip(plans, rg_before, strict=True)
+        )
+        if self._deleted:
+            built_index = ModelIndex.build(model)
+        else:
+            built_index = ModelIndex.build(
+                model,
+                slots=slot_index,
+                names={id(g.first.tensor): list(g.names) for g in groups},
+            )
+        return self._prepare(
+            store, records_out, blobs, trees, root, changes, alarms, outcomes, head, gradient,
+            MappingProxyType(committed), built_index, sync,
+        )  # fmt: skip
+
+    def _check_and_build_fast(
+        self,
+        store: Store,
+        plans: list[_Plan],
+        new_records: list[WeightRecord],
+        old_values: list[torch.Tensor | None],
+        head: str,
+        gradient: GradientInfo,
+        index: ModelIndex,
+        rg_before: list[bool],
+    ) -> _Prepared:
+        """Steps 5 and 6 for a model that matched its committed fingerprint at step 1
+        (``drift_check="fast"``): the work is proportional to the staged tensors.
+
+        Why skipping the whole-model checks stays sound: at step 1, after the body ran,
+        every module held the very tensors and record objects of the last commit, with the
+        same ``_version``, ``data_ptr`` and ``requires_grad`` and no new loose tensor (see
+        :mod:`arah.edit._index`). That commit passed audit, drift and the out-of-band check,
+        so they still hold for every untouched tensor; the apply then wrote only the staged
+        slots, each from its recipe with a fresh drift baseline, and dropped only the
+        records of their tie aliases. Deletes reach here only for an untied tensor, so no
+        slot is left unauthored. What the fingerprint cannot see (a write through
+        ``.data``, numpy or a raw pointer) is what ``drift_check="full"`` is for."""
+        model = self.model
+        structure = index.structure(model)
+        committed = self.tracker.committed
+        alarms: list[str] = []
+        changes: dict[str, TensorChange] = {}
+        changed: dict[str, WeightRecord | None] = {}
+        previous: dict[str, WeightRecord | None] = {}
+        tree_changes: dict[str, TreeEntry | None] = {}
+        records_out: dict[str, RecordObject] = {}
+        blobs: dict[str, torch.Tensor] = {}
+        updates: dict[str, tuple[WeightRecord, str] | None] = {}
+        touched: list[nn.Module] = []
+        for p, rec, old in zip(plans, new_records, old_values, strict=True):
+            names = structure.names[id(p.t)]
+            g = names[0]
+            known = committed.get(g)
+            prev = None if known is None else known[0]
+            changed[str(p.name)], previous[str(p.name)] = rec, prev
+            ch = self._change(g, prev, rec, (p, old), alarms)
+            if ch is not None:
+                changes[g] = ch
+            touched.extend(m for m, _ in structure.slots[id(p.t)])
+            if known is not None and (rec is known[0] or rec == known[0]):
+                oid = known[1]
+            else:
+                source = p.values if p.values is not None else p.t
+                oid = self._record_object(store, rec, source, records_out, blobs)
+            updates[g] = (rec, oid)
+            tree_changes[g] = TreeEntry(
+                oid,
+                p.kind,
+                tuple(p.t.shape),
+                tensor_id.dtype_name(p.t.dtype),
+                tuple(names[1:]),
+                bool(p.t.requires_grad),
+            )
+        for n, (_, _, tid) in self._deleted.items():
+            g = structure.names[tid][0]
+            prev = committed[g][0] if g in committed else None
+            changed[n], previous[n] = None, prev
+            if prev is not None:
+                changes[g] = _deleted_change(prev)
+            updates[g] = None
+            tree_changes[g] = None
+        outcomes = self._claims_and_verifiers(changed, previous)
+        root, trees = update_trees(store.tree, store.commit(head).tree, tree_changes)
+        new_committed = dict(committed)
+        for g, u in updates.items():
+            if u is None:
+                new_committed.pop(g, None)
+            else:
+                new_committed[g] = u
+        new_index = ModelIndex.build(model) if self._deleted else index.updated(touched)
+        sync = bool(self._deleted) or any(
+            p.t.requires_grad != rg for p, rg in zip(plans, rg_before, strict=True)
+        )
+        return self._prepare(
+            store, records_out, blobs, trees, root, changes, alarms, outcomes, head, gradient,
+            MappingProxyType(new_committed), new_index, sync,
+        )  # fmt: skip
+
+    def _change(
+        self,
+        name: str,
+        prev: WeightRecord | None,
+        rec: WeightRecord,
+        written: tuple[_Plan, torch.Tensor | None] | None,
+        alarms: list[str],
+    ) -> TensorChange | None:
+        """The change of one live tensor from ``prev`` (None: added), or None when its
+        record is unchanged. The statistics compare the snapshot's old values with the new
+        ones; a fired alarm is appended to ``alarms``."""
+        if prev is None:
+            ov = _overlay_counts(None, rec.recipe)
+            return TensorChange("added", math.prod(rec.recipe.spec.shape), *(None,) * 7, False, ov)
+        if rec is prev or rec == prev:
+            return None
+        old = None if written is None else written[1]
+        new_values = None if written is None else written[0].values
+        if old is None or new_values is None:
+            raise TransactionError(
+                f"{name!r} has a new record but no value to compare it with",
+                code="edit.out_of_band",
+                path=name,
+            )
+        stats = delta_stats(old, new_values)
+        fired = self.alarm.fires(stats)
+        if fired:
+            alarms.append(name)
+        ov = _overlay_counts(prev.recipe, rec.recipe)
+        return modified_change(stats, alarm=fired, overlays=ov)
+
+    def _claims_and_verifiers(
+        self,
+        changed: dict[str, WeightRecord | None],
+        previous: dict[str, WeightRecord | None],
+    ) -> list[VerifierOutcome]:
+        """No claim disappears unless withdrawn with a reason (whatever the verifiers),
+        then each verifier runs."""
         dropped = [
             problem
             for n in sorted(changed)
@@ -945,20 +1170,37 @@ class Transaction:
                 path="claims",
             )
         ctx = VerifyContext(
-            model,
+            self.model,
             MappingProxyType(changed),
             MappingProxyType(previous),
             MappingProxyType(dict(self._withdraw)),
         )
-        outcomes = self._run_verifiers(ctx)
-        # 6. objects
-        prepared = self._build(
-            store, live, groups, written, parent, changes, alarms, outcomes, head, gradient
-        )
-        # 5e. limits, then 5f. the alarm
-        self._check_limits(prepared, len(changes))
-        enforce_alarms(alarms, self.on_alarm)
-        return prepared
+        return self._run_verifiers(ctx)
+
+    def _record_object(
+        self,
+        store: Store,
+        rec: WeightRecord,
+        value: torch.Tensor,
+        records_out: dict[str, RecordObject],
+        blobs: dict[str, torch.Tensor],
+    ) -> str:
+        """The record object id of ``rec``; queue the object, its pinned value (``value``:
+        the materialised values, or the live tensor) and its imported blobs when the store
+        does not have them."""
+        oid = record_oid(store, rec)
+        if oid in records_out or store.has_json(oid):
+            return oid
+        pin = rec.value_digest if (rec.origin != "authored" or store.pin == "all") else None
+        records_out[oid] = RecordObject(rec.to_json(), pin)
+        if pin is not None and pin not in blobs and not store.has_tensor(pin):
+            blobs[pin] = value
+        for node in rec.recipe.nodes():
+            if isinstance(node, Imported):
+                dg = node.tensor_digest
+                if dg not in blobs and not store.has_tensor(dg):
+                    blobs[dg] = node._stored()
+        return oid
 
     def _previous(
         self,
@@ -999,57 +1241,24 @@ class Transaction:
             outcomes.append(outcome)
         return outcomes
 
-    def _build(
+    def _prepare(
         self,
         store: Store,
-        live: Mapping[str, WeightRecord],
-        groups: list[_Group],
-        written: Mapping[str, tuple[_Plan, torch.Tensor | None]],
-        parent: Mapping[str, WeightRecord],
+        records_out: dict[str, RecordObject],
+        blobs: dict[str, torch.Tensor],
+        trees: list[TreeObject],
+        root: str,
         changes: Mapping[str, TensorChange],
         alarms: list[str],
         outcomes: list[VerifierOutcome],
         head: str | None,
         gradient: GradientInfo,
+        committed: Mapping[str, tuple[WeightRecord, str]],
+        index: ModelIndex,
+        sync: bool,
     ) -> _Prepared:
-        committed_oids = self.tracker.committed if head is not None else {}
-        oid_of: dict[str, str] = {}
-        blobs: dict[str, torch.Tensor] = {}
-        records_out: dict[str, RecordObject] = {}
-        tensor_of = {g.names[0]: g.first.tensor for g in groups}
-        for name, rec in live.items():
-            known = committed_oids.get(name)
-            if known is not None and (rec is known[0] or rec == known[0]) and name in parent:
-                oid_of[name] = known[1]
-                continue
-            oid = record_oid(store, rec)
-            oid_of[name] = oid
-            if oid in records_out or store.has_json(oid):
-                continue
-            pin = rec.value_digest if (rec.origin != "authored" or store.pin == "all") else None
-            records_out[oid] = RecordObject(rec.to_json(), pin)
-            if pin is not None and pin not in blobs and not store.has_tensor(pin):
-                w = written.get(name)
-                values = w[0].values if w is not None else None
-                blobs[pin] = values if values is not None else tensor_of[name]
-            for node in rec.recipe.nodes():
-                if isinstance(node, Imported):
-                    dg = node.tensor_digest
-                    if dg not in blobs and not store.has_tensor(dg):
-                        blobs[dg] = node._stored()
-        schema, _ = _io.model_schema(groups, fail=_schema_fail)
-        flat = {
-            n: TreeEntry(
-                oid_of[n],
-                s["kind"],
-                tuple(s["shape"]),
-                s["dtype"],
-                tuple(s["aliases"]),
-                s["requires_grad"],
-            )
-            for n, s in schema.items()
-        }
-        root, trees = build_trees(flat)
+        """The commit object and the list of new objects; then 5e (limits) and 5f (the
+        alarm)."""
         parts = build_changes(changes)
         try:
             commit = Commit(
@@ -1076,8 +1285,10 @@ class Transaction:
         objects: list[RecordObject | TreeObject | Changes] = list(records_out.values())
         objects += [t for t in trees if not store.has_json(t.oid)]
         objects += [p for p in parts if not store.has_json(p.oid)]
-        committed = {n: (rec, oid_of[n]) for n, rec in live.items()}
-        return _Prepared(blobs, objects, commit, parts, committed)
+        prepared = _Prepared(blobs, objects, commit, parts, committed, index, sync)
+        self._check_limits(prepared, len(changes))
+        enforce_alarms(alarms, self.on_alarm)
+        return prepared
 
     def _check_limits(self, prepared: _Prepared, n_changes: int) -> None:
         lim = self.limits
@@ -1166,8 +1377,10 @@ def edit(
     * ``verifiers`` run on the changed records (default: :data:`structural_claims`),
       ``limits`` bound the commit (:class:`~arah.edit.checks.CommitLimits`), ``budget``
       bounds evaluating each staged recipe (a declaration's own budget wins);
-    * ``drift_check``: ``full`` digests every tensor; ``fast`` trusts unchanged version
-      counters (recorded in the commit);
+    * ``drift_check``: ``full`` (the default) checks the whole model and digests every
+      tensor; ``fast`` trusts torch's version counters, so a small edit of an unchanged
+      model costs only its staged tensors (see "Cost" in the module docstring; recorded in
+      the commit). Run a ``full`` commit now and then, as a periodic deep check;
     * ``alarm`` (:class:`~arah.edit.stats.AlarmPolicy`) and ``on_alarm``: the diff alarm
       is recorded (``record``, the default) or refuses the commit (``block``);
     * ``allow_empty``: commit even when nothing is staged (a root commit always may);

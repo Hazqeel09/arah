@@ -32,7 +32,8 @@ from __future__ import annotations
 import weakref
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from operator import is_
+from functools import partial
+from operator import attrgetter, is_
 
 import torch
 from torch import nn
@@ -64,14 +65,27 @@ class _ModuleFP:
 
 
 def _same(a: tuple[object, ...], b: tuple[object, ...]) -> bool:
+    """Element-wise identity (never ``==``, which a tensor would broadcast)."""
     return len(a) == len(b) and all(map(is_, a, b))
+
+
+_is_none = partial(is_, None)
+_version = attrgetter("_version")
+_requires_grad = attrgetter("requires_grad")
+_data_ptr = torch.Tensor.data_ptr
 
 
 def _tensors(
     d: Mapping[str, torch.Tensor | None],
 ) -> tuple[tuple[str, ...], tuple[torch.Tensor, ...]]:
-    names = tuple(k for k, v in d.items() if v is not None)
-    return names, tuple(v for v in d.values() if v is not None)
+    """The names and tensors of a ``_parameters`` / ``_buffers`` dict, ``None`` slots left
+    out (C-level loops: this runs once per module per check)."""
+    vals = tuple(d.values())
+    if any(map(_is_none, vals)):
+        return tuple(k for k, v in d.items() if v is not None), tuple(
+            v for v in vals if v is not None
+        )
+    return tuple(d), vals  # type: ignore[return-value]
 
 
 def _fp(mod: nn.Module, prefix: str) -> _ModuleFP:
@@ -83,13 +97,13 @@ def _fp(mod: nn.Module, prefix: str) -> _ModuleFP:
         prefix,
         pnames,
         ps,
-        tuple(t._version for t in ps),
-        tuple(t.data_ptr() for t in ps),
-        tuple(t.requires_grad for t in ps),
+        tuple(map(_version, ps)),
+        tuple(map(_data_ptr, ps)),
+        tuple(map(_requires_grad, ps)),
         bnames,
         bs,
-        tuple(t._version for t in bs),
-        tuple(t.data_ptr() for t in bs),
+        tuple(map(_version, bs)),
+        tuple(map(_data_ptr, bs)),
         frozenset(mod._non_persistent_buffers_set),
         tuple(recs),
         tuple(recs.values()),
@@ -106,13 +120,13 @@ def _matches(f: _ModuleFP, mod: nn.Module, prefix: str) -> bool:
     bnames, bs = _tensors(mod._buffers)
     if bnames != f.buffers or not _same(bs, f.btensors):
         return False
-    if tuple(t._version for t in ps) != f.pversions or tuple(t._version for t in bs) != f.bversions:
+    if tuple(map(_version, ps)) != f.pversions or tuple(map(_version, bs)) != f.bversions:
         return False
-    if tuple(t.data_ptr() for t in ps) != f.pptrs or tuple(t.data_ptr() for t in bs) != f.bptrs:
+    if tuple(map(_data_ptr, ps)) != f.pptrs or tuple(map(_data_ptr, bs)) != f.bptrs:
         return False
-    if tuple(t.requires_grad for t in ps) != f.pgrad:
+    if tuple(map(_requires_grad, ps)) != f.pgrad:
         return False
-    if frozenset(mod._non_persistent_buffers_set) != f.nonpersistent:
+    if mod._non_persistent_buffers_set != f.nonpersistent:
         return False
     recs: dict[str, WeightRecord] = mod.__dict__.get(_RECORDS) or {}
     if tuple(recs) != f.rec_names or not _same(tuple(recs.values()), f.recs):
@@ -139,9 +153,20 @@ class ModelIndex:
     _structure: list[_Structure] = field(default_factory=list, compare=False, repr=False)
 
     @classmethod
-    def build(cls, model: nn.Module) -> ModelIndex:
-        """One pass over ``model``'s modules."""
-        return cls(tuple(_fp(m, p) for p, m in model.named_modules(remove_duplicate=False)))
+    def build(
+        cls,
+        model: nn.Module,
+        *,
+        slots: _SlotIndex | None = None,
+        names: dict[int, list[str]] | None = None,
+    ) -> ModelIndex:
+        """One pass over ``model``'s modules. When the caller already walked the model and
+        computed ``slots`` and ``names`` (post-apply, matching :meth:`structure`), passing
+        both avoids an extra walk on the next fast commit."""
+        out = cls(tuple(_fp(m, p) for p, m in model.named_modules(remove_duplicate=False)))
+        if slots is not None and names is not None:
+            out._structure.append(_Structure(slots, names))
+        return out
 
     def matches(self, model: nn.Module) -> bool:
         """Whether ``model`` is exactly as fingerprinted (one pass; stops at the first
@@ -177,10 +202,10 @@ class ModelIndex:
         """A new index with the fingerprints of ``modules`` re-taken (the same structure:
         only their versions, pointers, ``requires_grad`` and records changed)."""
         want = {id(m) for m in modules}
-        fps = tuple(
-            _fp(f.ref() or nn.Module(), f.prefix) if id(f.ref()) in want else f
-            for f in self.modules
-        )
-        out = ModelIndex(fps)
+        fps = []
+        for f in self.modules:
+            mod = f.ref()
+            fps.append(_fp(mod, f.prefix) if mod is not None and id(mod) in want else f)
+        out = ModelIndex(tuple(fps))
         out._structure.extend(self._structure)
         return out

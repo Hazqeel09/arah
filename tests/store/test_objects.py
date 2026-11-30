@@ -45,6 +45,7 @@ from arah.store.objects import (
     change_stats_problem,
     changes_parts_problem,
     parse_object,
+    update_trees,
 )
 from recipe import _funcs
 
@@ -715,6 +716,63 @@ def test_build_trees_deep_names_do_not_recurse() -> None:
     root, trees = build_trees({name: entry()})
     assert len(trees) == 2000
     assert trees[-1].oid == root
+
+
+def _updated(flat: dict[str, TreeEntry], changes: dict[str, TreeEntry | None]) -> None:
+    """update_trees on build_trees(flat) equals build_trees of the updated names, and
+    reads and writes only the trees on the changed paths."""
+    root, trees = build_trees(flat)
+    by_id = {t.oid: t for t in trees}
+    reads: list[str] = []
+
+    def load(oid: str) -> TreeObject:
+        reads.append(oid)
+        return by_id[oid]
+
+    new_flat = {**flat, **{n: e for n, e in changes.items() if e is not None}}
+    for n, e in changes.items():
+        if e is None:
+            del new_flat[n]
+    want_root, want_trees = build_trees(new_flat)
+    got_root, got_trees = update_trees(load, root, changes)
+    assert got_root == want_root
+    assert {t.oid for t in got_trees} <= {t.oid for t in want_trees}
+    depth = max((n.count(".") + 1 for n in changes), default=1)
+    assert len(got_trees) <= max(1, len(changes)) * depth
+    assert len(set(reads)) <= max(1, len(changes)) * depth
+    seen: set[str] = set(by_id)
+    for t in got_trees:  # children first
+        for v in t.entries.values():
+            if isinstance(v, str):
+                assert v in seen
+        seen.add(t.oid)
+
+
+def test_update_trees_equals_a_full_rebuild() -> None:
+    flat = {f"m{i}.s{j}.w{k}": entry(H1) for i in range(4) for j in range(3) for k in range(5)}
+    flat["top"] = entry(H2)
+    _updated(flat, {"m1.s2.w3": entry(H3)})  # one tensor changed
+    _updated(flat, {"m1.s2.w3": entry(H3), "top": entry(H3), "m0.s0.w0": None})
+    _updated(flat, {"new.deep.path.w": entry(H2)})  # new subtrees
+    _updated(flat, {f"m2.s1.w{k}": None for k in range(5)})  # a subtree left empty goes
+    _updated(flat, dict.fromkeys(flat))  # everything removed: the empty root
+    _updated({}, {"a.b": entry()})  # from the empty tree
+    _updated(flat, {})
+
+
+def test_update_trees_deep_names_do_not_recurse() -> None:
+    name = ".".join(["s"] * 2000)
+    _updated({name: entry(H1)}, {name: entry(H2)})
+
+
+def test_update_trees_refuses_conflicts() -> None:
+    root, trees = build_trees({"a.b": entry(), "c": entry()})
+    by_id = {t.oid: t for t in trees}
+    for bad in ({"a": entry()}, {"c.d": entry()}, {"x": None}, {"a": None}, {"a..b": entry()}):
+        with pytest.raises(StoreError):
+            update_trees(by_id.__getitem__, root, bad)  # type: ignore[arg-type]
+    with pytest.raises(StoreError):
+        update_trees(by_id.__getitem__, root, {"c": "x"})  # type: ignore[dict-item]
 
 
 # --------------------------------------------------------------------------- parse_object

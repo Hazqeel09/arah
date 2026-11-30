@@ -38,7 +38,7 @@ from arah.errors import (
 )
 from arah.recipe import from_function as from_fn
 from arah.recipe import full, imported, zeros
-from arah.store import Harness, Store
+from arah.store import Harness, Store, build_trees
 from arah.store.objects import check_extensions
 from arah.store.repo import MESSAGE_MAX
 
@@ -806,7 +806,9 @@ def test_commit_probes_the_pool_once(store: Store, monkeypatch: pytest.MonkeyPat
 # --------------------------------------------------------------------------- scale
 
 
-def test_root_commit_of_90k_tensors_has_several_changes_parts(store: Store) -> None:
+def test_root_commit_of_90k_tensors_has_several_changes_parts(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = nn.Module()
     decls = {}
     for i in range(300):
@@ -827,6 +829,29 @@ def test_root_commit_of_90k_tensors_has_several_changes_parts(store: Store) -> N
     assert names == sorted(names)
     assert len(names) == 90_000
     assert len(tracker_of(root).committed) == 90_000
+
+    # A 1-tensor fast commit touches only O(changed) objects and never walks the whole model.
+    def obj_files() -> int:
+        return sum(1 for p in (store.root / "objects").rglob("*") if p.is_file())
+
+    before = obj_files()
+    _no_whole_model_work(monkeypatch)
+    with edit(root, "one tensor fast", author="a", drift_check="fast") as tx2:
+        tx2.overlay("m150.p150", (0,), full(3.5), why="tune one")
+    with edit(root, "second tensor fast", author="a", drift_check="fast") as tx3:
+        tx3.overlay("m150.p150", (0,), full(4.5), why="tune again")
+    monkeypatch.undo()
+    assert list(tx2.changes) == ["m150.p150"]
+    assert tx2.changes["m150.p150"].max_abs_delta == 3.5
+    assert list(tx3.changes) == ["m150.p150"]
+    assert tx3.changes["m150.p150"].max_abs_delta == 1.0
+    # Two 1-tensor commits write exactly 2 * (1 record + 2 trees + 1 changes + 1 commit) = 10 files.
+    assert obj_files() - before == 10
+    sub_oid = store.tree(store.commit(tx3.commit_id).tree).entries["m150"]
+    assert isinstance(sub_oid, str)
+    leaf = store.tree(sub_oid).entries["p150"]
+    assert not isinstance(leaf, str)
+    assert leaf.record == tracker_of(root).committed["m150.p150"][1]
 
 
 # --------------------------------------------------------------------------- concurrency
@@ -1026,6 +1051,7 @@ def test_hook_sync_failure_after_the_commit_is_a_note(
 
     with pytest.warns(RuntimeWarning, match="hooks are broken"), m.edit("x", author="a") as tx:  # noqa: PT031
         tx.overlay("w", (0, 0), full(5.0), why="x")
+        tx.author("b", weight(zeros([4]), why="frozen now", author="a", requires_grad=False))
         monkeypatch.setattr(tracking.Tracker, "sync_hooks", broken)  # after the entry checks
     monkeypatch.undo()
     assert tx.state == "committed"
@@ -1111,4 +1137,172 @@ def test_delete_with_claims_needs_a_withdraw_reason(store: Store) -> None:
     assert outcome.status == "pass"
     assert outcome.findings == (
         "w: deleted, withdrawing 1 claim(s): replaced by a learned-free lookup",
+    )
+
+
+# --------------------------------------------------------------------------- the fast path
+
+
+def _as_a_full_rebuild(store: Store, m: nn.Module) -> None:
+    """The branch head's tree and the tracker are exactly what a full rebuild gives."""
+    live = tracking.live_tree_entries(store, m)
+    want, _ = build_trees(live)
+    assert store.commit(store.branches()["main"] or "").tree == want
+    t = tracker_of(m)
+    assert {n: oid for n, (_, oid) in t.committed.items()} == {n: e.record for n, e in live.items()}
+    assert t.state.index is not None
+    assert t.state.index.matches(m)
+
+
+def _no_whole_model_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*a: object, **k: object) -> object:
+        raise AssertionError("the fast path walked the whole model")
+
+    for name in ("audit", "drift_report", "_groups", "records", "_slot_index", "build_trees"):
+        monkeypatch.setattr(transaction, name, forbidden)
+    monkeypatch.setattr(tracking, "live_state", forbidden)
+    monkeypatch.setattr(tracking.Tracker, "sync_hooks", forbidden)
+
+
+def test_fast_commit_does_no_whole_model_work(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = tracked(store, Deep())
+    _no_whole_model_work(monkeypatch)
+    with m.edit("fast one", author="a", drift_check="fast") as tx:
+        tx.overlay("a.b.w7", (1,), full(70.0), why="x")
+    with m.edit("fast two", author="a", drift_check="fast") as tx2:
+        tx2.overlay("a.b.w7", (2,), full(71.0), why="x")
+        tx2.replace("a.b.w8", arah.Recipe.of(full(8.5, [3]), why="y", author="a"))
+    monkeypatch.undo()
+    assert m.a.b.w7.tolist() == [7.0, 70.0, 71.0]
+    ch = tx2.changes["a.b.w7"]
+    assert (ch.change, ch.changed, dict(ch.overlays)) == (
+        "modified",
+        1,
+        {"kept": 1, "added": 1, "removed": 0},
+    )
+    assert store.commit(tx2.commit_id).checks.drift_check == "fast"
+    _as_a_full_rebuild(store, m)
+
+
+def test_fast_delete_and_requires_grad_change(store: Store) -> None:
+    m = tracked(store, Deep())
+    with m.edit("fast delete", author="a", drift_check="fast") as tx:
+        tx.delete("a.b.w3")
+        tx.author("a.b.w4", weight(full(4.0, [3]), why="frozen", author="a", requires_grad=False))
+    assert tx.changes["a.b.w3"].change == "deleted"
+    assert not m.a.b.w4.requires_grad
+    _as_a_full_rebuild(store, m)
+    flat = store.flat_tree(store.commit(tx.commit_id).tree)
+    assert "a.b.w3" not in flat
+    assert flat["a.b.w4"].requires_grad is False
+
+
+def test_fast_tied_and_tie_delete(store: Store) -> None:
+    m = tracked(store, Tied())
+    with m.edit("fast tied", author="a", drift_check="fast") as tx:
+        tx.overlay("enc.weight", (0, 0), full(2.0), why="x")
+    _as_a_full_rebuild(store, m)
+    assert store.flat_tree(store.commit(tx.commit_id).tree)["enc.weight"].aliases == ("dec.weight",)
+    with (
+        pytest.raises(TransactionError) as e,
+        m.edit("half a tie", author="a", drift_check="fast") as tx,
+    ):
+        tx.delete("enc.weight")  # the whole-model checks run: dec.weight is left unauthored
+    assert e.value.code == "edit.audit"
+
+
+def test_fast_path_falls_back_when_the_model_changed(store: Store) -> None:
+    m = tracked(store)
+
+    def fast_edit() -> None:
+        with m.edit("fast", author="a", drift_check="fast") as tx:
+            tx.overlay("w", (0, 0), full(5.0), why="x")
+
+    with torch.no_grad():
+        m.b.add_(1.0)  # a counted in-place write between commits
+    assert_refused(store, m, fast_edit, "edit.drift")
+    with torch.no_grad():
+        m.b.sub_(1.0)
+    m.junk = torch.zeros(1)  # loose state between commits
+    assert_refused(store, m, fast_edit, "edit.audit")
+    del m.junk
+    m.w.requires_grad_(False)  # changes the tree entry: the full path records it
+    fast_edit()
+    _as_a_full_rebuild(store, m)
+    assert store.flat_tree(store.commit(store.branches()["main"] or "").tree)[
+        "w"
+    ].requires_grad is (False)
+
+
+def test_fast_path_does_not_see_data_writes_full_does(store: Store) -> None:
+    """The documented contract: a write through ``.data`` bumps no version counter, so only
+    ``drift_check="full"`` (a digest of every tensor) sees it."""
+    m = tracked(store)
+    m.b.data[0] = 3.0
+
+    def full_edit() -> None:
+        with m.edit("full", author="a", drift_check="full") as tx:
+            tx.overlay("w", (0, 0), full(5.0), why="x")
+
+    assert_refused(store, m, full_edit, "edit.drift")
+    m.b.data[0] = 0.0
+
+
+def test_fast_path_after_a_refused_commit(store: Store) -> None:
+    m = tracked(store, Wide())
+
+    def spike() -> None:
+        with m.edit("spike", author="a", on_alarm="block", drift_check="fast") as tx:
+            tx.overlay("w", (3,), full(1000.0), why="spike")
+
+    assert_refused(store, m, spike, "edit.alarm")
+    with m.edit("small", author="a", drift_check="fast") as tx:  # rolled back: full path
+        tx.overlay("w", slice(0, 1000), full(2.0), why="dense")
+    with m.edit("small again", author="a", drift_check="fast") as tx:
+        tx.overlay("v", slice(0, 1000), full(2.0), why="dense")
+    _as_a_full_rebuild(store, m)
+
+
+def test_fast_path_gradient_label(store: Store) -> None:
+    m = tracked(store)
+    m(torch.ones(1, 4)).sum().backward()
+    with m.edit("after backward", author="a", drift_check="fast") as tx:
+        tx.overlay("w", (0, 1), full(2.0), why="x")
+    assert store.commit(tx.commit_id).gradient.label == "detected"
+    m.zero_grad(set_to_none=True)
+    with m.edit("clean", author="a", drift_check="fast", gradient_note="none, honestly") as tx:
+        tx.overlay("w", (0, 2), full(2.0), why="x")
+    g = store.commit(tx.commit_id).gradient
+    assert (g.label, g.hook_events, g.grad_present_total) == ("declared", 0, 0)
+    p = next(iter(m.parameters()))
+    p.grad = torch.zeros_like(p)  # a manual .grad, no hook fires
+    with m.edit("manual grad", author="a", drift_check="fast") as tx:
+        tx.overlay("w", (0, 3), full(2.0), why="x")
+    assert store.commit(tx.commit_id).gradient.label == "detected"
+
+
+def test_fast_tied_staged_under_alias_and_empty_commit(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = tracked(store, Tied())
+    _no_whole_model_work(monkeypatch)
+    with m.edit("alias overlay", author="a", drift_check="fast") as tx:
+        tx.overlay("dec.weight", (0, 0), full(3.0), why="via alias")
+    with m.edit("alias replace", author="a", drift_check="fast") as tx2:
+        tx2.replace(
+            "dec.weight",
+            arah.Recipe.of(full(4.0, [3, 3]), why="replaced via alias", author="a"),
+        )
+    with m.edit("empty fast", author="a", drift_check="fast", allow_empty=True) as tx3:
+        pass
+    monkeypatch.undo()
+    assert list(tx.changes) == ["enc.weight"]
+    assert list(tx2.changes) == ["enc.weight"]
+    assert dict(tx3.changes) == {}
+    assert store.commit(tx3.commit_id).tree == store.commit(tx2.commit_id).tree
+    _as_a_full_rebuild(store, m)
+    assert store.flat_tree(store.commit(tx3.commit_id).tree)["enc.weight"].aliases == (
+        "dec.weight",
     )
