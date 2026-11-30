@@ -20,11 +20,16 @@ from arah.recipe import eye, from_function
 from arah.store.objects import (
     CHANGES_FORMAT,
     COMMIT_FORMAT,
+    EMPTY_TREE_OID,
     EXTENSIONS_MAX_BYTES,
+    FORMAT_MAX_BYTES,
     GRAD_PRESENT_MAX,
+    JSON_MAX_DEPTH,
     OBJECT_MAX_BYTES,
     RECORD_FORMAT,
+    RECORD_JSON_MAX_DEPTH,
     TREE_FORMAT,
+    UNSUPPORTED_FORMAT,
     Changes,
     CheckResults,
     Commit,
@@ -42,6 +47,7 @@ from recipe import _funcs
 
 H1, H2, H3 = "1" * 64, "2" * 64, "3" * 64
 GENESIS = "0123456789abcdef0123456789abcdef"
+ENV_KEYS = ("python", "torch", "numpy", "safetensors", "arah", "platform", "byteorder")
 
 
 class Net(arah.Module):
@@ -97,7 +103,7 @@ def checks(**kw: Any) -> CheckResults:
     fields: dict[str, Any] = {
         "audit_ok": True,
         "drift_check": "full",
-        "verifiers": (VerifierOutcome("structural_claims", "1", "pass", ()),),
+        "verifiers": (VerifierOutcome("structural_claims", "1", "structural", "pass"),),
         "alarms": (),
         "on_alarm": "record",
     }
@@ -177,12 +183,25 @@ def _gradients(draw: st.DrawFn) -> GradientInfo:
         total = len(present)
         if len(present) == GRAD_PRESENT_MAX:
             total = draw(st.integers(len(present), 10**6))
-        return GradientInfo(label, events, present, total, note, draw(st.booleans()))
+        tracked = events > 0 or draw(st.booleans())
+        return GradientInfo(label, events, present, total, note, tracked)
     if label == "declared":
         note = draw(_text)
     return GradientInfo(label, 0, (), 0, note, draw(st.booleans()))
 
 
+_json_leaf = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-(2**70), 2**70),
+    st.floats(allow_nan=False),
+    _text,
+)
+_json = st.recursive(
+    _json_leaf,
+    lambda c: st.lists(c, max_size=3) | st.dictionaries(_text, c, max_size=3),
+    max_leaves=10,
+)
 _harness = st.builds(
     Harness,
     st.one_of(st.none(), st.sets(_text, max_size=4).map(lambda s: tuple(sorted(s)))),
@@ -194,8 +213,10 @@ _outcome = st.builds(
     VerifierOutcome,
     _text,
     _text,
-    st.sampled_from(["pass", "fail", "skipped"]),
+    st.sampled_from(["structural", "sampled", "exhaustive", "bound_verified", "model_checked"]),
+    st.sampled_from(["pass", "fail", "inconclusive", "error", "skipped"]),
     st.lists(_text, max_size=3).map(tuple),
+    st.one_of(st.none(), st.dictionaries(_text, _json, max_size=3)),
 )
 
 
@@ -217,7 +238,11 @@ def _tensor_changes(draw: st.DrawFn) -> TensorChange:
     change = draw(st.sampled_from(["added", "modified", "deleted", "record_only"]))
     numel = draw(st.integers(0, 10**9))
     overlays = {k: draw(st.integers(0, 100)) for k in ("kept", "added", "removed")}
-    if change == "modified" and numel > 0 and draw(st.booleans()):
+    if change == "deleted":
+        overlays = {"kept": 0, "added": 0, "removed": 0}
+    if change == "modified" and numel == 0:
+        numel = 1
+    if change == "modified" and draw(st.booleans()):
         return TensorChange(
             change,
             numel,
@@ -231,18 +256,6 @@ def _tensor_changes(draw: st.DrawFn) -> TensorChange:
     return TensorChange(change, numel, None, None, None, None, False, overlays)
 
 
-_json_leaf = st.one_of(
-    st.none(),
-    st.booleans(),
-    st.integers(-(2**70), 2**70),
-    st.floats(allow_nan=False),
-    _text,
-)
-_json = st.recursive(
-    _json_leaf,
-    lambda c: st.lists(c, max_size=3) | st.dictionaries(_text, c, max_size=3),
-    max_leaves=10,
-)
 _ext_key = st.from_regex(r"[a-z0-9_]{1,6}(\.[a-z0-9_]{1,6}){1,2}", fullmatch=True)
 
 
@@ -261,7 +274,16 @@ def _commits(draw: st.DrawFn) -> Commit:
         changes=draw(_hex64),
         unchecked_allowed=tuple(sorted(draw(st.sets(_names, max_size=3)))),
         extensions=draw(st.dictionaries(_ext_key, _json, max_size=3)),
+        environment=draw(_environments()),
     )
+
+
+@st.composite
+def _environments(draw: st.DrawFn) -> dict[str, Any]:
+    env = {k: draw(_text) for k in ENV_KEYS}
+    if draw(st.booleans()):
+        env["hardware"] = draw(st.lists(_text, min_size=1, max_size=3))
+    return env
 
 
 @st.composite
@@ -344,7 +366,7 @@ GOLDEN = {
     "empty_tree": "b1eecb528fda5708c69cb9ddf6ae2274721f65a5af5b14d80320b3fc38b6aa15",
     "tree": "bb59baaaa97922003de24eda03594fe305f7798cb27d7956b54c76ff98a03cd8",
     "changes": "499a9b72cf72be4fb5276dad64e7926a840931a68478fc48ab743dcc4685bf3d",
-    "commit": "16f20a7fed223b45194c0cdc4b21e71afc824565f35d963b1f6d264c9def78aa",
+    "commit": "df311fc71dc42ee960a8986fb5815213332d570c5c1a11d09b313a7b9da4b94f",
     "record": "dbae9c6d04b2948025e7df32a42aedab02aee18a21cf294ee2d38289ca839ade",
 }
 """Ids of small fixtures, pinned: object formats are a forever contract."""
@@ -381,7 +403,15 @@ def test_formats() -> None:
     assert TreeObject({}).to_json()["format"] == TREE_FORMAT
     assert commit().to_json()["format"] == COMMIT_FORMAT
     assert Changes({}).to_json()["format"] == CHANGES_FORMAT
-    assert OBJECT_MAX_BYTES == 256 * 1024 * 1024
+    mib = 1024 * 1024
+    assert dict(FORMAT_MAX_BYTES) == {
+        COMMIT_FORMAT: 4 * mib,
+        TREE_FORMAT: 16 * mib,
+        RECORD_FORMAT: 64 * mib,
+        CHANGES_FORMAT: 16 * mib,
+    }
+    assert 64 * mib == OBJECT_MAX_BYTES
+    assert TreeObject({}).oid == EMPTY_TREE_OID
     assert set(commit().environment) == set(_io.environment())
 
 
@@ -446,8 +476,6 @@ def test_strict_keys_and_types() -> None:
     for bad in (
         {"shape": [3, True]},
         {"shape": [-1]},
-        {"dtype": "float99"},
-        {"kind": "weight"},
         {"requires_grad": 1},
         {"aliases": ["bad name"]},
         {"record": "x"},
@@ -464,7 +492,6 @@ def test_strict_keys_and_types() -> None:
         {"max_abs_delta": float("nan")},
         {"max_abs_delta": -0.0},
         {"old_rms": -1.0},
-        {"change": "renamed"},
         {"alarm": 0},
         {"overlays": {"kept": 0, "added": 1}},
         {"nonfinite_introduced": None},
@@ -475,7 +502,6 @@ def test_strict_keys_and_types() -> None:
     r = RecordObject(record_json(), None).to_json()
     _corrupt(RecordObject.from_json, {**r, "pin": "x"})
     _corrupt(RecordObject.from_json, {**r, "pin": H1})  # a pin is the record's value
-    _corrupt(RecordObject.from_json, {**r, "record": {**r["record"], "kind": "weight"}})
     _corrupt(RecordObject.from_json, {**r, "record": {**r["record"], "extra": 1}})
 
 
@@ -531,8 +557,6 @@ def test_record_pin_rule() -> None:
     obj = RecordObject(rec, None)
     rec["kind"] = "buffer"  # the object holds its own copy
     assert obj.record["kind"] == "parameter"
-    with pytest.raises(TypeError):
-        obj.record["kind"] = "buffer"  # type: ignore[index]
 
 
 def test_declared_requires_note() -> None:
@@ -673,7 +697,8 @@ def test_parse_rejects_non_canonical_and_unknown() -> None:
     assert _corrupt(parse_object, b" " + good, oid).path == oid
     _corrupt(parse_raw, b"\xff\xfe")
     _corrupt(parse_raw, b"[]")
-    _corrupt(parse_raw, b'{"format":"arah-nope-v1"}')
+    _corrupt(parse_raw, b'{"format":"arah-nope"}')
+    _corrupt(parse_raw, b'{"format":"arah-tree-v01"}')
     _corrupt(parse_raw, b'{"format":1}')
     _corrupt(parse_raw, b"{}")
     _corrupt(parse_raw, b'{"entries":{},"format":"arah-tree-v1","x":1}')
@@ -702,3 +727,225 @@ def test_from_json_does_not_alias_input() -> None:
     d["extensions"]["a.b"].append(2)
     assert c.extensions["a.b"] == [1]
     assert Commit.from_json(copy.deepcopy(c.to_json())) == c
+
+
+# --------------------------------------------------------------------------- fix round 1
+
+
+def _forge(d: dict[str, Any]) -> tuple[bytes, str]:
+    """Canonical bytes of arbitrary JSON and their id (an object an attacker or a newer
+    arah could have written)."""
+    data = canonical_dumps(d).encode("utf-8")
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def _unsupported(fn: Any, *args: Any) -> StoreError:
+    with pytest.raises(StoreError) as ei:
+        fn(*args)
+    assert not isinstance(ei.value, StoreCorruptError)
+    assert ei.value.code == UNSUPPORTED_FORMAT
+    assert "upgrade arah" in str(ei.value)
+    return ei.value
+
+
+def test_properties_return_copies_ids_never_change() -> None:
+    ro = RecordObject(record_json(), None)
+    before = (ro.to_bytes(), ro.oid)
+    r = ro.record
+    r["kind"] = "buffer"
+    r["recipe"]["format"] = "changed"
+    assert (ro.to_bytes(), ro.oid) == before
+    assert ro.record["kind"] == "parameter"
+
+    c = commit(extensions={"a.b": {"k": [1, 2]}})
+    before = (c.to_bytes(), c.oid)
+    e = c.extensions
+    e["a.b"]["k"].append(3)
+    e["x.y"] = 1
+    assert (c.to_bytes(), c.oid) == before
+    assert c.extensions == {"a.b": {"k": [1, 2]}}
+
+    v = VerifierOutcome("v", "1", "sampled", "pass", (), {"tool": {"name": "z3"}})
+    c2 = commit(checks=checks(verifiers=(v,)))
+    before = (c2.to_bytes(), c2.oid)
+    det = c2.checks.verifiers[0].details
+    assert det is not None
+    det["tool"]["name"] = "other"
+    assert (c2.to_bytes(), c2.oid) == before
+    with pytest.raises(AttributeError):
+        c.why = "x"  # type: ignore[misc]
+
+
+def _nested(depth: int) -> Any:
+    d: Any = 0
+    for _ in range(depth):
+        d = [d]
+    return d
+
+
+def test_deep_nesting_refused_on_build_and_parse() -> None:
+    # Extensions: the dict is level 1, so a value may add JSON_MAX_DEPTH - 1 levels.
+    ok = commit(extensions={"a.b": _nested(JSON_MAX_DEPTH - 1)})
+    assert parse_object(ok.to_bytes(), ok.oid) == ok
+    with pytest.raises(StoreError, match="nests deeper") as ei:
+        commit(extensions={"a.b": _nested(JSON_MAX_DEPTH)})
+    assert ei.value.path == "extensions"
+    with pytest.raises(StoreError, match="nests deeper"):
+        commit(extensions={"a.b": _nested(100_000)})  # never a RecursionError
+    with pytest.raises(StoreError, match="nests deeper"):
+        VerifierOutcome("v", "1", "sampled", "pass", (), {"x": _nested(JSON_MAX_DEPTH)})
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    with pytest.raises(StoreError, match="refers to itself"):
+        commit(extensions={"a.b": cyclic})
+    cyc_rec = record_json()
+    cyc_rec["recipe"]["self"] = cyc_rec
+    with pytest.raises(StoreError):
+        RecordObject(cyc_rec, None)
+    with pytest.raises(StoreError):
+        RecordObject({**record_json(), "claims": [_nested(RECORD_JSON_MAX_DEPTH)]}, None)
+
+    # Parse: forged canonical objects nested too deep are corrupt, with the oid as path.
+    d = ok.to_json()
+    d["extensions"] = {"a.b": _nested(JSON_MAX_DEPTH)}
+    data, oid = _forge(d)
+    assert _corrupt(parse_object, data, oid).path == oid
+    d["extensions"] = {"a.b": _nested(5000)}
+    data, oid = _forge_text(d)
+    assert _corrupt(parse_object, data, oid).path == oid
+    _corrupt(Commit.from_json, {**ok.to_json(), "extensions": {"a.b": cyclic}})
+
+
+def _forge_text(d: dict[str, Any]) -> tuple[bytes, str]:
+    import json
+
+    data = json.dumps(d, sort_keys=True, separators=(",", ":")).encode()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def test_record_at_recipe_max_depth_round_trips() -> None:
+    """The deepest recipe arah allows (block nodes: 4 JSON levels each) still fits."""
+    from arah.recipe import MAX_DEPTH, block
+
+    c: Any = eye(2)
+    for _ in range(MAX_DEPTH - 1):
+        c = block([[c]])
+
+    class Deep(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(c, why="deep", author="a")
+
+    obj = RecordObject(records(Deep())["w"].to_json(), None)
+    assert parse_object(obj.to_bytes(), obj.oid) == obj
+    assert RecordObject.from_json(obj.to_json()) == obj
+
+
+def test_unsupported_formats_and_enum_values() -> None:
+    for d in (
+        {**commit().to_json(), "format": "arah-commit-v2"},
+        {"format": "arah-ledger-v1", "anything": [1]},
+    ):
+        data, oid = _forge(d)
+        assert _unsupported(parse_object, data, oid).path == oid
+    _unsupported(Commit.from_json, {**commit().to_json(), "format": "arah-commit-v2"})
+    _corrupt(Commit.from_json, {**commit().to_json(), "format": "arah-tree-v1"})
+
+    c = commit().to_json()
+    rec = RecordObject(record_json(), None).to_json()
+    tree = TreeObject({"w": entry()}).to_json()
+    tensor = tree["entries"]["w"]["tensor"]
+    ch = Changes({"w": modified()}).to_json()
+    v = c["checks"]["verifiers"][0]
+    for d in (
+        {**c, "gradient": {**c["gradient"], "label": "clean"}},
+        {**c, "checks": {**c["checks"], "drift_check": "sampled"}},
+        {**c, "checks": {**c["checks"], "verifiers": [{**v, "kind": "proved"}]}},
+        {**c, "checks": {**c["checks"], "verifiers": [{**v, "status": "timeout"}]}},
+        {**rec, "record": {**rec["record"], "origin": "fitted"}},
+        {**rec, "record": {**rec["record"], "kind": "state"}},
+        {**tree, "entries": {"w": {"tensor": {**tensor, "dtype": "float4_e2m1"}}}},
+        {**tree, "entries": {"w": {"tensor": {**tensor, "kind": "state"}}}},
+        {**ch, "tensors": {"w": {**ch["tensors"]["w"], "change": "renamed"}}},
+    ):
+        data, oid = _forge(d)
+        assert _unsupported(parse_object, data, oid).path == oid
+    # Built in Python, an unknown value is simply invalid.
+    with pytest.raises(StoreError) as ei:
+        gradient(label="clean")
+    assert ei.value.code == "store.invalid"
+
+
+def test_text_fields_refuse_blank_and_surrogates() -> None:
+    env = commit().to_json()["environment"]
+    for bad in (
+        {"environment": {**env, "platform": "\ud800"}},
+        {"environment": {**env, "platform": "  "}},
+        {"environment": {**env, "hardware": []}},
+        {"environment": {**env, "hardware": ["cuda:0", " "]}},
+        {"environment": {**env, "gpu": "x"}},
+        {"model_class": "\ud800:x"},
+        {"model_class": " a:b"},
+        {"unchecked_allowed": ("  ",)},
+        {"unchecked_allowed": ("\ud800",)},
+        {"why": "\ud800"},
+    ):
+        with pytest.raises(StoreError):
+            commit(**bad)
+    c = commit().to_json()
+    # from_json never leaks a canonical-form error
+    _corrupt(Commit.from_json, {**c, "why": "\ud800"})
+    _corrupt(Commit.from_json, {**c, "environment": {**env, "platform": "\ud800"}})
+    _corrupt(Commit.from_json, {**c, "extensions": {"a.b": {"$f": "0x1p+0"}}})
+    _corrupt(Commit.from_json, {**c, "extensions": {"a.b": {"\ud800": 1}}})
+    hw = commit(environment={**env, "hardware": ["cuda:0 NVIDIA GeForce RTX 3090", "cpu"]})
+    assert hw.environment["hardware"] == ("cuda:0 NVIDIA GeForce RTX 3090", "cpu")
+    assert parse_object(hw.to_bytes(), hw.oid) == hw
+
+
+def test_empty_subtree_refused() -> None:
+    with pytest.raises(StoreError, match="empty"):
+        TreeObject({"a": EMPTY_TREE_OID})
+    d = TreeObject({"a": H2}).to_json()
+    d["entries"]["a"]["tree"] = EMPTY_TREE_OID
+    data, oid = _forge(d)
+    _corrupt(parse_object, data, oid)
+
+
+def test_inconsistent_combinations_refused() -> None:
+    with pytest.raises(StoreError, match="tracked"):
+        gradient(label="detected", hook_events=1, tracked=False)
+    gradient(label="detected", grad_present=("a",), grad_present_total=1, tracked=False)
+    with pytest.raises(StoreError, match="deleted"):
+        TensorChange(
+            "deleted", 4, None, None, None, None, False, {"kept": 1, "added": 0, "removed": 0}
+        )
+    with pytest.raises(StoreError, match="no elements"):
+        modified(numel=0, changed=None, max_abs_delta=None, old_rms=None, nonfinite_introduced=None)
+
+
+def test_per_format_size_bounds() -> None:
+    big = "x" * (4 * 1024 * 1024)
+    with pytest.raises(StoreError, match="more than"):
+        commit(message=big)
+    d = commit().to_json()
+    d["message"] = big
+    data, oid = _forge(d)
+    assert _corrupt(parse_object, data, oid).path == oid
+    # 4 MiB of text is fine in a record (64 MiB) ...
+    rec = record_json()
+    rec["derivation"] = big
+    rec["basis"] = "derived"
+    obj = RecordObject(rec, None)
+    assert parse_object(obj.to_bytes(), obj.oid) == obj
+
+
+@given(
+    st.one_of(_records(), _trees(), _commits(), _changes()),
+)
+def test_every_buildable_object_parses(obj: RecordObject | TreeObject | Commit | Changes) -> None:
+    data = obj.to_bytes()
+    assert len(data) <= FORMAT_MAX_BYTES[obj.FORMAT]
+    again = parse_object(data, obj.oid)
+    assert again == obj
+    assert again.to_bytes() == data

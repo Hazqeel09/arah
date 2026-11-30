@@ -13,45 +13,69 @@ Four top-level objects are stored, each canonical JSON (:mod:`arah._canonical`) 
 * :class:`Changes` (``arah-changes-v1``): per-tensor :class:`TensorChange` statistics, kept
   apart from the commit so ``log`` reads only small objects.
 
-These formats are a forever contract: a store on disk is read by every later arah. Every
-``from_json`` is strict (exact keys, exact JSON types, ``bool`` is never an int, canonical
-forms such as sorted name lists) and raises :class:`~arah.errors.StoreCorruptError` with a
-``path``. Building an object in Python validates the same rules and raises
-:class:`~arah.errors.StoreError` with code ``store.invalid`` (numpy scalars are coerced to
-plain Python numbers). :func:`parse_object` reads stored bytes back, checking the id first.
+**Strictness.** These formats are a forever contract: a store on disk is read by every later
+arah. Every ``from_json`` is strict (exact keys, exact JSON types, ``bool`` is never an int,
+canonical forms such as sorted name lists, bounded nesting) and raises
+:class:`~arah.errors.StoreCorruptError` with a ``path``. Building an object in Python checks
+the same rules (and the same size and nesting bounds) and raises
+:class:`~arah.errors.StoreError` with code ``store.invalid``, so every object arah can build
+reads back through :func:`parse_object`. Objects are immutable: free-form JSON (a record,
+commit extensions, verifier details) is held as canonical text and every accessor returns a
+fresh parsed copy, so an id never changes after construction (it is computed once).
+
+**Versioning rule.** Any change to an object's JSON (a new key, a new enum value such as a
+new ``origin`` like ``fitted``, a new dtype name, a looser or stricter rule) bumps that
+object's format version (``arah-<type>-v<N+1>``); a change that an older arah cannot read
+also bumps the store's ``.arah/format``. An older arah reading a newer object therefore
+fails cleanly: :func:`parse_object` reports a well-formed but unknown
+``arah-<type>-v<N>`` format, and an unknown enum value inside a known format, as
+:class:`~arah.errors.StoreError` with code ``store.unsupported_format`` and the hint
+"upgrade arah", never as corruption.
+
+**Size bounds** (checked when building and when parsing, :data:`FORMAT_MAX_BYTES`): a
+commit is at most 4 MiB because ``log`` reads many of them; a tree or a changes object is at
+most 16 MiB (one tree level, or one commit's per-tensor statistics: room for about 80,000
+tensors); a record is at most 64 MiB (recipes are bounded by ``MAX_NODES`` and
+``LITERAL_MAX_ELEMENTS``). Nesting is bounded too: :data:`JSON_MAX_DEPTH` for free-form JSON,
+:data:`RECORD_JSON_MAX_DEPTH` for a record (a recipe at ``MAX_DEPTH`` needs it).
 """
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import math
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol, get_args
 
 import numpy as np
 
 from arah import _io
 from arah._canonical import canonical_dumps, canonical_loads
 from arah._util import HEX64_RE, MAX_DIM
-from arah.basis import text_problem
+from arah.basis import Basis, text_problem
 from arah.errors import ArahError, StoreCorruptError, StoreError
-from arah.module import Kind, check_record_json
-from arah.recipe.base import MAX_RANK
+from arah.module import Kind, Origin, check_record_json
+from arah.recipe.base import MAX_DEPTH, MAX_RANK
 from arah.tensor_id import dtype_from_name
 
 __all__ = [
     "CHANGES_FORMAT",
     "COMMIT_FORMAT",
+    "DETAILS_MAX_BYTES",
+    "EMPTY_TREE_OID",
     "EXTENSIONS_MAX_BYTES",
+    "FORMAT_MAX_BYTES",
     "GRAD_PRESENT_MAX",
+    "JSON_MAX_DEPTH",
     "OBJECT_MAX_BYTES",
     "RECORD_FORMAT",
+    "RECORD_JSON_MAX_DEPTH",
     "TREE_FORMAT",
+    "UNSUPPORTED_FORMAT",
     "Changes",
     "CheckResults",
     "Commit",
@@ -72,27 +96,61 @@ TREE_FORMAT = "arah-tree-v1"
 COMMIT_FORMAT = "arah-commit-v1"
 CHANGES_FORMAT = "arah-changes-v1"
 
-OBJECT_MAX_BYTES = 256 * 1024 * 1024
-"""Largest JSON object :func:`parse_object` reads."""
+UNSUPPORTED_FORMAT = "store.unsupported_format"
+"""Error code for an object written by a newer arah (an unknown version or enum value)."""
+
+_MIB = 1024 * 1024
+FORMAT_MAX_BYTES: Mapping[str, int] = MappingProxyType(
+    {
+        COMMIT_FORMAT: 4 * _MIB,
+        TREE_FORMAT: 16 * _MIB,
+        RECORD_FORMAT: 64 * _MIB,
+        CHANGES_FORMAT: 16 * _MIB,
+    }
+)
+"""Largest canonical size of each object type (see the module docstring for why)."""
+
+OBJECT_MAX_BYTES = max(FORMAT_MAX_BYTES.values())
+"""Largest JSON object of any type; :func:`parse_object` refuses bigger data unread."""
 
 EXTENSIONS_MAX_BYTES = 64 * 1024
 """Largest canonical UTF-8 size of a commit's ``extensions`` mapping."""
 
+DETAILS_MAX_BYTES = 16 * 1024
+"""Largest canonical UTF-8 size of one verifier's ``details``."""
+
 GRAD_PRESENT_MAX = 32
 """Most parameter names :class:`GradientInfo` lists (the full count is kept separately)."""
 
+JSON_MAX_DEPTH = 64
+"""Deepest nesting (objects and lists) of free-form JSON: extensions and verifier details."""
+
+RECORD_JSON_MAX_DEPTH = 4 * MAX_DEPTH + MAX_RANK + JSON_MAX_DEPTH + 16
+"""Deepest nesting of a record: up to 4 JSON levels per construction node (a block's
+node, params, rows and row) at ``MAX_DEPTH``, a rank-``MAX_RANK`` literal leaf, and room for
+claim evidence and the record's own wrappers."""
+
+_OBJECT_DEPTH = JSON_MAX_DEPTH + 8
+"""Deepest nesting of a non-record object: its fixed structure around free-form JSON."""
+
 _MAX_COUNT = MAX_DIM
 _MAX_NAME = 4096
+_MAX_DEVICE = 256
 _SEGMENT_RE = re.compile(r"[A-Za-z0-9_]+")
 _HEX32_RE = re.compile(r"[0-9a-f]{32}")
 _CLASS_RE = re.compile(r"[^\s:]+:[^\s:]+")
 _EXT_KEY_RE = re.compile(r"[a-z0-9_]+(?:\.[a-z0-9_]+)+")
+_FORMAT_RE = re.compile(r"arah-([a-z][a-z0-9_]*)-v([1-9][0-9]{0,8})")
 _ENV_KEYS = frozenset({"python", "torch", "numpy", "safetensors", "arah", "platform", "byteorder"})
-_KINDS = ("parameter", "buffer")
+_ENV_HARDWARE = "hardware"
+_KINDS: tuple[str, ...] = get_args(Kind)
+_ORIGINS: tuple[str, ...] = get_args(Origin)
+_BASES: tuple[str, ...] = tuple(b.value for b in Basis)
 _LABELS = ("detected", "declared", "unknown")
 _DRIFT_CHECKS = ("full", "fast")
 _ON_ALARM = ("record", "block")
-_STATUSES = ("pass", "fail", "skipped")
+_STATUSES = ("pass", "fail", "inconclusive", "error", "skipped")
+_VERIFIER_KINDS = ("structural", "sampled", "exhaustive", "bound_verified", "model_checked")
 _CHANGE_KINDS = ("added", "modified", "deleted", "record_only")
 _OVERLAY_KEYS = frozenset({"kept", "added", "removed"})
 
@@ -105,6 +163,21 @@ def _bad(where: str, message: str) -> StoreError:
     return StoreError(f"{where}: {message}", code="store.invalid", path=where)
 
 
+class _UnknownValue(StoreError):
+    """An enum value this arah does not know: invalid when built, unsupported when read."""
+
+    default_code = "store.invalid"
+
+
+def _unsupported(where: str, message: str) -> StoreError:
+    return StoreError(
+        f"{where}: {message}",
+        code=UNSUPPORTED_FORMAT,
+        path=where,
+        hint="upgrade arah: the object was written by a newer version",
+    )
+
+
 def _corrupt(where: str, message: str) -> StoreCorruptError:
     """A stored object that is not valid (code ``store.corrupt``), located at ``where``."""
     return StoreCorruptError(
@@ -114,21 +187,31 @@ def _corrupt(where: str, message: str) -> StoreCorruptError:
     )
 
 
+def _message(e: ArahError) -> str:
+    return str(e.args[0]) if e.args else str(e)
+
+
 @contextmanager
 def _as_corrupt(where: str) -> Iterator[None]:
-    """Re-raise an invalid-value error from building an object as a corrupt-object error."""
+    """Map errors from building an object out of stored JSON: an unknown enum value is
+    unsupported (a newer arah wrote it), anything else is corruption."""
     try:
         yield
     except StoreCorruptError:
         raise
+    except _UnknownValue as e:
+        raise _unsupported(where, _message(e)) from None
     except StoreError as e:
-        message = str(e.args[0]) if e.args else str(e)
-        raise _corrupt(where, message) from None
+        if e.code == UNSUPPORTED_FORMAT:
+            raise
+        raise _corrupt(where, _message(e)) from None
+    except ArahError as e:  # e.g. canonical-form errors: never leak them from from_json
+        raise _corrupt(where, _message(e)) from None
 
 
 # --------------------------------------------------------------------------- value checks
 #
-# Used by __post_init__ (values built in Python): numpy scalars are coerced, bool is never a
+# Used when building (values given in Python): numpy scalars are coerced, bool is never a
 # number, an int is never a float, a list is accepted for a tuple. from_json checks exact
 # JSON types first (_plain), so those coercions never apply to stored data.
 
@@ -163,16 +246,21 @@ def _bool(v: object, where: str) -> bool:
 
 
 def _choice(v: object, options: tuple[str, ...], where: str) -> str:
-    if not isinstance(v, str) or v not in options:
-        raise _bad(where, f"must be one of {list(options)}, got {v!r}")
+    if not isinstance(v, str):
+        raise _bad(where, f"must be one of {list(options)}, got {type(v).__name__}")
+    if v not in options:
+        raise _UnknownValue(f"{where}: must be one of {list(options)}, got {v[:80]!r}", path=where)
     return str(v)
 
 
-def _text(v: object, where: str) -> str:
+def _text(v: object, where: str, max_len: int | None = None) -> str:
     problem = text_problem(v)
     if problem is not None:
         raise _bad(where, problem)
-    return str(v)
+    s = str(v)
+    if max_len is not None and len(s) > max_len:
+        raise _bad(where, f"must be at most {max_len} characters, got {len(s)}")
+    return s
 
 
 def _opt_text(v: object, where: str) -> str | None:
@@ -181,7 +269,7 @@ def _opt_text(v: object, where: str) -> str | None:
 
 def _hex64(v: object, where: str) -> str:
     if not isinstance(v, str) or not HEX64_RE.fullmatch(v):
-        raise _bad(where, f"must be an id of 64 lowercase hex characters, got {v!r}")
+        raise _bad(where, f"must be an id of 64 lowercase hex characters, got {v!r:.80}")
     return str(v)
 
 
@@ -207,39 +295,58 @@ def _mapping(v: object, where: str) -> Mapping[Any, Any]:
     return v
 
 
-def _json_copy(v: object, where: str) -> Any:
-    """A deep copy of canonical-JSON-able data (raises ``store.invalid`` otherwise)."""
-    try:
-        canonical_dumps(v)
-    except ArahError as e:
-        raise _bad(where, f"must be canonical-JSON-able data: {e}") from None
-    return copy.deepcopy(v)
-
-
 def _frozen(d: dict[str, Any]) -> Mapping[str, Any]:
     return MappingProxyType(dict(sorted(d.items())))
 
 
-# --------------------------------------------------------------------------- JSON checks
-
-
 _PLAIN = (dict, list, str, int, bool, float, type(None))
+_Fail = Callable[[str, str], StoreError]
 
 
-def _plain(d: object, where: str) -> None:
-    """Every value in ``d`` has an exact JSON type (no tuples, numpy scalars or subclasses)."""
-    stack = [d]
+def _plain(d: object, where: str, fail: _Fail, max_depth: int, max_nodes: int) -> None:
+    """Every value in ``d`` has an exact JSON type (no tuples, numpy scalars, subclasses or
+    non-string keys), objects and lists nest at most ``max_depth`` deep, and there are at
+    most ``max_nodes`` values. Iterative; a cyclic structure fails the depth bound."""
+    stack: list[tuple[object, int]] = [(d, 1)]
+    nodes = 0
     while stack:
-        v = stack.pop()
-        if type(v) not in _PLAIN:
-            raise _corrupt(where, f"holds a {type(v).__name__}, which is not a JSON type")
-        if type(v) is dict:
-            for k, x in v.items():
-                if type(k) is not str:
-                    raise _corrupt(where, f"has a non-string key {k!r}")
-                stack.append(x)
-        elif type(v) is list:
-            stack.extend(v)
+        v, depth = stack.pop()
+        nodes += 1
+        if nodes > max_nodes:
+            raise fail(where, f"holds more than {max_nodes} JSON values")
+        t = type(v)
+        if t not in _PLAIN:
+            raise fail(where, f"holds a {t.__name__}, which is not a JSON type")
+        if t is dict or t is list:
+            if depth > max_depth:
+                raise fail(where, f"nests deeper than {max_depth} levels (or refers to itself)")
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    if type(k) is not str:
+                        raise fail(where, f"has a non-string key {k!r:.80}")
+                    stack.append((x, depth + 1))
+            elif isinstance(v, list):
+                stack.extend((x, depth + 1) for x in v)
+
+
+def _json_text(v: object, where: str, max_depth: int, max_bytes: int) -> str:
+    """The canonical text of free-form JSON data built in Python (raises ``store.invalid``)."""
+    _plain(v, where, _bad, max_depth, max_bytes)
+    try:
+        text = canonical_dumps(v)
+    except ArahError as e:
+        raise _bad(where, f"must be canonical-JSON-able data: {_message(e)}") from None
+    size = len(text.encode("utf-8"))
+    if size > max_bytes:
+        raise _bad(
+            where,
+            f"is {size} bytes as canonical JSON, more than {max_bytes}; store large data as "
+            "its own object and reference its id",
+        )
+    return text
+
+
+# --------------------------------------------------------------------------- JSON checks
 
 
 def _exact(d: object, keys: frozenset[str], where: str) -> dict[str, Any]:
@@ -263,8 +370,14 @@ def _dict(v: object, where: str) -> dict[str, Any]:
 
 
 def _format(m: dict[str, Any], want: str, where: str) -> None:
-    if m["format"] != want:
-        raise _corrupt(f"{where}.format", f"must be {want!r}, got {m['format']!r}")
+    fmt = m["format"]
+    if fmt == want:
+        return
+    got = _FORMAT_RE.fullmatch(fmt) if type(fmt) is str else None
+    same_type = _FORMAT_RE.fullmatch(want)
+    if got is not None and same_type is not None and got.group(1) == same_type.group(1):
+        raise _unsupported(f"{where}.format", f"{fmt!r} is newer than the {want!r} this arah reads")
+    raise _corrupt(f"{where}.format", f"must be {want!r}, got {fmt!r:.80}")
 
 
 class _JSONable(Protocol):
@@ -272,70 +385,101 @@ class _JSONable(Protocol):
 
 
 def _load[T: _JSONable](cls: type[T], d: object, where: str, build: Callable[[], T]) -> T:
-    """Run ``build`` (which constructs a ``cls`` from ``d``), map invalid values to corrupt
-    ones, and require that the result serializes back to exactly ``d`` (one canonical form)."""
+    """Run ``build`` (which constructs a ``cls`` from ``d``), map its errors (see
+    :func:`_as_corrupt`), and require that the result serializes back to exactly ``d``
+    (one canonical form)."""
     with _as_corrupt(where):
         obj = build()
-    if canonical_dumps(obj.to_json()) != canonical_dumps(d):
+        same = canonical_dumps(obj.to_json()) == canonical_dumps(d)
+    if not same:
         raise _corrupt(where, f"is not in the canonical {cls.__name__} form")
     return obj
 
 
 class _Content:
-    """Equality, hashing and ids by canonical bytes (for the top-level objects)."""
+    """Immutable top-level object: canonical bytes and id computed once; equality and
+    hashing by those bytes."""
 
     FORMAT: ClassVar[str]
+    _bytes: bytes
+    _oid: str
 
     def to_json(self) -> dict[str, Any]:
         raise NotImplementedError
 
+    def _seal(self) -> None:
+        """Compute (and bound) the canonical bytes once the object is fully validated."""
+        try:
+            data = canonical_dumps(self.to_json()).encode("utf-8")
+        except ArahError as e:
+            raise _bad(self.FORMAT, f"is not canonical-JSON-able: {_message(e)}") from None
+        limit = FORMAT_MAX_BYTES[self.FORMAT]
+        if len(data) > limit:
+            raise _bad(
+                self.FORMAT,
+                f"would be {len(data)} bytes, more than the {limit} an {self.FORMAT} object "
+                "may hold; split the change into smaller commits",
+            )
+        object.__setattr__(self, "_bytes", data)
+        object.__setattr__(self, "_oid", hashlib.sha256(data).hexdigest())
+
     def to_bytes(self) -> bytes:
         """The canonical UTF-8 JSON bytes stored for this object."""
-        return canonical_dumps(self.to_json()).encode("utf-8")
+        return self._bytes
 
     @property
     def oid(self) -> str:
         """This object's id: the sha256 hex digest of :meth:`to_bytes`."""
-        return hashlib.sha256(self.to_bytes()).hexdigest()
+        return self._oid
 
     def __eq__(self, other: object) -> bool:
         if type(other) is not type(self):
             return NotImplemented
-        return self.to_bytes() == other.to_bytes()
+        return self._bytes == other._bytes
 
     def __hash__(self) -> int:
-        return hash(self.to_bytes())
+        return hash(self._oid)
 
 
 # --------------------------------------------------------------------------- record
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, init=False)
 class RecordObject(_Content):
     """``{"format": "arah-record-v1", "record": WeightRecord.to_json(), "pin": id | null}``.
 
     ``record`` is checked with :func:`arah.module.check_record_json` (its recipe is parsed
-    only when the record is loaded). ``pin`` is the tensor id of the stored value: it must
-    equal the record's ``value_digest``, and it is required unless the origin is
-    ``authored`` (computed and imported values cannot be rebuilt from the recipe alone).
-    ``record`` is a read-only view of a private copy.
+    only when the record is loaded) and held as canonical text (``record_json``); the
+    :attr:`record` property returns a fresh parsed copy. ``pin`` is the tensor id of the
+    stored value: it must equal the record's ``value_digest``, and it is required unless the
+    origin is ``authored`` (computed and imported values cannot be rebuilt from the recipe
+    alone).
     """
 
     FORMAT: ClassVar[str] = RECORD_FORMAT
     _KEYS: ClassVar[frozenset[str]] = frozenset({"format", "record", "pin"})
 
-    record: Mapping[str, Any]
+    record_json: str
     pin: str | None
 
-    def __post_init__(self) -> None:
-        rec = _json_copy(dict(_mapping(self.record, "record")), "record")
+    def __init__(self, record: Mapping[str, Any], pin: str | None) -> None:
+        if not isinstance(record, Mapping):
+            raise _bad("record", f"must be a mapping, got {type(record).__name__}")
+        rec = dict(record)
+        _plain(rec, "record", _bad, RECORD_JSON_MAX_DEPTH, FORMAT_MAX_BYTES[RECORD_FORMAT])
+        for key, options in (("kind", _KINDS), ("origin", _ORIGINS), ("basis", _BASES)):
+            if isinstance(rec.get(key), str):
+                _choice(rec[key], options, f"record.{key}")
         try:
             check_record_json(rec)
         except ArahError as e:
             raise _bad(f"record.{e.path}" if e.path else "record", str(e)) from None
-        object.__setattr__(self, "record", MappingProxyType(rec))
-        if self.pin is not None:
-            pin = _hex64(self.pin, "pin")
+        try:
+            text = canonical_dumps(rec)
+        except ArahError as e:
+            raise _bad("record", f"must be canonical-JSON-able: {_message(e)}") from None
+        if pin is not None:
+            pin = _hex64(pin, "pin")
             if pin != rec["value_digest"]:
                 raise _bad(
                     "pin",
@@ -348,18 +492,27 @@ class RecordObject(_Content):
                 f"is required for a record of origin {rec['origin']!r}: its value cannot be "
                 "rebuilt from the recipe alone, so the value blob must be stored",
             )
+        object.__setattr__(self, "record_json", text)
+        object.__setattr__(self, "pin", pin)
+        self._seal()
+
+    @property
+    def record(self) -> dict[str, Any]:
+        """The record JSON (a fresh copy: changing it never changes this object)."""
+        return dict(canonical_loads(self.record_json))
 
     def to_json(self) -> dict[str, Any]:
-        """The object as JSON data (a deep copy)."""
-        return {"format": self.FORMAT, "record": copy.deepcopy(dict(self.record)), "pin": self.pin}
+        """The object as JSON data (a fresh copy)."""
+        return {"format": self.FORMAT, "record": self.record, "pin": self.pin}
 
     @classmethod
     def from_json(cls, d: object, *, where: str = "record_object") -> RecordObject:
-        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`
+        (or ``store.unsupported_format`` for a newer format or enum value)."""
+        _plain(d, where, _corrupt, RECORD_JSON_MAX_DEPTH + 1, FORMAT_MAX_BYTES[RECORD_FORMAT])
         m = _exact(d, cls._KEYS, where)
         _format(m, cls.FORMAT, where)
-        return _load(cls, d, where, lambda: cls(m["record"], m["pin"]))
+        return _load(cls, d, where, lambda: cls(_dict(m["record"], f"{where}.record"), m["pin"]))
 
 
 # --------------------------------------------------------------------------- tree
@@ -394,7 +547,7 @@ class TreeEntry:
         try:
             dtype = dtype_from_name(self.dtype)
         except ArahError as e:
-            raise _bad("dtype", str(e)) from None
+            raise _UnknownValue(f"dtype: {_message(e)}", path="dtype") from None
         _io.st_dtype(dtype, "dtype", _bad)
         object.__setattr__(self, "dtype", str(self.dtype))
         numel = math.prod(shape)
@@ -423,7 +576,7 @@ class TreeEntry:
     @classmethod
     def from_json(cls, d: object, *, where: str = "tree_entry") -> TreeEntry:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        _plain(d, where, _corrupt, 3, FORMAT_MAX_BYTES[TREE_FORMAT])
         m = _exact(d, cls._KEYS, where)
         return _load(
             cls,
@@ -446,7 +599,8 @@ class TreeObject(_Content):
 
     One level of the model's dotted names: a ``str`` value is a subtree id, a
     :class:`TreeEntry` is a tensor. Segments match ``[A-Za-z0-9_]+``. ``entries`` is a
-    read-only, sorted view.
+    read-only, sorted view. Only a root may be empty (an empty model): a subtree id may not
+    be :data:`EMPTY_TREE_OID`, so a model has exactly one tree representation.
     """
 
     FORMAT: ClassVar[str] = TREE_FORMAT
@@ -458,15 +612,19 @@ class TreeObject(_Content):
         out: dict[str, str | TreeEntry] = {}
         for seg, v in _mapping(self.entries, "entries").items():
             if not isinstance(seg, str) or len(seg) > _MAX_NAME or not _SEGMENT_RE.fullmatch(seg):
-                raise _bad("entries", f"segment {seg!r} must match [A-Za-z0-9_]+")
+                raise _bad("entries", f"segment {seg!r:.80} must match [A-Za-z0-9_]+")
             where = f"entries[{seg!r}]"
             if isinstance(v, TreeEntry):
                 out[str(seg)] = v
             elif isinstance(v, str):
-                out[str(seg)] = _hex64(v, where)
+                oid = _hex64(v, where)
+                if oid == _EMPTY_TREE:
+                    raise _bad(where, "is the empty tree; an empty subtree is left out")
+                out[str(seg)] = oid
             else:
                 raise _bad(where, f"must be a subtree id or a TreeEntry, got {type(v).__name__}")
         object.__setattr__(self, "entries", _frozen(out))
+        self._seal()
 
     def to_json(self) -> dict[str, Any]:
         """The object as JSON data."""
@@ -480,8 +638,9 @@ class TreeObject(_Content):
 
     @classmethod
     def from_json(cls, d: object, *, where: str = "tree") -> TreeObject:
-        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`
+        (or ``store.unsupported_format`` for a newer format or enum value)."""
+        _plain(d, where, _corrupt, 6, FORMAT_MAX_BYTES[TREE_FORMAT])
         m = _exact(d, cls._KEYS, where)
         _format(m, cls.FORMAT, where)
         entries: dict[str, str | TreeEntry] = {}
@@ -495,6 +654,11 @@ class TreeObject(_Content):
             else:
                 raise _corrupt(w, f"must be {{'tree': id}} or {{'tensor': entry}}, got {sorted(e)}")
         return _load(cls, d, where, lambda: cls(entries))
+
+
+_EMPTY_TREE = hashlib.sha256(b'{"entries":{},"format":"arah-tree-v1"}').hexdigest()
+EMPTY_TREE_OID: str = _EMPTY_TREE
+"""Id of the empty tree: the root of a model with no tensors, never a subtree."""
 
 
 def build_trees(flat: Mapping[str, TreeEntry]) -> tuple[str, list[TreeObject]]:
@@ -541,10 +705,9 @@ def build_trees(flat: Mapping[str, TreeEntry]) -> tuple[str, list[TreeObject]]:
         tree = TreeObject(
             {seg: ids[id(v)] if isinstance(v, dict) else v for seg, v in node.items()}
         )
-        oid = tree.oid
-        ids[id(node)] = oid
-        if oid not in known:
-            known.add(oid)
+        ids[id(node)] = tree.oid
+        if tree.oid not in known:
+            known.add(tree.oid)
             out.append(tree)
     return ids[id(root)], out
 
@@ -585,7 +748,7 @@ class Harness:
     @classmethod
     def from_json(cls, d: object, *, where: str = "harness") -> Harness:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        _plain(d, where, _corrupt, 2, FORMAT_MAX_BYTES[COMMIT_FORMAT])
         m = _exact(d, cls._KEYS, where)
         tools = _opt_list(m["tools_allowed"], f"{where}.tools_allowed")
         return _load(cls, d, where, lambda: cls(tools, m["forward_passes"], m["eval_queries"]))
@@ -600,7 +763,7 @@ class GradientInfo:
       ``unknown``. Never "clean": no evidence is not proof of no training.
     * ``grad_present``: sorted names of parameters with a ``.grad``, at most
       :data:`GRAD_PRESENT_MAX` of them; ``grad_present_total`` is the full count.
-    * ``tracked``: whether gradient hooks were installed on the model.
+    * ``tracked``: whether gradient hooks were installed on the model (hook events need it).
     """
 
     _KEYS: ClassVar[frozenset[str]] = frozenset(
@@ -629,6 +792,9 @@ class GradientInfo:
                 f"{min(total, GRAD_PRESENT_MAX)} names, got {len(names)}",
             )
         note = _opt_text(self.declared_note, "declared_note")
+        tracked = _bool(self.tracked, "tracked")
+        if events > 0 and not tracked:
+            raise _bad("hook_events", f"is {events} but no hooks were installed (tracked=False)")
         evidence = events > 0 or total > 0
         if evidence and label != "detected":
             raise _bad(
@@ -645,7 +811,7 @@ class GradientInfo:
         object.__setattr__(self, "grad_present", names)
         object.__setattr__(self, "grad_present_total", total)
         object.__setattr__(self, "declared_note", note)
-        object.__setattr__(self, "tracked", _bool(self.tracked, "tracked"))
+        object.__setattr__(self, "tracked", tracked)
 
     def to_json(self) -> dict[str, Any]:
         """The label as JSON data."""
@@ -661,7 +827,7 @@ class GradientInfo:
     @classmethod
     def from_json(cls, d: object, *, where: str = "gradient") -> GradientInfo:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        _plain(d, where, _corrupt, 2, FORMAT_MAX_BYTES[COMMIT_FORMAT])
         m = _exact(d, cls._KEYS, where)
         present = _list(m["grad_present"], f"{where}.grad_present")
         return _load(
@@ -679,41 +845,84 @@ class GradientInfo:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class VerifierOutcome:
-    """One verifier's result: its ``name`` and ``version``, ``status`` (``pass``, ``fail``
-    or ``skipped``) and ``findings`` (free text, in the order reported)."""
+    """One verifier's result.
 
-    _KEYS: ClassVar[frozenset[str]] = frozenset({"name", "version", "status", "findings"})
+    * ``name`` and ``version`` of the verifier;
+    * ``kind``: how strong the check is: ``structural``, ``sampled``, ``exhaustive``,
+      ``bound_verified`` or ``model_checked``;
+    * ``status``: ``pass``, ``fail``, ``inconclusive``, ``error`` or ``skipped``;
+    * ``findings``: free text, in the order reported;
+    * ``details``: optional JSON object (for example tool, tool version, hardware, a
+      counterexample object id), at most :data:`DETAILS_MAX_BYTES` and
+      :data:`JSON_MAX_DEPTH` deep, held as canonical text (``details_json``); the
+      :attr:`details` property returns a fresh parsed copy.
+    """
+
+    _KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"name", "version", "kind", "status", "findings", "details"}
+    )
 
     name: str
     version: str
-    status: Literal["pass", "fail", "skipped"]
+    kind: Literal["structural", "sampled", "exhaustive", "bound_verified", "model_checked"]
+    status: Literal["pass", "fail", "inconclusive", "error", "skipped"]
     findings: tuple[str, ...]
+    details_json: str | None
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "name", _text(self.name, "name"))
-        object.__setattr__(self, "version", _text(self.version, "version"))
-        object.__setattr__(self, "status", _choice(self.status, _STATUSES, "status"))
-        findings = tuple(_text(f, "findings") for f in _seq(self.findings, "findings"))
-        object.__setattr__(self, "findings", findings)
+    def __init__(
+        self,
+        name: str,
+        version: str,
+        kind: str,
+        status: str,
+        findings: Sequence[str] = (),
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        set_ = object.__setattr__
+        set_(self, "name", _text(name, "name"))
+        set_(self, "version", _text(version, "version"))
+        set_(self, "kind", _choice(kind, _VERIFIER_KINDS, "kind"))
+        set_(self, "status", _choice(status, _STATUSES, "status"))
+        set_(self, "findings", tuple(_text(f, "findings") for f in _seq(findings, "findings")))
+        if details is None:
+            set_(self, "details_json", None)
+        else:
+            if not isinstance(details, Mapping):
+                raise _bad("details", f"must be a mapping, got {type(details).__name__}")
+            text = _json_text(dict(details), "details", JSON_MAX_DEPTH, DETAILS_MAX_BYTES)
+            set_(self, "details_json", text)
+
+    @property
+    def details(self) -> dict[str, Any] | None:
+        """The details (a fresh copy), or None."""
+        return None if self.details_json is None else dict(canonical_loads(self.details_json))
 
     def to_json(self) -> dict[str, Any]:
-        """``{"name", "version", "status", "findings"}``."""
+        """``{"name", "version", "kind", "status", "findings", "details"}``."""
         return {
             "name": self.name,
             "version": self.version,
+            "kind": self.kind,
             "status": self.status,
             "findings": list(self.findings),
+            "details": self.details,
         }
 
     @classmethod
     def from_json(cls, d: object, *, where: str = "verifier") -> VerifierOutcome:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        _plain(d, where, _corrupt, JSON_MAX_DEPTH + 1, FORMAT_MAX_BYTES[COMMIT_FORMAT])
         m = _exact(d, cls._KEYS, where)
         findings = _list(m["findings"], f"{where}.findings")
-        return _load(cls, d, where, lambda: cls(m["name"], m["version"], m["status"], findings))
+        details = None if m["details"] is None else _dict(m["details"], f"{where}.details")
+        return _load(
+            cls,
+            d,
+            where,
+            lambda: cls(m["name"], m["version"], m["kind"], m["status"], findings, details),
+        )
 
 
 @dataclass(frozen=True)
@@ -762,7 +971,7 @@ class CheckResults:
     @classmethod
     def from_json(cls, d: object, *, where: str = "checks") -> CheckResults:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        _plain(d, where, _corrupt, JSON_MAX_DEPTH + 3, FORMAT_MAX_BYTES[COMMIT_FORMAT])
         m = _exact(d, cls._KEYS, where)
         verifiers = tuple(
             VerifierOutcome.from_json(v, where=f"{where}.verifiers[{i}]")
@@ -786,12 +995,13 @@ class TensorChange:
 
     * ``change``: ``added``, ``modified``, ``deleted`` or ``record_only`` (the record
       changed, the value did not);
-    * ``numel``: the element count (of the new tensor, or the old one when deleted);
+    * ``numel``: the element count (of the new tensor, or the old one when deleted); a
+      ``modified`` tensor has at least one element;
     * ``changed``, ``max_abs_delta``, ``old_rms``, ``nonfinite_introduced``: the exact
       change statistics. They are all set or all null, and set only for ``modified``
       (then ``1 <= changed <= numel``); the floats are >= 0 (inf allowed, never NaN);
     * ``alarm``: whether the diff alarm fired (only with statistics);
-    * ``overlays``: ``{"kept", "added", "removed"}`` overlay counts.
+    * ``overlays``: ``{"kept", "added", "removed"}`` overlay counts (all 0 when deleted).
     """
 
     _KEYS: ClassVar[frozenset[str]] = frozenset(
@@ -819,6 +1029,8 @@ class TensorChange:
     def __post_init__(self) -> None:
         change = _choice(self.change, _CHANGE_KINDS, "change")
         numel = _int(self.numel, "numel")
+        if change == "modified" and numel == 0:
+            raise _bad("numel", "is 0, but a tensor with no elements cannot be 'modified'")
         stats = (self.changed, self.max_abs_delta, self.old_rms, self.nonfinite_introduced)
         if all(s is None for s in stats):
             changed = mad = rms = nonfinite = None
@@ -843,6 +1055,8 @@ class TensorChange:
                 "overlays", f"needs exactly the keys {sorted(_OVERLAY_KEYS)}, got {list(ov)}"
             )
         counts = {str(k): _int(v, f"overlays.{k}") for k, v in ov.items()}
+        if change == "deleted" and any(counts.values()):
+            raise _bad("overlays", "must all be 0 for a deleted tensor")
         for name, value in (
             ("change", change),
             ("numel", numel),
@@ -856,7 +1070,12 @@ class TensorChange:
             object.__setattr__(self, name, value)
 
     def __hash__(self) -> int:
-        return hash(tuple(getattr(self, f.name) for f in fields(self) if f.name != "overlays"))
+        return hash(
+            (
+                *(getattr(self, f.name) for f in fields(self) if f.name != "overlays"),
+                tuple(self.overlays.items()),
+            )
+        )
 
     def to_json(self) -> dict[str, Any]:
         """The change as JSON data."""
@@ -874,7 +1093,7 @@ class TensorChange:
     @classmethod
     def from_json(cls, d: object, *, where: str = "tensor_change") -> TensorChange:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        _plain(d, where, _corrupt, 2, FORMAT_MAX_BYTES[CHANGES_FORMAT])
         m = _exact(d, cls._KEYS, where)
         overlays = _exact(m["overlays"], _OVERLAY_KEYS, f"{where}.overlays")
         return _load(
@@ -912,6 +1131,7 @@ class Changes(_Content):
                 raise _bad(f"tensors[{name!r}]", f"must be a TensorChange, got {type(c).__name__}")
             out[str(name)] = c
         object.__setattr__(self, "tensors", _frozen(out))
+        self._seal()
 
     def to_json(self) -> dict[str, Any]:
         """The object as JSON data."""
@@ -922,8 +1142,9 @@ class Changes(_Content):
 
     @classmethod
     def from_json(cls, d: object, *, where: str = "changes") -> Changes:
-        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`
+        (or ``store.unsupported_format`` for a newer format or enum value)."""
+        _plain(d, where, _corrupt, 5, FORMAT_MAX_BYTES[CHANGES_FORMAT])
         m = _exact(d, cls._KEYS, where)
         _format(m, cls.FORMAT, where)
         tensors = {
@@ -936,7 +1157,29 @@ class Changes(_Content):
 # --------------------------------------------------------------------------- commit
 
 
-@dataclass(frozen=True, eq=False)
+def _environment(env: object) -> Mapping[str, str | tuple[str, ...]]:
+    m = dict(_mapping(env, "environment"))
+    keys = set(m)
+    if not (_ENV_KEYS <= keys <= _ENV_KEYS | {_ENV_HARDWARE}):
+        raise _bad(
+            "environment",
+            f"needs exactly the keys {sorted(_ENV_KEYS)} and optionally {_ENV_HARDWARE!r}, "
+            f"got {sorted(map(str, keys))}",
+        )
+    out: dict[str, str | tuple[str, ...]] = {}
+    for k, v in m.items():
+        where = f"environment.{k}"
+        if k == _ENV_HARDWARE:
+            devices = tuple(_text(x, where, _MAX_DEVICE) for x in _seq(v, where))
+            if not devices:
+                raise _bad(where, "must list at least one device (leave the key out if unknown)")
+            out[k] = devices
+        else:
+            out[k] = _text(v, where, _MAX_NAME)
+    return _frozen(out)
+
+
+@dataclass(frozen=True, eq=False, init=False)
 class Commit(_Content):
     """``arah-commit-v1``: one immutable step of a model's weight history.
 
@@ -944,14 +1187,17 @@ class Commit(_Content):
       list leaves room for merges in a later format version);
     * ``tree``: the root :class:`TreeObject` id; ``changes``: the :class:`Changes` id;
     * ``model_class`` (``module:qualname``), ``why``, ``message`` (or None), ``author``,
-      ``time_ns`` (ns since the epoch), ``environment`` (versions and platform, as in
-      checkpoints), ``store_genesis`` (the store's 32-hex id);
+      ``time_ns`` (ns since the epoch), ``store_genesis`` (the store's 32-hex id);
+    * ``environment``: versions and platform, as in checkpoints, plus an optional
+      ``hardware`` list of device strings;
     * ``gradient``, ``harness``, ``checks``: see :class:`GradientInfo`, :class:`Harness`,
       :class:`CheckResults`;
     * ``unchecked_allowed``: sorted names of unchecked state the commit does not cover;
     * ``extensions``: ``{"ns.key": JSON data}`` for later phases, stored and shown but never
-      interpreted by core; keys match ``[a-z0-9_]+(\\.[a-z0-9_]+)+`` and the canonical size
-      is at most :data:`EXTENSIONS_MAX_BYTES`. A read-only view of a private copy.
+      interpreted by core; keys match ``[a-z0-9_]+(\\.[a-z0-9_]+)+``, the canonical size is
+      at most :data:`EXTENSIONS_MAX_BYTES` and the nesting at most :data:`JSON_MAX_DEPTH`.
+      Held as canonical text (``extensions_json``); the :attr:`extensions` property returns
+      a fresh parsed copy.
     """
 
     FORMAT: ClassVar[str] = COMMIT_FORMAT
@@ -983,82 +1229,87 @@ class Commit(_Content):
     message: str | None
     author: str
     time_ns: int
-    environment: Mapping[str, str]
+    environment: Mapping[str, str | tuple[str, ...]]
     store_genesis: str
     gradient: GradientInfo
     harness: Harness
     checks: CheckResults
     changes: str
     unchecked_allowed: tuple[str, ...]
-    extensions: Mapping[str, Any]
+    extensions_json: str
 
-    def __post_init__(self) -> None:
-        parents = tuple(_hex64(p, "parents") for p in _seq(self.parents, "parents"))
-        if len(parents) > 1:
-            raise _bad(
-                "parents", f"has {len(parents)} ids; arah-commit-v1 has at most one (no merges)"
-            )
+    def __init__(
+        self,
+        parents: Sequence[str],
+        tree: str,
+        model_class: str,
+        why: str,
+        message: str | None,
+        author: str,
+        time_ns: int,
+        environment: Mapping[str, Any],
+        store_genesis: str,
+        gradient: GradientInfo,
+        harness: Harness,
+        checks: CheckResults,
+        changes: str,
+        unchecked_allowed: Sequence[str],
+        extensions: Mapping[str, Any],
+    ) -> None:
         set_ = object.__setattr__
-        set_(self, "parents", parents)
-        set_(self, "tree", _hex64(self.tree, "tree"))
-        if not isinstance(self.model_class, str) or not _CLASS_RE.fullmatch(self.model_class):
-            raise _bad("model_class", f"must be 'module:qualname', got {self.model_class!r}")
-        set_(self, "model_class", str(self.model_class))
-        set_(self, "why", _text(self.why, "why"))
-        set_(self, "message", _opt_text(self.message, "message"))
-        set_(self, "author", _text(self.author, "author"))
-        set_(self, "time_ns", _int(self.time_ns, "time_ns"))
-        env = dict(_mapping(self.environment, "environment"))
-        if set(env) != _ENV_KEYS:
-            raise _bad(
-                "environment",
-                f"needs exactly the keys {sorted(_ENV_KEYS)}, got {sorted(map(str, env))}",
-            )
-        for k, v in env.items():
-            if not isinstance(v, str):
-                raise _bad(f"environment.{k}", f"must be a string, got {type(v).__name__}")
-        set_(self, "environment", _frozen({k: str(v) for k, v in env.items()}))
-        if not isinstance(self.store_genesis, str) or not _HEX32_RE.fullmatch(self.store_genesis):
+        ps = tuple(_hex64(p, "parents") for p in _seq(parents, "parents"))
+        if len(ps) > 1:
+            raise _bad("parents", f"has {len(ps)} ids; arah-commit-v1 has at most one (no merges)")
+        set_(self, "parents", ps)
+        set_(self, "tree", _hex64(tree, "tree"))
+        mc = _text(model_class, "model_class", _MAX_NAME)
+        if not _CLASS_RE.fullmatch(mc):
+            raise _bad("model_class", f"must be 'module:qualname', got {mc!r:.80}")
+        set_(self, "model_class", mc)
+        set_(self, "why", _text(why, "why"))
+        set_(self, "message", _opt_text(message, "message"))
+        set_(self, "author", _text(author, "author"))
+        set_(self, "time_ns", _int(time_ns, "time_ns"))
+        set_(self, "environment", _environment(environment))
+        if not isinstance(store_genesis, str) or not _HEX32_RE.fullmatch(store_genesis):
             raise _bad(
                 "store_genesis",
-                f"must be 32 lowercase hex characters, got {self.store_genesis!r}",
+                f"must be 32 lowercase hex characters, got {store_genesis!r:.80}",
             )
-        for name, typ in (
-            ("gradient", GradientInfo),
-            ("harness", Harness),
-            ("checks", CheckResults),
+        set_(self, "store_genesis", store_genesis)
+        for name, value, typ in (
+            ("gradient", gradient, GradientInfo),
+            ("harness", harness, Harness),
+            ("checks", checks, CheckResults),
         ):
-            if not isinstance(getattr(self, name), typ):
-                raise _bad(name, f"must be a {typ.__name__}, got {type(getattr(self, name))}")
-        set_(self, "changes", _hex64(self.changes, "changes"))
-        unchecked = _seq(self.unchecked_allowed, "unchecked_allowed")
-        for n in unchecked:
-            if not isinstance(n, str) or not n or len(n) > _MAX_NAME:
-                raise _bad(
-                    "unchecked_allowed",
-                    f"entries must be non-empty names of at most {_MAX_NAME} characters, got {n!r}",
-                )
+            if not isinstance(value, typ):
+                raise _bad(name, f"must be a {typ.__name__}, got {type(value).__name__}")
+            set_(self, name, value)
+        set_(self, "changes", _hex64(changes, "changes"))
+        unchecked = tuple(
+            _text(n, "unchecked_allowed", _MAX_NAME)
+            for n in _seq(unchecked_allowed, "unchecked_allowed")
+        )
         set_(self, "unchecked_allowed", _sorted_unique(unchecked, "unchecked_allowed"))
-        ext = dict(_mapping(self.extensions, "extensions"))
+        ext = dict(_mapping(extensions, "extensions"))
         for k in ext:
             if not isinstance(k, str) or not _EXT_KEY_RE.fullmatch(k):
                 raise _bad(
                     "extensions",
-                    f"key {k!r} must be a dotted namespaced key like 'phase8.ledger' "
+                    f"key {k!r:.80} must be a dotted namespaced key like 'phase8.ledger' "
                     "([a-z0-9_]+ segments, at least two)",
                 )
-        ext = _json_copy(ext, "extensions")
-        size = len(canonical_dumps(ext).encode("utf-8"))
-        if size > EXTENSIONS_MAX_BYTES:
-            raise _bad(
-                "extensions",
-                f"is {size} bytes as canonical JSON, more than {EXTENSIONS_MAX_BYTES}; store "
-                "large data as its own object and reference its id",
-            )
-        set_(self, "extensions", _frozen(ext))
+        text = _json_text(ext, "extensions", JSON_MAX_DEPTH, EXTENSIONS_MAX_BYTES)
+        set_(self, "extensions_json", text)
+        self._seal()
+
+    @property
+    def extensions(self) -> dict[str, Any]:
+        """The extensions (a fresh copy: changing it never changes this commit)."""
+        return dict(canonical_loads(self.extensions_json))
 
     def to_json(self) -> dict[str, Any]:
-        """The commit as JSON data (a deep copy)."""
+        """The commit as JSON data (a fresh copy)."""
         return {
             "format": self.FORMAT,
             "parents": list(self.parents),
@@ -1068,24 +1319,31 @@ class Commit(_Content):
             "message": self.message,
             "author": self.author,
             "time_ns": self.time_ns,
-            "environment": dict(self.environment),
+            "environment": {
+                k: list(v) if isinstance(v, tuple) else v for k, v in self.environment.items()
+            },
             "store_genesis": self.store_genesis,
             "gradient": self.gradient.to_json(),
             "harness": self.harness.to_json(),
             "checks": self.checks.to_json(),
             "changes": self.changes,
             "unchecked_allowed": list(self.unchecked_allowed),
-            "extensions": copy.deepcopy(dict(self.extensions)),
+            "extensions": self.extensions,
         }
 
     @classmethod
     def from_json(cls, d: object, *, where: str = "commit") -> Commit:
-        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`."""
-        _plain(d, where)
+        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`
+        (or ``store.unsupported_format`` for a newer format or enum value)."""
+        _plain(d, where, _corrupt, _OBJECT_DEPTH, FORMAT_MAX_BYTES[COMMIT_FORMAT])
         m = _exact(d, cls._KEYS, where)
         _format(m, cls.FORMAT, where)
         parents = _list(m["parents"], f"{where}.parents")
-        environment = _dict(m["environment"], f"{where}.environment")
+        environment = dict(_dict(m["environment"], f"{where}.environment"))
+        if _ENV_HARDWARE in environment:
+            environment[_ENV_HARDWARE] = _list(
+                environment[_ENV_HARDWARE], f"{where}.environment.{_ENV_HARDWARE}"
+            )
         gradient = GradientInfo.from_json(m["gradient"], where=f"{where}.gradient")
         harness = Harness.from_json(m["harness"], where=f"{where}.harness")
         checks = CheckResults.from_json(m["checks"], where=f"{where}.checks")
@@ -1133,10 +1391,13 @@ def parse_object(data: bytes, expected_oid: str) -> StoreObject:
     """Parse stored bytes whose id should be ``expected_oid``.
 
     Checks, in order: the size (at most :data:`OBJECT_MAX_BYTES`), that the sha256 of
-    ``data`` is ``expected_oid``, UTF-8, canonical JSON, a known ``format``, and the
-    object's strict form. Any failure raises :class:`~arah.errors.StoreCorruptError` with
-    ``path == expected_oid``. A malformed ``expected_oid`` or non-bytes ``data`` is a
-    caller error (:class:`~arah.errors.StoreError`, code ``store.invalid``).
+    ``data`` is ``expected_oid``, UTF-8, canonical JSON, a known ``format`` (and its
+    :data:`FORMAT_MAX_BYTES`), and the object's strict form. A failure raises
+    :class:`~arah.errors.StoreCorruptError` with ``path == expected_oid``; a well-formed
+    ``arah-<type>-v<N>`` format this arah does not know, or an unknown enum value in a known
+    one, raises :class:`~arah.errors.StoreError` with code ``store.unsupported_format``
+    (a newer arah wrote it). A malformed ``expected_oid`` or non-bytes ``data`` is a caller
+    error (:class:`~arah.errors.StoreError`, code ``store.invalid``).
     """
     oid = _hex64(expected_oid, "expected_oid")
     if type(data) is not bytes:
@@ -1147,6 +1408,14 @@ def parse_object(data: bytes, expected_oid: str) -> StoreObject:
             f"object {oid}: {message}",
             path=oid,
             hint="the object file is damaged or was not written by arah; run fsck",
+        )
+
+    def unsupported(message: str) -> StoreError:
+        return StoreError(
+            f"object {oid}: {message}",
+            code=UNSUPPORTED_FORMAT,
+            path=oid,
+            hint="upgrade arah: the object was written by a newer version",
         )
 
     if len(data) > OBJECT_MAX_BYTES:
@@ -1161,19 +1430,19 @@ def parse_object(data: bytes, expected_oid: str) -> StoreObject:
     try:
         d = canonical_loads(text)
     except ArahError as e:
-        raise corrupt(f"is not canonical JSON: {e}") from None
+        raise corrupt(f"is not canonical JSON: {_message(e)}") from None
     fmt = d.get("format") if type(d) is dict else None
     cls = _BY_FORMAT.get(fmt) if type(fmt) is str else None
     if cls is None:
-        raise corrupt(f"has no known 'format' (one of {sorted(_BY_FORMAT)}), got {_format_of(d)}")
+        if type(fmt) is str and _FORMAT_RE.fullmatch(fmt):
+            raise unsupported(f"has format {fmt!r}, which this arah does not read")
+        got = f"a JSON {type(d).__name__}" if type(d) is not dict else f"{fmt!r:.80}"
+        raise corrupt(f"has no known 'format' (one of {sorted(_BY_FORMAT)}), got {got}")
+    if len(data) > FORMAT_MAX_BYTES[cls.FORMAT]:
+        raise corrupt(f"is {len(data)} bytes, more than an {cls.FORMAT} object may hold")
     try:
         return cls.from_json(d)
     except StoreError as e:
-        raise corrupt(str(e.args[0]) if e.args else str(e)) from None
-
-
-def _format_of(d: object) -> str:
-    """A short description of a parsed object's ``format`` for error messages."""
-    if type(d) is not dict:
-        return f"a JSON {type(d).__name__}"
-    return repr(d.get("format"))[:80]
+        if e.code == UNSUPPORTED_FORMAT:
+            raise unsupported(_message(e)) from None
+        raise corrupt(_message(e)) from None
