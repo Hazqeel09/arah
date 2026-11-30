@@ -397,23 +397,110 @@ def zip64_lie(path: Path, extra_entries: int = 50) -> None:
     path.write_bytes(raw[:e] + z64 + loc + eocd)
 
 
-def deep_path_pickle(depth: int, key_chars: int, copies: int) -> bytes:
-    """A tensor nested ``depth`` dicts deep under ``key_chars``-char keys, referenced
-    ``copies`` times from a list: every copy has a long path to render."""
-    p = (
-        b"\x80\x02"
-        + global_("torch._utils", "_rebuild_tensor_v2")
+def _tensor_ref(n: int = 2) -> bytes:
+    """A ``_rebuild_tensor_v2`` call for ``n`` float32 elements of storage ``"0"``."""
+    return (
+        global_("torch._utils", "_rebuild_tensor_v2")
         + b"(("
         + unicode("storage")
         + global_("torch", "FloatStorage")
         + unicode("0")
         + unicode("cpu")
-        + b"K\x02tQK\x00K\x02\x85K\x01\x85\x89"
+        + b"K"
+        + bytes([n])
+        + b"tQK\x00K"
+        + bytes([n])
+        + b"\x85K\x01\x85\x89"
         + global_("collections", "OrderedDict")
         + b")RtR"
     )
-    key = "k" * key_chars
-    for _ in range(depth):
-        p += _put(0) + b"0" + b"}" + unicode(key) + _get(0) + b"s"
-    p += _put(0) + b"0" + b"](" + _get(0) * copies + b"e."
-    return p
+
+
+def deep_path_pickle(depth: int, key_chars: int, copies: int) -> bytes:
+    """``copies`` distinct tensors, each nested ``depth`` dicts deep under one shared
+    ``key_chars``-char key: every tensor has a long path to render."""
+    p = b"\x80\x02" + unicode("k" * key_chars) + _put(0) + b"0" + b"]("
+    for _ in range(copies):
+        p += _tensor_ref()
+        for _ in range(depth):
+            p += _put(1) + b"0" + b"}" + _get(0) + _get(1) + b"s"
+    return p + b"e."
+
+
+def _b36(i: int) -> str:
+    s = ""
+    while True:
+        s = "0123456789abcdefghijklmnopqrstuvwxyz"[i % 36] + s
+        i //= 36
+        if not i:
+            return s
+
+
+def zip64_archive(path: Path, members: Sequence[tuple[str, bytes]], filler: int) -> None:
+    """A zip64 archive (as torch writes past 65535 entries) of ``members`` plus ``filler``
+    empty entries: many declared entries for little file."""
+    off = 0
+    cd: list[bytes] = []
+    with open(path, "wb") as f:
+        names = [*members, *((f"a/{_b36(i)}", b"") for i in range(filler))]
+        for name, data in names:
+            nb = name.encode()
+            crc = zlib.crc32(data)
+            hdr = struct.pack(
+                "<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 0, crc, len(data), len(data), len(nb), 0
+            )
+            f.write(hdr + nb + data)
+            cd.append(
+                struct.pack(
+                    "<4sHHHHHHIIIHHHHHII",
+                    b"PK\x01\x02",
+                    20,
+                    20,
+                    0,
+                    0,
+                    0,
+                    0,
+                    crc,
+                    len(data),
+                    len(data),
+                    len(nb),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    off,
+                )
+                + nb
+            )
+            off += len(hdr) + len(nb) + len(data)
+        cdb = b"".join(cd)
+        n = len(names)
+        f.write(cdb)
+        z64 = off + len(cdb)
+        f.write(struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, n, n, len(cdb), off))
+        f.write(struct.pack("<4sIQI", b"PK\x06\x07", 0, z64, 1))
+        f.write(struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, len(cdb), off, 0))
+
+
+def set_flood_pickle(members: int = 19661, calls: int = 200_000) -> bytes:
+    """``builtins.set`` of one ``members``-int list, ``calls`` times through the memo."""
+    p = b"\x80\x02cbuiltins\nset\nq\x00]q\x01("
+    p += b"".join(b"J" + struct.pack("<i", i) for i in range(members)) + b"e"
+    return p + b"h\x00h\x01\x85R" * calls + b"."
+
+
+def dag_pickle(width: int, depth: int) -> bytes:
+    """One tensor reached by ``width ** depth`` paths through a few-KB DAG of lists."""
+    p = b"\x80\x02" + _tensor_ref(1) + b"q\x00" + b"0"
+    for d in range(1, depth + 1):
+        p += b"](" + (b"h" + bytes([d - 1])) * width + b"eq" + bytes([d]) + b"0"
+    return p + b"h" + bytes([depth]) + b"."
+
+
+def padded_set_flood(path: Path, pad: int) -> None:
+    """A deflated ``data.pkl`` that is a set flood followed by ``pad`` bytes of zeros: the
+    file is small, the declared pickle large."""
+    p = set_flood_pickle()[:-1]
+    p += b"\x00" * (pad - len(p))
+    raw_zip(path, [RawEntry("a/data.pkl", p, method=zlib.DEFLATED), RawEntry("a/x", b"")])

@@ -1189,17 +1189,17 @@ def _moe_ckpt(path: Path, layers: int, experts: int) -> int:
 
 def test_large_moe_checkpoint_accepted_by_default(tmp_path: Path, fd_of: Any) -> None:
     """60 layers x 160 experts with Adam state: 116,888 storages (116,894 zip entries),
-    beyond the 8M-unit base; the entry-scaled default reads it."""
+    read by default (7.5M work units, 378 MiB of alloc against 512 MiB)."""
     p = tmp_path / "moe.ckpt"
     storages = _moe_ckpt(p, 60, 160)
     assert storages == 116_888
     arch = read_torch_zip(fd_of(p))
     assert len(arch.tensors) == storages
     assert arch.unaccounted == ()
-    # The same file under the bare 8M base is refused, naming the knob and a value that
-    # then works (computed from the measured rate, not guessed).
+    # Under a 5M work budget it is refused, naming the knob and a value (from the pickle
+    # bytes walked, at the measured rate) that then works.
     with pytest.raises(UnsafeFormatError) as ei:
-        read_torch_zip(fd_of(p), budget=WalkBudget(max_units=_pickle.BASE_UNITS))
+        read_torch_zip(fd_of(p), budget=WalkBudget(max_units=5_000_000))
     assert ei.value.code == "donor.budget"
     hint = ei.value.hint or ""
     assert hint.startswith("if you trust this file, pass WalkBudget(max_units=")
@@ -1208,12 +1208,15 @@ def test_large_moe_checkpoint_accepted_by_default(tmp_path: Path, fd_of: Any) ->
 
 
 def test_budget_suggestions_are_concrete() -> None:
-    data = pickle.dumps(list(range(500)), protocol=2)
+    # Suggestions come from the pickle bytes walked so far, at the measured rate.
+    data = pickle.dumps([{"k": i} for i in range(300)], protocol=2)
     with pytest.raises(UnsafeFormatError) as ei:
-        walk(data, budget=WalkBudget(max_units=100))
+        walk(data, budget=WalkBudget(max_units=500))
     hint = ei.value.hint or ""
+    assert hint.startswith("if you trust this file, pass WalkBudget(max_units=")
     value = int(hint.rsplit("=", 1)[1].rstrip(")").replace("_", ""))
-    assert walk(data, budget=WalkBudget(max_units=value)) == list(range(500))
+    assert value > 500
+    assert value <= 2 * len(data)
     # A pickle that multiplies work through the memo gets no raise-the-budget advice.
     with pytest.raises(UnsafeFormatError, match="multiplies work") as ei:
         walk(fx.probe_pickle("odict", 100_000, 1000))
@@ -1281,3 +1284,95 @@ def test_one_meter_for_every_phase(tmp_path: Path, fd_of: Any) -> None:
     walk(half, budget=budget)
     with pytest.raises(UnsafeFormatError, match="work units"):
         _zip_case(tmp_path, fd_of, entries, budget=budget)
+
+
+# --------------------------------------------------------------------------- fix round 3:
+# work (time) and alloc (memory) are separate; alloc never scales with the entry count.
+
+
+@pytest.mark.parametrize("entries", [100_000, 1_000_000])
+def test_set_flood_refused_whatever_the_entry_count(tmp_path: Path, entries: int) -> None:
+    """Many declared entries raise the work budget, never the memory budget."""
+    p = tmp_path / "flood.pt"
+    fx.zip64_archive(p, [("a/data.pkl", fx.set_flood_pickle())], entries - 1)
+    out = _capped("zip", p)
+    assert out["result"] == "refused", out
+    assert "alloc units" in out["message"], out
+    assert out["extra_mib"] < 768, out
+
+
+def test_tensor_dag_refused_by_paths_per_tensor(tmp_path: Path) -> None:
+    """A 1 KB pickle whose one tensor is reached by 158**3 = 3.94M paths."""
+    p = tmp_path / "dag.pt"
+    data = fx.dag_pickle(158, 3)
+    assert len(data) < 1500
+    fx.zip64_archive(p, [("a/data.pkl", data), ("a/data/0", b"\0" * 4)], 100_000 - 2)
+    out = _capped("zip", p)
+    assert out["result"] == "refused", out
+    assert out["code"] == "donor.unsafe_format", out
+    assert "tensor aliased by 9 paths" in out["message"], out
+    assert out["extra_mib"] < 768, out
+
+
+def test_padded_pickle_gets_no_inflated_suggestion(tmp_path: Path) -> None:
+    for pad in (60_000_000, 84_000_000):  # under and over max_pickle_bytes
+        p = tmp_path / f"pad{pad}.pt"
+        fx.padded_set_flood(p, pad)
+        assert p.stat().st_size < 200_000
+        out = _capped("zip", p)
+        assert out["result"] == "refused", out
+        assert out["extra_mib"] < 768, out
+        assert "WalkBudget(max_units=" not in out["message"], out
+        assert "84_000_000" not in out["message"], out
+        assert "60_000_000" not in out["message"], out
+    fd = os.open(tmp_path / "pad60000000.pt", os.O_RDONLY)
+    try:
+        with pytest.raises(UnsafeFormatError) as ei:
+            read_torch_zip(fd)
+    finally:
+        os.close(fd)
+    assert ei.value.hint is not None
+    assert not any(ch.isdigit() for ch in ei.value.hint), ei.value.hint
+
+
+def test_tied_weights_within_paths_per_tensor(tmp_path: Path, fd_of: Any) -> None:
+    w = torch.arange(6.0).reshape(2, 3)
+    p = tmp_path / "tied.pt"
+    torch.save({"embed": w, "lm_head": w, "decoder.weight": w}, p)  # one tensor, 3 paths
+    arch = read_torch_zip(fd_of(p))
+    assert {arch.tensors[k].storage_key for k in arch.tensors} == {"data/0"}
+    assert len(arch.tensors) == 3
+    with pytest.raises(UnsafeFormatError, match="tensor aliased by 3 paths"):
+        read_torch_zip(fd_of(p), budget=WalkBudget(max_paths_per_tensor=2))
+    with pytest.raises(DonorError):
+        WalkBudget(max_paths_per_tensor=0)
+
+
+def test_directory_refused_before_records_are_built(tmp_path: Path, fd_of: Any) -> None:
+    p = tmp_path / "many.pt"
+    fx.zip64_archive(p, [("a/data.pkl", b"\x80\x02N.")], 20_000)
+    budget = WalkBudget(max_alloc_units=100_000)  # 6.4 MB: under 20k entries' records
+    with pytest.raises(UnsafeFormatError, match="zip directory of 20001 entries") as ei:
+        read_torch_zip(fd_of(p), budget=budget)
+    assert ei.value.code == "donor.budget"
+    assert read_torch_zip(fd_of(p)).tensors == {}
+
+
+def test_alloc_budget_never_scales_and_never_suggests() -> None:
+    data = fx.set_flood_pickle(1000, 10_000)
+    with pytest.raises(UnsafeFormatError, match="alloc units") as ei:
+        walk(data, budget=WalkBudget(max_alloc_units=100_000))
+    assert ei.value.hint is not None
+    assert "do not raise" in ei.value.hint
+    assert "=" not in ei.value.hint
+    # The work budget scales with declared entries; alloc stays at its default.
+    assert WalkBudget().units_for(10**6) == 100 * 10**6
+    assert WalkBudget().max_alloc_units == 8_388_608
+
+
+def test_decimal_leading_zeros_refused() -> None:
+    assert walk(b"I0\n.") == 0
+    assert walk(b"L0L\n.") == 0
+    for data in (b"I007\n.", b"L007L\n.", b"I-01\n.", b"Np007\n."):
+        with pytest.raises(UnsafeFormatError, match="leading zeros"):
+            walk(data)

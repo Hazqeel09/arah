@@ -108,13 +108,13 @@ BASE_UNITS = 8_000_000
 """The work-unit limit before scaling by the archive's entry count."""
 UNITS_PER_ENTRY = 100
 """Work units allowed per zip entry a torch archive declares (about one entry per
-storage). Measured with one meter across every phase of a read (both pickle walks and
-the tree passes) on six checkpoint structures from a 586-entry GPT state dict to a
-60-layer, 160-expert MoE with Adam state (116,894 entries): 77.3 to 78.5 units per
-entry. 100 leaves 27% margin."""
+storage). Work is time only: opcodes, items iterated and tree visits. Measured with one
+meter across every phase of a read on checkpoint structures from a 586-entry GPT state
+dict to a 60-layer, 160-expert MoE with Adam state (116,894 entries): 63.4 to 64.5 units
+per entry. 100 leaves 55% margin. Memory is the separate, fixed ``max_alloc_units``."""
 UNITS_PER_PICKLE_BYTE = 1.0
-"""Work units per ``data.pkl`` byte, for suggesting a budget when one runs out: the same
-measurements gave 0.70 to 0.92 (suggestions add a further 25%)."""
+"""Work units per ``data.pkl`` byte walked, for suggesting a budget when one runs out:
+measured 0.57 to 0.75 (suggestions add a further 25%)."""
 BYTES_PER_PICKLE_BYTE = 0.7
 """Bytes (strings, rendered paths) per ``data.pkl`` byte, for suggestions: measured 0.56
 to 0.64."""
@@ -141,23 +141,28 @@ class WalkBudget:
 
     Measured charge, one meter per read (structure only; tensor sizes do not matter):
 
-    * 500M-parameter GPT-style state dict (48 layers, 586 entries): 45 thousand units;
-    * the same with Adam state (2,329 entries): 183 thousand;
-    * a 200-layer model with Adam state (9,625 entries): 755 thousand;
-    * a 60-layer, 160-expert MoE with Adam state (116,894 entries): 9.18 million, over
-      ``BASE_UNITS``; the entry-scaled default (11.7 million) accepts it.
+    =============================================  ========  ==========  ==========
+    checkpoint structure                           entries   work        alloc
+    =============================================  ========  ==========  ==========
+    500M GPT-style state dict (48 layers)          586       37 k        2.0 MiB
+    the same with Adam state                       2,329     150 k       7.5 MiB
+    200-layer model with Adam state                9,625     621 k       30.9 MiB
+    60-layer, 160-expert MoE with Adam state       116,894   7.54 M      378 MiB
+    =============================================  ========  ==========  ==========
 
-    Allocations are charged by size (about 64 bytes per unit), so the walker's own peak
-    memory is about ``64 x max_units`` bytes on hostile input: near 500 MiB at
-    ``BASE_UNITS`` (measured at most 372 MiB over seven worst-case opcode patterns, each
-    under 8 s), growing with the declared entry count for bigger archives.
+    ``alloc`` charges each object by its measured size, rounded up (the MoE's real
+    traced peak is 255 MiB), so the 512 MiB default bounds the walker's own memory on
+    hostile input whatever the file declares, and reads the largest measured structure
+    with 35% to spare. A larger checkpoint (a Kimi-K2-shaped one with Adam state has
+    about 281 thousand entries, roughly 0.9 GiB of alloc) needs an explicit
+    ``max_alloc_units`` from a caller who trusts it.
     """
 
     max_pickle_bytes: int = 64 * 1024 * 1024
     """Largest pickle accepted (``data.pkl`` holds structure only)."""
     max_units: int | None = None
-    """Work units: opcodes, container slots, memo entries, call arguments (charged per
-    call), ``BUILD`` state entries and tree nodes visited. ``None``: scaled by entries."""
+    """Work units (time): opcodes, items iterated (container items, call arguments, each
+    call; ``BUILD`` state) and tree nodes visited. ``None``: scaled by entries."""
     max_bytes: int = 128 * 1024 * 1024
     """Bytes materialised: string and bytes payloads, builder outputs, rendered paths."""
     max_memo: int = 1_000_000
@@ -174,6 +179,12 @@ class WalkBudget:
     max_central_directory_bytes: int = 256 * 1024 * 1024
     """Largest zip central directory. torch writes about 70 bytes per entry; 2M entries
     with 128-byte records fit."""
+    max_alloc_units: int = 8_388_608
+    """Live structure a read may build, in 64-byte units (8,388,608 = 512 MiB): pickle
+    objects, memo, tensor descriptors and paths, and zip directory records. Fixed: it does
+    not scale with the entry count."""
+    max_paths_per_tensor: int = 8
+    """Most object-tree paths one tensor may be reached by (tied weights use 2 or 3)."""
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
@@ -213,26 +224,41 @@ def _unsafe(message: str) -> UnsafeFormatError:
     return UnsafeFormatError(message, code="donor.unsafe_format", hint=HINT)
 
 
-# Work units charged per allocation, roughly its size in 64-byte units, so the units
-# budget bounds memory as well as time (about 64 bytes per unit at worst).
-_W_LIST = 1
-_W_DICT = 3
-_W_SET = 4
-_W_OBJECT = 8
-_W_ODICT_ENTRY = 3  # an OrderedDict entry also holds a linked-list node
+# Bytes charged to ``alloc`` per allocation, so the alloc budget bounds the live memory a
+# walk builds. Measured with tracemalloc on CPython 3.13 (64-bit), each rounded up:
+# StorageRef 163, TensorRef 184, OpaqueObject 321, empty dict 72, empty set 225, empty
+# list 64, dict entry 61, set member 57, OrderedDict entry 109 (with their int keys).
+A_SLOT = 8  # a stack, list or tuple slot (stack slots are refunded when popped)
+A_LIST = 64
+A_TUPLE = 48
+A_DICT = 72
+A_DICT_ENTRY = 80
+A_SET = 232
+A_SET_MEMBER = 128  # two units: sets keep their table at most 60% full
+A_ODICT_ENTRY = 128  # two units: an OrderedDict entry also keeps a linked-list node
+A_OBJECT = 384  # an OpaqueObject (its attribute dict and three empty containers)
+A_TENSORREF = 256
+A_STORAGEREF = 192
+A_NUMBER = 32
+A_TEXT = 64  # str/bytes header; the payload is charged by length
+ALLOC_UNIT = 64
+"""Bytes per alloc unit."""
 
 
 class _Meter:
-    """Charges work units and bytes against a :class:`WalkBudget`."""
+    """Charges one read against a :class:`WalkBudget`: ``work`` (time: opcodes, tree
+    visits, items iterated), ``alloc`` (live memory built, in bytes) and ``bytes``
+    (string payloads and rendered paths)."""
 
-    __slots__ = ("budget", "bytes", "max_units", "pickle_bytes", "units")
+    __slots__ = ("alloc_bytes", "budget", "bytes", "max_units", "units", "walked")
 
     def __init__(self, budget: WalkBudget, entries: int = 0) -> None:
         self.budget = budget
         self.max_units = budget.units_for(entries)
         self.units = 0
         self.bytes = 0
-        self.pickle_bytes = 0
+        self.alloc_bytes = 0
+        self.walked = 0  # pickle bytes walked so far (all pickles of this read)
 
     def work(self, n: int) -> None:
         self.units += n
@@ -244,32 +270,46 @@ class _Meter:
         if self.bytes > self.budget.max_bytes:
             raise self._over("bytes", self.budget.max_bytes, BYTES_PER_PICKLE_BYTE)
 
+    def alloc(self, nbytes: int) -> None:
+        self.alloc_bytes += nbytes
+        limit = self.budget.max_alloc_units * ALLOC_UNIT
+        if self.alloc_bytes > limit:
+            # Never a suggested number: live structure is memory, and a real checkpoint's
+            # structure is small next to the default (see WalkBudget).
+            raise UnsafeFormatError(
+                f"the donor read builds more than {self.budget.max_alloc_units} alloc units "
+                f"({limit} bytes) of live structure after {self.walked} bytes of pickle, more "
+                "than a legitimate checkpoint of its size builds",
+                code="donor.budget",
+                hint="do not raise max_alloc_units for this file unless you know why it is "
+                "so large; real checkpoints need a small fraction of the default",
+            )
+
     def _over(self, what: str, limit: int, rate: float) -> UnsafeFormatError:
-        # What a real checkpoint with this much pickle needs, from the measured rate.
-        need = _round_up(max(rate * self.pickle_bytes * 1.25, 1))
-        noun = "work units (opcodes, container elements, call arguments, tree nodes)"
+        # What a real checkpoint needs for the pickle bytes walked so far, from the
+        # measured rate (never from the declared pickle size, which padding inflates).
+        need = _round_up(max(rate * self.walked * 1.25, 1))
+        noun = "work units (opcodes, items iterated, tree nodes)"
         if what == "bytes":
             noun = "bytes of strings and paths"
         message = f"the donor read needs more than {limit} {noun}"
         if need > limit:
             return UnsafeFormatError(
-                f"{message}; real checkpoints with {self.pickle_bytes} bytes of pickle need "
-                f"up to {need}",
+                f"{message}; real checkpoints with {self.walked} bytes of pickle need up to {need}",
                 code="donor.budget",
                 hint=f"if you trust this file, pass WalkBudget(max_{what}={need:_})",
             )
         return UnsafeFormatError(
-            f"{message}, more than real checkpoints with {self.pickle_bytes} bytes of pickle "
+            f"{message}, more than real checkpoints with {self.walked} bytes of pickle "
             f"need (up to {need}, measured): the pickle multiplies work, as hostile files do",
             code="donor.budget",
             hint="do not raise the budget for this file unless you know why it is so costly",
         )
 
     def value(self, v: object) -> None:
-        """Charge one argument: its slot, plus its shallow size (elements or bytes)."""
+        """Charge the time to look at one argument: its slot plus its shallow size."""
         if isinstance(v, str | bytes):
             self.work(1)
-            self.data(len(v))
         elif isinstance(v, list | tuple | dict | set | frozenset):
             self.work(1 + len(v))
         elif isinstance(v, OpaqueObject):
@@ -387,6 +427,16 @@ class _Builder(enum.Enum):
     BYTES = "_codecs.encode"
     BYTES_TYPE = "builtins.bytes"
     BYTEARRAY = "builtins.bytearray"
+
+
+_TENSOR_BUILDERS = frozenset(
+    {
+        _Builder.REBUILD_V2,
+        _Builder.REBUILD_V3,
+        _Builder.PARAMETER,
+        _Builder.PARAMETER_STATE,
+    }
+)
 
 
 _DTYPES: dict[str, torch.dtype] = {
@@ -616,6 +666,7 @@ class _Machine:
     def pop(self) -> Any:
         if not self.stack:
             raise _unsafe("the pickle pops an empty stack")
+        self.meter.alloc(-A_SLOT)
         return self.stack.pop()
 
     def top(self) -> Any:
@@ -628,6 +679,7 @@ class _Machine:
             raise _unsafe("the pickle closes a MARK it never opened")
         items = self.stack
         self.stack = self.marks.pop()
+        self.meter.alloc(-A_SLOT * len(items))  # the items now belong to their consumer
         return items
 
     def put(self, index: object, value: Any) -> None:
@@ -635,6 +687,8 @@ class _Machine:
             raise _unsafe(f"a memo index must be a non-negative int, got {show(index)}")
         if index not in self.memo and len(self.memo) >= self.budget.max_memo:
             raise _unsafe(f"the pickle stores more than {self.budget.max_memo} memo entries")
+        if index not in self.memo:
+            self.meter.alloc(A_DICT_ENTRY)
         self.memo[index] = value
 
     def get(self, index: object) -> Any:
@@ -651,13 +705,14 @@ class _Machine:
         if type(args) is not tuple:
             raise _unsafe(f"call arguments must be a tuple, got {type(args).__name__}")
         # Every call is charged for its arguments, every time: a large value reached again
-        # through the memo costs again. The result (an object, a dict, a set...) is charged
-        # as one allocation of the largest kind.
-        self.meter.work(_W_OBJECT)
+        # through the memo costs again (work). Each result is charged by its size (alloc).
+        self.meter.work(1)
         for a in args:
             self.meter.value(a)
         if kwargs:
             self.meter.value(kwargs)
+        if isinstance(func, Opaque | OpaqueObject):
+            self.meter.alloc(A_OBJECT + A_TUPLE + A_SLOT * len(args))
         if isinstance(func, Opaque):
             return OpaqueObject(func.qualname, args, kwargs or {})
         if isinstance(func, OpaqueObject):
@@ -671,13 +726,16 @@ class _Machine:
             )
         if kwargs:
             raise _unsafe(f"{func.value} does not take keyword arguments here")
+        if func in _TENSOR_BUILDERS:
+            self.meter.alloc(A_TENSORREF)
         if func is _Builder.REBUILD_V2 or func is _Builder.REBUILD_V3:
             return _tensor(args, func is _Builder.REBUILD_V3)
         if func is _Builder.PARAMETER or func is _Builder.PARAMETER_STATE:
             return _parameter(args, func is _Builder.PARAMETER_STATE)
         if func is _Builder.ORDERED_DICT:
             pairs = _members(args, "OrderedDict")
-            self.meter.work(_W_ODICT_ENTRY * len(pairs))
+            self.meter.work(len(pairs))
+            self.meter.alloc(A_DICT + A_ODICT_ENTRY * len(pairs))
             d = PickledOrderedDict()
             for pair in pairs:
                 if type(pair) not in (tuple, list) or len(pair) != 2:
@@ -687,7 +745,8 @@ class _Machine:
             return d
         if func is _Builder.SET or func is _Builder.FROZENSET:
             items = _members(args, func.value)
-            self.meter.work(_W_SET + len(items))
+            self.meter.work(len(items))
+            self.meter.alloc(A_SET + A_SET_MEMBER * len(items))
             for x in items:
                 self.key(x)
             return set(items) if func is _Builder.SET else frozenset(items)
@@ -704,6 +763,7 @@ class _Machine:
         if len(args) != 2 or type(args[0]) is not str or args[1] not in ("latin1", "latin-1"):
             raise _unsafe(f"{func.value} is read only as {func.value}(str, 'latin1')")
         self.meter.data(len(args[0]))  # the new bytes object
+        self.meter.alloc(A_TEXT + len(args[0]))
         try:
             return args[0].encode("latin-1")
         except UnicodeEncodeError:
@@ -733,7 +793,8 @@ class _Machine:
         if len(pairs) % 2:
             raise _unsafe("SETITEMS needs key/value pairs")
         odict = isinstance(target, PickledOrderedDict)
-        self.meter.work(len(pairs) // 2 * (_W_ODICT_ENTRY if odict else 2))
+        self.meter.work(len(pairs))
+        self.meter.alloc(len(pairs) // 2 * (A_ODICT_ENTRY if odict else A_DICT_ENTRY))
         if isinstance(target, dict):
             d: dict[Any, Any] = target
         elif isinstance(target, OpaqueObject):
@@ -746,6 +807,7 @@ class _Machine:
 
     def appends(self, target: object, items: list[Any]) -> None:
         self.meter.work(len(items))
+        self.meter.alloc(A_SLOT * len(items))
         if type(target) is list:
             target.extend(items)
         elif isinstance(target, OpaqueObject):
@@ -755,6 +817,7 @@ class _Machine:
 
     def push_text(self, v: str | bytes) -> None:
         self.meter.data(len(v))
+        self.meter.alloc(A_TEXT + len(v))
         self.stack.append(v)
 
     def number(self, v: object) -> None:
@@ -762,6 +825,7 @@ class _Machine:
             raise _unsafe(
                 f"an integer has {v.bit_length()} bits, more than {self.budget.max_int_bits}"
             )
+        self.meter.alloc(A_NUMBER + (v.bit_length() // 8 if type(v) is int else 0))
         self.stack.append(v)
 
     def step(self, name: str, arg: Any) -> None:
@@ -769,6 +833,7 @@ class _Machine:
         if name in ("INT", "BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4"):
             self.number(arg)
         elif name in ("FLOAT", "BINFLOAT"):
+            self.meter.alloc(A_NUMBER)
             s.append(float(arg))
         elif name in (
             "STRING", "BINSTRING", "SHORT_BINSTRING",
@@ -804,23 +869,25 @@ class _Machine:
         elif name == "DUP":
             s.append(self.top())
         elif name == "EMPTY_LIST":
-            self.meter.work(_W_LIST)
+            self.meter.alloc(A_LIST)
             s.append([])
         elif name == "EMPTY_DICT":
-            self.meter.work(_W_DICT)
+            self.meter.alloc(A_DICT)
             s.append({})
         elif name == "EMPTY_TUPLE":
             s.append(())
         elif name == "EMPTY_SET":
-            self.meter.work(_W_SET)
+            self.meter.alloc(A_SET)
             s.append(set())
         elif name == "LIST":
             items = self.pop_mark()
             self.meter.work(len(items))
+            self.meter.alloc(A_LIST + A_SLOT * len(items))
             self.stack.append(items)
         elif name == "TUPLE":
             items = self.pop_mark()
             self.meter.work(len(items))
+            self.meter.alloc(A_TUPLE + A_SLOT * len(items))
             self.stack.append(tuple(items))
         elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
             n = int(name[-1])
@@ -828,11 +895,13 @@ class _Machine:
                 raise _unsafe(f"{name} needs {n} stack items")
             items = s[-n:]
             del s[-n:]
+            self.meter.alloc(-A_SLOT * n)
             self.meter.work(n)
+            self.meter.alloc(A_TUPLE + A_SLOT * n)
             s.append(tuple(items))
         elif name == "DICT":
             items = self.pop_mark()
-            self.meter.work(_W_DICT)
+            self.meter.alloc(A_DICT)
             d: dict[Any, Any] = {}
             self.setitems(d, items)
             self.stack.append(d)
@@ -855,12 +924,14 @@ class _Machine:
             if type(target) is not set:
                 raise _unsafe(f"ADDITEMS on {type(target).__name__} is refused")
             self.meter.work(len(items))
+            self.meter.alloc(A_SET_MEMBER * len(items))
             for x in items:
                 self.key(x)
             target.update(items)
         elif name == "FROZENSET":
             items = self.pop_mark()
-            self.meter.work(_W_SET + len(items))
+            self.meter.work(len(items))
+            self.meter.alloc(A_SET + A_SET_MEMBER * len(items))
             for x in items:
                 self.key(x)
             self.stack.append(frozenset(items))
@@ -911,6 +982,7 @@ class _Machine:
         elif name == "BINPERSID":
             pid = self.pop()
             self.meter.value(pid)
+            self.meter.alloc(A_STORAGEREF)
             self.stack.append(self.persistent_load(pid))
         else:
             # EXT1/2/4 resolve classes through copyreg's registry, PERSID is a text
@@ -948,6 +1020,9 @@ def _decimal(f: io.BytesIO, name: str, long: bool) -> int | bool:
     body = s[1:] if s[:1] in (b"-", b"+") else s
     if not body or not body.isdigit():
         raise _unsafe(f"the {name} opcode's argument {show(s)} is not a decimal integer")
+    if len(body) > 1 and body[:1] == b"0":
+        # CPython rejects leading zeros (int(x, 0)); so does arah
+        raise _unsafe(f"the {name} opcode's argument {show(s)} has leading zeros")
     return int(s)
 
 
@@ -1005,10 +1080,13 @@ def walk_pickle(
             f"the pickle is {len(data)} bytes, more than the {meter.budget.max_pickle_bytes} "
             f"read; if you trust this file, pass WalkBudget(max_pickle_bytes={len(data):_})"
         )
-    meter.pickle_bytes += len(data)
+    meter.alloc(len(data))  # the pickle itself is live while it is walked
+    base = meter.walked
     m = _Machine(persistent_load, meter)
     for name, arg, pos in _ops(data):
-        m.meter.work(1)
+        meter.walked = base + pos + 1
+        meter.work(1)
+        meter.alloc(A_SLOT)  # a stack slot
         if name in _REFUSED:
             raise _unsafe(f"the pickle opcode {name} is not read by arah")
         if name == "STOP":
@@ -1080,9 +1158,24 @@ def _children(obj: object) -> Iterator[tuple[object, object]] | None:
 _END = object()
 
 
+def _count_path(paths: dict[int, int], ref: TensorRef, meter: _Meter) -> None:
+    n = paths.get(id(ref), 0) + 1
+    if n == 1:
+        meter.alloc(A_DICT_ENTRY)
+    if n > meter.budget.max_paths_per_tensor:
+        raise _unsafe(
+            f"tensor aliased by {n} paths, more than the "
+            f"{meter.budget.max_paths_per_tensor} read (tied weights use 2 or 3)"
+        )
+    paths[id(ref)] = n
+
+
 def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, object]]:
     max_depth = meter.budget.max_depth
+    paths: dict[int, int] = {}
     meter.work(1)
+    if isinstance(root, TensorRef):
+        _count_path(paths, root, meter)
     yield None, root
     kids = _children(root)
     if kids is None:
@@ -1103,6 +1196,8 @@ def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, o
         meter.work(1)  # counted before anything is built for the child
         if depth + 1 > max_depth:
             raise _unsafe(f"the pickle's objects nest too deep (more than {max_depth} levels)")
+        if isinstance(child, TensorRef):
+            _count_path(paths, child, meter)
         cpath = PathNode(path, seg)
         yield cpath, child
         ck = _children(child)

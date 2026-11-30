@@ -71,6 +71,16 @@ _LOCAL = 0x04034B50
 _STORED = 0
 _DEFLATED = 8
 _KEY = re.compile(r"[A-Za-z0-9_]{1,256}")
+A_ENTRY = 448
+"""Alloc bytes per directory entry (measured with tracemalloc, rounded up): the record
+object (189), its name string header, its dict entry and its span tuple; the name's
+length is charged on top."""
+A_SLOT_TEXT = 72
+A_TENSOR_INFO = 400
+"""Alloc bytes per tensor: a TensorInfo (239 measured), its dict entry and key string
+header; the key's length is charged on top."""
+A_STORAGE_INFO = 288
+"""Alloc bytes per storage: a StorageInfo (191 measured) and its dict entry."""
 
 
 @dataclass(frozen=True)
@@ -251,9 +261,21 @@ def _zip64_extra(extra: bytes, usize: int, csize: int, off: int) -> tuple[int, i
     return usize, csize, off
 
 
-def _directory(fd: int, size: int, budget: WalkBudget) -> tuple[list[_Entry], int]:
-    """The central directory records and the offset where the directory starts."""
-    count, cd_size, cd_off = _end_record(fd, size, budget)
+def _directory(
+    fd: int, count: int, cd_size: int, cd_off: int, meter: _pickle._Meter
+) -> list[_Entry]:
+    """The central directory records, each charged to ``meter`` (alloc) as it is built;
+    a directory whose records cannot fit the alloc budget is refused before any is."""
+    limit = meter.budget.max_alloc_units * _pickle.ALLOC_UNIT
+    if meter.alloc_bytes + cd_size + count * A_ENTRY > limit:
+        raise UnsafeFormatError(
+            f"the zip directory of {count} entries ({cd_size} bytes) needs more than the "
+            f"{meter.budget.max_alloc_units} alloc units the read may build",
+            code="donor.budget",
+            hint="do not raise max_alloc_units unless you trust this file; real "
+            "checkpoints need about 0.5 KiB per entry",
+        )
+    meter.alloc(cd_size)  # the directory bytes, held while records are parsed
     cd = pread_exact(fd, cd_size, cd_off, "the zip central directory")
     entries: list[_Entry] = []
     pos = 0
@@ -276,12 +298,14 @@ def _directory(fd: int, size: int, budget: WalkBudget) -> tuple[list[_Entry], in
             name = raw_name.decode("utf-8") if flags & 0x800 else raw_name.decode("cp437")
         except UnicodeDecodeError:
             raise _unsafe(f"the zip entry name {show(raw_name)} is not valid UTF-8") from None
+        meter.work(1)
+        meter.alloc(A_ENTRY + len(name))
         entries.append(_Entry(name, method, flags, crc, csize, usize, off))
     if pos != cd_size:
         raise _invalid(
             f"the zip central directory holds {cd_size - pos} bytes beyond its {count} records"
         )
-    return entries, cd_off
+    return entries
 
 
 def _check_name(name: str) -> None:
@@ -373,7 +397,11 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
     if size < 4 or pread_exact(fd, 4, 0, "the file start") != b"PK\x03\x04":
         raise _not_zip(fd, size)
     by_name: dict[str, _Entry] = {}
-    entries, cd_start = _directory(fd, size, budget)
+    count, cd_size, cd_start = _end_record(fd, size, budget)
+    # One meter for every phase of this archive: work (time) scales with the entries the
+    # archive declares; alloc (memory) does not.
+    meter = _pickle._Meter(budget, entries=count)
+    entries = _directory(fd, count, cd_size, cd_start, meter)
     for e in entries:
         _check_name(e.name)
         if e.name in by_name:
@@ -406,8 +434,6 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
             raise _unsafe(
                 f"the zip entry {show(name)} runs into the central directory or end records"
             )
-    # One meter for every phase of this archive; its work limit scales with the entries.
-    meter = _pickle._Meter(budget, entries=len(by_name))
     storage_entries: list[str] = []
     for name, e in by_name.items():
         rel = name[len(prefix) :]
@@ -417,6 +443,7 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
                     f"compressed entry {show(name)}: storage bytes must be stored "
                     "uncompressed so they can be read in place"
                 )
+            meter.alloc(A_SLOT_TEXT + len(rel))
             storage_entries.append(rel)
     torchscript = f"{prefix}constants.pkl" in by_name or any(
         n.startswith(f"{prefix}code/") for n in by_name
@@ -466,6 +493,8 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
                     f"storage {show(key)} is {e.usize} bytes but its id says {pid[4]} "
                     f"x {item} bytes"
                 )
+            if key not in storages:
+                meter.alloc(A_STORAGE_INFO + len(key))
             storages[key] = StorageInfo(key, file, e.data_start, nbytes)
             return StorageRef(key=key, dtype=tag.dtype, location=pid[3], nbytes=nbytes)
 
@@ -489,15 +518,21 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
     names: set[str] = set()
     for root, base in ((roots, ""), (constants, "<constants>")):
         for path, node in _pickle._iter_tree(root, meter):
+            oname: str | None = None
             if isinstance(node, Opaque):
-                names.add(node.qualname)
+                oname = node.qualname
             elif isinstance(node, OpaqueObject):
-                names.add(node.name.removesuffix("()"))
+                oname = node.name.removesuffix("()")
+            if oname is not None and oname not in names:
+                meter.alloc(_pickle.A_SET_MEMBER + len(oname))
+                names.add(oname)
             if not isinstance(node, TensorRef):
                 continue
             rel = render_path(path)
             full = f"{base}.{rel}" if base and rel else (base or rel)
             meter.data(len(full))  # rendered tensor paths count as materialised bytes
+            # A TensorInfo, its dict entry and its key string are live from here on.
+            meter.alloc(A_TENSOR_INFO + len(full))
             if full in tensors:
                 raise DonorError(
                     f"two tensors have the path {show(full)} (a key contains '.')",
