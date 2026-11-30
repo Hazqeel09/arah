@@ -45,16 +45,20 @@ w = Recipe.of(
 )
 
 # An authored edit to one region, with its own reason.
-w = w.with_overlay(Overlay(
-    region=Region.parse((slice(4, 6), slice(0, 2)), (6, 6)),
-    construction=full(0.25, (2, 2)),
-    why="let features 4-5 read a quarter of features 0-1",
-    author="claude",
-))
+w = w.with_overlay(
+    Overlay(
+        region=Region.parse((slice(4, 6), slice(0, 2)), (6, 6)),
+        construction=full(0.25, (2, 2)),
+        why="let features 4-5 read a quarter of features 0-1",
+        author="claude",
+    )
+)
 
-t = w.materialize()            # float64 evaluation, one correctly rounded cast
-w.blame((5, 0)).why            # -> "let features 4-5 read a quarter of features 0-1"
-digest(t) == digest(Recipe.from_json(w.to_json()).materialize())   # -> True: rebuilds bit-identically
+t = w.materialize()  # float64 evaluation, one correctly rounded cast
+w.blame((5, 0)).why  # -> "let features 4-5 read a quarter of features 0-1"
+digest(t) == digest(
+    Recipe.from_json(w.to_json()).materialize()
+)  # -> True: rebuilds bit-identically
 ```
 
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
