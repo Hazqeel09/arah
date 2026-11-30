@@ -113,9 +113,12 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
 
 import torch
+
+if TYPE_CHECKING:
+    from arah.history.blame import HistoryBlame
 
 from arah import _io
 from arah._canonical import canonical_dumps, canonical_loads
@@ -1856,6 +1859,16 @@ class Store:
             if cause is not None:
                 raise cause from None
             raise _corrupt(f"record {oid} does not load: {e}", oid) from None
+
+    @_operation("blame a tensor")
+    def blame(self, name: str, index: Sequence[int], *, rev: str = "HEAD") -> HistoryBlame:
+        """Blame element ``index`` of tensor ``name`` at revision ``rev`` across history.
+
+        Thin wrapper around :func:`arah.history.blame.blame`.
+        """
+        from arah.history.blame import blame as _blame
+
+        return _blame(self, name, index, rev=rev)
 
 
 # --------------------------------------------------------------------------- ref helpers
