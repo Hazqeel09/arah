@@ -33,6 +33,7 @@ import itertools
 import os
 import re
 import struct
+import sys
 import zlib
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -46,6 +47,7 @@ from arah.donor._pickle import (
     StorageTag,
     TensorRef,
     WalkBudget,
+    _buf_alloc,
     render_path,
     show,
 )
@@ -71,19 +73,21 @@ _LOCAL = 0x04034B50
 _STORED = 0
 _DEFLATED = 8
 _KEY = re.compile(r"[A-Za-z0-9_]{1,256}")
-A_ENTRY = 448
-"""Alloc bytes per directory entry (measured with tracemalloc, rounded up): the record
-object (189), its name string header, its dict entry and its span tuple; the name's
-length is charged on top."""
-A_SLOT_TEXT = 72
-A_TENSOR_INFO = 400
-"""Alloc bytes per tensor: a TensorInfo (239 measured), its dict entry and key string
-header; the key's length is charged on top."""
-A_STORAGE_INFO = 288
-"""Alloc bytes per storage: a StorageInfo (191 measured) and its dict entry."""
+_CD_CHUNK = 4 * 1024 * 1024
+"""Chunk size when streaming the zip central directory so a large CD is never held whole."""
+A_ENTRY = 352
+"""Alloc bytes per directory entry (measured with tracemalloc on slotted ``_Entry``):
+the record (96), list slot (10), ``by_name`` dict entry (80) and ``spans`` tuple with
+its offsets (144); the name's ``sys.getsizeof`` is charged on top."""
+A_TENSOR_INFO = 208
+"""Alloc bytes per tensor: a slotted ``TensorInfo`` (104) and its dict entry (80); the
+rendered path's ``sys.getsizeof`` is charged on top."""
+A_STORAGE_INFO = 224
+"""Alloc bytes per storage: a slotted ``StorageInfo`` (64) and its entries in ``storages``
+and ``key_dtype`` (2 x 80); the key's ``sys.getsizeof`` is charged on top."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StorageInfo:
     """One storage's bytes: a ``ZIP_STORED`` entry at ``offset`` of ``nbytes`` bytes."""
 
@@ -93,7 +97,7 @@ class StorageInfo:
     nbytes: int
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TorchArchive:
     """What a torch zip holds, without its tensor bytes.
 
@@ -264,33 +268,54 @@ def _zip64_extra(extra: bytes, usize: int, csize: int, off: int) -> tuple[int, i
 def _directory(
     fd: int, count: int, cd_size: int, cd_off: int, meter: _pickle._Meter
 ) -> list[_Entry]:
-    """The central directory records, each charged to ``meter`` (alloc) as it is built;
-    a directory whose records cannot fit the alloc budget is refused before any is."""
+    """The central directory records, streamed in fixed-size chunks and charged to
+    ``meter`` (alloc and data) as each is built; a directory whose records cannot fit the
+    alloc budget is refused before any is read."""
     limit = meter.budget.max_alloc_units * _pickle.ALLOC_UNIT
-    if meter.alloc_bytes + cd_size + count * A_ENTRY > limit:
+    if meter.alloc_bytes + count * A_ENTRY > limit:
         raise UnsafeFormatError(
             f"the zip directory of {count} entries ({cd_size} bytes) needs more than the "
-            f"{meter.budget.max_alloc_units} alloc units the read may build",
+            f"{meter.budget.max_alloc_units} alloc units ({limit} bytes) the read may build",
             code="donor.budget",
-            hint="do not raise max_alloc_units unless you trust this file; real "
-            "checkpoints need about 0.5 KiB per entry",
+            hint=(
+                "do not raise max_alloc_units for untrusted files; for a trusted very "
+                "large checkpoint, pass WalkBudget(max_alloc_units=...)"
+            ),
         )
-    meter.alloc(cd_size)  # the directory bytes, held while records are parsed
-    cd = pread_exact(fd, cd_size, cd_off, "the zip central directory")
     entries: list[_Entry] = []
+    file_pos = cd_off
+    cd_end = cd_off + cd_size
+    buf = b""
     pos = 0
+    consumed = 0
+
+    def ensure(need: int) -> None:
+        nonlocal buf, pos, file_pos
+        avail = len(buf) - pos
+        if avail >= need:
+            return
+        rem = cd_end - file_pos
+        take = min(rem, max(_CD_CHUNK, need - avail))
+        if avail + take < need:
+            raise _invalid("a zip central directory record runs past the directory")
+        tail = buf[pos:] if avail else b""
+        buf = tail + pread_exact(fd, take, file_pos, "the zip central directory")
+        file_pos += take
+        pos = 0
+
     for _ in range(count):
-        if pos + 46 > cd_size or cd[pos : pos + 4] != _CENTRAL:
+        ensure(46)
+        if buf[pos : pos + 4] != _CENTRAL:
             raise _invalid("a zip central directory record is missing or malformed")
         (_, _, _, flags, method, _, _, crc, csize, usize, nlen, elen, clen, disk, _, _, off) = (
-            struct.unpack_from("<4sHHHHHHIIIHHHHHII", cd, pos)
+            struct.unpack_from("<4sHHHHHHIIIHHHHHII", buf, pos)
         )
-        end = pos + 46 + nlen + elen + clen
-        if end > cd_size:
-            raise _invalid("a zip central directory record runs past the directory")
-        raw_name = cd[pos + 46 : pos + 46 + nlen]
-        extra = cd[pos + 46 + nlen : pos + 46 + nlen + elen]
-        pos = end
+        rec_len = 46 + nlen + elen + clen
+        ensure(rec_len)
+        raw_name = buf[pos + 46 : pos + 46 + nlen]
+        extra = buf[pos + 46 + nlen : pos + 46 + nlen + elen]
+        pos += rec_len
+        consumed += rec_len
         if disk not in (0, 0xFFFF):
             raise _unsafe("the zip spans several disks")
         usize, csize, off = _zip64_extra(extra, usize, csize, off)
@@ -299,11 +324,12 @@ def _directory(
         except UnicodeDecodeError:
             raise _unsafe(f"the zip entry name {show(raw_name)} is not valid UTF-8") from None
         meter.work(1)
-        meter.alloc(A_ENTRY + len(name))
+        meter.data(sys.getsizeof(name))
+        meter.alloc(A_ENTRY + _buf_alloc(name))
         entries.append(_Entry(name, method, flags, crc, csize, usize, off))
-    if pos != cd_size:
+    if consumed != cd_size:
         raise _invalid(
-            f"the zip central directory holds {cd_size - pos} bytes beyond its {count} records"
+            f"the zip central directory holds {cd_size - consumed} bytes beyond its {count} records"
         )
     return entries
 
@@ -371,6 +397,22 @@ def _read_member(fd: int, e: _Entry, limit: int) -> bytes:
     if zlib.crc32(data) != e.crc:
         raise _invalid(f"{where} fails its CRC check")
     return data
+
+
+def _read_pickle_member(fd: int, e: _Entry, meter: _pickle._Meter) -> bytes:
+    """Read a pickle entry, pre-checking its declared size against both
+    ``max_pickle_bytes`` and the remaining ``alloc`` budget before inflating."""
+    limit = meter.budget.max_pickle_bytes
+    if e.usize > limit or e.csize > limit:
+        where = show(e.name)
+        raise _unsafe(f"{where} is {max(e.usize, e.csize)} bytes, more than the {limit} read")
+    alloc_limit = meter.budget.max_alloc_units * _pickle.ALLOC_UNIT
+    remaining = alloc_limit - meter.alloc_bytes
+    # bytes header (33 B) + 16 B alignment headroom, matching _buf_alloc(bytes)
+    need = e.usize + 49
+    if need > remaining:
+        meter.alloc(need)  # raises donor.budget before allocating/inflating
+    return _read_member(fd, e, min(limit, max(0, remaining - 49)))
 
 
 # --------------------------------------------------------------------------- reader
@@ -443,7 +485,8 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
                     f"compressed entry {show(name)}: storage bytes must be stored "
                     "uncompressed so they can be read in place"
                 )
-            meter.alloc(A_SLOT_TEXT + len(rel))
+            meter.data(sys.getsizeof(rel))
+            meter.alloc(_pickle.A_LIST_SLOT + _buf_alloc(rel))
             storage_entries.append(rel)
     torchscript = f"{prefix}constants.pkl" in by_name or any(
         n.startswith(f"{prefix}code/") for n in by_name
@@ -493,16 +536,23 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
                     f"storage {show(key)} is {e.usize} bytes but its id says {pid[4]} "
                     f"x {item} bytes"
                 )
-            if key not in storages:
-                meter.alloc(A_STORAGE_INFO + len(key))
-            storages[key] = StorageInfo(key, file, e.data_start, nbytes)
+            info = storages.get(key)
+            if info is None:
+                meter.data(sys.getsizeof(key))
+                meter.alloc(
+                    (_pickle.A_DICT_FIRST * 2 if not storages else 0)
+                    + A_STORAGE_INFO
+                    + _buf_alloc(key)
+                )
+                storages[key] = StorageInfo(key, file, e.data_start, nbytes)
+            else:
+                key = info.key
             return StorageRef(key=key, dtype=tag.dtype, location=pid[3], nbytes=nbytes)
 
         return persistent_load
 
-    limit = budget.max_pickle_bytes
     roots = _pickle.walk_pickle(
-        _read_member(fd, by_name[f"{prefix}data.pkl"], limit),
+        _read_pickle_member(fd, by_name[f"{prefix}data.pkl"], meter),
         persistent_load=loader("data/"),
         _meter=meter,
     )
@@ -510,7 +560,7 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
     const_entry = by_name.get(f"{prefix}constants.pkl")
     if const_entry is not None:
         constants = _pickle.walk_pickle(
-            _read_member(fd, const_entry, limit),
+            _read_pickle_member(fd, const_entry, meter),
             persistent_load=loader("constants/"),
             _meter=meter,
         )
@@ -524,15 +574,18 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
             elif isinstance(node, OpaqueObject):
                 oname = node.name.removesuffix("()")
             if oname is not None and oname not in names:
-                meter.alloc(_pickle.A_SET_MEMBER + len(oname))
+                meter.data(sys.getsizeof(oname))
+                meter.alloc(_pickle.A_SET_MEMBER + _buf_alloc(oname))
                 names.add(oname)
             if not isinstance(node, TensorRef):
                 continue
             rel = render_path(path)
             full = f"{base}.{rel}" if base and rel else (base or rel)
-            meter.data(len(full))  # rendered tensor paths count as materialised bytes
+            meter.data(sys.getsizeof(full))  # rendered tensor paths count as materialised bytes
             # A TensorInfo, its dict entry and its key string are live from here on.
-            meter.alloc(A_TENSOR_INFO + len(full))
+            meter.alloc(
+                (_pickle.A_DICT_FIRST if not tensors else 0) + A_TENSOR_INFO + _buf_alloc(full)
+            )
             if full in tensors:
                 raise DonorError(
                     f"two tensors have the path {show(full)} (a key contains '.')",

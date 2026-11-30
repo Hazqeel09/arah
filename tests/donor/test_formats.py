@@ -893,9 +893,10 @@ def test_fuzz_torch_zip_bytes(
 
 _CHILD = r"""
 import json, os, resource, sys, time
+from pathlib import Path
 resource.setrlimit(resource.RLIMIT_DATA, (2 << 30, 2 << 30))
 from arah.donor._pickle import walk_pickle
-from arah.donor._safetensors import read_safetensors_header
+from arah.donor._safetensors import read_index, read_safetensors_header
 from arah.donor._torchzip import read_torch_zip
 from arah.errors import DonorError
 kind, path = sys.argv[1], sys.argv[2]
@@ -909,6 +910,8 @@ out = {}
 try:
     if kind == "pickle":
         walk_pickle(data, persistent_load=lambda p: p)
+    elif kind == "index":
+        read_index(Path(path))
     else:
         fd = os.open(path, os.O_RDONLY)
         (read_torch_zip if kind == "zip" else read_safetensors_header)(fd)
@@ -1364,7 +1367,9 @@ def test_alloc_budget_never_scales_and_never_suggests() -> None:
         walk(data, budget=WalkBudget(max_alloc_units=100_000))
     assert ei.value.hint is not None
     assert "do not raise" in ei.value.hint
-    assert "=" not in ei.value.hint
+    assert "WalkBudget(max_alloc_units=...)" in ei.value.hint
+    assert "small fraction" not in ei.value.hint
+    assert not any(ch.isdigit() for ch in ei.value.hint), ei.value.hint
     # The work budget scales with declared entries; alloc stays at its default.
     assert WalkBudget().units_for(10**6) == 100 * 10**6
     assert WalkBudget().max_alloc_units == 8_388_608
@@ -1376,3 +1381,307 @@ def test_decimal_leading_zeros_refused() -> None:
     for data in (b"I007\n.", b"L007L\n.", b"I-01\n.", b"Np007\n."):
         with pytest.raises(UnsafeFormatError, match="leading zeros"):
             walk(data)
+
+
+# --------------------------------------------------------------------------- fix round 4:
+# slotted descriptors, Opaque/OpaqueObject string reuse, exact PEP 393 sizing, bounded
+# iterative safetensors/index JSON parser, first-insert container charges, M1-M4.
+
+
+def test_opaque_and_descriptor_sharing_and_slots(tmp_path: Path, fd_of: Any) -> None:
+    # C1: Opaque.qualname and OpaqueObject() reuse exact str objects by reference.
+    op = Opaque("pkg.mod", "Cls")
+    assert op.qualname == "pkg.mod.Cls"
+    assert op.qualname is op.qualname
+    assert not hasattr(op, "__dict__")
+    objs = walk(fx.opaque_call_pickle("m" * 200, "n" * 200, 3))
+    assert isinstance(objs, list)
+    assert len(objs) == 3
+    assert all(isinstance(o, OpaqueObject) for o in objs)
+    assert objs[0].name is objs[1].name is objs[2].name
+    assert not hasattr(objs[0], "__dict__")
+    called = walk(fx.opaque_call_pickle("m" * 200, "n" * 200, 3, call_result=True))
+    assert isinstance(called, list)
+    assert len(called) == 3
+    assert called[0].name == f"{'m' * 200}.{'n' * 200}()"
+    assert called[0].name is called[1].name is called[2].name
+    # C3: PickledOrderedDict keeps built/pickle_state in __slots__, not a lazy __dict__.
+    od = walk(pickle.dumps(collections.OrderedDict(a=1), protocol=2)[:-1] + b"}b.")
+    assert isinstance(od, PickledOrderedDict)
+    assert od.built is True
+    assert PickledOrderedDict.__slots__ == ("built", "pickle_state")
+    assert od.__dict__ == {}
+    # I1: StorageRef reuses storages[key].key; TensorRef reuses rank-64 shape/stride tuples.
+    t64 = b"(" + b"K\x01" * 64 + b"t"
+    pkl = (
+        b"\x80\x04ctorch._utils\n_rebuild_tensor_v2\nq\x000("
+        + fx.unicode("storage")
+        + b"ctorch\nFloatStorage\n"
+        + fx.unicode("0")
+        + fx.unicode("cpu")
+        + b"K\x01tq\x010"
+        + t64
+        + b"q\x020ccollections\nOrderedDict\n)Rq\x030"
+        + b"](h\x00(h\x01QK\x00h\x02h\x02\x89h\x03tRh\x00(h\x01QK\x00h\x02h\x02\x89h\x03tRe."
+    )
+    entries = fx.minimal_archive()
+    entries[0] = fx.RawEntry("archive/data.pkl", pkl)
+    entries[2] = fx.RawEntry("archive/data/0", b"\0" * 4)
+    arch = _zip_case(tmp_path, fd_of, entries)
+    assert isinstance(arch.roots, list)
+    assert len(arch.roots) == 2
+    t0, t1 = arch.roots
+    assert isinstance(t0, TensorRef)
+    assert isinstance(t1, TensorRef)
+    assert not hasattr(t0, "__dict__")
+    assert not hasattr(t0.storage, "__dict__")
+    assert t0.storage.key is t1.storage.key is arch.storages["data/0"].key
+    assert t0.shape is t1.shape
+    assert t0.stride is t1.stride
+
+
+def test_ucs4_string_charged_by_real_memory_size() -> None:
+    # C4: 100k UCS-4 chars occupy ~400 KiB in CPython, not 100 KiB.
+    s = "\U0001f600" * 100_000
+    data = b"\x80\x04" + fx.unicode(s) + b"."
+    with pytest.raises(UnsafeFormatError, match="bytes of strings"):
+        walk(data, budget=WalkBudget(max_bytes=200_000))
+    assert walk(data, budget=WalkBudget(max_bytes=500_000)) == s
+
+
+@pytest.mark.parametrize(
+    ("kind", "build", "expected_code"),
+    [
+        # C1: OpaqueObject ASCII zip, UCS-4 bare pickle, OpaqueObject() nested & distinct
+        (
+            "zip",
+            lambda p: fx._zip_stream(
+                p,
+                [("a/data.pkl", fx.opaque_call_pickle("m" * 1024, "n" * 1024, 1_500_000), 8)],
+            ),
+            "donor.budget",
+        ),
+        (
+            "pickle",
+            lambda p: p.write_bytes(
+                fx.opaque_call_pickle("\U0001f600" * 1024, "\U0001f601" * 1024, 1_500_000)
+            ),
+            "donor.budget",
+        ),
+        (
+            "zip",
+            lambda p: fx._zip_stream(
+                p,
+                [
+                    (
+                        "a/data.pkl",
+                        fx.opaque_call_pickle(
+                            "\U0001f600" * 1024, "\U0001f601" * 1024, 1_500_000, call_result=True
+                        ),
+                        8,
+                    )
+                ],
+            ),
+            "donor.budget",
+        ),
+        (
+            "zip",
+            lambda p: fx._zip_stream(
+                p,
+                [
+                    (
+                        "a/data.pkl",
+                        fx.opaque_call_pickle(
+                            "\U0001f600" * 1024, "\U0001f601" * 1024, 200_000, distinct=True
+                        ),
+                        8,
+                    )
+                ],
+            ),
+            "donor.budget",
+        ),
+        # C2: STACK_GLOBAL Opaque flood (UCS-4)
+        (
+            "zip",
+            lambda p: fx._zip_stream(
+                p,
+                [
+                    (
+                        "a/data.pkl",
+                        fx.stack_global_flood_pickle(
+                            "\U0001f600" * 1024, "\U0001f601" * 1024, 200_000
+                        ),
+                        8,
+                    )
+                ],
+            ),
+            "donor.budget",
+        ),
+        # C3: PickledOrderedDict + BUILD flood
+        (
+            "zip",
+            lambda p: fx._zip_stream(
+                p,
+                [("a/data.pkl", fx.odict_build_flood_pickle(2_000_000), 8)]
+                + [(f"a/f{i}", b"", 0) for i in range(100_000)],
+            ),
+            "donor.budget",
+        ),
+        # C4: UCS-4 zip CD & deflated pickle strings
+        ("zip", fx.ucs4_cd_zip, "donor.budget"),
+        ("zip", fx.ucs4_pickle_zip, "donor.budget"),
+        # C5: safetensors & index JSON bombs (container, 0-byte tensors, UCS-4 raw & escaped)
+        (
+            "safetensors",
+            lambda p: fx.st_container_bomb(p, wrapped=False, kind=b"{}"),
+            "donor.invalid",
+        ),
+        (
+            "safetensors",
+            lambda p: fx.st_container_bomb(p, wrapped=False, kind=b"[]"),
+            "donor.invalid",
+        ),
+        (
+            "safetensors",
+            lambda p: fx.st_container_bomb(p, wrapped=True, kind=b"{}"),
+            "donor.budget",
+        ),
+        ("safetensors", fx.st_zero_byte_tensors, "donor.budget"),
+        ("safetensors", lambda p: fx.st_ucs4_metadata(p, escaped=False), "donor.budget"),
+        ("safetensors", lambda p: fx.st_ucs4_metadata(p, escaped=True), "donor.budget"),
+        ("index", lambda p: fx.index_bomb(p, wrapped=False), "donor.invalid"),
+        ("index", lambda p: fx.index_bomb(p, wrapped=True), "donor.budget"),
+        # I1: StorageRef & rank-64 TensorRef floods
+        ("zip", fx.storage_ref_flood_zip, "donor.budget"),
+        ("zip", fx.tensor_rank64_flood_zip, "donor.budget"),
+        # I2: 1-item dict & 1-item list floods
+        ("zip", fx.small_dict_flood_zip, "donor.budget"),
+        ("zip", fx.small_list_flood_zip, "donor.budget"),
+    ],
+    ids=[
+        "c1-opaque-ascii-zip",
+        "c1-opaque-ucs4-pkl",
+        "c1-opaque-call-ucs4-zip",
+        "c1-opaque-distinct-call",
+        "c2-stack-global-ucs4",
+        "c3-odict-build",
+        "c4-ucs4-zip-cd",
+        "c4-ucs4-pickle",
+        "c5-st-list-dicts",
+        "c5-st-list-lists",
+        "c5-st-wrapped-dicts",
+        "c5-st-zero-tensors",
+        "c5-st-ucs4-meta-raw",
+        "c5-st-ucs4-meta-esc",
+        "c5-idx-list-dicts",
+        "c5-idx-wrapped-dicts",
+        "i1-storage-ref",
+        "i1-tensor-rank64",
+        "i2-1item-dicts",
+        "i2-1item-lists",
+    ],
+)
+def test_round4_adversarial_probes_bounded_rss(
+    tmp_path: Path, kind: str, build: Any, expected_code: str
+) -> None:
+    p = tmp_path / "probe"
+    build(p)
+    out = _capped(kind, p)
+    assert out["result"] == "refused", out
+    assert out["code"] == expected_code, out
+    assert out["extra_mib"] < 512, out
+    assert out["seconds"] < 30, out
+
+
+def test_bounded_json_strict_rfc8259_and_budget(tmp_path: Path, fd_of: Any) -> None:
+    p = tmp_path / "strict.safetensors"
+    # Valid JSON escapes including surrogate pair in __metadata__.
+    hdr = (
+        b'{"__metadata__":{"esc":"a\\"b\\\\c\\/d\\b\\f\\n\\r\\t\\u0041\\uD83D\\uDE00"},'
+        b'"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    )
+    _st_file(p, hdr, b"\0" * 4)
+    infos = read_safetensors_header(fd_of(p))
+    assert set(infos) == {"w"}
+    # Tight WalkBudget override on read_safetensors_header & read_index triggers donor.budget
+    # with I3 actionable non-numeric hint.
+    with pytest.raises(UnsafeFormatError, match="alloc units") as ei:
+        read_safetensors_header(fd_of(p), budget=WalkBudget(max_alloc_units=4))
+    assert ei.value.code == "donor.budget"
+    assert ei.value.hint is not None
+    assert "do not raise" in ei.value.hint
+    assert "WalkBudget(max_alloc_units=...)" in ei.value.hint
+    assert not any(ch.isdigit() for ch in ei.value.hint)
+    # Invalid RFC 8259 JSON forms are all rejected as DonorError.
+    bad_headers = [
+        b"",
+        b"   ",
+        b'{"a": 01}',  # leading zero
+        b'{"a": 1,}',  # trailing comma
+        b'{"a": "bad\\x41"}',  # invalid escape
+        b'{"a": "bad\x01"}',  # unescaped control char
+        b'{"a": "\\uD83D"}',  # lone high surrogate
+        b'{"a": "\\uDE00"}',  # lone low surrogate
+        b'{"a": 1} trailing',  # trailing garbage
+        b'{"a": ' + b"[" * 100 + b"]" * 100 + b"}",  # deep nesting inside object
+    ]
+    for raw in bad_headers:
+        _st_file(p, raw, b"")
+        with pytest.raises(DonorError):
+            read_safetensors_header(fd_of(p))
+
+
+def test_round4_minor_fixes_m1_to_m4(
+    tmp_path: Path, fd_of: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M1: 00/01 are bool only for INT, not PUT/GET.
+    assert walk(b"I00\n.") is False
+    assert walk(b"I01\n.") is True
+    for bad_memo in (b"Np00\n.", b"Np01\n.", b"Np0\ng00\n.", b"Np1\ng01\n."):
+        with pytest.raises(UnsafeFormatError, match="leading zeros"):
+            walk(bad_memo)
+    # M2: underscore rejected in FLOAT decimal lines, matching CPython pickle.loads.
+    assert walk(b"F1.5\n.") == 1.5
+    for bad_float in (b"F1_0\n.", b"F1_0.5\n."):
+        with pytest.raises(UnsafeFormatError, match="_"):
+            walk(bad_float)
+    # M3: max_paths_per_tensor refusal hint names WalkBudget(max_paths_per_tensor=...).
+    w = torch.arange(4.0)
+    p_tied = tmp_path / "tied_hint.pt"
+    torch.save({"a": w, "b": w, "c": w}, p_tied)
+    with pytest.raises(UnsafeFormatError, match="tensor aliased by 3 paths") as ei:
+        read_torch_zip(fd_of(p_tied), budget=WalkBudget(max_paths_per_tensor=2))
+    assert ei.value.hint is not None
+    assert "WalkBudget(max_paths_per_tensor=...)" in ei.value.hint
+    assert "do not raise" in ei.value.hint
+    assert not any(ch.isdigit() for ch in ei.value.hint)
+    # M4: _read_member is not even called when e.usize exceeds remaining alloc budget.
+    entries = fx.minimal_archive()
+    entries[0] = fx.RawEntry("archive/data.pkl", b"\x80\x02N." + b"\0" * 500_000, method=8)
+    p_m4 = tmp_path / "m4.pt"
+    fx.raw_zip(p_m4, entries)
+    called_members: list[str] = []
+    real_read = _torchzip._read_member
+
+    def spy(fd: int, e: Any, limit: int) -> bytes:
+        called_members.append(e.name)
+        return real_read(fd, e, limit)
+
+    monkeypatch.setattr(_torchzip, "_read_member", spy)
+    # Budget of 1000 alloc units (64 KiB): fits the 4-entry directory (~2 KiB) and byteorder,
+    # but NOT the 500 KiB declared usize of data.pkl, so data.pkl must not be inflated.
+    with pytest.raises(UnsafeFormatError, match="alloc units") as ei2:
+        read_torch_zip(fd_of(p_m4), budget=WalkBudget(max_alloc_units=1000))
+    assert ei2.value.code == "donor.budget"
+    assert ei2.value.hint is not None
+    assert "WalkBudget(max_alloc_units=...)" in ei2.value.hint
+    assert "archive/data.pkl" not in called_members
+    # I3: directory pre-check refusal also gives actionable non-numeric hint.
+    p_many = tmp_path / "dir_hint.pt"
+    fx.zip64_archive(p_many, [("a/data.pkl", b"\x80\x02N.")], 20_000)
+    with pytest.raises(UnsafeFormatError, match="zip directory") as ei3:
+        read_torch_zip(fd_of(p_many), budget=WalkBudget(max_alloc_units=10_000))
+    assert ei3.value.hint is not None
+    assert "WalkBudget(max_alloc_units=...)" in ei3.value.hint
+    assert "do not raise" in ei3.value.hint
+    assert not any(ch.isdigit() for ch in ei3.value.hint)

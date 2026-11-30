@@ -64,11 +64,12 @@ import enum
 import io
 import pickletools
 import struct
+import sys
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from itertools import chain
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -127,7 +128,7 @@ def _round_up(n: float) -> int:
     return int(-(-n // scale) * scale)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WalkBudget:
     """The resources one donor read may use; pass a larger one explicitly to read a file
     you trust to be bigger. One budget covers every phase of one archive (``data.pkl``,
@@ -147,13 +148,13 @@ class WalkBudget:
     500M GPT-style state dict (48 layers)          586       37 k        2.0 MiB
     the same with Adam state                       2,329     150 k       7.5 MiB
     200-layer model with Adam state                9,625     621 k       30.9 MiB
-    60-layer, 160-expert MoE with Adam state       116,894   7.54 M      378 MiB
+    60-layer, 160-expert MoE with Adam state       116,894   7.54 M      374 MiB
     =============================================  ========  ==========  ==========
 
     ``alloc`` charges each object by its measured size, rounded up (the MoE's real
-    traced peak is 255 MiB), so the 512 MiB default bounds the walker's own memory on
+    traced peak is 234 MiB), so the 512 MiB default bounds the walker's own memory on
     hostile input whatever the file declares, and reads the largest measured structure
-    with 35% to spare. A larger checkpoint (a Kimi-K2-shaped one with Adam state has
+    with 27% to spare. A larger checkpoint (a Kimi-K2-shaped one with Adam state has
     about 281 thousand entries, roughly 0.9 GiB of alloc) needs an explicit
     ``max_alloc_units`` from a caller who trusts it.
     """
@@ -226,23 +227,37 @@ def _unsafe(message: str) -> UnsafeFormatError:
 
 # Bytes charged to ``alloc`` per allocation, so the alloc budget bounds the live memory a
 # walk builds. Measured with tracemalloc on CPython 3.13 (64-bit), each rounded up:
-# StorageRef 163, TensorRef 184, OpaqueObject 321, empty dict 72, empty set 225, empty
-# list 64, dict entry 61, set member 57, OrderedDict entry 109 (with their int keys).
-A_SLOT = 8  # a stack, list or tuple slot (stack slots are refunded when popped)
+# slotted Opaque 56, StorageRef 64, TensorRef 96, OpaqueObject (+ 3 empty containers) 280,
+# empty PickledOrderedDict 144 (1-item 400, ~101/entry thereafter), empty dict 64 (1-item
+# 224, ~47-61/entry), empty list 56 (1-item 88, ~9/slot), empty set 216 (5-item 728,
+# ~84/member), tuple 40 + 8/slot. Strings and bytes use exact ``sys.getsizeof`` (+16 B
+# allocator alignment headroom) so UCS-2/UCS-4 strings are never undercharged.
+A_SLOT = 8  # a stack or tuple slot (stack slots are refunded when popped)
 A_LIST = 64
-A_TUPLE = 48
+A_LIST_FIRST = 48  # initial list buffer allocation on first append/extend
+A_LIST_SLOT = 10  # list slot plus ~12.5% CPython overallocation
+A_TUPLE = 64  # tuple header (40 B) + alignment/GC headroom
 A_DICT = 72
+A_DICT_FIRST = 160  # initial 8-slot hash table on first insert into an empty dict
 A_DICT_ENTRY = 80
+A_ODICT = 192  # empty slotted PickledOrderedDict (144 B measured)
+A_ODICT_FIRST = 256  # initial hash table + sentinel + first linked node (+256 B measured)
+A_ODICT_ENTRY = 128  # OrderedDict entry + linked-list node (~101 B measured)
 A_SET = 232
 A_SET_MEMBER = 128  # two units: sets keep their table at most 60% full
-A_ODICT_ENTRY = 128  # two units: an OrderedDict entry also keeps a linked-list node
-A_OBJECT = 384  # an OpaqueObject (its attribute dict and three empty containers)
-A_TENSORREF = 256
-A_STORAGEREF = 192
+A_OPAQUE = 80  # slotted Opaque (56 B measured; qualname charged via _buf_alloc)
+A_OBJECT = 384  # slotted OpaqueObject + three empty containers (280 B measured)
+A_TENSORREF = 128  # slotted TensorRef (96 B measured)
+A_STORAGEREF = 96  # slotted StorageRef (64 B measured)
 A_NUMBER = 32
-A_TEXT = 64  # str/bytes header; the payload is charged by length
 ALLOC_UNIT = 64
 """Bytes per alloc unit."""
+
+
+def _buf_alloc(v: str | bytes) -> int:
+    """In-memory size of a ``str`` or ``bytes`` object (O(1) via PEP 393) plus allocator
+    alignment headroom."""
+    return sys.getsizeof(v) + 16
 
 
 class _Meter:
@@ -274,25 +289,34 @@ class _Meter:
         self.alloc_bytes += nbytes
         limit = self.budget.max_alloc_units * ALLOC_UNIT
         if self.alloc_bytes > limit:
-            # Never a suggested number: live structure is memory, and a real checkpoint's
-            # structure is small next to the default (see WalkBudget).
+            # Never suggest a numeric max_alloc_units: live structure is memory.
             raise UnsafeFormatError(
                 f"the donor read builds more than {self.budget.max_alloc_units} alloc units "
-                f"({limit} bytes) of live structure after {self.walked} bytes of pickle, more "
-                "than a legitimate checkpoint of its size builds",
+                f"({limit} bytes) of live structure after {self.walked} bytes of pickle",
                 code="donor.budget",
-                hint="do not raise max_alloc_units for this file unless you know why it is "
-                "so large; real checkpoints need a small fraction of the default",
+                hint=(
+                    "do not raise max_alloc_units for untrusted files; for a trusted very "
+                    "large checkpoint, pass WalkBudget(max_alloc_units=...)"
+                ),
             )
 
     def _over(self, what: str, limit: int, rate: float) -> UnsafeFormatError:
-        # What a real checkpoint needs for the pickle bytes walked so far, from the
-        # measured rate (never from the declared pickle size, which padding inflates).
-        need = _round_up(max(rate * self.walked * 1.25, 1))
         noun = "work units (opcodes, items iterated, tree nodes)"
         if what == "bytes":
             noun = "bytes of strings and paths"
         message = f"the donor read needs more than {limit} {noun}"
+        if self.walked == 0:
+            return UnsafeFormatError(
+                message,
+                code="donor.budget",
+                hint=(
+                    f"do not raise max_{what} for untrusted files; for a trusted very large "
+                    f"checkpoint, pass WalkBudget(max_{what}=...)"
+                ),
+            )
+        # What a real checkpoint needs for the pickle bytes walked so far, from the
+        # measured rate (never from the declared pickle size, which padding inflates).
+        need = _round_up(max(rate * self.walked * 1.25, 1))
         if need > limit:
             return UnsafeFormatError(
                 f"{message}; real checkpoints with {self.walked} bytes of pickle need up to {need}",
@@ -321,20 +345,20 @@ class _Meter:
 # --------------------------------------------------------------------------- values
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Opaque:
     """A global the pickle names that arah does not resolve: never imported or called."""
 
     module: str
     name: str
+    qualname: str = field(default="", compare=False, repr=False)
 
-    @property
-    def qualname(self) -> str:
-        """``module.name``."""
-        return f"{self.module}.{self.name}"
+    def __post_init__(self) -> None:
+        if not self.qualname:
+            object.__setattr__(self, "qualname", f"{self.module}.{self.name}")
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class OpaqueObject:
     """What a pickle would have built by calling an :class:`Opaque` (or another
     :class:`OpaqueObject`); an inert record of the call. ``state`` is what ``BUILD`` gave
@@ -348,17 +372,22 @@ class OpaqueObject:
     items: dict[Any, Any] = field(default_factory=dict)
     listitems: list[Any] = field(default_factory=list)
     built: bool = field(default=False, repr=False)
+    _called_name: str | None = field(default=None, init=False, repr=False)
 
 
 class PickledOrderedDict(OrderedDict[Any, Any]):
     """A ``collections.OrderedDict`` from the pickle; ``pickle_state`` holds what ``BUILD``
     gave it (a state dict's ``_metadata``, for example), ``None`` if nothing."""
 
-    pickle_state: Any = None
-    built: bool = False
+    __slots__ = ("built", "pickle_state")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.pickle_state: Any = None
+        self.built: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StorageTag:
     """A storage class named in a persistent id (``torch.FloatStorage``...): data only.
     ``dtype`` is ``None`` for ``torch.storage.UntypedStorage`` (a byte storage)."""
@@ -367,7 +396,7 @@ class StorageTag:
     dtype: torch.dtype | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StorageRef:
     """A storage the ``persistent_load`` callback resolved: its key, element dtype (``None``
     for a byte storage), the device it was saved from (metadata only) and its size."""
@@ -378,7 +407,7 @@ class StorageRef:
     nbytes: int
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, slots=True)
 class TensorRef:
     """A tensor the pickle describes: a strided view into a storage. Built by arah's
     descriptor builders in place of ``torch._utils._rebuild_*``; holds no data."""
@@ -498,7 +527,9 @@ for _codec in ("raw-unicode-escape", "latin-1", "utf-8", "ascii"):
 _REFUSED = frozenset({"EXT1", "EXT2", "EXT4", "PERSID", "NEXT_BUFFER", "READONLY_BUFFER"})
 
 
-def _resolve(module: object, name: object, proto: int) -> object:
+def _resolve(
+    module: object, name: object, proto: int, meter: _Meter, *, own_parts: bool = False
+) -> object:
     for part in (module, name):
         if type(part) is not str or not 0 < len(part) <= MAX_NAME or any(c.isspace() for c in part):
             raise _unsafe(f"a global names {show(part)}, which is not a module or attribute name")
@@ -506,8 +537,18 @@ def _resolve(module: object, name: object, proto: int) -> object:
     assert type(name) is str
     if proto < 3:
         module = _PY2_MODULES.get(module, module)
-    found = _ALLOWED.get(f"{module}.{name}")
-    return Opaque(module, name) if found is None else found
+    qualname = f"{module}.{name}"
+    found = _ALLOWED.get(qualname)
+    if found is not None:
+        return found
+    data_bytes = sys.getsizeof(qualname)
+    alloc_bytes = A_OPAQUE + _buf_alloc(qualname)
+    if own_parts:
+        data_bytes += sys.getsizeof(module) + sys.getsizeof(name)
+        alloc_bytes += _buf_alloc(module) + _buf_alloc(name)
+    meter.data(data_bytes)
+    meter.alloc(alloc_bytes)
+    return Opaque(module, name, qualname)
 
 
 def _check_key(key: object, max_chars: int) -> None:
@@ -547,7 +588,9 @@ def _ints(v: object, what: str) -> tuple[int, ...]:
         raise _unsafe(
             f"a tensor's {what} must be a tuple of at most {MAX_RANK} ints, got {show(v)}"
         )
-    return tuple(_int(x, what) for x in v)
+    for x in v:
+        _int(x, what)
+    return cast("tuple[int, ...]", v)
 
 
 def _hooks(v: object) -> None:
@@ -685,10 +728,10 @@ class _Machine:
     def put(self, index: object, value: Any) -> None:
         if type(index) is not int or index < 0:
             raise _unsafe(f"a memo index must be a non-negative int, got {show(index)}")
-        if index not in self.memo and len(self.memo) >= self.budget.max_memo:
-            raise _unsafe(f"the pickle stores more than {self.budget.max_memo} memo entries")
         if index not in self.memo:
-            self.meter.alloc(A_DICT_ENTRY)
+            if len(self.memo) >= self.budget.max_memo:
+                raise _unsafe(f"the pickle stores more than {self.budget.max_memo} memo entries")
+            self.meter.alloc((A_DICT_FIRST if not self.memo else 0) + A_DICT_ENTRY + A_NUMBER)
         self.memo[index] = value
 
     def get(self, index: object) -> Any:
@@ -711,14 +754,23 @@ class _Machine:
             self.meter.value(a)
         if kwargs:
             self.meter.value(kwargs)
-        if isinstance(func, Opaque | OpaqueObject):
-            self.meter.alloc(A_OBJECT + A_TUPLE + A_SLOT * len(args))
         if isinstance(func, Opaque):
+            self.meter.alloc(A_OBJECT)
             return OpaqueObject(func.qualname, args, kwargs or {})
         if isinstance(func, OpaqueObject):
-            # Calling a call result: "name()" marks it once, however long the chain, so
-            # names never grow with repeated calls.
-            name = func.name if func.name.endswith("()") else f"{func.name}()"
+            # Calling a call result: "name()" marks it once, however long the chain, and
+            # caches the suffixed string on the callee so repeated calls reuse it.
+            if func.name.endswith("()"):
+                name = func.name
+            else:
+                called = func._called_name
+                if called is None:
+                    called = f"{func.name}()"
+                    func._called_name = called
+                    self.meter.data(sys.getsizeof(called))
+                    self.meter.alloc(_buf_alloc(called))
+                name = called
+            self.meter.alloc(A_OBJECT)
             return OpaqueObject(name, args, kwargs or {})
         if not isinstance(func, _Builder):
             raise _unsafe(
@@ -735,7 +787,7 @@ class _Machine:
         if func is _Builder.ORDERED_DICT:
             pairs = _members(args, "OrderedDict")
             self.meter.work(len(pairs))
-            self.meter.alloc(A_DICT + A_ODICT_ENTRY * len(pairs))
+            self.meter.alloc(A_ODICT + (A_ODICT_FIRST if pairs else 0) + A_ODICT_ENTRY * len(pairs))
             d = PickledOrderedDict()
             for pair in pairs:
                 if type(pair) not in (tuple, list) or len(pair) != 2:
@@ -762,8 +814,9 @@ class _Machine:
         # _codecs.encode(text, "latin1"): how protocol 0-2 pickles carry bytes.
         if len(args) != 2 or type(args[0]) is not str or args[1] not in ("latin1", "latin-1"):
             raise _unsafe(f"{func.value} is read only as {func.value}(str, 'latin1')")
-        self.meter.data(len(args[0]))  # the new bytes object
-        self.meter.alloc(A_TEXT + len(args[0]))
+        out_size = 33 + len(args[0])  # bytes header (33 B on 64-bit) + 1 B per latin-1 char
+        self.meter.data(out_size)
+        self.meter.alloc(out_size + 16)
         try:
             return args[0].encode("latin-1")
         except UnicodeEncodeError:
@@ -793,31 +846,34 @@ class _Machine:
         if len(pairs) % 2:
             raise _unsafe("SETITEMS needs key/value pairs")
         odict = isinstance(target, PickledOrderedDict)
-        self.meter.work(len(pairs))
-        self.meter.alloc(len(pairs) // 2 * (A_ODICT_ENTRY if odict else A_DICT_ENTRY))
         if isinstance(target, dict):
             d: dict[Any, Any] = target
         elif isinstance(target, OpaqueObject):
             d = target.items
         else:
             raise _unsafe(f"SETITEM on {type(target).__name__} is refused")
+        self.meter.work(len(pairs))
+        first = (A_ODICT_FIRST if odict else A_DICT_FIRST) if (not d and pairs) else 0
+        self.meter.alloc(first + len(pairs) // 2 * (A_ODICT_ENTRY if odict else A_DICT_ENTRY))
         for i in range(0, len(pairs), 2):
             self.key(pairs[i])
             d[pairs[i]] = pairs[i + 1]
 
     def appends(self, target: object, items: list[Any]) -> None:
-        self.meter.work(len(items))
-        self.meter.alloc(A_SLOT * len(items))
         if type(target) is list:
-            target.extend(items)
+            lst: list[Any] = target
         elif isinstance(target, OpaqueObject):
-            target.listitems.extend(items)
+            lst = target.listitems
         else:
             raise _unsafe(f"APPEND on {type(target).__name__} is refused")
+        self.meter.work(len(items))
+        first = A_LIST_FIRST if (not lst and items) else 0
+        self.meter.alloc(first + A_LIST_SLOT * len(items))
+        lst.extend(items)
 
     def push_text(self, v: str | bytes) -> None:
-        self.meter.data(len(v))
-        self.meter.alloc(A_TEXT + len(v))
+        self.meter.data(sys.getsizeof(v))
+        self.meter.alloc(_buf_alloc(v))
         self.stack.append(v)
 
     def number(self, v: object) -> None:
@@ -825,7 +881,7 @@ class _Machine:
             raise _unsafe(
                 f"an integer has {v.bit_length()} bits, more than {self.budget.max_int_bits}"
             )
-        self.meter.alloc(A_NUMBER + (v.bit_length() // 8 if type(v) is int else 0))
+        self.meter.alloc(max(A_NUMBER, sys.getsizeof(v) + 8))
         self.stack.append(v)
 
     def step(self, name: str, arg: Any) -> None:
@@ -861,7 +917,7 @@ class _Machine:
             self.stack = []
         elif name == "POP":
             if s:
-                s.pop()
+                self.pop()
             else:
                 self.pop_mark()
         elif name == "POP_MARK":
@@ -882,12 +938,13 @@ class _Machine:
         elif name == "LIST":
             items = self.pop_mark()
             self.meter.work(len(items))
-            self.meter.alloc(A_LIST + A_SLOT * len(items))
+            self.meter.alloc(A_LIST + (A_LIST_FIRST if items else 0) + A_LIST_SLOT * len(items))
             self.stack.append(items)
         elif name == "TUPLE":
             items = self.pop_mark()
             self.meter.work(len(items))
-            self.meter.alloc(A_TUPLE + A_SLOT * len(items))
+            if items:
+                self.meter.alloc(A_TUPLE + A_SLOT * len(items))
             self.stack.append(tuple(items))
         elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
             n = int(name[-1])
@@ -945,11 +1002,11 @@ class _Machine:
             if type(arg) is not str or arg.count(" ") != 1:
                 raise _unsafe(f"GLOBAL {show(arg)} is not 'module name'")
             module, attr = arg.split(" ")
-            s.append(_resolve(module, attr, self.proto))
+            s.append(_resolve(module, attr, self.proto, self.meter, own_parts=True))
         elif name == "STACK_GLOBAL":
             attr = self.pop()
             module = self.pop()
-            self.stack.append(_resolve(module, attr, self.proto))
+            self.stack.append(_resolve(module, attr, self.proto, self.meter))
         elif name == "REDUCE":
             args = self.pop()
             func = self.pop()
@@ -970,11 +1027,19 @@ class _Machine:
                 raise _unsafe(f"INST {show(arg)} is not 'module name'")
             module, attr = arg.split(" ")
             items = self.pop_mark()
-            self.stack.append(self.call(_resolve(module, attr, self.proto), tuple(items)))
+            if items:
+                self.meter.alloc(A_TUPLE + A_SLOT * len(items))
+            self.stack.append(
+                self.call(
+                    _resolve(module, attr, self.proto, self.meter, own_parts=True), tuple(items)
+                )
+            )
         elif name == "OBJ":
             items = self.pop_mark()
             if not items:
                 raise _unsafe("OBJ needs a class")
+            if len(items) > 1:
+                self.meter.alloc(A_TUPLE + A_SLOT * (len(items) - 1))
             self.stack.append(self.call(items[0], tuple(items[1:])))
         elif name == "BUILD":
             state = self.pop()
@@ -1015,7 +1080,7 @@ def _decimal(f: io.BytesIO, name: str, long: bool) -> int | bool:
     s = _decimal_line(f, name)
     if long and s.endswith(b"L"):
         s = s[:-1]
-    if not long and s in (b"00", b"01"):
+    if name == "INT" and s in (b"00", b"01"):
         return s == b"01"  # protocol 0's INT spelling of False/True
     body = s[1:] if s[:1] in (b"-", b"+") else s
     if not body or not body.isdigit():
@@ -1045,7 +1110,10 @@ def _ops(data: bytes) -> Iterator[tuple[str, Any, int]]:
             elif op.arg in _DECIMAL_ARGS:
                 arg = _decimal(f, op.name, op.arg is pickletools.decimalnl_long)
             elif op.arg is pickletools.floatnl:
-                arg = float(_decimal_line(f, op.name))
+                line = _decimal_line(f, op.name)
+                if b"_" in line:
+                    raise _unsafe(f"the {op.name} opcode's argument {show(line)} contains '_'")
+                arg = float(line)
             else:
                 arg = op.arg.reader(f)
         except (ValueError, OverflowError, EOFError, struct.error, UnicodeError) as exc:
@@ -1080,7 +1148,7 @@ def walk_pickle(
             f"the pickle is {len(data)} bytes, more than the {meter.budget.max_pickle_bytes} "
             f"read; if you trust this file, pass WalkBudget(max_pickle_bytes={len(data):_})"
         )
-    meter.alloc(len(data))  # the pickle itself is live while it is walked
+    meter.alloc(_buf_alloc(data))  # the pickle itself is live while it is walked
     base = meter.walked
     m = _Machine(persistent_load, meter)
     for name, arg, pos in _ops(data):
@@ -1161,11 +1229,16 @@ _END = object()
 def _count_path(paths: dict[int, int], ref: TensorRef, meter: _Meter) -> None:
     n = paths.get(id(ref), 0) + 1
     if n == 1:
-        meter.alloc(A_DICT_ENTRY)
+        meter.alloc((A_DICT_FIRST if not paths else 0) + A_DICT_ENTRY)
     if n > meter.budget.max_paths_per_tensor:
-        raise _unsafe(
+        raise UnsafeFormatError(
             f"tensor aliased by {n} paths, more than the "
-            f"{meter.budget.max_paths_per_tensor} read (tied weights use 2 or 3)"
+            f"{meter.budget.max_paths_per_tensor} read (tied weights use 2 or 3)",
+            code="donor.unsafe_format",
+            hint=(
+                "do not raise max_paths_per_tensor for untrusted files; for a trusted "
+                "model with heavily tied weights, pass WalkBudget(max_paths_per_tensor=...)"
+            ),
         )
     paths[id(ref)] = n
 
@@ -1226,10 +1299,15 @@ def iter_tree(
 
 def opaque_names(root: object, budget: WalkBudget = DEFAULT_BUDGET) -> tuple[str, ...]:
     """The sorted names of every :class:`Opaque` and :class:`OpaqueObject` in the tree."""
+    meter = _Meter(budget)
     names: set[str] = set()
-    for _, node in iter_tree(root, budget):
+    for _, node in _iter_tree(root, meter):
+        oname: str | None = None
         if isinstance(node, Opaque):
-            names.add(node.qualname)
+            oname = node.qualname
         elif isinstance(node, OpaqueObject):
-            names.add(node.name.removesuffix("()"))
+            oname = node.name.removesuffix("()")
+        if oname is not None and oname not in names:
+            meter.alloc(A_SET_MEMBER + _buf_alloc(oname))
+            names.add(oname)
     return tuple(sorted(names))

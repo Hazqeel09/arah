@@ -504,3 +504,239 @@ def padded_set_flood(path: Path, pad: int) -> None:
     p = set_flood_pickle()[:-1]
     p += b"\x00" * (pad - len(p))
     raw_zip(path, [RawEntry("a/data.pkl", p, method=zlib.DEFLATED), RawEntry("a/x", b"")])
+
+
+# --------------------------------------------------------------------------- round 4 probes
+
+
+def _zip_stream(path: Path, entries: Sequence[tuple[str, bytes, int]]) -> None:
+    """Write a UTF-8 zip (auto-zip64 when needed) with per-entry compression method."""
+    off = 0
+    cd: list[bytes] = []
+    with open(path, "wb") as f:
+        for name, data, method in entries:
+            nb = name.encode("utf-8")
+            flags = 0x800
+            crc = zlib.crc32(data)
+            if method == zlib.DEFLATED:
+                c = zlib.compressobj(9, zlib.DEFLATED, -15)
+                payload = c.compress(data) + c.flush()
+            else:
+                payload = data
+            hdr = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50,
+                20,
+                flags,
+                method,
+                0,
+                0,
+                crc,
+                len(payload),
+                len(data),
+                len(nb),
+                0,
+            )
+            f.write(hdr + nb + payload)
+            cd.append(
+                struct.pack(
+                    "<4sHHHHHHIIIHHHHHII",
+                    b"PK\x01\x02",
+                    20,
+                    20,
+                    flags,
+                    method,
+                    0,
+                    0,
+                    crc,
+                    len(payload),
+                    len(data),
+                    len(nb),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    off,
+                )
+                + nb
+            )
+            off += len(hdr) + len(nb) + len(payload)
+        cdb = b"".join(cd)
+        n = len(entries)
+        f.write(cdb)
+        if n >= 0xFFFF or off >= 0xFFFFFFFF or len(cdb) >= 0xFFFFFFFF:
+            z64 = off + len(cdb)
+            f.write(
+                struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0, n, n, len(cdb), off)
+            )
+            f.write(struct.pack("<4sIQI", b"PK\x06\x07", 0, z64, 1))
+            f.write(
+                struct.pack(
+                    "<4sHHHHIIH",
+                    b"PK\x05\x06",
+                    0,
+                    0,
+                    0xFFFF,
+                    0xFFFF,
+                    min(len(cdb), 0xFFFFFFFF),
+                    min(off, 0xFFFFFFFF),
+                    0,
+                )
+            )
+        else:
+            f.write(struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, n, n, len(cdb), off, 0))
+
+
+def opaque_call_pickle(
+    mod: str, name: str, calls: int, *, call_result: bool = False, distinct: bool = False
+) -> bytes:
+    """Memoize an ``Opaque(mod, name)`` (or its ``OpaqueObject``) and call it ``calls``
+    times. With ``distinct=True``, each iteration builds a fresh ``OpaqueObject`` and
+    calls it once."""
+    if distinct:
+        return (
+            b"\x80\x04"
+            + unicode(mod)
+            + unicode(name)
+            + b"\x93\x940]("
+            + b"h\x00)R)R" * calls
+            + b"e."
+        )
+    if call_result:
+        return (
+            b"\x80\x04"
+            + unicode(mod)
+            + unicode(name)
+            + b"\x93)R\x940]("
+            + b"h\x00)R" * calls
+            + b"e."
+        )
+    return b"\x80\x04" + unicode(mod) + unicode(name) + b"\x93\x940](" + b"h\x00)R" * calls + b"e."
+
+
+def stack_global_flood_pickle(mod: str, name: str, count: int) -> bytes:
+    """Push ``count`` fresh ``Opaque`` instances via ``STACK_GLOBAL`` from memoized strings."""
+    return (
+        b"\x80\x04"
+        + unicode(mod)
+        + b"q\x000"
+        + unicode(name)
+        + b"q\x010]("
+        + b"h\x00h\x01\x93" * count
+        + b"e."
+    )
+
+
+def odict_build_flood_pickle(count: int) -> bytes:
+    """Build ``count`` empty ``PickledOrderedDict``s and ``BUILD`` each with ``{}``."""
+    return b"\x80\x04ccollections\nOrderedDict\nq\x000}q\x010](" + b"h\x00)Rh\x01b" * count + b"e."
+
+
+def ucs4_cd_zip(path: Path, count: int = 3800) -> None:
+    """A zip with ``count`` UTF-8 entry names of ~64 KiB each containing a UCS-4 codepoint."""
+    entries: list[tuple[str, bytes, int]] = [("a/data.pkl", b"\x80\x02N.", 0)]
+    for i in range(count):
+        entries.append((f"a/{i:05d}" + "x" * 65_500 + "\U0001f600", b"", 0))
+    _zip_stream(path, entries)
+
+
+def ucs4_pickle_zip(path: Path, count: int = 60, chars_each: int = 1_000_000) -> None:
+    """A small deflated zip whose pickle pushes ``count`` UCS-4 strings of ``chars_each``."""
+    s = "a" * chars_each + "\U0001f600"
+    pkl = b"\x80\x04](" + unicode(s) * count + b"e."
+    _zip_stream(path, [("a/data.pkl", pkl, zlib.DEFLATED)])
+
+
+def small_dict_flood_zip(path: Path, dicts: int = 2_500_000, filler: int = 200_000) -> None:
+    """A deflated pickle creating ``dicts`` 1-item ``{0: 0}`` dicts with ``filler`` zip entries."""
+    pkl = b"\x80\x04](" + b"}K\x00K\x00s" * dicts + b"e."
+    entries: list[tuple[str, bytes, int]] = [("a/data.pkl", pkl, zlib.DEFLATED)]
+    entries.extend((f"a/{i:x}", b"", 0) for i in range(filler))
+    _zip_stream(path, entries)
+
+
+def small_list_flood_zip(path: Path, lists: int = 4_000_000, filler: int = 200_000) -> None:
+    """A deflated pickle creating ``lists`` 1-item ``[0]`` lists with ``filler`` zip entries."""
+    pkl = b"\x80\x04](" + b"]K\x00a" * lists + b"e."
+    entries: list[tuple[str, bytes, int]] = [("a/data.pkl", pkl, zlib.DEFLATED)]
+    entries.extend((f"a/{i:x}", b"", 0) for i in range(filler))
+    _zip_stream(path, entries)
+
+
+def storage_ref_flood_zip(path: Path, calls: int = 2_000_000, filler: int = 100_000) -> None:
+    """A deflated pickle emitting ``calls`` ``BINPERSID``s referencing one 256-char key."""
+    k256 = "k" * 256
+    pkl = (
+        b"\x80\x04("
+        + unicode("storage")
+        + b"ctorch\nFloatStorage\n"
+        + unicode(k256)
+        + unicode("cpu")
+        + b"K\x01tq\x000]("
+        + b"h\x00Q" * calls
+        + b"e."
+    )
+    entries: list[tuple[str, bytes, int]] = [
+        ("a/data.pkl", pkl, zlib.DEFLATED),
+        (f"a/data/{k256}", b"\0" * 4, 0),
+    ]
+    entries.extend((f"a/{i:x}", b"", 0) for i in range(filler))
+    _zip_stream(path, entries)
+
+
+def tensor_rank64_flood_zip(path: Path, calls: int = 1_000_000, filler: int = 100_000) -> None:
+    """A deflated pickle rebuilding ``calls`` rank-64 tensors sharing shape/stride tuples."""
+    t64 = b"(" + b"K\x01" * 64 + b"t"
+    pkl = (
+        b"\x80\x04ctorch._utils\n_rebuild_tensor_v2\nq\x000("
+        + unicode("storage")
+        + b"ctorch\nFloatStorage\n"
+        + unicode("0")
+        + unicode("cpu")
+        + b"K\x01tQq\x010"
+        + t64
+        + b"q\x020ccollections\nOrderedDict\n)Rq\x030"
+        + b"(h\x01K\x00h\x02h\x02\x89h\x03tq\x040]("
+        + b"h\x00h\x04R" * calls
+        + b"e."
+    )
+    entries: list[tuple[str, bytes, int]] = [
+        ("a/data.pkl", pkl, zlib.DEFLATED),
+        ("a/data/0", b"\0" * 4, 0),
+    ]
+    entries.extend((f"a/{i:x}", b"", 0) for i in range(filler))
+    _zip_stream(path, entries)
+
+
+def st_container_bomb(path: Path, *, wrapped: bool = False, kind: bytes = b"{}") -> None:
+    """A ~100 MB safetensors header full of empty JSON containers."""
+    body = kind + b","
+    n = 33_000_000
+    h = b'{"a":[' + body * n + kind + b"]}" if wrapped else b"[" + body * n + kind + b"]"
+    path.write_bytes(struct.pack("<Q", len(h)) + h)
+
+
+def st_zero_byte_tensors(path: Path, count: int = 1_700_000) -> None:
+    """A valid ~97 MB safetensors header declaring ``count`` 0-byte tensors."""
+    parts = [
+        f'"{i}":{{"dtype":"F32","shape":[0],"data_offsets":[0,0]}}'.encode() for i in range(count)
+    ]
+    h = b"{" + b",".join(parts) + b"}"
+    path.write_bytes(struct.pack("<Q", len(h)) + h)
+
+
+def st_ucs4_metadata(path: Path, ascii_bytes: int = 99_000_000, *, escaped: bool = False) -> None:
+    """A ~99 MB safetensors header whose ``__metadata__`` value triggers UCS-4 widening."""
+    tail = b"\\uD83D\\uDE00" if escaped else "\U0001f600".encode()
+    h = b'{"__metadata__":{"k":"' + b"a" * ascii_bytes + tail + b'"}}'
+    path.write_bytes(struct.pack("<Q", len(h)) + h)
+
+
+def index_bomb(path: Path, *, wrapped: bool = False) -> None:
+    """A ~64 MiB index JSON full of empty containers."""
+    n = 21_000_000
+    if wrapped:
+        path.write_bytes(b'{"metadata":[' + b"{}," * n + b'{},"weight_map":{}}')
+    else:
+        path.write_bytes(b"[" + b"{}," * n + b"{}]")
