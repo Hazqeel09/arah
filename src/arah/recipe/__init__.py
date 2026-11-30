@@ -53,8 +53,10 @@ from arah.recipe.external import (
     registered_functions,
     weight_function,
 )
+from arah.recipe.recipe import FORMAT, Overlay, Recipe
 
 __all__ = [
+    "FORMAT",
     "LITERAL_MAX_ELEMENTS",
     "MAX_DEPTH",
     "MAX_NODES",
@@ -74,7 +76,9 @@ __all__ = [
     "Literal",
     "Neg",
     "OneHot",
+    "Overlay",
     "Permutation",
+    "Recipe",
     "Scale",
     "Transpose",
     "Zeros",
