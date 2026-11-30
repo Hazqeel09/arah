@@ -61,6 +61,7 @@ from arah.compress.formats import (
     QuantScheme,
     TensorFormat,
     _check_format,
+    _check_keep_tensor,
     _check_real_float_tensor,
     _dequantize_split,
     _err,
@@ -579,10 +580,43 @@ def exact_error(donor_tensor: torch.Tensor, fmt: TensorFormat, packed: PackedTen
             f"exact_error needs a PackedTensors, got {type(packed).__name__}",
             "compress.input",
         )
-    donor = _check_real_float_tensor(donor_tensor, "exact_error (donor_tensor)")
-    donor_cpu = donor.to("cpu")
-    _refuse_nonfinite_tensor(donor_cpu, "exact_error (donor_tensor)")
-    spec = TensorSpec(tuple(donor_cpu.shape), donor_cpu.dtype)
+    if isinstance(fmt, Keep):
+        donor = _check_keep_tensor(
+            donor_tensor, "exact_error (donor_tensor)", compute_dtype=fmt.compute_dtype
+        )
+        donor_cpu = donor.to("cpu")
+        spec = TensorSpec(tuple(donor_cpu.shape), donor_cpu.dtype)
+        if not donor_cpu.dtype.is_floating_point:
+            if set(packed) != {"weight"}:
+                raise _err(
+                    f"Keep expects packed key 'weight', got {sorted(packed)}",
+                    "compress.input",
+                )
+            w = packed._borrow("weight")
+            if tuple(w.shape) != spec.shape or w.dtype != spec.dtype:
+                raise _err(
+                    f"Keep packed weight has {dtype_name(w.dtype)}{tuple(w.shape)}, "
+                    f"expected {dtype_name(spec.dtype)}{spec.shape}",
+                    "compress.input",
+                )
+            if not torch.equal(w, donor_cpu):
+                raise _err(
+                    f"exact_error(Keep): packed {dtype_name(w.dtype)} tensor does not match "
+                    "donor tensor exactly",
+                    "compress.packed",
+                )
+            return ExactError(
+                norms=ExactNorms.from_norms(_ZERO, _ZERO, _ZERO, _ZERO),
+                rel_fro=(0.0, 0.0),
+                numel=donor_cpu.numel(),
+                method_class=fmt.method_class,
+                compute_dtype=None,
+            )
+    else:
+        donor = _check_real_float_tensor(donor_tensor, "exact_error (donor_tensor)")
+        donor_cpu = donor.to("cpu")
+        _refuse_nonfinite_tensor(donor_cpu, "exact_error (donor_tensor)")
+        spec = TensorSpec(tuple(donor_cpu.shape), donor_cpu.dtype)
     ref_fro_sq = exact_sum_sq(donor_cpu)
 
     if isinstance(fmt, AliasOf):
@@ -662,6 +696,11 @@ def exact_error(donor_tensor: torch.Tensor, fmt: TensorFormat, packed: PackedTen
         if len(spec.shape) != 2:
             raise _err(f"LowRank requires a 2-D tensor, got shape {spec.shape}", "compress.format")
         m, n = spec.shape
+        if fmt.rank > min(m, n):
+            raise _err(
+                f"LowRank rank {fmt.rank} exceeds min(shape)={min(m, n)} for shape {spec.shape}",
+                "compress.format",
+            )
         ft = dtype_from_name(fmt.factor_dtype)
         u = packed._borrow("u")
         v = packed._borrow("v")
@@ -732,10 +771,32 @@ def half_step_violations(
             f"got {type(fmt).__name__}",
             "compress.format",
         )
+    if not isinstance(packed, PackedTensors):
+        raise _err(
+            f"half_step_violations needs a PackedTensors, got {type(packed).__name__}",
+            "compress.input",
+        )
     donor = _check_real_float_tensor(donor_tensor, "half_step_violations").to("cpu")
     _refuse_nonfinite_tensor(donor, "half_step_violations")
     spec = TensorSpec(tuple(donor.shape), donor.dtype)
-    approx = unpack(fmt, packed, spec).to(torch.float64)
+    lo_split: torch.Tensor | None = None
+    if isinstance(fmt, Int4Group) and not fmt.sym and fmt.compute_dtype is None:
+        if set(packed) != {"q", "scale", "zero_point"}:
+            raise _err(
+                f"Int4Group(sym=False) expects keys ['q', 'scale', 'zero_point'], "
+                f"got {sorted(packed)}",
+                "compress.input",
+            )
+        with exact_fp(user_code=False):
+            approx, lo_split = _dequantize_split(
+                fmt,
+                packed._borrow("q"),
+                packed._borrow("scale"),
+                packed._borrow("zero_point"),
+                spec.shape,
+            )
+    else:
+        approx = unpack(fmt, packed, spec).to(torch.float64)
     donor64 = donor.to(torch.float64)
     scale = packed._borrow("scale")
     smallest_normal = Dyadic.from_float(
@@ -774,6 +835,7 @@ def half_step_violations(
     n_lead = math.prod(leading)
     ref_2d = donor64.reshape(n_lead, d)
     app_2d = approx.reshape(n_lead, d)
+    lo_2d = None if lo_split is None else lo_split.reshape(n_lead, d)
     s_2d = scale.reshape(n_lead, n_groups)
 
     for li in range(n_lead):
@@ -792,7 +854,10 @@ def half_step_violations(
             app_sl = app_2d[li, lo_c:hi_c]
             s_val = Dyadic.from_float(float(s_2d[li, gi].to(torch.float64).item()))
             amax_val = exact_max_abs(ref_sl)
-            max_err = exact_max_abs_diff(ref_sl, app_sl)
+            if lo_2d is not None:
+                max_err = _exact_diff_norms_split(ref_sl, app_sl, lo_2d[li, lo_c:hi_c]).max_abs
+            else:
+                max_err = exact_max_abs_diff(ref_sl, app_sl)
             half_step = s_val * _HALF
             if isinstance(fmt, Int4Group) and not fmt.sym:
                 span_val = Dyadic.from_float(float(ref_sl.max().item())) - Dyadic.from_float(

@@ -419,10 +419,10 @@ def test_lowrank_fp16_uses_hi_lo_directly_without_f64_rounding() -> None:
     # U[0,1]*V[1,0] = 2^-24 * 2^-24 = 2^-48 -> span = 80 bits > 53 bits!
     f16_max = 65504.0
     f16_sub = 2.0**-24
-    u = torch.tensor([[f16_max, f16_sub]], dtype=torch.float16)
-    v = torch.tensor([[f16_max], [f16_sub]], dtype=torch.float16)
+    u = torch.tensor([[f16_max, f16_sub], [0.0, 0.0]], dtype=torch.float16)
+    v = torch.tensor([[f16_max, 0.0], [f16_sub, 0.0]], dtype=torch.float16)
     hi, lo = matmul_exact(u, v)
-    assert lo.item() != 0.0  # confirms >53-bit product where hi alone loses lo!
+    assert lo[0, 0].item() != 0.0  # confirms >53-bit product where hi alone loses lo!
     # Choose donor tensor ref == hi so the true exact difference (U@V) - ref == lo != 0!
     ref = hi.clone()
     fmt = LowRank(rank=2, factor_dtype="float16", compute_dtype=None)
@@ -814,24 +814,30 @@ def test_int4_asym_extreme_gap_split_exact_vs_fraction() -> None:
 def test_lowrank_bf16_cancellation_exact_vs_fraction() -> None:
     """bfloat16 LowRank with extreme exponent cancellation matches exact Fraction oracle."""
     # Row 0 dot product: 2^60 * 2^60 + (-2^60) * 2^60 + 2^-40 * 2^-40 = 2^-80!
-    u = torch.tensor([[2.0**60, -(2.0**60), 2.0**-40], [1.5, -0.5, 2.0]], dtype=torch.bfloat16)
-    v = torch.tensor([[2.0**60, 1.0], [2.0**60, 1.0], [2.0**-40, 3.0]], dtype=torch.bfloat16)
+    u = torch.tensor(
+        [[2.0**60, -(2.0**60), 2.0**-40], [1.5, -0.5, 2.0], [0.0, 1.0, -1.0]],
+        dtype=torch.bfloat16,
+    )
+    v = torch.tensor(
+        [[2.0**60, 1.0, 0.0], [2.0**60, 1.0, 0.5], [2.0**-40, 3.0, -0.5]],
+        dtype=torch.bfloat16,
+    )
     fmt = LowRank(rank=3, factor_dtype="bfloat16", compute_dtype=None)
     packed = PackedTensors({"u": u, "v": v})
-    ref = torch.tensor([[0.0, 2.0], [1.0, 7.0]], dtype=torch.float32)
+    ref = torch.tensor([[0.0, 2.0, 0.0], [1.0, 7.0, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
 
     err = exact_error(ref, fmt, packed)
     u_f = _fraction_matrix(u)
     v_f = _fraction_matrix(v)
     uv = [
-        [sum((u_f[i][k] * v_f[k][j] for k in range(3)), Fraction(0)) for j in range(2)]
-        for i in range(2)
+        [sum((u_f[i][k] * v_f[k][j] for k in range(3)), Fraction(0)) for j in range(3)]
+        for i in range(3)
     ]
     _assert_norms_match_fraction(err, ref, uv)
 
     # LowRankConstruction evaluation also recovers exact 2^-80 at [0, 0] (no catastrophic loss!).
     node = LowRankConstruction(imported(u, "u"), imported(v, "v"))
-    out = node.evaluate((2, 2))
+    out = node.evaluate((3, 3))
     assert out[0, 0].item() == 2.0**-80
 
 
@@ -1053,3 +1059,318 @@ def test_packed_tensors_immutability_and_torch_dtype_normalization() -> None:
     assert "quant_rtn" in registered_kinds()
     assert "dequant" in registered_kinds()
     assert "low_rank" in registered_kinds()
+
+
+# --------------------------------------------------------------------------------------
+# 5. Adversarial & mathematical regression tests (Fix Round 1)
+
+
+def test_lowrank_overflow_and_linalg_error_wrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 1: pack(LowRank, w) never emits inf/nan factors and wraps LinAlgError."""
+    from arah.compress.formats import _cast_exact_compress
+
+    # Direct guard inside _cast_exact_compress on non-finite float64 inputs.
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(CompressionError) as ei:
+            _cast_exact_compress(torch.tensor([bad], dtype=torch.float64), torch.float16, "probe")
+        assert ei.value.code == "compress.overflow"
+
+    # Large finite float64 matrices where SVD singular values overflow float64 or factor_dtype.
+    for w in (
+        torch.full((2, 2), 1e308, dtype=torch.float64),
+        torch.tensor([[1e308, 1e308], [0.0, 0.0]], dtype=torch.float64),
+        torch.tensor([[1e200, 0.0], [0.0, 1e200]], dtype=torch.float64),
+    ):
+        for fd in ("float16", "bfloat16"):
+            with pytest.raises(CompressionError) as ei:
+                pack(LowRank(rank=1, factor_dtype=fd), w)  # type: ignore[arg-type]
+            assert ei.value.code == "compress.overflow"
+
+    # torch.linalg.svd raising LinAlgError (RuntimeError subclass) is wrapped as compress.svd.
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise torch._C._LinAlgError("synthetic LAPACK gesdd failure")
+
+    monkeypatch.setattr(torch.linalg, "svd", _boom)
+    with pytest.raises(CompressionError) as ei_svd:
+        pack(LowRank(rank=1), torch.eye(2, dtype=torch.float32))
+    assert ei_svd.value.code == "compress.svd"
+
+
+def test_half_step_violations_asym_int4_exact_split() -> None:
+    """Finding 2: half_step_violations keeps the exact TwoSum lo term for asym Int4Group."""
+    fmt = Int4Group(group=32, sym=False, scale_dtype="float32", compute_dtype=None)
+
+    # PoC 1: zp=2**60, scale=2**-30, q=3|(5<<4) -> 10x violation with exact Dyadic(5, -30).
+    zp_t = torch.tensor([[2.0**60]], dtype=torch.float32)
+    sc_t = torch.tensor([[2.0**-30]], dtype=torch.float32)
+    q_t = torch.tensor([[3 | (5 << 4)]], dtype=torch.uint8)
+    packed = PackedTensors({"q": q_t, "scale": sc_t, "zero_point": zp_t})
+    ref = torch.tensor([[2.0**60, 2.0**60]], dtype=torch.float32)
+    viols = half_step_violations(ref, fmt, packed)
+    assert len(viols) == 1
+    assert viols[0].index == (0, 0)
+    assert viols[0].max_err == Dyadic(5, -30)
+    assert viols[0].half_step == Dyadic(1, -31)
+    assert viols[0].subnormal_scale is False
+    assert viols[0].max_err == exact_error(ref, fmt, packed).norms.max_abs
+
+    # PoC 2: freshly packed float64 tensor whose zp + q*scale needs hi+lo split.
+    w = torch.tensor([[2.0**30 + 2.0**-22, 2.0**30 + 2.0 * 2.0**-22]], dtype=torch.float64)
+    p2 = pack(fmt, w)
+    e2 = exact_error(w, fmt, p2)
+    v2 = half_step_violations(w, fmt, p2)
+    assert len(v2) == 1
+    assert v2[0].max_err == e2.norms.max_abs
+    assert v2[0].max_err > v2[0].half_step
+
+
+def test_tampered_quant_packed_blobs_rejected() -> None:
+    """Finding 3: reject odd-length padding nibbles, symmetric -128/-8, and -0.0 scales."""
+    # 1. Odd-length Int4Group with non-zero padding high nibble.
+    for sym in (True, False):
+        fmt4 = Int4Group(group=32, sym=sym, scale_dtype="float16")
+        blobs: dict[str, torch.Tensor] = {
+            "q": torch.tensor([[0x00, 0x10]], dtype=torch.uint8),  # d=3 -> hi nibble of byte 1 = 1
+            "scale": torch.tensor([[1.0]], dtype=torch.float16),
+        }
+        if not sym:
+            blobs["zero_point"] = torch.tensor([[0.0]], dtype=torch.float16)
+        p_pad = PackedTensors(blobs)
+        ref = torch.zeros(1, 3, dtype=torch.float32)
+        spec = TensorSpec((1, 3), torch.float32)
+        with pytest.raises(CompressionError) as ei:
+            unpack(fmt4, p_pad, spec)
+        assert ei.value.code == "compress.packed"
+        with pytest.raises(CompressionError) as ei:
+            exact_error(ref, fmt4, p_pad)
+        assert ei.value.code == "compress.packed"
+        with pytest.raises(CompressionError) as ei:
+            half_step_violations(ref, fmt4, p_pad)
+        assert ei.value.code == "compress.packed"
+        deq = Dequant(
+            imported(blobs["q"], "q"),
+            imported(blobs["scale"], "s"),
+            fmt4,
+            None if sym else imported(blobs["zero_point"], "zp"),
+            target_shape=(1, 3),
+        )
+        with pytest.raises(CompressionError) as ei:
+            deq.evaluate((1, 3))
+        assert ei.value.code == "compress.packed"
+
+    # 2. Out-of-range symmetric quantized values: -128 for Int8Channel/Int8Group, 0x8 for Int4 sym.
+    p_i8_ch = PackedTensors(
+        {
+            "q": torch.tensor([[0, -128, 1, 2]], dtype=torch.int8),
+            "scale": torch.tensor([1.0], dtype=torch.float16),
+        }
+    )
+    with pytest.raises(CompressionError) as ei:
+        unpack(Int8Channel(), p_i8_ch, TensorSpec((1, 4), torch.float32))
+    assert ei.value.code == "compress.packed"
+
+    p_i8_grp = PackedTensors(
+        {
+            "q": torch.tensor([[0, -128, 1, 2]], dtype=torch.int8),
+            "scale": torch.tensor([[1.0]], dtype=torch.float16),
+        }
+    )
+    with pytest.raises(CompressionError) as ei:
+        unpack(Int8Group(group=32), p_i8_grp, TensorSpec((1, 4), torch.float32))
+    assert ei.value.code == "compress.packed"
+
+    for bad_byte, d in ((0x08, 1), (0x08, 2), (0x80, 2)):
+        p_i4_sym = PackedTensors(
+            {
+                "q": torch.tensor([[bad_byte]], dtype=torch.uint8),
+                "scale": torch.tensor([[1.0]], dtype=torch.float16),
+            }
+        )
+        with pytest.raises(CompressionError) as ei:
+            unpack(Int4Group(group=32, sym=True), p_i4_sym, TensorSpec((1, d), torch.float32))
+        assert ei.value.code == "compress.packed"
+
+    # Asymmetric Int4Group still allows unsigned nibble 8 (0x08 / 0x80).
+    p_i4_asym_ok = PackedTensors(
+        {
+            "q": torch.tensor([[0x88]], dtype=torch.uint8),
+            "scale": torch.tensor([[1.0]], dtype=torch.float16),
+            "zero_point": torch.tensor([[-0.0]], dtype=torch.float16),
+        }
+    )
+    out_asym = unpack(
+        Int4Group(group=32, sym=False), p_i4_asym_ok, TensorSpec((1, 2), torch.float32)
+    )
+    assert out_asym.tolist() == [[8.0, 8.0]]
+
+    # 3. Negative zero -0.0 and negative scales rejected with compress.packed.
+    for bad_scale in (-0.0, -1.0):
+        s_ch = torch.tensor([bad_scale], dtype=torch.float16)
+        p_s_ch = PackedTensors({"q": torch.zeros(1, 4, dtype=torch.int8), "scale": s_ch})
+        with pytest.raises(CompressionError) as ei:
+            unpack(Int8Channel(), p_s_ch, TensorSpec((1, 4), torch.float32))
+        assert ei.value.code == "compress.packed"
+
+        s_grp = torch.tensor([[bad_scale]], dtype=torch.float32)
+        p_s_grp = PackedTensors({"q": torch.zeros(1, 4, dtype=torch.int8), "scale": s_grp})
+        with pytest.raises(CompressionError) as ei:
+            unpack(
+                Int8Group(group=32, scale_dtype="float32"),
+                p_s_grp,
+                TensorSpec((1, 4), torch.float32),
+            )
+        assert ei.value.code == "compress.packed"
+
+        p_s_i4 = PackedTensors({"q": torch.zeros(1, 2, dtype=torch.uint8), "scale": s_grp})
+        with pytest.raises(CompressionError) as ei:
+            unpack(
+                Int4Group(group=32, sym=True, scale_dtype="float32"),
+                p_s_i4,
+                TensorSpec((1, 4), torch.float32),
+            )
+        assert ei.value.code == "compress.packed"
+
+
+def test_round_expansion_nearest_and_sticky_headroom_and_f64_max() -> None:
+    """Finding 4: 23-term lower-midpoint PoC, |top| == F64_MAX, and subnormal/zero top."""
+    from arah.compress.formats import _round_expansion_nearest_and_sticky
+
+    # 23-term PoC: rest_abs underestimates true sum(|rest|) across 20 absorbed terms,
+    # pushing 1.0 + sum(rest) strictly below the lower midpoint 1.0 - 0.25*ulp(1.0).
+    t0 = torch.tensor([-(2.0**-56)], dtype=torch.float64)
+    absorbed = [torch.tensor([-(2.0**-110)], dtype=torch.float64) for _ in range(20)]
+    t21 = torch.tensor([-(3.0 * 2.0**-56 - 2.0**-107)], dtype=torch.float64)
+    top = torch.tensor([1.0], dtype=torch.float64)
+    exp23 = [t0, *absorbed, t21, top]
+    assert len(exp23) == 23
+    hi, sticky = _round_expansion_nearest_and_sticky(exp23)
+    assert hi.item() == math.nextafter(1.0, 0.0)
+    assert sticky.item() == 1.0
+
+    # |top| == F64_MAX where nextafter(|top|, +inf) hits +inf (non-finite ulp_est).
+    fmax = sys.float_info.max
+    ulp_fmax = fmax - math.nextafter(fmax, 0.0)
+    hi_ov, sticky_ov = _round_expansion_nearest_and_sticky(
+        [torch.tensor([ulp_fmax], dtype=torch.float64), torch.tensor([fmax], dtype=torch.float64)]
+    )
+    assert hi_ov.item() == math.inf
+    assert sticky_ov.item() == 0.0
+
+    hi_neg_ov, sticky_neg_ov = _round_expansion_nearest_and_sticky(
+        [
+            torch.tensor([-ulp_fmax], dtype=torch.float64),
+            torch.tensor([-fmax], dtype=torch.float64),
+        ]
+    )
+    assert hi_neg_ov.item() == -math.inf
+    assert sticky_neg_ov.item() == 0.0
+
+    # Tie at F64_MAX - 0.5*ulp(F64_MAX) rounds to even neighbour nextafter(F64_MAX, 0.0).
+    hi_tie, sticky_tie = _round_expansion_nearest_and_sticky(
+        [
+            torch.tensor([-0.5 * ulp_fmax], dtype=torch.float64),
+            torch.tensor([fmax], dtype=torch.float64),
+        ]
+    )
+    assert hi_tie.item() == math.nextafter(fmax, 0.0)
+    assert sticky_tie.item() == 1.0
+
+    # Subnormal top and zero top fall back cleanly to exact Dyadic.
+    sub = math.nextafter(0.0, 1.0)  # 2^-1074
+    hi_sub, sticky_sub = _round_expansion_nearest_and_sticky(
+        [torch.tensor([sub], dtype=torch.float64), torch.tensor([sub], dtype=torch.float64)]
+    )
+    assert hi_sub.item() == 2.0 * sub
+    assert sticky_sub.item() == 0.0
+
+    hi_zero, sticky_zero = _round_expansion_nearest_and_sticky(
+        [
+            torch.tensor([sub], dtype=torch.float64),
+            torch.tensor([sub], dtype=torch.float64),
+            torch.tensor([0.0], dtype=torch.float64),
+        ]
+    )
+    assert hi_zero.item() == 2.0 * sub
+    assert sticky_zero.item() == 0.0
+
+
+def test_keep_non_floating_point_consistency() -> None:
+    """Finding 5: Keep(compute_dtype=None) preserves int/bool buffers; compute_dtype refuses."""
+    # Exact int64 buffer (including values > 2^53 that float64 cannot represent!) and bool mask.
+    int_buf = torch.tensor([(1 << 60) + 7, 0, -42], dtype=torch.int64)
+    bool_buf = torch.tensor([[True, False], [False, True]], dtype=torch.bool)
+
+    for buf in (int_buf, bool_buf):
+        spec = TensorSpec(tuple(buf.shape), buf.dtype)
+        fmt = Keep(compute_dtype=None)
+        p = pack(fmt, buf)
+        assert bytes_of(fmt, spec) == p.nbytes
+        unpacked = unpack(fmt, p, spec)
+        assert unpacked.dtype == buf.dtype
+        assert torch.equal(unpacked, buf)
+        err = exact_error(buf, fmt, p)
+        assert err.norms.fro_sq == 0
+        assert err.norms.max_abs == 0
+        assert err.rel_fro == (0.0, 0.0)
+        assert err.numel == buf.numel()
+        assert err.compute_dtype is None
+
+    # Tampered int64 buffer fails exact_error with compress.packed.
+    tampered = PackedTensors({"weight": int_buf + 1})
+    with pytest.raises(CompressionError) as ei:
+        exact_error(int_buf, Keep(), tampered)
+    assert ei.value.code == "compress.packed"
+
+    # Keep(compute_dtype=...) refuses non-floating-point tensors across all 4 entry points.
+    spec_i64 = TensorSpec(tuple(int_buf.shape), torch.int64)
+    p_i64 = PackedTensors({"weight": int_buf})
+    for cd in ("float16", "float64"):
+        fmt_cd = Keep(compute_dtype=cd)  # type: ignore[arg-type]
+        with pytest.raises(CompressionError) as ei:
+            bytes_of(fmt_cd, spec_i64)
+        assert ei.value.code == "compress.input"
+        with pytest.raises(CompressionError) as ei:
+            pack(fmt_cd, int_buf)
+        assert ei.value.code == "compress.input"
+        with pytest.raises(CompressionError) as ei:
+            unpack(fmt_cd, p_i64, spec_i64)
+        assert ei.value.code == "compress.input"
+        with pytest.raises(CompressionError) as ei:
+            exact_error(int_buf, fmt_cd, p_i64)
+        assert ei.value.code == "compress.input"
+
+    # Complex tensors refused consistently across bytes_of, pack, unpack, exact_error.
+    c64 = torch.tensor([1.0 + 2.0j], dtype=torch.complex64)
+    spec_c = TensorSpec((1,), torch.complex64)
+    p_c = PackedTensors({"weight": c64})
+    for fn in (
+        lambda: bytes_of(Keep(), spec_c),
+        lambda: pack(Keep(), c64),
+        lambda: unpack(Keep(), p_c, spec_c),
+        lambda: exact_error(c64, Keep(), p_c),
+    ):
+        with pytest.raises(CompressionError) as ei:
+            fn()
+        assert ei.value.code == "compress.input"
+
+
+def test_lowrank_rank_exceeds_min_dim_consistent() -> None:
+    """Finding 6: LowRank rank > min(m, n) refused with compress.format everywhere."""
+    fmt = LowRank(rank=3, factor_dtype="float16")
+    w = torch.randn(2, 4, dtype=torch.float32)
+    spec = TensorSpec((2, 4), torch.float32)
+    p = PackedTensors(
+        {
+            "u": torch.zeros(2, 3, dtype=torch.float16),
+            "v": torch.zeros(3, 4, dtype=torch.float16),
+        }
+    )
+    for fn in (
+        lambda: bytes_of(fmt, spec),
+        lambda: pack(fmt, w),
+        lambda: unpack(fmt, p, spec),
+        lambda: exact_error(w, fmt, p),
+    ):
+        with pytest.raises(CompressionError) as ei:
+            fn()
+        assert ei.value.code == "compress.format"

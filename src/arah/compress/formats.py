@@ -202,6 +202,37 @@ def _check_real_float_tensor(t: object, what: str) -> torch.Tensor:
     return x.resolve_neg()
 
 
+def _check_keep_tensor(t: object, what: str, *, compute_dtype: ComputeDtype | None) -> torch.Tensor:
+    if not isinstance(t, torch.Tensor):
+        raise _err(f"{what} needs a torch.Tensor, got {type(t).__name__}", "compress.input")
+    if t.layout != torch.strided:
+        raise _err(f"{what} needs a dense (strided) tensor, got {t.layout}", "compress.input")
+    if t.device.type == "meta":
+        raise _err(f"{what} cannot operate on a meta tensor", "compress.input")
+    if t.is_quantized:
+        raise _err(f"{what} cannot operate on a torch quantized tensor", "compress.input")
+    try:
+        dtype_name(t.dtype)
+    except RecipeError as exc:
+        raise _err(f"{what}: {exc}", "compress.input") from None
+    if t.dtype.is_complex:
+        raise _err(f"{what} cannot operate on complex tensor {t.dtype}", "compress.input")
+    if t.dtype.is_floating_point:
+        x = t.detach()
+        if x.is_conj():
+            x = x.resolve_conj()
+        x = x.resolve_neg()
+        _refuse_nonfinite_tensor(x, what)
+        return x
+    if compute_dtype is not None:
+        raise _err(
+            f"{what}: Keep(compute_dtype={compute_dtype!r}) requires a real float tensor, "
+            f"got {dtype_name(t.dtype)}",
+            "compress.input",
+        )
+    return t.detach().resolve_neg()
+
+
 def _unravel(pos: int, shape: tuple[int, ...]) -> tuple[int, ...]:
     out: list[int] = []
     for d in reversed(shape):
@@ -227,10 +258,21 @@ def _refuse_nonfinite_tensor(t: torch.Tensor, what: str) -> None:
 
 
 def _cast_exact_compress(t64: torch.Tensor, dtype: torch.dtype, what: str) -> torch.Tensor:
+    if t64.numel() > 0 and not bool(t64.isfinite().all()):
+        raise _err(
+            f"{what}: non-finite value before cast to {dtype_name(dtype)}",
+            "compress.overflow",
+        )
     try:
-        return cast_exact(t64, dtype)
+        out = cast_exact(t64, dtype)
     except RecipeError as exc:
         raise _err(f"{what}: {exc}", "compress.overflow") from None
+    if out.numel() > 0 and out.dtype.is_floating_point and not bool(out.isfinite().all()):
+        raise _err(
+            f"{what}: cast to {dtype_name(dtype)} produced non-finite value",
+            "compress.overflow",
+        )
+    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -1044,8 +1086,11 @@ def _validate_quant_blobs(
             "compress.input",
         )
     _refuse_nonfinite_tensor(scale, f"{scheme.kind} (scale)")
-    if scale.numel() > 0 and bool((scale < 0).any()):
-        raise _err(f"{scheme.kind}: scale values must be non-negative", "compress.input")
+    if scale.numel() > 0 and bool(torch.signbit(scale).any()):
+        raise _err(
+            f"{scheme.kind}: scale values must be non-negative (negative or -0.0 found)",
+            "compress.packed",
+        )
     if isinstance(scheme, Int8Channel):
         if zero_point is not None:
             raise _err("Int8Channel does not accept zero_point", "compress.input")
@@ -1066,6 +1111,11 @@ def _validate_quant_blobs(
             raise _err(
                 f"Int8Channel: expected scale shape {want_ch}, got {tuple(scale.shape)}",
                 "compress.input",
+            )
+        if q.numel() > 0 and bool((q == -128).any()):
+            raise _err(
+                "Int8Channel: symmetric quantized values must be in [-127, 127] (found -128)",
+                "compress.packed",
             )
         return
 
@@ -1092,6 +1142,11 @@ def _validate_quant_blobs(
             raise _err(
                 f"Int8Group: expected q shape {shape}, got {tuple(q.shape)}", "compress.input"
             )
+        if q.numel() > 0 and bool((q == -128).any()):
+            raise _err(
+                "Int8Group: symmetric quantized values must be in [-127, 127] (found -128)",
+                "compress.packed",
+            )
         return
 
     assert isinstance(scheme, Int4Group)
@@ -1106,9 +1161,19 @@ def _validate_quant_blobs(
             f"got {tuple(q.shape)}",
             "compress.input",
         )
+    if d % 2 == 1 and q.numel() > 0 and not bool(((q[..., -1] >> 4) == 0).all()):
+        raise _err(
+            "Int4Group: odd-length packed tensor has non-zero padding high nibble",
+            "compress.packed",
+        )
     if scheme.sym:
         if zero_point is not None:
             raise _err("Int4Group(sym=True) does not accept zero_point", "compress.input")
+        if q.numel() > 0 and (bool(((q & 0x0F) == 8).any()) or bool(((q >> 4) == 8).any())):
+            raise _err(
+                "Int4Group(sym=True): quantized nibbles must be in [-7, 7] (found -8 / 0x8)",
+                "compress.packed",
+            )
     else:
         if zero_point is None:
             raise _err("Int4Group(sym=False) requires zero_point", "compress.input")
@@ -1253,13 +1318,13 @@ def _round_expansion_nearest_and_sticky(
         return top, sticky
 
     # Check which elements are guaranteed to have top as exact nearest float64:
-    # if sum(|rest|) < 0.25 * ulp(top), top cannot cross the 0.5*ulp rounding midpoint.
-    # For any element where rest_abs is larger (or top is 0/subnormal), evaluate exact Dyadic.
+    # for powers of two, the lower rounding midpoint is at 0.25*ulp(top). Requiring
+    # rest_abs < 0.125*ulp(top) leaves 2x headroom against float64 summation rounding in
+    # rest_abs; ~ulp_est.isfinite() guards |top| == F64_MAX where nextafter hits inf; and
+    # subnormals / tiny normals where 0.125*ulp_est underflows to 0 fall back to exact Dyadic.
     ulp_est = (torch.nextafter(top.abs(), torch.full_like(top, float("inf"))) - top.abs()).abs()
-    # Safe fast path: top dominates and rest is strictly below 0.25 * ulp(top) AND rest[-1]
-    # dominates any deeper terms so we know exact sticky sign directly.
     if len(rest) == 1:
-        need_exact = has_rest & ((rest_abs >= 0.25 * ulp_est) | (top == 0))
+        need_exact = has_rest & ((rest_abs >= 0.125 * ulp_est) | (top == 0) | (~ulp_est.isfinite()))
         fast = has_rest & ~need_exact
         if bool(fast.any()):
             sticky = torch.where(fast, torch.sign(rest[0]), sticky)
@@ -1268,7 +1333,11 @@ def _round_expansion_nearest_and_sticky(
         for t in rest[:-1]:
             deeper_abs = deeper_abs + t.abs()
         need_exact = has_rest & (
-            (rest_abs >= 0.25 * ulp_est) | (top == 0) | (rest[-1].abs() <= 2.0 * deeper_abs)
+            (rest_abs >= 0.125 * ulp_est)
+            | (top == 0)
+            | (~ulp_est.isfinite())
+            | (rest[-1].abs() <= 2.0 * deeper_abs)
+            | (~deeper_abs.isfinite())
         )
         fast = has_rest & ~need_exact
         if bool(fast.any()):
@@ -1361,6 +1430,17 @@ def bytes_of(fmt: TensorFormat, spec: TensorSpec) -> int:
     numel = math.prod(shape)
 
     if isinstance(fmt, Keep):
+        if spec.dtype.is_complex:
+            raise _err(
+                f"Keep cannot operate on complex dtype {dtype_name(spec.dtype)}",
+                "compress.input",
+            )
+        if fmt.compute_dtype is not None and not spec.dtype.is_floating_point:
+            raise _err(
+                f"Keep(compute_dtype={fmt.compute_dtype!r}) requires a real float dtype, "
+                f"got {dtype_name(spec.dtype)}",
+                "compress.input",
+            )
         return numel * spec.dtype.itemsize
     if isinstance(fmt, Cast):
         return numel * dtype_from_name(fmt.dtype).itemsize
@@ -1411,13 +1491,7 @@ def pack(fmt: TensorFormat, w: torch.Tensor) -> PackedTensors:
     """Pack ``w`` into its compressed :class:`PackedTensors` representation under ``fmt``."""
     fmt = _check_format(fmt)
     if isinstance(fmt, Keep):
-        if not isinstance(w, torch.Tensor):
-            raise _err(f"pack needs a torch.Tensor, got {type(w).__name__}", "compress.input")
-        if w.dtype.is_floating_point:
-            t = _check_real_float_tensor(w, "pack(Keep)")
-            _refuse_nonfinite_tensor(t, "pack(Keep)")
-        else:
-            t = w.detach()
+        t = _check_keep_tensor(w, "pack(Keep)", compute_dtype=fmt.compute_dtype)
         return PackedTensors({"weight": t})
 
     if isinstance(fmt, (Drop, AliasOf)):
@@ -1458,11 +1532,28 @@ def pack(fmt: TensorFormat, w: torch.Tensor) -> PackedTensors:
                 "compress.format",
             )
         check_dgemm("cpu")
-        u_svd, s_svd, vh_svd = torch.linalg.svd(w64, full_matrices=False)
+        try:
+            u_svd, s_svd, vh_svd = torch.linalg.svd(w64, full_matrices=False)
+        except RuntimeError as exc:
+            raise _err(f"LowRank SVD failed: {exc}", "compress.svd") from None
+        if not (
+            bool(s_svd.isfinite().all())
+            and bool(u_svd.isfinite().all())
+            and bool(vh_svd.isfinite().all())
+        ):
+            raise _err(
+                "LowRank SVD produced non-finite singular values or vectors",
+                "compress.overflow",
+            )
         r = fmt.rank
         sqrt_s = torch.sqrt(s_svd[:r].clamp(min=0.0))
         u64 = u_svd[:, :r] * sqrt_s.unsqueeze(0)
         v64 = sqrt_s.unsqueeze(1) * vh_svd[:r, :]
+        if not (bool(u64.isfinite().all()) and bool(v64.isfinite().all())):
+            raise _err(
+                "LowRank factor scaling produced non-finite values",
+                "compress.overflow",
+            )
         ft = dtype_from_name(fmt.factor_dtype)
         u_f = _cast_exact_compress(u64, ft, "LowRank U")
         v_f = _cast_exact_compress(v64, ft, "LowRank V")
@@ -1471,7 +1562,8 @@ def pack(fmt: TensorFormat, w: torch.Tensor) -> PackedTensors:
 
 def unpack(fmt: TensorFormat, packed: PackedTensors, spec: TensorSpec) -> torch.Tensor:
     """Dequantize ``packed`` back into ``fmt.compute_dtype`` (or ``torch.float64`` when
-    ``compute_dtype is None``).
+    ``compute_dtype is None``; non-floating-point integer/bool buffers under
+    ``Keep(compute_dtype=None)`` are returned in their exact original dtype).
 
     Bit-identical to :class:`Dequant` / :class:`LowRankConstruction` (upcast to float64 when
     ``compute_dtype`` is set). Refuses :class:`Drop` and :class:`AliasOf`.
@@ -1495,6 +1587,17 @@ def unpack(fmt: TensorFormat, packed: PackedTensors, spec: TensorSpec) -> torch.
         )
 
     if isinstance(fmt, Keep):
+        if spec.dtype.is_complex:
+            raise _err(
+                f"unpack(Keep) cannot operate on complex dtype {dtype_name(spec.dtype)}",
+                "compress.input",
+            )
+        if fmt.compute_dtype is not None and not spec.dtype.is_floating_point:
+            raise _err(
+                f"unpack(Keep(compute_dtype={fmt.compute_dtype!r})) requires a real float dtype, "
+                f"got {dtype_name(spec.dtype)}",
+                "compress.input",
+            )
         if set(packed) != {"weight"}:
             raise _err(
                 f"Keep expects packed key 'weight', got {sorted(packed)}",
@@ -1507,6 +1610,8 @@ def unpack(fmt: TensorFormat, packed: PackedTensors, spec: TensorSpec) -> torch.
                 f"expected {dtype_name(spec.dtype)}{spec.shape}",
                 "compress.input",
             )
+        if not w.dtype.is_floating_point:
+            return w.clone()
         _refuse_nonfinite_tensor(w, "unpack(Keep)")
         if fmt.compute_dtype is None:
             return w.to(torch.float64, copy=True)
@@ -1558,6 +1663,11 @@ def unpack(fmt: TensorFormat, packed: PackedTensors, spec: TensorSpec) -> torch.
     if len(spec.shape) != 2:
         raise _err(f"LowRank requires a 2-D spec, got {spec.shape}", "compress.format")
     m, n = spec.shape
+    if fmt.rank > min(m, n):
+        raise _err(
+            f"LowRank rank {fmt.rank} exceeds min(shape)={min(m, n)} for shape {spec.shape}",
+            "compress.format",
+        )
     ft = dtype_from_name(fmt.factor_dtype)
     u = packed._borrow("u")
     v = packed._borrow("v")
