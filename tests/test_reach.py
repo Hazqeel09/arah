@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from fractions import Fraction
 
 import pytest
@@ -51,7 +52,7 @@ def test_three_classes() -> None:
     before = _digests(m)
     rep = trace_reach(m, lambda: m(X), max_ablations=8)
     assert rep.reached == ("used.weight", "used.bias")
-    assert rep.diagnostic_only == ("scale",)
+    assert rep.read_without_effect == ("scale",)
     assert rep.never_read == ("unused",)
     assert rep.label == "measured on these inputs"
     assert len(rep.inputs_digest) == 64
@@ -177,7 +178,7 @@ def test_functional_data_and_buffer_reads() -> None:
     assert rep.never_read == ("idle",)
 
 
-def test_discarded_module_output_is_diagnostic_only() -> None:
+def test_discarded_module_output_is_read_without_effect() -> None:
     class Probe(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -191,7 +192,7 @@ def test_discarded_module_output_is_diagnostic_only() -> None:
     m = Probe()
     rep = trace_reach(m, lambda: m(X), max_ablations=8)
     assert rep.reached == ("main.weight", "main.bias")
-    assert rep.diagnostic_only == ("probe.weight", "probe.bias")
+    assert rep.read_without_effect == ("probe.weight", "probe.bias")
 
 
 def test_compiled_region_is_traced() -> None:
@@ -266,11 +267,12 @@ def test_reach_is_per_probe_set() -> None:
     assert c.inputs_digest != d.inputs_digest
 
 
-def test_ablate_false_lists_every_read_tensor_as_reached() -> None:
+def test_ablate_false_lists_every_read_tensor_as_unablated() -> None:
     m = Three()
     rep = trace_reach(m, lambda: m(X), ablate=False, max_ablations=0)
-    assert rep.reached == ("used.weight", "used.bias", "scale")
-    assert rep.diagnostic_only == ()
+    assert rep.read_unablated == ("used.weight", "used.bias", "scale")
+    assert rep.reached == ()
+    assert rep.read_without_effect == ()
     assert rep.never_read == ("unused",)
     assert "not ablated" in rep.label
 
@@ -299,7 +301,7 @@ def test_raw_reads_without_an_aten_op_are_reads() -> None:
 
     m = Raw()
     rep = trace_reach(m, lambda: m(X), ablate=False, max_ablations=0)
-    assert rep.reached == ("n", "t")
+    assert rep.read_unablated == ("n", "t")
     assert trace_reach(m, lambda: m(X), max_ablations=8).reached == ("n", "t")
 
 
@@ -331,7 +333,7 @@ def test_state_mutating_run_is_refused() -> None:
     before = _digests(m)
     with pytest.raises(ReachError, match="in place") as e:
         trace_reach(m, lambda: m(X), max_ablations=8)
-    assert e.value.code == "reach.mutates"
+    assert e.value.code == "reach.mutated"
     assert e.value.hint is not None
     assert "eval()" in e.value.hint
     assert _digests(m) == before  # refused before the write
@@ -346,12 +348,55 @@ def test_nondeterministic_run_is_refused() -> None:
     assert e.value.code == "reach.nondeterministic"
 
 
-def test_max_ablations_and_arguments() -> None:
+def test_budget_is_partial_not_all_or_nothing() -> None:
     m = Three()
     with pytest.raises(ReachError, match="max_ablations") as e:
-        trace_reach(m, lambda: m(X), max_ablations=2)
+        trace_reach(m, lambda: m(X), max_ablations=1)  # cannot even check determinism
     assert e.value.code == "reach.budget"
-    for bad in ({"max_ablations": -1}, {"max_ablations": True}, {"ablate": 1}):
+    # 2 for the determinism and blind-spot forwards, then 1 ablation forward: used.weight
+    # is reached by its zero ablation; the rest are listed as not ablated, not dropped
+    rep = trace_reach(m, lambda: m(X), max_ablations=3)
+    assert rep.reached == ("used.weight",)
+    assert rep.read_unablated == ("used.bias", "scale")
+    assert "not ablated" in rep.label
+    # a subset of groups, named by any alias
+    sub = trace_reach(m, lambda: m(X), max_ablations=8, groups=["scale"])
+    assert sub.read_without_effect == ("scale",)
+    assert sub.read_unablated == ("used.weight", "used.bias")
+    with pytest.raises(ReachError, match="nope"):
+        trace_reach(m, lambda: m(X), max_ablations=8, groups=["nope"])
+    # a deadline already passed: nothing beyond the traced forward runs
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, lambda: m(X), max_ablations=8, deadline=time.monotonic() - 1)
+    assert e.value.code == "reach.budget"
+
+    class Allowance:
+        """Stands in for INH's ForwardBudget: any object with spend() -> bool."""
+
+        def __init__(self, n: int) -> None:
+            self.n = n
+
+        def spend(self) -> bool:
+            self.n -= 1
+            return self.n >= 0
+
+    a = Allowance(3)
+    rep = trace_reach(m, lambda: m(X), max_ablations=8, allowance=a)
+    assert rep.read_unablated == ("used.bias", "scale")
+    assert a.n < 0
+
+
+def test_max_ablations_and_arguments() -> None:
+    m = Three()
+    for bad in (
+        {"max_ablations": -1},
+        {"max_ablations": True},
+        {"ablate": 1},
+        {"deadline": "soon"},
+        {"groups": "scale"},
+        {"snapshot_bytes": -1},
+        {"allowance": object()},
+    ):
         kw: dict[str, object] = {"max_ablations": 8, **bad}
         with pytest.raises(ReachError):
             trace_reach(m, lambda: m(X), **kw)  # type: ignore[arg-type]
@@ -377,6 +422,10 @@ def test_report_is_strict() -> None:
         ReachReport((), (), (), "xyz")
     with pytest.raises(ReachError):
         ReachReport((), (), (), d, label="")
+    with pytest.raises(ReachError, match="more than one"):
+        ReachReport(("a",), (), (), d, pointer_only=("a",))
+    r = ReachReport((), (), (), d, pointer_only=("p",), read_unablated=("u",), error=("e",))
+    assert (r.pointer_only, r.read_unablated, r.error) == (("p",), ("u",), ("e",))
 
 
 @pytest.mark.cuda
@@ -388,7 +437,7 @@ def test_cuda_model() -> None:
     before = _digests(m)
     rep = trace_reach(m, lambda: m(x), max_ablations=8)
     assert rep.reached == ("used.weight", "used.bias")
-    assert rep.diagnostic_only == ("scale",)
+    assert rep.read_without_effect == ("scale",)
     assert _digests(m) == before
 
 
@@ -460,7 +509,7 @@ def test_writes_and_replacements_in_run_are_refused() -> None:
     m = Writes()
     with pytest.raises(ReachError, match="writes w in place") as e:
         trace_reach(m, lambda: m(X), max_ablations=8)
-    assert e.value.code == "reach.mutates"
+    assert e.value.code == "reach.mutated"
 
     class Replaces(nn.Module):
         def __init__(self) -> None:
@@ -472,9 +521,12 @@ def test_writes_and_replacements_in_run_are_refused() -> None:
             return x * self.w
 
     r = Replaces()
-    with pytest.raises(ReachError, match="replacing") as e:
+    original = r.w
+    with pytest.raises(ReachError, match="w") as e:
         trace_reach(r, lambda: r(X), max_ablations=8)
-    assert e.value.code == "reach.mutates"
+    assert e.value.code == "reach.mutated"
+    assert r.w is original  # the replacement is reverted before the raise
+    assert list(r._parameters) == ["w"]
 
 
 def test_frozen_compiled_graph_still_ablates() -> None:
@@ -501,4 +553,293 @@ def test_backward_into_the_weights_is_refused() -> None:
 
     with pytest.raises(ReachError, match=r"\.grad") as e:
         trace_reach(m, train_step, max_ablations=8)
-    assert e.value.code == "reach.mutates"
+    assert e.value.code == "reach.mutated"
+    assert all(p.grad is None for p in m.parameters())  # the new .grad is taken back
+
+
+# ---- the invariant: trace_reach returns the model byte-identical, or raises
+
+
+def _state_of(m: nn.Module) -> dict[str, tuple[int, str]]:
+    sd = m.state_dict(keep_vars=True)
+    return {k: (id(v), digest(v.detach())) for k, v in sd.items()}
+
+
+def test_numpy_write_is_restored_and_named() -> None:
+    class NumpyWrite(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+            self.register_buffer("c", torch.zeros(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.c.numpy()[0] += 1  # no aten op: only the digest check sees it
+            return x * self.w
+
+    m = NumpyWrite()
+    before = _state_of(m)
+    with pytest.raises(ReachError, match="'c'") as e:
+        trace_reach(m, lambda: m(X), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert _state_of(m) == before
+
+    # over the snapshot budget there is no copy to restore from: refused loudly
+    m = NumpyWrite()
+    with pytest.raises(ReachError, match="could not restore") as e:
+        trace_reach(m, lambda: m(X), max_ablations=8, snapshot_bytes=0)
+    assert e.value.code == "reach.mutated"
+
+
+def test_data_assignment_is_reverted() -> None:
+    class DataAssign(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.w.data = self.w.data * 2
+            return x * self.w
+
+    m = DataAssign()
+    ptr = m.w.data_ptr()
+    before = _state_of(m)
+    with pytest.raises(ReachError, match="'w'") as e:
+        trace_reach(m, lambda: m(X), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert _state_of(m) == before
+    assert m.w.data_ptr() == ptr  # the original storage is back, not just its values
+
+
+def test_write_only_on_the_ablated_branch_is_refused_and_restored() -> None:
+    class Branchy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.g = nn.Parameter(torch.ones(3))
+            self.register_buffer("cnt", torch.zeros(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if bool((self.g > 0).all()):
+                return x * self.g
+            self.cnt.add_(1)  # runs only when g is ablated
+            return x * 0
+
+    m = Branchy()
+    before = _state_of(m)
+    with pytest.raises(ReachError, match="cnt") as e:
+        trace_reach(m, lambda: m(X), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert _state_of(m) == before
+
+
+def test_plain_tensor_attribute_writes_are_refused() -> None:
+    class Cache(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+            self.cache = torch.zeros(3)  # not registered: audit's unchecked_state
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.cache.copy_(x[0])
+            return x * self.w
+
+    m = Cache()
+    with pytest.raises(ReachError, match="cache") as e:
+        trace_reach(m, lambda: m(X), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert torch.equal(m.cache, torch.zeros(3))
+
+    class Rebind(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+            self.hist = [torch.zeros(1)]
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.hist.append(x.sum().reshape(1))
+            return x * self.w
+
+    r = Rebind()
+    hist = r.hist
+    with pytest.raises(ReachError, match="hist"):
+        trace_reach(r, lambda: r(X), max_ablations=8)
+    assert r.hist is hist
+    assert len(hist) == 1
+
+
+def test_interrupt_mid_ablation_leaves_the_model_identical() -> None:
+    m = Three()
+    before = _state_of(m)
+    calls = 0
+
+    def run() -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            raise KeyboardInterrupt
+        return m(X)
+
+    with pytest.raises(KeyboardInterrupt):
+        trace_reach(m, run, max_ablations=8)
+    assert _state_of(m) == before
+
+
+def test_flip_only_ablation_under_a_zero_snapshot_budget() -> None:
+    m = Three()
+    before = _state_of(m)
+    rep = trace_reach(m, lambda: m(X), max_ablations=8, snapshot_bytes=0)
+    assert rep.reached == ("used.weight", "used.bias")
+    assert rep.read_without_effect == ("scale",)
+    assert _state_of(m) == before
+
+
+# ---- precision of the read / effect / pointer split
+
+
+def test_interleaved_strided_weights_are_matched_by_element() -> None:
+    class Interleaved(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            flat = torch.randn(6)
+            self.a = nn.Parameter(flat[0::2])
+            self.b = nn.Parameter(flat[1::2])  # same storage, spans overlap, no shared byte
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.a
+
+    m = Interleaved()
+    assert m.a.untyped_storage().data_ptr() == m.b.untyped_storage().data_ptr()
+    rep = trace_reach(m, lambda: m(X), max_ablations=8)
+    assert rep.reached == ("a",)
+    assert rep.never_read == ("b",)
+
+
+def test_irregular_strided_overlap_is_exact() -> None:
+    class Grid(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            flat = torch.randn(24)
+            self.cols = nn.Parameter(flat.view(4, 6)[:, 0:2])  # bytes of columns 0-1
+            self.rest = nn.Parameter(flat.view(4, 6)[:, 3:6])  # columns 3-5
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x[:, :2] @ self.cols.T  # reads only cols
+
+    m = Grid()
+    rep = trace_reach(m, lambda: m(torch.ones(2, 3)), max_ablations=8)
+    assert rep.reached == ("cols",)
+    assert rep.never_read == ("rest",)
+
+
+def test_times_zero_is_read_without_effect() -> None:
+    class TimesZero(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+            self.v = nn.Parameter(torch.ones(3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.w + 0 * self.v.sum().clamp(-1, 1)
+
+    m = TimesZero()
+    rep = trace_reach(m, lambda: m(X), max_ablations=8)
+    assert rep.reached == ("w",)
+    assert rep.read_without_effect == ("v",)
+
+
+def test_pointer_aliasing_check_is_pointer_only() -> None:
+    class Alias(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+            self.u = nn.Parameter(torch.ones(3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            assert self.u.data_ptr() != self.w.data_ptr()  # an aliasing check, no values
+            return x * self.w
+
+    m = Alias()
+    rep = trace_reach(m, lambda: m(X), max_ablations=8)
+    assert rep.reached == ("w",)
+    assert rep.pointer_only == ("u",)
+    assert rep.read_without_effect == ()
+
+
+def test_a_forward_that_raises_under_ablation_is_an_error() -> None:
+    class Index(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("idx", torch.tensor([1, 1]))
+            self.table = nn.Parameter(torch.randn(3, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if bool((self.idx == 0).any()) or bool((self.idx < 0).any()):
+                raise ValueError("bad index")
+            return self.table[1]
+
+    m = Index()
+    rep = trace_reach(m, lambda: m(X), max_ablations=8)
+    assert rep.error == ("idx",)
+    assert rep.reached == ("table",)
+
+
+def test_tied_groups_are_found_under_every_alias() -> None:
+    class Tied(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enc = nn.Linear(3, 3, bias=False)
+            self.dec = nn.Linear(3, 3, bias=False)
+            self.dec.weight = self.enc.weight
+            arah.author(self, "enc.weight", weight(eye(3), why="tied identity", author="a"))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.dec(x)
+
+    m = Tied()
+    rep = trace_reach(m, lambda: m(X), max_ablations=8, groups=["dec.weight"])
+    assert rep.reached == ("enc.weight",)
+    recs = {"dec.weight": records(m)["enc.weight"]}  # keyed by another alias
+    r = authored_to_inherited(rep.reached, recs, aliases=arah.aliases(m))
+    assert r.authored == 9
+    assert r.unrecorded == ()
+
+
+@pytest.mark.cuda
+def test_cuda_batchnorm_write_is_refused() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    m = nn.BatchNorm1d(3).cuda().train()
+    before = _state_of(m)
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, lambda: m(torch.ones(4, 3, device="cuda")), max_ablations=8)
+    assert e.value.code == "reach.mutated"
+    assert _state_of(m) == before
+
+
+@pytest.mark.cuda
+def test_cuda_graph_replay_is_a_blind_spot_caught_by_ablation() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    lin = nn.Linear(3, 3).cuda().eval()
+    static_x = torch.ones(2, 3, device="cuda")
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.no_grad(), torch.cuda.stream(side):
+        lin(static_x)  # warm up off the default stream, as capture requires
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.no_grad(), torch.cuda.graph(graph):
+        static_out = lin(static_x)
+
+    def run() -> torch.Tensor:
+        graph.replay()  # reads the captured weight addresses with no op dispatched
+        return static_out.clone()
+
+    before = _state_of(lin)
+    # without ablation the replay's reads are invisible: a documented blind spot
+    rep = trace_reach(lin, run, ablate=False, max_ablations=0)
+    assert rep.never_read == ("weight", "bias")
+    # with ablation the never-read flip moves the output: refused, not misreported
+    with pytest.raises(ReachError) as e:
+        trace_reach(lin, run, max_ablations=8)
+    assert e.value.code == "reach.blind_spot"
+    assert _state_of(lin) == before

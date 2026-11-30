@@ -2,84 +2,115 @@
 
 :func:`trace_reach` runs ``run()`` once under a scoped tracer and sorts every registered
 parameter and buffer of ``model`` (tied tensors are one group, named by their first name)
-into three classes:
+into classes:
 
 * ``never_read``: no operation read its values;
-* ``diagnostic_only``: read, but zeroing it *and* flipping every bit of it each leave the
-  output bit-identical (a logging-only buffer, a module whose output is discarded);
-* ``reached``: read, and some ablation changes the output (or makes ``run`` raise).
+* ``reached``: read, and zeroing it or flipping every bit of it changes the output;
+* ``read_without_effect``: read, but zero *and* bit-flip ablation each leave every output
+  bit-identical **on these probes**. Causes include a weight multiplied by zero, a dead
+  ReLU path, masked positions, and logging or a module whose output is discarded.
+  **This does not make the weight safe to drop.** Other inputs may need it; dropping one
+  needs a fidelity check on held-out data;
+* ``pointer_only``: no value was read, but its pointer or storage was taken
+  (``data_ptr()``, ``untyped_storage()``), for example an aliasing check. Whether the
+  pointer escaped into a kernel cannot be decided, so it is ablated like a read. If an
+  ablation changes the output it is ``reached``, otherwise it stays here and never
+  becomes ``read_without_effect``;
+* ``error``: an ablated forward raised, for example an index buffer out of range. This is
+  evidence that the values matter, but it is not an output change;
+* ``read_unablated``: read, but not ablated (``ablate=False``, outside ``groups=``, or
+  the forward budget ran out). Nothing about its effect is known.
 
-The result is about *these inputs* only: a weight read only under some inputs (a
-data-dependent branch) is ``never_read`` for a probe set that does not take that branch.
-So every :class:`ReachReport` carries ``inputs_digest``, the digest of the probe set, and
-the label ``"measured on these inputs"``; it is never a universal claim.
+The result describes *these inputs* and *eager* semantics only. A weight that only some
+inputs read (a data-dependent branch) is ``never_read`` for a probe set that does not take
+that branch. Every forward runs eagerly under a dispatch mode, so a compiled graph that
+would read weights differently (or not at all) is not what is measured. Every
+:class:`ReachReport` therefore carries ``inputs_digest`` and a label (``"measured on these
+inputs"``); it is never a universal claim. Reach is per tensor group: a group counts as
+reached if any of its elements matters, so row- or slice-level reach inside an embedding
+or a fused weight is hidden. Region-level reach is a 7b extension.
 
-**Mechanism.** Two modes are pushed for the traced call only (``with``; nothing is
-installed at import and nothing global stays behind):
+**The invariant.** ``trace_reach`` returns the model byte-identical to how it started, or
+it raises. Before ``run``, a snapshot is taken:
 
-* a ``TorchDispatchMode`` sees every ATen operation below autograd, so it catches
+* every parameter, buffer and plain tensor attribute (audit's ``unchecked_state``
+  discovery), with each parameter's ``.grad``;
+* the registered dicts (``_parameters`` / ``_buffers``) and the tensor-holding attributes
+  of every submodule, compared by identity;
+* each tensor's storage, offset, shape, strides, ``requires_grad`` and digest. A CPU copy
+  is kept while the total stays within ``snapshot_bytes``.
+
+After every forward the whole snapshot is checked by digest, not by ``_version``, which a
+``.numpy()`` write does not bump. On any change, everything is restored first (the
+original objects, the original storage after a ``.data =`` assignment, then the values
+from the CPU copies), and then ``reach.mutated`` is raised naming the tensors. A change
+to a tensor without a copy cannot be restored, and the error says so. A ``finally`` runs
+the same check on every exit, ``KeyboardInterrupt`` included. Every forward also runs
+under a dispatch mode that refuses an op whose schema declares a write (``Tensor(a!)``)
+to any watched tensor *before* the write happens. Examples are a ``BatchNorm`` in training
+mode, a cache updated in place, or a counter bumped only on an ablated branch.
+
+**Mechanism.** The traced forward pushes two modes for its duration only (``with``;
+nothing is installed at import and nothing global stays behind):
+
+* a ``TorchDispatchMode`` sees every ATen operation below autograd. It therefore catches
   functional calls (``F.linear(x, self.weight)``), reads through ``.data``, ``.detach()``
-  and views, buffers, tied weights, TorchScript, and ``torch.compile``: Dynamo skips its
+  and views, buffers, tied weights, TorchScript and ``torch.compile``. Dynamo skips its
   frames while a dispatch mode is on the stack (``torch/_dynamo/convert_frame.py``,
-  ``any_torch_dispatch_mode_on_stack``), so compiled code runs eagerly and is traced. A
-  tensor argument is matched to a weight by *storage and byte range*, not object
-  identity, so a view, an alias and a weight packed into a shared flat buffer resolve to
-  exactly the weights whose bytes they cover. View operations (``OpOverload.is_view``)
-  and ops that read only metadata (``zeros_like``, ``new_empty``, ...) are not reads;
-  ``.shape``, ``.size()`` and ``.dtype`` never reach the dispatcher. An op that writes a
-  weight (its schema marks the argument ``Tensor(a!)``) is refused.
-* a companion ``TorchFunctionMode`` that looks only at the Tensor methods that hand out
-  raw values or memory with no ATen op: ``.tolist()``, ``.numpy()``, ``__array__``,
-  ``__dlpack__``, ``data_ptr()`` and the storage accessors. Any of these on a weight's
-  bytes counts as a read (conservatively: ablation then tells whether it matters).
+  ``any_torch_dispatch_mode_on_stack``), so compiled code runs eagerly and is traced.
+  A tensor argument is matched to a weight by the **set of bytes** each covers, not by
+  object identity or span: two dense layouts are compared by span, and the strides'
+  residues modulo their gcd prove most interleavings disjoint (``flat[0::2]`` versus
+  ``flat[1::2]``). The rest are enumerated exactly, up to ``_ENUMERATE_BYTES`` per side;
+  beyond that they count as overlapping, which is the conservative side. View
+  operations (``OpOverload.is_view``) and ops that read only metadata (``zeros_like``,
+  ``new_empty``, ...) are not reads, and ``.shape``, ``.size()`` and ``.dtype`` never
+  reach the dispatcher.
+* a companion ``TorchFunctionMode`` watches only the Tensor methods that hand out values
+  or memory with no ATen op. ``.tolist()``, ``.numpy()``, ``__array__`` and
+  ``__dlpack__`` are value reads; ``data_ptr()`` and the storage accessors are pointer
+  uses (``pointer_only`` above).
 
-A ``TorchFunctionMode`` alone was rejected as the main tracer: it reports ``.shape``,
-``.size()``, ``zeros_like`` and an unused ``.t()`` as reads. Module forward hooks miss a weight
-that another module's forward reads; ``torch.fx`` symbolic tracing follows one static
-path and cannot trace a data-dependent branch at all. ``tests/test_reach.py`` shows each.
+A ``TorchFunctionMode`` alone was rejected as the main tracer, because it reports
+``.shape``, ``.size()``, ``zeros_like`` and an unused ``.t()`` as reads. Module forward
+hooks miss a weight that another module's forward reads, and ``torch.fx`` symbolic
+tracing follows one static path and cannot trace a data-dependent branch at all.
+``tests/test_reach.py`` shows each.
 
-**Blind spots.** Reads that never pass through Python in the traced thread: reads on
-another thread (both modes are thread-local), a custom C++ kernel that takes a raw pointer
-obtained *before* the traced call, and CUDA graph replay (it reads captured addresses
-with no op dispatched). A graph with the weights compiled in as constants (AOTInductor)
-reads no parameter at all, so its parameters are rightly ``never_read``. With
-``ablate=True`` the blind spots are not silent: every ``never_read`` weight is bit-flipped
-at once and ``run`` is repeated; if the output moves, the trace is refused
-(``reach.blind_spot``). With ``ablate=False`` there is no such
-check. A weight whose values were copied into a Python object before ``run`` (and are
-used from there) is honestly ``never_read``: this forward does not read it.
+**Blind spots.** Some reads never pass through Python in the traced thread: reads on
+another thread (both modes are thread-local), a custom kernel given a raw pointer taken
+*before* ``run``, and CUDA graph replay (it reads the captured addresses with no op
+dispatched). With ``ablate=True`` they are not silent. Every ``never_read`` weight is
+bit-flipped at once and ``run`` is repeated; if the output moves, the trace is refused
+(``reach.blind_spot``). With ``ablate=False`` there is no such check. A graph with
+weights compiled in as constants (AOTInductor) reads no parameter, so its parameters are
+rightly ``never_read``.
 
-**Ablation.** With ``ablate`` (the default), ``run`` is first repeated to prove it is
-bit-deterministic. Every forward after the traced one runs under a pass-through
-dispatch mode, so Dynamo again runs the eager code the tracer saw: a compiled graph with
-frozen weights (Inductor ``freezing``) would otherwise ignore the ablation and call every
-weight diagnostic-only. Then each read group in turn is zeroed under ``no_grad`` from a CPU
-snapshot, as :func:`arah.module._atomic` does, and if the output stays bit-identical it is
-also bit-flipped (an involution, so no snapshot is needed): zeroing alone would call an
-all-zero weight "diagnostic-only". Values are restored bit-exactly in ``finally`` (also on
-``KeyboardInterrupt``); :func:`arah.drift` then reports nothing. ``max_ablations`` bounds
-the groups ablated; more read groups than that is refused, never silently truncated.
+**Ablation.** ``run`` is first repeated to prove it is bit-deterministic. Then each
+selected group is zeroed from its snapshot copy (groups without a copy skip this step).
+If no output changes, it is also bit-flipped, an exact involution: zero alone would call
+an all-zero weight ``read_without_effect``. Each step is restored in a ``finally`` and
+then checked by digest. Every forward after the traced one is charged to a budget:
+``max_ablations`` forwards, an optional ``time.monotonic()`` ``deadline``, and an optional
+``allowance``, any object with ``spend() -> bool`` (INH's forward budget fits). When the
+budget runs out, the remaining groups are reported as ``read_unablated``; they are never
+dropped silently.
 
-**Refused.** A ``run`` that writes a parameter or buffer in place (a ``BatchNorm`` in
-training mode), replaces one, or is not deterministic (dropout in training mode); meta,
-sparse and wrapper-subclass weights. A write the op schema declares (``Tensor(a!)``) is
-refused before it happens; one it does not declare is caught after the traced forward by
-the tensor version counter, and that one forward's write is not undone.
-
-**Overhead** (CPU, measured; see the task report). On a model with 100 parameter tensors
-(50 ``Linear`` layers) tracing alone adds about 2.6 ms, roughly 26 us per traced op pair
-(13x a 16-wide forward, 3x a 256-wide one). Ablation costs 3 + (1 or 2 per read group)
-extra forwards plus a CPU copy of each read group in turn.
+**Overhead** (CPU, measured by ``benchmarks/reach_overhead.py``). For 100 parameter tensors
+(50 small ``Linear`` layers), tracing alone (``ablate=False``) took about 7 ms on a loaded
+machine, most of it the snapshot and its digest checks. Every further forward also
+digests the whole snapshot.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
-from math import prod
-from typing import Any
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import torch
 from torch import nn
@@ -89,29 +120,41 @@ from torch.utils._pytree import tree_leaves
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from arah.errors import ReachError
-from arah.module import WeightRecord, _cpu_copy, _groups, _unwrap, _write_values
+from arah.module import (
+    _MODULE_INTERNALS,
+    WeightRecord,
+    _cpu_copy,
+    _groups,
+    _loose_tensor_items,
+    _unwrap,
+    _write_values,
+)
 from arah.tensor_id import digest
 
-__all__ = ["MEASURED_LABEL", "ReachRatio", "ReachReport", "authored_to_inherited", "trace_reach"]
+__all__ = [
+    "DEFAULT_SNAPSHOT_BYTES",
+    "MEASURED_LABEL",
+    "ForwardAllowance",
+    "ReachRatio",
+    "ReachReport",
+    "authored_to_inherited",
+    "trace_reach",
+]
 
 MEASURED_LABEL = "measured on these inputs"
-_UNABLATED_LABEL = "read on these inputs (not ablated: every read tensor is listed as reached)"
+_UNABLATED_LABEL = "read on these inputs (not ablated: read tensors are listed as read_unablated)"
 _INPUTS_VERSION = b"arah-reach-inputs-v1\n"
 
-# Tensor methods that hand out raw values or memory without an ATen op. The companion
-# TorchFunctionMode sees them; any of them on a weight's bytes counts as a read.
-_RAW_ACCESS = frozenset(
-    {
-        "tolist",
-        "numpy",
-        "__array__",
-        "__dlpack__",
-        "data_ptr",
-        "untyped_storage",
-        "storage",
-        "_typed_storage",
-    }
-)
+DEFAULT_SNAPSHOT_BYTES = 1 << 30
+"""Default bound on the CPU copies kept to restore the model (1 GiB)."""
+
+_ENUMERATE_BYTES = 1 << 22
+"""Above this many bytes per side, an undecided strided overlap counts as overlapping."""
+
+# Tensor methods that hand out values or memory with no ATen op (seen by the companion
+# TorchFunctionMode): value reads, and pointer uses whose escape cannot be decided.
+_RAW_VALUE = frozenset({"tolist", "numpy", "__array__", "__dlpack__"})
+_RAW_POINTER = frozenset({"data_ptr", "untyped_storage", "storage", "_typed_storage"})
 
 # ATen ops that take a tensor only for its dtype, device, shape or strides.
 _METADATA_ONLY = frozenset(
@@ -142,26 +185,40 @@ _METADATA_ONLY = frozenset(
 )
 
 Output = torch.Tensor | tuple[Any, ...]
+_CLASSES = (
+    "reached",
+    "read_without_effect",
+    "never_read",
+    "pointer_only",
+    "read_unablated",
+    "error",
+)
 
 
 @dataclass(frozen=True)
 class ReachReport:
-    """What one probe set reached: three disjoint tuples of qualified names (a tied group
-    under its first name, see :func:`arah.aliases`), the probe-set digest and a label that
-    says this is a measurement on these inputs, not a universal claim."""
+    """What one probe set reached (see the module docstring for each class).
+
+    Every name is a qualified name; a tied group is listed under its first name (see
+    :func:`arah.aliases`). The classes are disjoint. ``inputs_digest`` identifies the probe
+    set and ``label`` says this is a measurement on these inputs, not a universal claim.
+    """
 
     reached: tuple[str, ...]
-    diagnostic_only: tuple[str, ...]
+    read_without_effect: tuple[str, ...]
     never_read: tuple[str, ...]
     inputs_digest: str
     label: str = MEASURED_LABEL
+    pointer_only: tuple[str, ...] = ()
+    read_unablated: tuple[str, ...] = ()
+    error: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         seen: set[str] = set()
-        for field in ("reached", "diagnostic_only", "never_read"):
-            names = getattr(self, field)
+        for name in _CLASSES:
+            names = getattr(self, name)
             if type(names) is not tuple or any(type(n) is not str for n in names):
-                raise ReachError(f"ReachReport.{field} must be a tuple of str, got {names!r}")
+                raise ReachError(f"ReachReport.{name} must be a tuple of str, got {names!r}")
             for n in names:
                 if n in seen:
                     raise ReachError(f"ReachReport lists {n!r} in more than one class")
@@ -198,169 +255,391 @@ class ReachRatio:
 
 
 def authored_to_inherited(
-    reached: Sequence[str], records: Mapping[str, WeightRecord]
+    reached: Sequence[str],
+    records: Mapping[str, WeightRecord],
+    *,
+    aliases: Mapping[str, Sequence[str]] | None = None,
 ) -> ReachRatio:
     """The CAP.3 authored-to-inherited split of ``reached`` (``ReachReport.reached``),
-    counted in elements from each record's recipe spec. ``records`` is
-    :func:`arah.records` of the traced model; a reached name it lacks (a plain
-    ``nn.Linear`` weight, say) is listed as ``unrecorded`` and not counted."""
+    counted in elements from each record's recipe spec.
+
+    ``records`` is :func:`arah.records` of the traced model. A tied name is looked up
+    under each of its ``aliases`` (:func:`arah.aliases`) too. A reached name with no
+    record (a plain ``nn.Linear`` weight, say) is listed as ``unrecorded`` and not counted.
+    """
     if isinstance(reached, str) or not isinstance(reached, Sequence):
         raise ReachError(f"reached must be a sequence of names, got {type(reached).__name__}")
     if not isinstance(records, Mapping):
         raise ReachError(f"records must be a mapping (arah.records(model)), got {records!r}")
+    if aliases is not None and not isinstance(aliases, Mapping):
+        raise ReachError(f"aliases must be a mapping (arah.aliases(model)), got {aliases!r}")
     counts = {"authored": 0, "computed": 0, "imported": 0}
     unrecorded: list[str] = []
     for name in reached:
         if type(name) is not str:
             raise ReachError(f"reached names must be str, got {name!r}")
-        rec = records.get(name)
+        rec = None
+        for candidate in (name, *((aliases or {}).get(name, ()))):
+            rec = records.get(candidate)
+            if rec is not None:
+                break
         if rec is None:
             unrecorded.append(name)
             continue
         if not isinstance(rec, WeightRecord):
             raise ReachError(f"records[{name!r}] is not a WeightRecord", path=name)
-        counts[rec.origin] += prod(rec.recipe.spec.shape)
+        counts[rec.origin] += math.prod(rec.recipe.spec.shape)
     return ReachRatio(counts["authored"], counts["computed"], counts["imported"], tuple(unrecorded))
 
 
-# ---- the tracer
+@runtime_checkable
+class ForwardAllowance(Protocol):
+    """A forward budget shared with other work: :meth:`spend` takes one forward and returns
+    False (running nothing) when none is left."""
+
+    def spend(self) -> bool:
+        """Take one forward; False when the budget is spent."""
+        ...
 
 
 @dataclass
-class _Weight:
+class _Budget:
+    limit: int
+    deadline: float | None
+    allowance: ForwardAllowance | None
+    spent: int = 0
+
+    def spend(self) -> bool:
+        if self.spent >= self.limit:
+            return False
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return False
+        if self.allowance is not None and not self.allowance.spend():
+            return False
+        self.spent += 1
+        return True
+
+
+# ---- byte layouts: which bytes of a storage a tensor covers
+
+
+@dataclass(frozen=True)
+class _Layout:
+    key: tuple[str, int]
+    """(device, storage data_ptr)."""
+    base: int
+    """Byte offset of element 0 in the storage."""
+    dims: tuple[tuple[int, int], ...]
+    """(size, byte stride) of every dimension that adds bytes (size > 1, stride > 0)."""
+    itemsize: int
+    lo: int
+    hi: int
+    dense: bool
+    """Whether the covered bytes are exactly ``[lo, hi)``."""
+
+
+def _layout(t: torch.Tensor) -> _Layout | None:
+    """The bytes ``t`` covers; None when it covers none we can name (empty, meta, sparse)."""
+    if t.layout is not torch.strided or t.device.type == "meta" or t.numel() == 0:
+        return None
+    size = t.element_size()
+    dims = sorted(
+        (n, s * size) for n, s in zip(t.shape, t.stride(), strict=True) if n > 1 and s != 0
+    )
+    dims.sort(key=lambda d: d[1])
+    base = t.storage_offset() * size
+    hi = base + sum((n - 1) * s for n, s in dims) + size
+    expect, dense = size, True
+    for n, s in dims:
+        if s != expect:
+            dense = False
+            break
+        expect *= n
+    key = (str(t.device), t.untyped_storage().data_ptr())
+    return _Layout(key, int(base), tuple(dims), size, int(base), int(hi), dense)
+
+
+def _covered(lay: _Layout, lo: int, hi: int) -> torch.Tensor:
+    off = torch.tensor([lay.base], dtype=torch.int64)
+    for n, s in lay.dims:
+        off = (off[:, None] + torch.arange(n, dtype=torch.int64) * s).reshape(-1)
+    b = (off[:, None] + torch.arange(lay.itemsize, dtype=torch.int64)).reshape(-1)
+    return b[(b >= lo) & (b < hi)]
+
+
+def _overlaps(a: _Layout, b: _Layout) -> bool:
+    """Whether ``a`` and ``b`` share a byte (exact, or True when too large to decide)."""
+    if a.key != b.key:
+        return False
+    lo, hi = max(a.lo, b.lo), min(a.hi, b.hi)
+    if lo >= hi:
+        return False
+    if a.dense and b.dense:
+        return True
+    g = 0
+    for _, s in (*a.dims, *b.dims):
+        g = math.gcd(g, s)
+    if g > max(a.itemsize, b.itemsize):
+        ra = {(a.base + j) % g for j in range(a.itemsize)}
+        rb = {(b.base + j) % g for j in range(b.itemsize)}
+        if not ra & rb:
+            return False
+    sizes = [math.prod(n for n, _ in x.dims) * x.itemsize for x in (a, b)]
+    if max(sizes) > _ENUMERATE_BYTES:
+        return True
+    return bool(torch.isin(_covered(a, lo, hi), _covered(b, lo, hi)).any())
+
+
+# ---- what is watched: the snapshot that makes the model byte-identical afterwards
+
+
+@dataclass
+class _Group:
+    """A registered tensor (tied names are one group) and what the trace saw of it."""
+
+    name: str
+    names: tuple[str, ...]
+    held: _Held
+    read: bool = False
+    pointer: bool = False
+
+
+@dataclass
+class _Held:
+    """One watched tensor object, with what it takes to put it back exactly."""
+
     name: str
     tensor: torch.Tensor
-    start: int
-    end: int
-    read: bool = False
+    alias: torch.Tensor
+    """``tensor.detach()`` taken before ``run``: keeps the original storage, so a
+    ``.data =`` assignment can be undone."""
+    layout: _Layout | None
+    meta: tuple[Any, ...]
+    digest: str
+    copy: torch.Tensor | None
+    group: _Group | None = None
 
 
-def _byte_range(t: torch.Tensor) -> tuple[int, int]:
-    size = t.element_size()
-    extent = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride(), strict=True))
-    start = t.storage_offset() * size
-    return int(start), int(start + extent * size)
+def _meta(t: torch.Tensor) -> tuple[Any, ...]:
+    return (
+        str(t.device),
+        t.untyped_storage().data_ptr() if t.device.type != "meta" else 0,
+        t.storage_offset(),
+        tuple(t.shape),
+        t.stride(),
+        t.dtype,
+        t.requires_grad,
+    )
 
 
-def _storage_key(t: torch.Tensor) -> tuple[str, int]:
-    return (str(t.device), t.untyped_storage().data_ptr())
+def _container(v: object) -> bool:
+    if isinstance(v, torch.Tensor):
+        return True
+    if isinstance(v, list | tuple):
+        return any(isinstance(x, torch.Tensor) for x in v)
+    if isinstance(v, dict):
+        return any(isinstance(x, torch.Tensor) for x in v.values())
+    return False
 
 
-class _ReachMode(TorchDispatchMode):  # type: ignore[no-untyped-call]
-    """Marks weights whose bytes an ATen op reads; digests tensors that enter from outside."""
+@dataclass
+class _Attr:
+    """A tensor-holding attribute of a module: the object, and a shallow copy of a list or
+    dict so its contents can be put back too."""
 
-    def __init__(self, index: dict[tuple[str, int], list[_Weight]]) -> None:
-        super().__init__()  # type: ignore[no-untyped-call]
-        self.index = index
-        self.inputs = hashlib.sha256(_INPUTS_VERSION)
-        self.made: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-        self.ops: dict[Any, _OpInfo] = {}
-        self.busy = False
-        """Set while this tracer inspects tensors, so :class:`_RawMode` ignores it."""
+    name: str
+    owner: dict[str, Any]
+    key: str
+    value: object
+    items: list[Any] | dict[Any, Any] | None
 
-    def weights(self, t: torch.Tensor) -> list[_Weight]:
-        """The weights whose bytes ``t`` covers (by storage and byte range)."""
-        if t.layout is not torch.strided or t.device.type == "meta" or t.numel() == 0:
+
+@dataclass
+class _Watch:
+    groups: list[_Group] = field(default_factory=list)
+    held: list[_Held] = field(default_factory=list)
+    dicts: list[tuple[str, dict[str, Any], list[tuple[str, Any]]]] = field(default_factory=list)
+    attrs: list[_Attr] = field(default_factory=list)
+    grads: list[tuple[str, torch.Tensor, torch.Tensor | None]] = field(default_factory=list)
+    index: dict[tuple[str, int], list[_Held]] = field(default_factory=dict)
+    cache: dict[tuple[_Layout, int], bool] = field(default_factory=dict)
+
+    def hits(self, t: torch.Tensor) -> list[_Held]:
+        """The watched tensors sharing a byte with ``t``."""
+        lay = _layout(t)
+        if lay is None:
             return []
-        hits = self.index.get(_storage_key(t))
-        if not hits:
+        cands = self.index.get(lay.key)
+        if not cands:
             return []
-        start, end = _byte_range(t)
-        return [w for w in hits if w.start < end and start < w.end]
-
-    def __torch_dispatch__(
-        self,
-        func: Any,
-        types: Any,
-        args: tuple[Any, ...] = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> Any:
-        kwargs = kwargs or {}
-        info = self.ops.get(func)
-        if info is None:
-            info = self.ops[func] = _op_info(func)
-        name = info.name
-        self.busy = True
-        try:
-            source = self._before(func, info, args, kwargs)
-        finally:
-            self.busy = False
-        out = func(*args, **kwargs)
-        self.busy = True
-        try:
-            for o in tree_leaves(out):
-                if isinstance(o, torch.Tensor):
-                    self.made[o] = True
-                    # a factory's output enters like an input, except empty/empty_strided,
-                    # whose values are undefined until written
-                    if source and not name.startswith("empty"):
-                        self._digest_input(o)
-        finally:
-            self.busy = False
+        out = []
+        for i, h in enumerate(cands):
+            assert h.layout is not None
+            k = (lay, i)
+            hit = self.cache.get(k)
+            if hit is None:
+                hit = self.cache[k] = _overlaps(lay, h.layout)
+            if hit:
+                out.append(h)
         return out
 
-    def _before(
-        self, func: Any, info: _OpInfo, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> bool:
-        """Mark reads and writes of weights, digest new inputs; True for a factory (an op
-        with no tensor argument)."""
-        written = _written(info, args, kwargs)
-        reads = info.reads
-        source = True
-        for a in tree_leaves((args, kwargs)):
-            if not isinstance(a, torch.Tensor):
-                continue
-            source = False
-            hits = self.weights(a)
-            if hits:
-                for w in hits:
-                    if any(a is t for t in written):
-                        raise ReachError(
-                            f"run writes {w.name} in place ({func}); a traced forward must "
-                            "leave the weights unchanged (refused before the write)",
-                            code="reach.mutates",
-                            path=w.name,
-                            hint="call model.eval() (BatchNorm running stats) or trace a "
-                            "forward that does not update state",
-                        )
-                    elif reads:
-                        w.read = True
-            elif a not in self.made:
-                self.made[a] = True
-                self._digest_input(a)
-        return source
+    def changed(self) -> list[str]:
+        """Names of everything that differs from the snapshot (by identity and digest)."""
+        out: list[str] = []
+        for name, d, items in self.dicts:
+            now = list(d.items())
+            if len(now) != len(items) or any(
+                k1 != k2 or v1 is not v2 for (k1, v1), (k2, v2) in zip(now, items, strict=False)
+            ):
+                diff = {k for k, v in now if not any(k == k2 and v is v2 for k2, v2 in items)}
+                diff |= {k for k, v in items if not any(k == k2 and v is v2 for k2, v2 in now)}
+                out.extend(f"{name}{k}" for k in sorted(diff) or ["(order)"])
+        for a in self.attrs:
+            v = a.owner.get(a.key, _MISSING)
+            if v is not a.value or (a.items is not None and not _same_items(v, a.items)):
+                out.append(a.name)
+        for name, p, g in self.grads:
+            if p.grad is not g:
+                out.append(f"{name}.grad")
+        for h in self.held:
+            if _meta(h.tensor) != h.meta or digest(h.tensor.detach()) != h.digest:
+                out.append(h.name)
+        return out
 
-    def _digest_input(self, a: torch.Tensor) -> None:
-        if a.layout is not torch.strided:
+    def restore(self) -> list[str]:
+        """Put everything back; the names that could not be restored."""
+        for _, d, items in self.dicts:
+            d.clear()
+            d.update(items)
+        for a in self.attrs:
+            a.owner[a.key] = a.value
+            if isinstance(a.items, list) and isinstance(a.value, list):
+                a.value[:] = a.items
+            elif isinstance(a.items, dict) and isinstance(a.value, dict):
+                a.value.clear()
+                a.value.update(a.items)
+        with torch.no_grad():
+            for _, p, g in self.grads:
+                if p.grad is not g:
+                    p.grad = g
+            lost: list[str] = []
+            for h in self.held:
+                t = h.tensor
+                if _meta(t)[:6] != h.meta[:6]:
+                    t.data = h.alias
+                if t.requires_grad != h.meta[6] and t.is_leaf:
+                    t.requires_grad_(h.meta[6])
+                if digest(t.detach()) != h.digest:
+                    if h.copy is None:
+                        lost.append(h.name)
+                        continue
+                    _write_values(t, h.copy)
+                if _meta(t) != h.meta or digest(t.detach()) != h.digest:
+                    lost.append(h.name)
+        return lost
+
+    def check(self, where: str) -> None:
+        """Raise ``reach.mutated`` (after restoring) if anything changed."""
+        changed = self.changed()
+        if not changed:
+            return
+        lost = self.restore()
+        if lost:
             raise ReachError(
-                f"run passes a {a.layout} tensor; reach tracing digests strided inputs only",
-                code="reach.unsupported",
+                f"{where} changed {changed}; could not restore {lost} (no snapshot copy within "
+                "snapshot_bytes): the model is NOT as it was",
+                code="reach.mutated",
+                path=lost[0],
+                hint="reload the model; raise snapshot_bytes, or trace a pure forward",
             )
-        self.inputs.update(digest(a.detach()).encode("ascii") + b"\n")
+        raise ReachError(
+            f"{where} changed {changed}; restored, but a traced forward must leave the "
+            "model unchanged",
+            code="reach.mutated",
+            path=changed[0],
+            hint="call model.eval() and trace a pure forward (no in-place updates, no "
+            "backward, no optimizer step)",
+        )
 
 
-class _RawMode(TorchFunctionMode):
-    """Marks weights handed out raw (``.tolist()``, ``.numpy()``, ``data_ptr()``, ...),
-    which never become an ATen op the dispatch tracer could see."""
+_MISSING = object()
 
-    def __init__(self, tracer: _ReachMode) -> None:
-        super().__init__()
-        self.tracer = tracer
 
-    def __torch_function__(
-        self,
-        func: Any,
-        types: Any,
-        args: tuple[Any, ...] = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> Any:
-        kwargs = kwargs or {}
-        if not self.tracer.busy and getattr(func, "__name__", None) in _RAW_ACCESS:
-            for a in tree_leaves((args, kwargs)):
-                if isinstance(a, torch.Tensor):
-                    for w in self.tracer.weights(a):
-                        w.read = True
-        return func(*args, **kwargs)
+def _same_items(v: object, items: list[Any] | dict[Any, Any]) -> bool:
+    if isinstance(items, list):
+        return (
+            isinstance(v, list)
+            and len(v) == len(items)
+            and all(x is y for x, y in zip(v, items, strict=True))
+        )
+    return isinstance(v, dict) and list(v) == list(items) and all(v[k] is items[k] for k in items)
+
+
+def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
+    w = _Watch()
+    by_id: dict[int, _Held] = {}
+    budget = [snapshot_bytes]
+
+    def hold(name: str, t: torch.Tensor) -> _Held:
+        h = by_id.get(id(t))
+        if h is not None:
+            return h
+        if t.device.type == "meta":
+            raise ReachError(
+                f"{name} is on the meta device and has no values to trace; materialize the "
+                "model first",
+                code="reach.unsupported",
+                path=name,
+            )
+        if t.layout is not torch.strided or t.is_quantized or is_traceable_wrapper_subclass(t):
+            raise ReachError(
+                f"{name} is a {t.layout} / {type(t).__name__} tensor; reach tracing supports "
+                "plain strided tensors",
+                code="reach.unsupported",
+                path=name,
+            )
+        nbytes = t.numel() * t.element_size()
+        copy = None
+        if nbytes <= budget[0]:
+            copy = _cpu_copy(t)
+            budget[0] -= nbytes
+        h = _Held(name, t, t.detach(), _layout(t), _meta(t), digest(t.detach()), copy)
+        by_id[id(t)] = h
+        w.held.append(h)
+        if h.layout is not None:
+            w.index.setdefault(h.layout.key, []).append(h)
+        return h
+
+    for g in _groups(model):
+        h = hold(g.names[0], g.first.tensor)
+        grp = _Group(g.names[0], tuple(g.names), h)
+        h.group = grp
+        w.groups.append(grp)
+    for prefix, mod in model.named_modules():
+        label = f"{prefix}." if prefix else ""
+        w.dicts.append((label, mod._parameters, list(mod._parameters.items())))
+        w.dicts.append((label, mod._buffers, list(mod._buffers.items())))
+        for k, v in vars(mod).items():
+            if k in _MODULE_INTERNALS or not _container(v):
+                continue
+            items: list[Any] | dict[Any, Any] | None = None
+            if isinstance(v, list):
+                items = list(v)
+            elif isinstance(v, dict):
+                items = dict(v)
+            w.attrs.append(_Attr(f"{label}{k}", mod.__dict__, k, v, items))
+        for name, t in _loose_tensor_items(prefix, mod):
+            hold(name, t)
+    for grp in w.groups:
+        p = grp.held.tensor
+        if isinstance(p, nn.Parameter):
+            w.grads.append((grp.name, p, p.grad))
+            if p.grad is not None:
+                hold(f"{grp.name}.grad", p.grad)
+    return w
+
+
+# ---- the tracer and the write guard
 
 
 @dataclass(frozen=True)
@@ -382,12 +661,147 @@ def _op_info(func: Any) -> _OpInfo:
     return _OpInfo(name, not func.is_view and name not in _METADATA_ONLY, writes)
 
 
-def _written(info: _OpInfo, args: tuple[Any, ...], kwargs: dict[str, Any]) -> list[torch.Tensor]:
-    out: list[torch.Tensor] = []
-    for i, arg_name in info.writes:
-        value = args[i] if i < len(args) else kwargs.get(arg_name)
-        out.extend(t for t in tree_leaves(value) if isinstance(t, torch.Tensor))
-    return out
+class _Guard(TorchDispatchMode):  # type: ignore[no-untyped-call]
+    """Refuses, before it runs, any op whose schema writes a watched tensor. While it is on
+    the stack Dynamo skips compiled frames, so the forward is the eager one."""
+
+    def __init__(self, watch: _Watch) -> None:
+        super().__init__()  # type: ignore[no-untyped-call]
+        self.watch = watch
+        self.ops: dict[Any, _OpInfo] = {}
+
+    def info(self, func: Any) -> _OpInfo:
+        info = self.ops.get(func)
+        if info is None:
+            info = self.ops[func] = _op_info(func)
+        return info
+
+    def refuse_writes(self, func: Any, info: _OpInfo, args: Any, kwargs: Any) -> None:
+        for i, arg_name in info.writes:
+            value = args[i] if i < len(args) else kwargs.get(arg_name)
+            for t in tree_leaves(value):
+                if isinstance(t, torch.Tensor):
+                    hit = self.watch.hits(t)
+                    if hit:
+                        raise ReachError(
+                            f"run writes {hit[0].name} in place ({func}); a traced forward "
+                            "must leave the model unchanged (refused before the write)",
+                            code="reach.mutated",
+                            path=hit[0].name,
+                            hint="call model.eval() (BatchNorm running stats) or trace a "
+                            "forward that does not update state",
+                        )
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        info = self.info(func)
+        if info.writes:
+            self.refuse_writes(func, info, args, kwargs)
+        return func(*args, **kwargs)
+
+
+class _ReachMode(_Guard):  # type: ignore[no-untyped-call]
+    """The write guard, plus: marks groups whose bytes an op reads, and digests tensors that
+    enter from outside the model (the probe set)."""
+
+    def __init__(self, watch: _Watch) -> None:
+        super().__init__(watch)
+        self.inputs = hashlib.sha256(_INPUTS_VERSION)
+        self.made: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
+        self.busy = False
+        """Set while this tracer inspects tensors, so :class:`_RawMode` ignores it."""
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        info = self.info(func)
+        self.busy = True
+        try:
+            if info.writes:
+                self.refuse_writes(func, info, args, kwargs)
+            source = self._before(info, args, kwargs)
+        finally:
+            self.busy = False
+        out = func(*args, **kwargs)
+        self.busy = True
+        try:
+            for o in tree_leaves(out):
+                if isinstance(o, torch.Tensor):
+                    self.made[o] = True
+                    # a factory's output enters like an input, except empty/empty_strided,
+                    # whose values are undefined until written
+                    if source and not info.name.startswith("empty"):
+                        self._digest_input(o)
+        finally:
+            self.busy = False
+        return out
+
+    def _before(self, info: _OpInfo, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+        """Mark reads, digest new inputs; True for a factory (no tensor argument)."""
+        source = True
+        for a in tree_leaves((args, kwargs)):
+            if not isinstance(a, torch.Tensor):
+                continue
+            source = False
+            hits = self.watch.hits(a)
+            if hits:
+                if info.reads:
+                    for h in hits:
+                        if h.group is not None:
+                            h.group.read = True
+            elif a not in self.made:
+                self.made[a] = True
+                self._digest_input(a)
+        return source
+
+    def _digest_input(self, a: torch.Tensor) -> None:
+        if a.layout is not torch.strided:
+            raise ReachError(
+                f"run passes a {a.layout} tensor; reach tracing digests strided inputs only",
+                code="reach.unsupported",
+            )
+        self.inputs.update(digest(a.detach()).encode("ascii") + b"\n")
+
+
+class _RawMode(TorchFunctionMode):
+    """Marks groups whose values (``.tolist()``, ``.numpy()``, ...) or pointer
+    (``data_ptr()``, storage) are handed out with no ATen op the dispatch tracer could see."""
+
+    def __init__(self, tracer: _ReachMode) -> None:
+        super().__init__()
+        self.tracer = tracer
+
+    def __torch_function__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        kwargs = kwargs or {}
+        name = getattr(func, "__name__", None)
+        if not self.tracer.busy and (name in _RAW_VALUE or name in _RAW_POINTER):
+            for a in tree_leaves((args, kwargs)):
+                if isinstance(a, torch.Tensor):
+                    for h in self.tracer.watch.hits(a):
+                        if h.group is None:
+                            continue
+                        if name in _RAW_VALUE:
+                            h.group.read = True
+                        else:
+                            h.group.pointer = True
+        return func(*args, **kwargs)
 
 
 # ---- outputs and ablation
@@ -426,114 +840,60 @@ def _flip(t: torch.Tensor) -> None:
             _int_view(t).bitwise_not_()
 
 
-class _Eager(TorchDispatchMode):  # type: ignore[no-untyped-call]
-    """A pass-through dispatch mode: while it is on the stack Dynamo skips compiled frames,
-    so every ablation forward runs the same eager code the tracer saw (a compiled graph
-    with weights frozen into it would otherwise ignore the ablation)."""
-
-    def __torch_dispatch__(
-        self,
-        func: Any,
-        types: Any,
-        args: tuple[Any, ...] = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> Any:
-        return func(*args, **(kwargs or {}))
+Outcome = Literal["changed", "same", "raised"]
 
 
-def _eager(run: Callable[[], Output]) -> tuple[str, ...]:
-    with _Eager():  # type: ignore[no-untyped-call]
+def _forward(watch: _Watch, run: Callable[[], Output]) -> tuple[str, ...]:
+    with _Guard(watch):
         out = run()
     return _fingerprint(out)
 
 
-def _changes(run: Callable[[], Output], base: tuple[str, ...]) -> bool:
-    """Whether ``run`` now gives another output; a forward that raises counts as changed."""
+def _outcome(watch: _Watch, run: Callable[[], Output], base: tuple[str, ...]) -> Outcome:
+    """Run under the write guard; a forward that raises (other than arah's refusals) is
+    ``raised``."""
     try:
-        return _eager(run) != base
+        return "changed" if _forward(watch, run) != base else "same"
     except ReachError:
-        raise  # a malformed output is the caller's error, not an effect of the ablation
-    except Exception:  # an ablated weight that breaks the forward is reached
-        return True
+        raise
+    except Exception:
+        return "raised"
 
 
-def _ablate_zero(w: _Weight, run: Callable[[], Output], base: tuple[str, ...]) -> bool:
-    snap = _cpu_copy(w.tensor)
-    assert snap is not None  # meta weights are refused up front
+def _ablate_zero(watch: _Watch, g: _Group, run: Callable[[], Output], base: Any) -> Outcome:
+    assert g.held.copy is not None
     try:
         with torch.no_grad():
-            w.tensor.zero_()
-        return _changes(run, base)
+            g.held.tensor.zero_()
+        return _outcome(watch, run, base)
     finally:
-        _write_values(w.tensor, snap)
+        _write_values(g.held.tensor, g.held.copy)
 
 
-def _ablate_flip(ws: Sequence[_Weight], run: Callable[[], Output], base: tuple[str, ...]) -> bool:
-    done: list[_Weight] = []
+def _ablate_flip(
+    watch: _Watch, groups: Sequence[_Group], run: Callable[[], Output], base: Any
+) -> Outcome:
+    done: list[_Group] = []
     try:
-        for w in ws:
-            _flip(w.tensor)
-            done.append(w)
-        return _changes(run, base)
+        for g in groups:
+            _flip(g.held.tensor)
+            done.append(g)
+        return _outcome(watch, run, base)
     finally:
-        for w in reversed(done):
-            _flip(w.tensor)
+        for g in reversed(done):
+            _flip(g.held.tensor)
 
 
-def _index(model: nn.Module) -> tuple[list[_Weight], dict[tuple[str, int], list[_Weight]]]:
-    weights: list[_Weight] = []
-    index: dict[tuple[str, int], list[_Weight]] = {}
-    for g in _groups(model):
-        t, name = g.first.tensor, g.names[0]
-        if t.device.type == "meta":
-            raise ReachError(
-                f"{name} is on the meta device and has no values to trace; materialize the "
-                "model first",
-                code="reach.unsupported",
-                path=name,
-            )
-        if t.layout is not torch.strided or t.is_quantized or is_traceable_wrapper_subclass(t):
-            raise ReachError(
-                f"{name} is a {t.layout} / {type(t).__name__} tensor; reach tracing supports "
-                "plain strided tensors",
-                code="reach.unsupported",
-                path=name,
-            )
-        start, end = _byte_range(t) if t.numel() else (0, 0)
-        w = _Weight(name, t, start, end)
-        weights.append(w)
-        if t.numel():
-            index.setdefault(_storage_key(t), []).append(w)
-    return weights, index
-
-
-def _state(weights: Sequence[_Weight]) -> list[tuple[int, int, int, int]]:
-    """Identity and version of each weight and of its ``.grad``: a traced forward must
-    change neither (no in-place write, no backward into the weights)."""
-    out = []
-    for w in weights:
-        g = w.tensor.grad if isinstance(w.tensor, nn.Parameter) else None
-        out.append((id(w.tensor), w.tensor._version, id(g), -1 if g is None else g._version))
-    return out
-
-
-def trace_reach(
-    model: nn.Module,
-    run: Callable[[], Output],
-    *,
-    ablate: bool = True,
-    max_ablations: int,
-) -> ReachReport:
-    """Trace which of ``model``'s parameters and buffers ``run()`` reads, and with
-    ``ablate`` which of those change its output (see the module docstring).
-
-    ``run`` takes no arguments and returns a tensor or a nested tuple of tensors; the
-    probe inputs are whatever it feeds the model, digested into ``inputs_digest``.
-    ``run`` must be a pure forward: no in-place update of the model's weights and no
-    backward into them. ``max_ablations`` caps the read groups ablated (each costs one or
-    two forwards).
-    Weights are restored bit-exactly. Raises :class:`~arah.errors.ReachError`.
-    """
+def _check_args(
+    model: object,
+    run: object,
+    ablate: object,
+    max_ablations: object,
+    deadline: object,
+    groups: object,
+    allowance: object,
+    snapshot_bytes: object,
+) -> None:
     if not isinstance(model, nn.Module):
         raise ReachError(f"model must be an nn.Module, got {type(model).__name__}")
     if not callable(run):
@@ -542,63 +902,180 @@ def trace_reach(
         raise ReachError(f"ablate must be a bool, got {ablate!r}")
     if type(max_ablations) is not int or max_ablations < 0:
         raise ReachError(f"max_ablations must be an int >= 0, got {max_ablations!r}")
-    model = _unwrap(model)
-    weights, index = _index(model)
-    before = _state(weights)
+    if deadline is not None and type(deadline) is not float:
+        raise ReachError(f"deadline must be a time.monotonic() float or None, got {deadline!r}")
+    if groups is not None and (
+        isinstance(groups, str)
+        or not isinstance(groups, Sequence)
+        or any(type(n) is not str for n in groups)
+    ):
+        raise ReachError(f"groups must be a sequence of names or None, got {groups!r}")
+    if allowance is not None and not isinstance(allowance, ForwardAllowance):
+        raise ReachError(f"allowance must have spend() -> bool, got {type(allowance).__name__}")
+    if type(snapshot_bytes) is not int or snapshot_bytes < 0:
+        raise ReachError(f"snapshot_bytes must be an int >= 0, got {snapshot_bytes!r}")
 
-    mode = _ReachMode(index)
-    with _RawMode(mode), mode:
-        out = run()
-    base = _fingerprint(out)
-    del out
-    if _state(weights) != before or [id(w.tensor) for w in _index(model)[0]] != [
-        id(w.tensor) for w in weights
-    ]:
-        raise ReachError(
-            "run changed a parameter or buffer (in place or by replacing it) or a parameter's "
-            ".grad; a traced forward must leave the weights and their gradients unchanged",
-            code="reach.mutates",
-            hint="call model.eval() and trace a pure forward (no backward, no optimizer step)",
-        )
-    read = [w for w in weights if w.read]
-    never = [w for w in weights if not w.read]
-    inputs_digest = mode.inputs.hexdigest()
+
+def trace_reach(
+    model: nn.Module,
+    run: Callable[[], Output],
+    *,
+    ablate: bool = True,
+    max_ablations: int,
+    deadline: float | None = None,
+    groups: Sequence[str] | None = None,
+    allowance: ForwardAllowance | None = None,
+    snapshot_bytes: int = DEFAULT_SNAPSHOT_BYTES,
+) -> ReachReport:
+    """Trace which of ``model``'s parameters and buffers ``run()`` reads, and with
+    ``ablate`` which of those change its output (see the module docstring).
+
+    ``run`` takes no arguments and returns a tensor or a nested tuple of tensors; the
+    probe inputs are whatever it feeds the model, digested into ``inputs_digest``. It must
+    be a pure forward. ``groups`` limits ablation to these groups (any alias names one);
+    the other read groups are ``read_unablated``. ``max_ablations`` caps the forwards
+    after the traced one (the determinism check and the blind-spot flip take one each,
+    then one or two per group), ``deadline`` is a ``time.monotonic()`` time after which
+    none starts, and ``allowance`` is an outside budget consulted per forward.
+    ``snapshot_bytes`` bounds the CPU copies kept to restore the model.
+
+    The model comes back byte-identical, or :class:`~arah.errors.ReachError` is raised.
+    """
+    _check_args(model, run, ablate, max_ablations, deadline, groups, allowance, snapshot_bytes)
+    model = _unwrap(model)
+    watch = _watch(model, snapshot_bytes)
+    try:
+        report = _trace(watch, run, ablate, max_ablations, deadline, groups, allowance)
+    except BaseException as exc:
+        changed = watch.changed()
+        lost = watch.restore() if changed else []
+        if lost:
+            raise ReachError(
+                f"could not restore {lost} after an interrupted trace (no snapshot copy within "
+                "snapshot_bytes): the model is NOT as it was",
+                code="reach.mutated",
+                path=lost[0],
+                hint="reload the model",
+            ) from exc
+        if changed and isinstance(exc, Exception) and not isinstance(exc, ReachError):
+            raise ReachError(
+                f"run changed {changed} before it raised; restored",
+                code="reach.mutated",
+                path=changed[0],
+            ) from exc
+        raise
+    watch.check("trace_reach")
+    return report
+
+
+def _trace(
+    watch: _Watch,
+    run: Callable[[], Output],
+    ablate: bool,
+    max_ablations: int,
+    deadline: float | None,
+    names: Sequence[str] | None,
+    allowance: ForwardAllowance | None,
+) -> ReachReport:
+    by_alias = {n: g for g in watch.groups for n in g.names}
+    if names is not None:
+        unknown = [n for n in names if n not in by_alias]
+        if unknown:
+            raise ReachError(f"groups names {unknown}, which are not tensors of the model")
+    tracer = _ReachMode(watch)
+    with _RawMode(tracer), tracer:
+        base = _fingerprint(run())  # inside the modes: reading an output view is a read
+    watch.check("run")
+    inputs_digest = tracer.inputs.hexdigest()
+    never = [g for g in watch.groups if not g.read and not g.pointer]
+    touched = [g for g in watch.groups if g.read or g.pointer]
     if not ablate:
         return ReachReport(
-            tuple(w.name for w in read),
             (),
-            tuple(w.name for w in never),
+            (),
+            tuple(g.name for g in never),
             inputs_digest,
             _UNABLATED_LABEL,
+            pointer_only=tuple(g.name for g in touched if not g.read),
+            read_unablated=tuple(g.name for g in touched if g.read),
         )
-    if len(read) > max_ablations:
-        raise ReachError(
-            f"{len(read)} tensor groups were read but max_ablations={max_ablations}",
-            code="reach.budget",
-            hint="raise max_ablations, or pass ablate=False to list every read tensor as reached",
-        )
-    if _eager(run) != base:
+    chosen = {id(by_alias[n]) for n in names} if names is not None else None
+    selected = [g for g in touched if chosen is None or id(g) in chosen]
+    flippable = [g for g in never if g.held.tensor.numel()]
+    budget = _Budget(max_ablations, deadline, allowance)
+    for _ in range((1 + bool(flippable)) if selected or flippable else 0):
+        if not budget.spend():
+            raise ReachError(
+                f"the forward budget (max_ablations={max_ablations}, deadline, allowance) "
+                "does not cover the determinism check and the blind-spot flip",
+                code="reach.budget",
+                hint="raise max_ablations to at least 2, or pass ablate=False",
+            )
+    if _forward(watch, run) != base:
         raise ReachError(
             "run gave a different output when repeated; ablation needs a bit-deterministic run",
             code="reach.nondeterministic",
             hint="call model.eval() (dropout), seed any randomness inside run, and enable "
             "torch.use_deterministic_algorithms(True)",
         )
-    flippable = [w for w in never if w.tensor.numel()]
-    if flippable and _ablate_flip(flippable, run, base):
-        raise ReachError(
-            "the output depends on weights the tracer saw nothing read; the trace has a blind "
-            "spot here (a read on another thread, a CUDA graph replay, or a raw pointer taken "
-            "before run)",
-            code="reach.blind_spot",
-            hint="read weights through torch operations in the traced thread, or ablate the "
-            "suspect tensors by hand",
-        )
-    reached: list[str] = []
-    diagnostic: list[str] = []
-    for w in read:
-        hit = _ablate_zero(w, run, base) or _ablate_flip([w], run, base)
-        (reached if hit else diagnostic).append(w.name)
+    watch.check("the repeated forward")
+    if flippable:
+        moved = _ablate_flip(watch, flippable, run, base)
+        watch.check("the blind-spot flip")
+        if moved != "same":
+            raise ReachError(
+                "the output depends on weights the tracer saw nothing read; the trace has a "
+                "blind spot here (a read on another thread, a CUDA graph replay, or a raw "
+                "pointer taken before run)",
+                code="reach.blind_spot",
+                hint="read weights through torch operations in the traced thread, or ablate "
+                "the suspect tensors by hand",
+            )
+    verdict: dict[int, str] = {}
+    exhausted = False
+    for g in selected:
+        outcomes: list[Outcome] = []
+        steps = 2 if g.held.copy is not None else 1
+        for step in range(steps):
+            if not budget.spend():
+                exhausted = True
+                break
+            if step == 0 and g.held.copy is not None:
+                outcomes.append(_ablate_zero(watch, g, run, base))
+            else:
+                outcomes.append(_ablate_flip(watch, [g], run, base))
+            watch.check("an ablated forward")
+            if outcomes[-1] == "changed":
+                break
+        if "changed" in outcomes:
+            verdict[id(g)] = "reached"
+        elif exhausted:
+            verdict[id(g)] = "read_unablated"
+        elif "raised" in outcomes:
+            verdict[id(g)] = "error"
+        else:
+            verdict[id(g)] = "read_without_effect" if g.read else "pointer_only"
+        if exhausted:
+            break
+
+    def of(kind: str) -> tuple[str, ...]:
+        def default(g: _Group) -> str:
+            return "read_unablated" if g.read else "pointer_only"
+
+        return tuple(g.name for g in touched if verdict.get(id(g), default(g)) == kind)
+
+    unablated = of("read_unablated")
+    label = MEASURED_LABEL
+    if unablated:
+        why = "the forward budget ran out" if exhausted else "outside groups="
+        label = f"{MEASURED_LABEL}; {len(unablated)} read groups not ablated ({why})"
     return ReachReport(
-        tuple(reached), tuple(diagnostic), tuple(w.name for w in never), inputs_digest
+        of("reached"),
+        of("read_without_effect"),
+        tuple(g.name for g in never),
+        inputs_digest,
+        label,
+        pointer_only=of("pointer_only"),
+        read_unablated=unablated,
+        error=of("error"),
     )
