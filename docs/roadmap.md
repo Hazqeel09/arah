@@ -238,6 +238,88 @@ Each comes as a one-off script. None records which donor weights were used, why,
 
 Licensing is out of scope. The project using arah owns license compliance for its donors; arah records only donor provenance (digests and sources).
 
+## Phase 8: Run it like training, so a mid-tier LLM can build an outstanding model (⬜)
+
+**The goal.** Weight authoring should feel like training. You set the limits, arah runs in **epochs**, and you watch the **curves**. arah's guidance, constraints and feedback carry the intelligence, so a fast, cheap model such as DeepSeek V4 Flash can still produce excellent models.
+
+**What the evidence says, honestly.**
+- **No published work yet shows a mid-tier model matching a frontier model at weight-space programming.** On [WeightBench](https://arxiv.org/abs/2611.18553), DeepSeek v4-flash scored 0.215 against Opus 0.535, and 0 on writing networks from scratch. About a third of its runs were quarantined for breaking rules, not for lacking skill.
+- **In evaluator-driven search, strong harnesses do let cheap models match frontier results.** Examples: [LEVI](https://arxiv.org/abs/2605.09764) on a 30B model, ThetaEvolve, [ACE](https://arxiv.org/abs/2510.04618), [RelayEvolve](https://arxiv.org/abs/2608.05651), and FrugalEvo reaching the state of the art for $0.55.
+- **Interface design matters as much as model choice.** In [SWE-agent](https://arxiv.org/abs/2405.15793), the linter and the windowed viewer alone moved results 15 → 18%. A study of 39 open models found transport failures (36%) outweigh capability failures (17%) ([2609.21341](https://arxiv.org/abs/2609.21341)).
+- **arah therefore shapes authoring as structured search.** It removes failure modes and then **measures** whether the gap closes, without assuming it will.
+
+**Design.**
+
+1. **`arah.run(...)` and `arah.Loop(...)`, the training loop for written weights.**
+   - **Budget.** `arah.Budget` caps epochs, edits, forward passes, gate examples, LLM tokens, USD, wall time and holdout checks.
+   - **Epoch.** An epoch is one synchronous generation with a fixed resource quantum, measured by default in tokens, because proposals vary 16k–39k tokens each ([2610.23977](https://arxiv.org/abs/2610.23977)).
+   - **Per-epoch cycle.** Each epoch runs: deterministic brief → K proposals → cascade → gate → commit → ledger compaction → curves → stopping check.
+   - **Decision points.** All decisions happen at epoch boundaries, so optional stopping stays valid.
+2. **A structured action interface where breaking the rules is impossible by construction.**
+   - **Actions.** The typed actions are `inspect` (bounded, paginated views), `probe` (the only way to run a forward pass, metered), `propose` (small value-relative overlays with a reason and expected effect), `submit`, `note` and `finish` (`done | no_fix_found | impossible`).
+   - **Validation.** Each action is checked before it runs. Bad actions get a fix-it error saying what to do next.
+   - **State header.** Every response ends with one line of state.
+   - **Strong models.** A sandboxed Python kernel is available as an opt-in mode for strong models only.
+3. **Three data tiers.**
+   - **Practice** gives rich feedback.
+   - **Gate** gives a decision plus a coarse bucket ([REUSE](https://arxiv.org/abs/2609.33180); [one-bit feedback](https://arxiv.org/abs/2606.11045)).
+   - **Holdout** is sealed and shows only pass/fail markers.
+
+   The model never sees gate items or holdout data.
+4. **A cascade, then an anytime-valid commit.**
+   - **Cascade.** Checks run from cheapest rejection to most expensive: static checks, contracts, practice probe, gate, holdout, ordered by Smith's rule from the formal catalogue.
+   - **Survivors.** Successive halving inside the gate decides which candidates continue.
+   - **Commit.** A commit requires a paired e-process to beat **both** the incumbent **and** a matched random overlay.
+   - **False commits.** The false-commit rate is controlled across the whole run with online e-value FDR (e-LOND).
+5. **Control arms on every run.**
+   - **Random search.** A matched-budget random-search arm runs alongside.
+   - **Independent sampling.** An independent-sampling arm runs at token parity.
+   - **Scripted baseline.** An optional scripted baseline can be added.
+
+   In replications, random edits often came close to LLM edits ([wsplab](https://github.com/Ahmedn1/wsplab)), so a run claims nothing until it beats these.
+6. **Search structure that weak models need.**
+   - **Frontier.** The frontier is a Pareto set of the best recipes, with branches as islands. It is shown in ascending score order with the best last ([OPRO](https://arxiv.org/abs/2309.03409)).
+   - **Novelty.** Near-duplicate proposals are rejected by edit signature. Diversity was the largest ablation effect in LEVI.
+   - **Proposals.** K small proposals are made per epoch.
+   - **Escalation.** Optional escalation to a stronger model happens only on stagnation. The default is single-model.
+7. **Deterministic memory, written by arah, not the weak model.**
+   - **The brief.** The per-epoch brief is built from the ledger: state, frontier, *do-not-repeat* failure signatures, lessons with helpful/harmful counts, unexplored regions, last-epoch funnel, and failing practice items.
+   - **Size.** It is bounded, and older history collapses.
+   - **Why.** Self-reflection only works for stronger models ([Reflexion](https://arxiv.org/abs/2303.11366); [ACE](https://arxiv.org/abs/2510.04618)).
+   - **Repeats and usage.** Exact repeats of failed edits are blocked. Whether the model actually used the brief is measured.
+8. **arah does the arithmetic; the LLM chooses structure.**
+   - **arah's job.** Numeric fitting is done by arah: closed forms, guarded sweeps, and exact constructions.
+   - **The LLM's job.** The LLM decides *where* and *what kind*.
+   - **Why.** Weak models fail at writing numbers from scratch.
+9. **Honest curves.**
+   - **Plotted per epoch.** Each epoch plots:
+     - gate best-so-far;
+     - control-arm best-so-far as a band;
+     - a *selection-deflated* best (labelled heuristic);
+     - sealed holdout ✓/✗ markers;
+     - practice best;
+     - the cascade funnel;
+     - e-values;
+     - budget burn;
+     - diversity;
+     - edit size and diff alarms;
+     - claim status;
+     - memory use.
+   - **X-axes.** X-axes are epochs, tokens and forward passes. The area under the best-so-far-vs-cost curve is reported.
+   - **Outputs.** The JSONL ledger is the source of truth, with TensorBoard event files and an offline single-file HTML report. Every number traces to a ledger record. No hosted service is needed.
+10. **Principled stopping.**
+    - **When a run stops.** A run stops at the first of: a hard cap; patience; the value-of-information ceiling (√(Δ²+σ̃²)−Δ)/2 falling below the marginal cost; e-process futility; or holdout checks exhausted.
+    - **Before a run.** A preflight planner tells you how many candidates your budget can actually decide.
+11. **Evaluator hardening.** Winners are re-executed. Scoring is exact or interval-based. Degenerate solutions are checked for. AlphaEvolve-style systems are known to exploit verifiers ([Tao, 2025](https://terrytao.wordpress.com/2025/11/05/mathematical-exploration-and-discovery-at-scale/)), and one reported "5×" speedup was really 1.02×.
+12. **arah-bench: proving the claim, not asserting it.**
+    - **Tasks.** Frozen tasks, regenerated per seed: planted faults, write-from-spec, policy steer-out, localized LM edits, and **null tasks** (fault-free models, impossible edits).
+    - **Grid.** The grid crosses model tiers × harnesses (naive kernel, arah-full, ablations) × controls.
+    - **Budgets.** Tokens, forward passes and gate examples are matched, with the same scaffold and sample count throughout. At least 5 seeds per cell.
+    - **Pre-registered claim.** "Harness X lets model Y reach Z" holds only if all of these hold:
+      - Y with X is non-inferior to a frontier model with a naive harness on the sealed holdout;
+      - it beats random search on each task;
+      - its false-commit rate on null tasks is no higher than the frontier's.
+
 ---
 
 ## What arah does not claim
