@@ -5,6 +5,7 @@ memory, the float64-GEMM exact matmul and CPU/CUDA agreement."""
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import sys
 import textwrap
@@ -18,9 +19,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from tests.test_exact import FORMATS, decode, finite_bits, random_f64, tensor_from_bits
 
-from arah import _exact
+from arah import _exact, _fpenv
 from arah._exact import (
     Dyadic,
+    ExactNorms,
     ExactSum,
     ExactSumSq,
     exact_abs_sums,
@@ -32,7 +34,7 @@ from arah._exact import (
     matmul_exact,
     sqrt_ratio,
 )
-from arah.errors import CompressionError
+from arah.errors import CanonicalFormError, CompressionError, UnsupportedPlatformError
 
 F64_MAX = 1.7976931348623157e308
 TINY = 5e-324
@@ -556,3 +558,223 @@ def test_cuda_matmul_equals_cpu_and_oracle() -> None:
         hi_o, lo_o = _exact._matmul_exact_int64(u, v)
         assert torch.equal(hi.cpu(), hi_o)
         assert torch.equal(lo.cpu(), lo_o)
+
+
+# --------------------------------------------------------------------------------------
+# Fix round 2: DGEMM environment, ExactNorms invariants, bounded matmul memory
+
+
+def test_matmul_tiles_match_oracle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_exact, "MATMUL_TILE", 3)
+    u, v = _f16(3, (7, 40)), _f16(4, (40, 8))
+    hi, lo = matmul_exact(u.t().contiguous().t(), v)  # strided input too
+    hi_o, lo_o = _exact._matmul_exact_int64(u, v)
+    assert torch.equal(hi, hi_o)
+    assert torch.equal(lo, lo_o)
+
+
+def test_inexact_dgemm_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    def float32_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return (a.float() @ b.float()).double()  # loses bits like an emulated DGEMM
+
+    monkeypatch.setattr(_fpenv, "_DGEMM_OK", set())
+    monkeypatch.setattr(_fpenv, "_raw_dgemm", float32_gemm)
+    for call in (
+        lambda: _fpenv.check_dgemm("cpu"),
+        lambda: matmul_exact(_f16(1, (2, 3)), _f16(2, (3, 2))),
+    ):
+        with pytest.raises(UnsupportedPlatformError) as e:
+            call()
+        assert e.value.code == "fp.dgemm_not_ieee"
+        assert "CUBLAS_EMULATE_DOUBLE_PRECISION" in str(e.value)
+    assert not _fpenv._DGEMM_OK  # a failure is never cached
+
+
+def _counting_gemm(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real = _fpenv._raw_dgemm
+
+    def counting(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        calls.append(str(a.device))
+        return real(a, b)
+
+    monkeypatch.setattr(_fpenv, "_DGEMM_OK", set())
+    monkeypatch.setattr(_fpenv, "_raw_dgemm", counting)
+    return calls
+
+
+def test_dgemm_self_check_runs_once_per_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _counting_gemm(monkeypatch)
+    n_cases = len(_fpenv._dgemm_cases())
+    _fpenv.check_dgemm("cpu")
+    _fpenv.check_dgemm(torch.device("cpu"))
+    assert len(calls) == n_cases
+    u, v = _f16(1, (2, 3)), _f16(2, (3, 2))
+    matmul_exact(u, v)
+    matmul_exact(u, v)
+    assert len(calls) == n_cases + 2 * 4  # no new self-check: four limb GEMMs per call
+
+
+@pytest.mark.cuda
+def test_dgemm_self_check_runs_once_per_cuda_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not HAS_CUDA:
+        pytest.skip("CUDA unavailable")
+    calls = _counting_gemm(monkeypatch)
+    n_cases = len(_fpenv._dgemm_cases())
+    _fpenv.check_dgemm("cpu")
+    _fpenv.check_dgemm("cuda")
+    _fpenv.check_dgemm("cuda:0")
+    _fpenv.check_dgemm(torch.device("cuda", 0))
+    assert len(calls) == 2 * n_cases
+    assert sum(c.startswith("cuda") for c in calls) == n_cases
+
+
+_EMULATION_PROBE = textwrap.dedent(
+    """
+    import sys, torch
+    from arah import _exact, _fpenv
+    from arah.errors import UnsupportedPlatformError
+
+    u = torch.randn(16, 9000).half().cuda()
+    v = torch.randn(9000, 16).half().cuda()
+    codes = []
+    for fast_path in (True, False):
+        if not fast_path:  # the self-check alone must still catch the emulation
+            _fpenv.DGEMM_EMULATION_ENV_PREFIXES = ()
+        try:
+            _exact.matmul_exact(u, v)
+            codes.append("computed")
+        except UnsupportedPlatformError as e:
+            codes.append(e.code)
+    print(" ".join(codes))
+    """
+)
+
+
+@pytest.mark.cuda
+def test_cublas_emulation_is_refused() -> None:
+    if not HAS_CUDA:
+        pytest.skip("CUDA unavailable")
+    env = dict(os.environ)
+    env.update(
+        CUBLAS_EMULATE_DOUBLE_PRECISION="1",
+        CUBLAS_EMULATION_STRATEGY="eager",  # "performant" does not engage on this GPU
+        CUBLAS_FIXEDPOINT_EMULATION_MANTISSA_BIT_COUNT="24",
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", _EMULATION_PROBE],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=600,
+    )
+    assert out.returncode == 0, out.stderr
+    fast, slow = out.stdout.split()
+    assert fast == "fp.dgemm_emulation"
+    # cuBLAS honours the variables only where it implements the emulation; where it does
+    # (this RTX 3090 with cuBLAS 13 does), the self-check refuses, and it must never compute
+    # a wrong product either way
+    assert slow in ("fp.dgemm_not_ieee", "computed")
+    if slow == "computed":
+        pytest.skip("this cuBLAS ignores the emulation variables")
+
+
+def test_low_precision_matmul_flags() -> None:
+    _fpenv.check_low_precision_matmul(torch.float64)  # never affected
+    saved = (
+        torch.backends.cuda.matmul.allow_tf32,
+        torch.backends.cudnn.allow_tf32,
+        torch.get_float32_matmul_precision(),
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+    )
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            _fpenv.check_low_precision_matmul(dtype)
+        torch.backends.cudnn.allow_tf32 = True
+        with pytest.raises(UnsupportedPlatformError, match=r"cudnn\.allow_tf32") as e:
+            _fpenv.check_low_precision_matmul(torch.float32)
+        assert e.value.code == "fp.low_precision_matmul"
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("high")
+        with pytest.raises(UnsupportedPlatformError, match="'high'"):
+            _fpenv.check_low_precision_matmul(torch.float32)
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+        with pytest.raises(UnsupportedPlatformError, match="bf16"):
+            _fpenv.check_low_precision_matmul(torch.bfloat16)
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+        with pytest.raises(UnsupportedPlatformError, match="fp16"):
+            _fpenv.check_low_precision_matmul(torch.float16)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = saved[0]
+        torch.backends.cudnn.allow_tf32 = saved[1]
+        torch.set_float32_matmul_precision(saved[2])
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = saved[3]
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = saved[4]
+
+
+def test_exact_norms_refuse_tampering() -> None:
+    gen = torch.Generator().manual_seed(5)
+    ref = torch.randn(6, 9, generator=gen)
+    norms = exact_diff_norms(ref, ref.to(torch.bfloat16))
+    good = norms.to_json()
+    assert ExactNorms.from_json(good) == norms
+    other = "schur" if norms.spectral_bound == "frobenius" else "frobenius"
+    half = (norms.spectral_upper * Dyadic(1, -1)).to_json()
+    tampered = [
+        {**good, "spectral_upper": half},  # not a bound any more
+        {**good, "spectral_bound": other},  # wrong label
+        {**good, "max_abs": (norms.l1 + Dyadic(1, 0)).to_json()},  # max_abs > l1
+        {**good, "fro_sq": Dyadic(0, 0).to_json()},  # max_abs**2 > fro_sq
+        {**good, "l1": Dyadic(0, 0).to_json()},
+    ]
+    for bad in tampered:
+        with pytest.raises(CanonicalFormError):
+            ExactNorms.from_json(bad)
+    with pytest.raises(CompressionError, match="from_norms"):
+        ExactNorms(norms.fro_sq, norms.max_abs, norms.l1, norms.linf, Dyadic(1, -2000), "schur")
+
+
+_MATMUL_MEMORY_PROBE = textwrap.dedent(
+    """
+    import sys, torch
+    from arah import _exact
+
+    def hwm_mb():
+        for line in open("/proc/self/status"):
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024
+        raise SystemExit("no VmHWM")
+
+    n = int(sys.argv[1])
+    u = torch.randn(n, n).half()
+    v = torch.randn(n, n).half()
+    _exact.matmul_exact(u[:2, :2], v[:2, :2])  # warm up
+    with open("/proc/self/clear_refs", "w") as f:
+        f.write("5")
+    base = hwm_mb()
+    hi, lo = _exact.matmul_exact(u, v)
+    outputs = 2 * n * n * 8 / 2**20
+    print(f"{hwm_mb() - base - outputs:.0f}")
+    """
+)
+
+
+def test_matmul_memory_is_bounded() -> None:
+    n = 2048
+    out = subprocess.run(
+        [sys.executable, "-c", _MATMUL_MEMORY_PROBE, str(n)],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    assert out.returncode == 0, out.stderr
+    extra = float(out.stdout)
+    # the inputs are 8 MiB each; int64 limbs of both factors alone would be 128 MiB
+    assert extra < 250, f"matmul_exact used {extra} MiB of scratch beyond its outputs"

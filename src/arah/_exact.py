@@ -36,7 +36,8 @@ and assembled from bits, so it is independent of the floating-point environment 
 :func:`exact_diff` and :func:`exact_diff_norms` use float operations (an exact upcast,
 TwoSum); on CPU they run under :func:`arah._fpenv.exact_fp`, which refuses to compute with
 subnormals flushed. :func:`matmul_exact` uses float64 GEMMs on integers only, which no
-flush mode can change.
+flush mode can change, after :func:`arah._fpenv.check_dgemm` has verified that the DGEMM is
+IEEE (cuBLAS can silently emulate it).
 
 Non-finite values (NaN, infinities) are refused by default with a
 :class:`~arah.errors.CompressionError` (code ``compress.nonfinite``) naming the first
@@ -76,7 +77,7 @@ from typing import Any, Literal, overload
 
 import torch
 
-from arah._fpenv import exact_fp
+from arah._fpenv import check_dgemm, dgemm, exact_fp
 from arah.errors import CanonicalFormError, CompressionError, RecipeError
 from arah.tensor_id import dtype_name
 
@@ -87,6 +88,7 @@ __all__ = [
     "GROUP_LIMIT",
     "MATMUL_INNER_CHUNK",
     "MATMUL_MAX_INNER",
+    "MATMUL_TILE",
     "Dyadic",
     "ExactNorms",
     "ExactSum",
@@ -116,8 +118,13 @@ MATMUL_MAX_INNER = 1 << 22
 products below ``2**62``)."""
 
 MATMUL_INNER_CHUNK = 1 << 13
-"""Inner-dimension slice of each float64 GEMM in :func:`matmul_exact` (keeps every partial
-sum below ``2**53``, so the GEMM is exact)."""
+"""Largest inner-dimension slice of each float64 GEMM in :func:`matmul_exact` (keeps every
+partial sum below ``2**53``, so the GEMM is exact)."""
+
+MATMUL_TILE = 512
+"""Output rows and columns per tile of :func:`matmul_exact`; with inner slices of at most
+``2**19 / MATMUL_TILE`` it bounds the scratch memory to about 100 MiB, whatever the
+sizes."""
 
 DYADIC_MAX_BITS = 1 << 16
 """Largest numerator bit length of a :class:`Dyadic` (exact norms of any real tensor need a
@@ -1515,14 +1522,27 @@ class ExactNorms:
                 f"{self.spectral_bound!r:.100}",
                 "compress.dyadic",
             )
+        # the norms of any matrix satisfy these; a stored record that does not was tampered
+        # with or computed wrongly, and its spectral bound might not be a bound
+        if self.max_abs * self.max_abs > self.fro_sq:
+            raise _err("ExactNorms: max_abs**2 exceeds fro_sq", "compress.dyadic")
+        if self.max_abs > self.l1 or self.max_abs > self.linf:
+            raise _err("ExactNorms: max_abs exceeds l1 or linf", "compress.dyadic")
+        upper, bound = _spectral_bound(self.fro_sq, self.l1, self.linf)
+        if self.spectral_upper != upper or self.spectral_bound != bound:
+            raise _err(
+                f"ExactNorms: spectral_upper {self.spectral_upper.to_json()} "
+                f"({self.spectral_bound}) is not min(ceil_sqrt(l1 * linf), ceil_sqrt(fro_sq)) "
+                f"= {upper.to_json()} ({bound})",
+                "compress.dyadic",
+                "build ExactNorms with ExactNorms.from_norms",
+            )
 
     @classmethod
     def from_norms(cls, fro_sq: Dyadic, max_abs: Dyadic, l1: Dyadic, linf: Dyadic) -> ExactNorms:
         """The norms with ``spectral_upper`` the smaller of the Schur and Frobenius bounds."""
-        schur, frob = _ceil_sqrt(l1 * linf), _ceil_sqrt(fro_sq)
-        if schur < frob:
-            return cls(fro_sq, max_abs, l1, linf, schur, "schur")
-        return cls(fro_sq, max_abs, l1, linf, frob, "frobenius")
+        upper, bound = _spectral_bound(fro_sq, l1, linf)
+        return cls(fro_sq, max_abs, l1, linf, upper, bound)
 
     def to_json(self) -> dict[str, Any]:
         """Every norm as its :meth:`Dyadic.to_json` form, plus ``spectral_bound``."""
@@ -1554,6 +1574,15 @@ class ExactNorms:
 
 
 _NORM_KEYS = ("fro_sq", "max_abs", "l1", "linf", "spectral_upper")
+
+
+def _spectral_bound(
+    fro_sq: Dyadic, l1: Dyadic, linf: Dyadic
+) -> tuple[Dyadic, Literal["schur", "frobenius"]]:
+    """The smaller of the Schur and Frobenius bounds of the spectral norm (Frobenius on a
+    tie), each an exact dyadic ceiling of a square root."""
+    schur, frob = _ceil_sqrt(l1 * linf), _ceil_sqrt(fro_sq)
+    return (schur, "schur") if schur < frob else (frob, "frobenius")
 
 
 def _matrix_shape(shape: tuple[int, ...]) -> tuple[int, int]:
@@ -1606,11 +1635,20 @@ def exact_diff_norms(ref: torch.Tensor, approx: torch.Tensor) -> ExactNorms:
 # Exact fp16 matrix product
 
 
-def _f16_scaled(t: torch.Tensor, what: str) -> torch.Tensor:
+def _refuse_f16_nonfinite(t: torch.Tensor, what: str) -> None:
+    """Refuse a NaN or infinity in a float16 matrix, chunk by chunk over its strides."""
+    shape, n, step = tuple(t.shape), t.numel(), _chunk_elements()
+    for lo in range(0, n, step):
+        piece = _flat_range(t, lo, min(n, lo + step))
+        bad = _nonfinite_mask(_float_bits(piece), torch.float16)
+        _refuse_nonfinite(bad, piece, _flat_locate(lo, shape), what)
+
+
+def _f16_scaled(t: torch.Tensor, what: str, *, check: bool = True) -> torch.Tensor:
     """float16 -> int64 ``t * 2**24`` exactly (``|.| < 2**40``), decoded from the bits."""
+    if check:
+        _refuse_f16_nonfinite(t, what)
     bits = t.contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
-    bad = _nonfinite_mask(bits, torch.float16)
-    _refuse_nonfinite(bad.reshape(-1), t.reshape(-1), lambda i: _unravel(i, tuple(t.shape)), what)
     biased = (bits >> 10) & 0x1F
     frac = bits & 0x3FF
     m = torch.where(biased > 0, frac | 0x400, frac)
@@ -1688,6 +1726,12 @@ def _matmul_exact_int64(
     return _combine(u1 @ v1, u1 @ v0, u0 @ v1, u0 @ v0)  # each |.| <= r * 2**40 <= 2**62
 
 
+def _f64_limbs(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The two signed 20-bit limbs of a (checked) float16 block, as exact float64."""
+    hi, lo = _split20(_f16_scaled(t, "", check=False))
+    return hi.to(torch.float64), lo.to(torch.float64)
+
+
 def matmul_exact(u_f16: torch.Tensor, v_f16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """``(hi, lo)``, float64 tensors with ``hi + lo == U @ V`` exactly and ``hi`` the float64
     nearest ``U @ V``, for float16 matrices ``U`` (m x r) and ``V`` (r x n) on CPU or CUDA
@@ -1697,31 +1741,47 @@ def matmul_exact(u_f16: torch.Tensor, v_f16: torch.Tensor) -> tuple[torch.Tensor
 
     * each fp16 value times ``2**24`` is an integer ``w`` with ``|w| < 2**40`` (the largest
       fp16, 65504, is below ``2**16``; the smallest subnormal is ``2**-24``);
-    * ``w = w1 * 2**20 + w0`` with signed limbs ``|w1|, |w0| < 2**20``, so every limb
-      product is an integer below ``2**40`` in magnitude;
-    * the inner dimension is cut into slices of :data:`MATMUL_INNER_CHUNK` ``= 2**13``: each
-      entry of a slice's float64 GEMM is a sum of at most ``2**13`` such products, so every
-      partial sum, in any order and with or without fused multiply-add, is an integer below
-      ``2**53`` and therefore exact in float64 (assuming an IEEE float64 GEMM: torch's CPU
-      BLAS and cuBLAS DGEMM, which use neither Strassen-like algorithms nor reduced
-      precision for float64);
-    * the slices' results are converted to int64 exactly and summed: at most
-      ``2**22 / 2**13 = 2**9`` slices, so every sum stays below ``2**62``
-      (``r <= MATMUL_MAX_INNER``);
+    * ``w = w1 * 2**20 + w0`` with signed limbs ``|w1|, |w0| <= 2**20 - 1``, so every limb
+      product is an integer of magnitude below ``2**40``;
+    * the inner dimension is cut into slices of at most :data:`MATMUL_INNER_CHUNK`
+      ``= 2**13``: each entry of a slice's float64 GEMM is a sum of at most ``2**13`` such
+      products, so every partial sum, in any order and with or without fused multiply-add,
+      is an integer below ``2**53`` and therefore exact in float64, provided the GEMM is an
+      IEEE float64 GEMM. That is checked, not assumed: every product goes through
+      :func:`arah._fpenv.dgemm`, which refuses emulated or non-IEEE DGEMMs
+      (``fp.dgemm_emulation``, ``fp.dgemm_not_ieee``);
+    * the slices' results are converted to int64 exactly and summed: whatever the slicing,
+      each sum is at most ``r (2**20 - 1)**2 < 2**62`` (``r <= MATMUL_MAX_INNER = 2**22``);
     * the four limb products are carry-combined into the exact ``U @ V * 2**48`` and split
       into two exact float64 values, renormalized with TwoSum.
 
-    Raises ``compress.nonfinite`` for NaN or infinity and ``compress.input`` for bad
-    shapes, dtypes, devices or ``r > MATMUL_MAX_INNER``.
+    The output is computed in tiles of :data:`MATMUL_TILE` rows and columns, decoding the
+    factors slice by slice, so scratch memory stays bounded whatever the sizes (besides the
+    two float64 outputs). Raises ``compress.nonfinite`` for NaN or infinity and
+    ``compress.input`` for bad shapes, dtypes, devices or ``r > MATMUL_MAX_INNER``.
     """
     u, v = _check_matmul(u_f16, v_f16)
-    u1, u0, v1, v0 = _matmul_limbs(u, v)
+    check_dgemm(u.device)  # before any work on the device
+    _refuse_f16_nonfinite(u, "matmul_exact (U)")
+    _refuse_f16_nonfinite(v, "matmul_exact (V)")
     m, r, n = u.shape[0], u.shape[1], v.shape[1]
-    sums = [torch.zeros(m, n, dtype=torch.int64, device=u.device) for _ in range(4)]
-    pairs = ((u1, v1), (u1, v0), (u0, v1), (u0, v0))
-    for k0 in range(0, r, MATMUL_INNER_CHUNK):
-        k1 = min(r, k0 + MATMUL_INNER_CHUNK)
-        for acc, (x, y) in zip(sums, pairs, strict=True):
-            part = x[:, k0:k1].to(torch.float64) @ y[k0:k1].to(torch.float64)
-            acc += part.to(torch.int64)  # integral and below 2**53: exact
-    return _combine(*sums)
+    hi = torch.empty(m, n, dtype=torch.float64, device=u.device)
+    lo = torch.empty(m, n, dtype=torch.float64, device=u.device)
+    tile = max(1, MATMUL_TILE)
+    inner = max(1, min(MATMUL_INNER_CHUNK, (1 << 19) // tile))
+    for i0 in range(0, m, tile):
+        i1 = min(m, i0 + tile)
+        for j0 in range(0, n, tile):
+            j1 = min(n, j0 + tile)
+            sums = [
+                torch.zeros(i1 - i0, j1 - j0, dtype=torch.int64, device=u.device) for _ in range(4)
+            ]
+            for k0 in range(0, r, inner):
+                k1 = min(r, k0 + inner)
+                u1, u0 = _f64_limbs(u[i0:i1, k0:k1])
+                v1, v0 = _f64_limbs(v[k0:k1, j0:j1])
+                pairs = ((u1, v1), (u1, v0), (u0, v1), (u0, v0))
+                for acc, (x, y) in zip(sums, pairs, strict=True):
+                    acc += dgemm(x, y).to(torch.int64)  # integral and below 2**53: exact
+            hi[i0:i1, j0:j1], lo[i0:i1, j0:j1] = _combine(*sums)
+    return hi, lo
