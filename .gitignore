@@ -10,3 +10,6 @@ dist/
 build/
 .hypothesis/
 .claude/
+benchmarks/out/
+benchmarks/inh7a/*.local.json
+.venv-bench/
