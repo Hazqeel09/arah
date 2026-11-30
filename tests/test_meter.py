@@ -14,9 +14,10 @@ import pytest
 import torch
 from torch import nn
 
-from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
+from arah._canonical import canonical_dumps, canonical_loads
 from arah.errors import ArahError, BudgetError, ForwardBudgetError, RoleError
 from arah.meter import (
+    Canonicalizer,
     DatasetRef,
     DoFLedger,
     ExposureLedger,
@@ -255,10 +256,13 @@ def test_check_roles_item_ids_must_match_refs() -> None:
 # --- exposure ledger ---------------------------------------------------------------------
 
 
-def _durable(led: ExposureLedger, path: Path) -> ExposureLedger:
-    """Save ``led`` to ``path`` and read it back: the only way to a ``loaded`` ledger."""
-    led.save(path)
-    return ExposureLedger.load(path, canonicalize=led.canonicalizer)
+def _durable(led: ExposureLedger, path: Path, *, anchor: bool = True) -> ExposureLedger:
+    """Save ``led`` to ``path`` and read it back: the only way to a ``loaded`` ledger.
+    With ``anchor`` the saved head is passed as the anchor (as if recorded in a manifest)."""
+    head = led.save(path)
+    return ExposureLedger.load(
+        path, canonicalize=led.canonicalizer, digest=head if anchor else None
+    )
 
 
 def test_ledger_counts_per_decision() -> None:
@@ -319,7 +323,7 @@ def test_register_checks_items_and_names() -> None:
     with pytest.raises(RoleError) as ei:
         led.register(_ref("p", "evaluation", _items("a")), _items("a"))
     assert ei.value.code == "role.conflict"
-    assert len(led.to_json()["events"]) == 1
+    assert [e["op"] for e in led.to_json()["events"]] == ["items", "register"]
 
 
 def test_sealed_panels_refuse_decision_queries(tmp_path: Path) -> None:
@@ -363,12 +367,12 @@ def test_session_ledger_never_issues_held_out_or_fresh(tmp_path: Path) -> None:
     assert ExposureLedger.from_json(led.to_json()).provenance == "session"
     loaded = _durable(led, tmp_path / "l.json")
     assert loaded.provenance == "loaded"
+    head_before = loaded.head
     lab2 = loaded.label(ev, best, earliest_item_date="2026-01-01")
     assert (lab2.label, lab2.provenance) == ("held-out", "loaded")
-    assert (lab2.queries_total, lab2.exposed_items) == (0, 0)
-    before = loaded.to_json()
-    before["events"] = before["events"][:-1]
-    assert lab2.ledger_digest == canonical_digest(before)
+    assert (lab2.queries_total, lab2.exposed_items, lab2.anchored) == (0, 0, True)
+    assert lab2.ledger_digest == head_before == loaded.labels()[-1].ledger_digest
+    assert lab2.ledger_digest != loaded.head  # the head moved on by the label event
 
 
 def test_unknown_exposure_never_held_out(tmp_path: Path) -> None:
@@ -448,10 +452,12 @@ def test_case_study_rebundled_tuning_items_refused(tmp_path: Path) -> None:
         )
     assert ei2.value.code == "role.overlap"
 
-    # the fresh remainder is labellable
+    # the fresh remainder is labellable, but registered after the decisions it is at best
+    # fresh-to-author: a panel picked after seeing results is not a held-out panel
     fresh = _ref("fresh-only", "evaluation", gen_ids[4:])
     led.register(fresh, gen_ids[4:])
-    assert led.label(fresh, best_case, earliest_item_date="2026-01-01").label == "held-out"
+    lab = led.label(fresh, best_case, earliest_item_date="2026-01-01")
+    assert (lab.label, lab.anchored) == ("fresh-to-author", False)
 
 
 def test_renamed_item_keeps_exposure() -> None:
@@ -494,7 +500,8 @@ def test_reordered_json_escapes_raw_identity_but_not_a_canonicalizer(tmp_path: P
 
     raw = run(ExposureLedger(), tmp_path / "raw.json")
     ev = _ref("eval", "evaluation", [raw.item_digest(reordered)])
-    assert raw.label(ev, best, earliest_item_date="2026-01-01").label == "held-out"  # escaped
+    assert raw.exposure(ev).exposed_items == 0  # escaped: raw bytes differ
+    assert raw.label(ev, best, earliest_item_date="2026-01-01").label == "fresh-to-author"
 
     canon = run(ExposureLedger(canonicalize=canonical_json_item), tmp_path / "canon.json")
     ev2 = _ref("eval", "evaluation", [canon.item_digest(reordered)])
@@ -571,21 +578,27 @@ def test_ledger_json_roundtrip_strict() -> None:
     assert back.counts(sel) == led.counts(sel)
     assert back.labels() == led.labels()
     events = d["events"]
-    query = events[1]
+    ops = [e["op"] for e in events]
+    assert ops == ["items", "register", "query", "items", "query", "items", "register", "label"]
+    assert events[2]["items"] == "all"  # a whole-panel query stores no item list
+    assert events[4]["items"] == events[3]["digest"]  # a partial read names an interned list
     with pytest.raises(RoleError):
         ExposureLedger.from_json({**d, "extra": 1})
     with pytest.raises(RoleError):
         ExposureLedger.from_json({**d, "version": "arah-exposure-v0"})
-    for bad in (
-        {**query, "items": [*query["items"], item_digest(b"zz")]},
-        {**query, "kind": "report"},
-        {**query, "extra": 1},
-        {"op": "forget"},
-        {**events[-1], "exposed_items": 2},
-        {**events[-1], "label": "held_out"},
-        {**events[-1], "queries_total": 7},
+    for i, bad in (
+        (2, {**events[2], "items": events[0]["digest"]}),  # whole panel must say "all"
+        (2, {**events[2], "items": item_digest(b"zz")}),
+        (2, {**events[2], "kind": "report"}),
+        (2, {**events[2], "extra": 1}),
+        (3, {**events[3], "items": events[0]["items"]}),
+        (1, {"op": "forget"}),
+        (7, {**events[7], "exposed_items": 2}),
+        (7, {**events[7], "label": "held_out"}),
+        (7, {**events[7], "queries_total": 7}),
+        (7, {**events[7], "ledger_digest": "0" * 64}),
+        (7, {**events[7], "anchored": 1}),
     ):
-        i = events.index(query) if "decision" in bad else len(events) - 1
         with pytest.raises(RoleError):
             ExposureLedger.from_json({**d, "events": [*events[:i], bad, *events[i + 1 :]]})
 
@@ -597,20 +610,22 @@ def test_load_refuses_tampering_and_pins_digest(tmp_path: Path) -> None:
     led.register(sel, ids)
     path = tmp_path / "l.json"
     pinned = led.save(path)
+    assert pinned == led.head
     assert ExposureLedger.load(path, digest=pinned).provenance == "loaded"
+    # a wrong anchor
     with pytest.raises(RoleError) as ei:
         ExposureLedger.load(path, digest="0" * 64)
     assert ei.value.code == "role.corrupt"
-    text = path.read_text()
-    path.write_text(text.replace('"op":"register"', '"op":"register" '))
-    with pytest.raises(RoleError) as ei2:
-        ExposureLedger.load(path)
-    assert ei2.value.code == "role.corrupt"
-    doc = json.loads(text)
-    doc["ledger"]["events"] = []
-    path.write_text(json.dumps(doc, sort_keys=True, separators=(",", ":")))
-    with pytest.raises(RoleError, match="pinned digest"):
-        ExposureLedger.load(path)
+    text = path.read_bytes()
+    for broken in (
+        text.replace(b'["r",', b'["r", '),  # not canonical
+        text[:-1],  # incomplete last line
+        text + b'{"event":{"op":"forget"},"prev":"' + pinned.encode() + b'"}\n',
+    ):
+        path.write_bytes(broken)
+        with pytest.raises(RoleError) as ei2:
+            ExposureLedger.load(path)
+        assert ei2.value.code == "role.corrupt"
     with pytest.raises(RoleError) as ei3:
         ExposureLedger.load(tmp_path / "missing.json")
     assert ei3.value.code == "role.io"
@@ -619,6 +634,166 @@ def test_load_refuses_tampering_and_pins_digest(tmp_path: Path) -> None:
     with pytest.raises(RoleError) as ei4:
         ExposureLedger().save(tmp_path / "other.json")
     assert ei4.value.code == "role.conflict"
+
+
+_BEST = _Exposure("claimed-none", "2020-01-01", evidence="audited data card")
+_LATE = "2026-01-01"
+
+
+def test_empty_save_load_trick_never_held_out(tmp_path: Path) -> None:
+    """Save an empty ledger, load it (even anchored to its head), register a panel: the
+    panel is not in the anchored prefix, so the best label is fresh-to-author."""
+    path = tmp_path / "l.jsonl"
+    head = ExposureLedger().save(path)
+    ids = _items("e1")
+    ev = _ref("ev", "evaluation", ids)
+    for digest in (None, head):
+        led = ExposureLedger.load(path, digest=digest)
+        led.register(ev, ids)
+        lab = led.label(ev, _BEST, earliest_item_date=_LATE)
+        assert (lab.label, lab.anchored) == ("fresh-to-author", False)
+
+
+def test_anchor_must_cover_a_preregistered_panel(tmp_path: Path) -> None:
+    ev_ids, sel_ids = _items("e1", "e2"), _items("s1", "s2")
+    ev, sel = _ref("ev", "evaluation", ev_ids), _ref("sel", "selection", sel_ids)
+    seed = ExposureLedger()
+    seed.register(ev, ev_ids)
+    seed.register(sel, sel_ids)
+    path = tmp_path / "l.jsonl"
+    anchor = seed.save(path)  # recorded in a manifest before the first decision
+    with ExposureLedger.locked(path) as led:
+        for k in range(3):
+            led.query(sel, f"pick-{k}", 2)
+    # the anchor is a prefix head: decisions appended later keep it valid
+    led = ExposureLedger.load(path, digest=anchor)
+    assert led.label(ev, _BEST, earliest_item_date=_LATE).label == "held-out"
+    # without an anchor the best label is fresh-to-author; anchored to the current head it
+    # is held-out too, because the panel was still registered before every decision
+    assert ExposureLedger.load(path).label(ev, _BEST, earliest_item_date=_LATE).label == (
+        "fresh-to-author"
+    )
+    head = ExposureLedger.load(path).head
+    lab = ExposureLedger.load(path, digest=head).label(ev, _BEST, earliest_item_date=_LATE)
+    assert lab.label == "held-out"
+
+
+def test_register_after_decisions_is_not_held_out(tmp_path: Path) -> None:
+    sel_ids, ev_ids = _items("s1"), _items("e1")
+    sel, ev = _ref("sel", "selection", sel_ids), _ref("late-ev", "evaluation", ev_ids)
+    seed = ExposureLedger()
+    seed.register(sel, sel_ids)
+    seed.query(sel, "pick", 1)
+    seed.register(ev, ev_ids)  # chosen after a decision had been taken
+    path = tmp_path / "l.jsonl"
+    head = seed.save(path)
+    led = ExposureLedger.load(path, digest=head)
+    lab = led.label(ev, _BEST, earliest_item_date=_LATE)
+    assert (lab.label, lab.anchored) == ("fresh-to-author", False)
+
+
+def test_tampered_chain_refused(tmp_path: Path) -> None:
+    ids = _items("s1", "s2")
+    sel = _ref("sel", "selection", ids)
+    seed = ExposureLedger()
+    seed.register(sel, ids)
+    path = tmp_path / "l.jsonl"
+    seed.save(path)
+    for k in range(4):
+        seed.query(sel, f"d{k}", 2)
+        anchor = seed.save(path)  # one appended block per decision
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert len(lines) == 6  # header, register block, four decision blocks
+    # erase one decision block from the middle: the next block's prev no longer matches
+    path.write_bytes(b"".join(lines[:3] + lines[4:]))
+    with pytest.raises(RoleError, match="hash chain") as ei:
+        ExposureLedger.load(path)
+    assert ei.value.code == "role.corrupt"
+    # edit a middle decision in place (still canonical JSON): the chain breaks after it
+    path.write_bytes(b"".join([*lines[:3], lines[3].replace(b'"d1"', b'"d0"'), *lines[4:]]))
+    with pytest.raises(RoleError, match="chain") as ei1:
+        ExposureLedger.load(path)
+    assert ei1.value.code == "role.corrupt"
+    # rewrite a middle decision and re-chain everything after it: the chain is consistent
+    # again, but the recorded anchor is no longer in it
+    led = ExposureLedger()
+    led.register(sel, ids)
+    for k in range(4):
+        led.query(sel, "d0" if k == 2 else f"d{k}", 2)
+    path.unlink()
+    led.save(path)
+    assert ExposureLedger.load(path).counts(sel) == {"d0": 2, "d1": 1, "d3": 1}
+    with pytest.raises(RoleError, match="anchor") as ei2:
+        ExposureLedger.load(path, digest=anchor)
+    assert ei2.value.code == "role.corrupt"
+
+
+def test_log_grows_by_a_constant_per_whole_panel_query(tmp_path: Path) -> None:
+    ids = [item_digest(str(i).encode()) for i in range(500)]
+    sel = DatasetRef.of("sel", "selection", ids)
+    led = ExposureLedger()
+    led.register(sel, ids)
+    path = tmp_path / "l.jsonl"
+    led.save(path)
+    base = path.stat().st_size
+    for i in range(2000):
+        led.query(sel, f"d{i % 50}", 500)
+    led.save(path)
+    per_query = (path.stat().st_size - base) / 2000
+    assert per_query < 200, per_query
+    # save appends only the new events: earlier bytes are untouched
+    before = path.read_bytes()
+    led.query(sel, "one-more", 500)
+    led.save(path)
+    after = path.read_bytes()
+    assert after.startswith(before)
+    assert len(after) - len(before) < 300  # one block: the event plus two digests
+    back = ExposureLedger.load(path)
+    assert back.exposure(sel).max_item_queries == 2001
+    assert back.head == led.head
+
+
+def test_lock_and_base_follow_the_real_path(tmp_path: Path) -> None:
+    ids = _items("s1")
+    sel = _ref("sel", "selection", ids)
+    real = tmp_path / "real.jsonl"
+    alias = tmp_path / "alias.jsonl"
+    seed = ExposureLedger()
+    seed.register(sel, ids)
+    seed.save(real)
+    alias.symlink_to(real)
+    with ExposureLedger.locked(alias) as led:
+        led.query(sel, "via-alias", 1)
+    assert (tmp_path / "real.jsonl.lock").exists()
+    assert not (tmp_path / "alias.jsonl.lock").exists()
+    led2 = ExposureLedger.load(alias)
+    led2.query(sel, "saved-via-real", 1)
+    led2.save(real)  # the base read through the alias is the real file's base
+    assert ExposureLedger.load(real).counts(sel) == {"saved-via-real": 1, "via-alias": 1}
+
+
+def _helper_upper(content: bytes) -> bytes:
+    return content.upper()
+
+
+def _helper_lower(content: bytes) -> bytes:
+    return content.lower()
+
+
+_HELPER = _helper_upper
+
+
+def canon_via_helper(content: bytes) -> bytes:
+    """Calls a helper through a module global; the global's binding is in the digest."""
+    return _HELPER(content)
+
+
+def test_canonicalizer_digest_covers_referenced_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = Canonicalizer(canon_via_helper).digest
+    assert Canonicalizer(canon_via_helper).digest == first
+    monkeypatch.setattr(sys.modules[__name__], "_HELPER", _helper_lower)
+    assert Canonicalizer(canon_via_helper).digest != first
+    assert Canonicalizer(canonical_json_item).digest != Canonicalizer(canon_via_helper).digest
 
 
 def test_concurrent_writers_without_lock_conflict(tmp_path: Path) -> None:
@@ -709,7 +884,7 @@ def test_ledger_concurrent_queries_counted_exactly() -> None:
         th.join()
     assert led.counts(sel) == {f"d{t}": 250 for t in range(8)}
     assert led.exposure(sel).max_item_queries == 2000
-    assert len(led.to_json()["events"]) == 2001
+    assert len(led.to_json()["events"]) == 2002
 
 
 def test_label_refuses_impossible_dates() -> None:
