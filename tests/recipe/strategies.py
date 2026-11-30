@@ -108,8 +108,16 @@ def _scale(draw: Draw, shape: Shape, depth: int) -> Construction | None:
     return Scale(draw(floats), build(draw, shape, depth - 1))
 
 
+def _child_list(
+    draw: Draw, shape: Shape, depth: int, min_size: int, max_size: int
+) -> list[Construction]:
+    """A list of children of one shape; reuse it for list-child kinds (Task 5: block...)."""
+    n = draw(st.integers(min_size, max_size))
+    return [build(draw, shape, depth - 1) for _ in range(n)]
+
+
 def _add(draw: Draw, shape: Shape, depth: int) -> Construction | None:
-    return Add(build(draw, shape, depth - 1), build(draw, shape, depth - 1))
+    return Add(tuple(_child_list(draw, shape, depth, 2, 4)))
 
 
 def _neg(draw: Draw, shape: Shape, depth: int) -> Construction | None:

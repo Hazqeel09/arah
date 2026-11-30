@@ -26,6 +26,7 @@ from arah.recipe import (
     full,
     literal,
     one_hot,
+    permutation,
     register,
     registered_kinds,
     to_json,
@@ -36,13 +37,10 @@ from .strategies import covered_kinds, shaped_constructions
 
 
 def assert_same_tensor(a: torch.Tensor, b: torch.Tensor) -> None:
-    """Bitwise equal, except that any NaN equals any NaN (canonical JSON has one NaN)."""
+    """Bitwise equal (evaluate canonicalizes every NaN, so NaNs compare exactly too)."""
     assert a.shape == b.shape
     assert a.dtype == b.dtype == torch.float64
-    nan_a, nan_b = torch.isnan(a), torch.isnan(b)
-    assert torch.equal(nan_a, nan_b)
-    keep = ~nan_a
-    assert torch.equal(a[keep].view(torch.int64), b[keep].view(torch.int64))
+    assert torch.equal(a.view(torch.int64), b.view(torch.int64))
 
 
 def test_strategies_cover_every_registered_kind() -> None:
@@ -61,7 +59,7 @@ def test_strategy_draws_kind(kind: str) -> None:
     find(
         shaped_constructions(),
         lambda p: kind in _kinds(p[0]),
-        settings=settings(database=None, max_examples=5000, derandomize=True),
+        settings=settings(database=None, max_examples=500, derandomize=True),
     )
 
 
@@ -139,8 +137,8 @@ def test_multiplication_by_inexact_int_raises() -> None:
 
 def test_operators() -> None:
     a, b = eye(2), full(1.5, (2, 2))
-    assert a + b == Add(a, b)
-    assert a - b == Add(a, Neg(b))
+    assert a + b == Add((a, b))
+    assert a - b == Add((a, Neg(b)))
     assert -a == Neg(a)
     m = literal([[1, 2, 3], [4, 5, 6]])
     assert Transpose(m, (1, 0)) == m.T
@@ -198,7 +196,7 @@ def test_free_constants() -> None:
 
 def test_children() -> None:
     a, b = eye(2), full(1.0)
-    assert Add(a, b).children() == (a, b)
+    assert Add((a, b)).children() == (a, b)
     assert Scale(2.0, a).children() == (a,)
     assert Neg(a).children() == (a,)
     assert a.children() == ()
@@ -333,21 +331,37 @@ def test_evaluate_contract_enforced() -> None:
             {
                 "kind": "add",
                 "params": {
-                    "a": {"kind": "scale", "params": {"c": "2", "x": None}},
-                    "b": {"kind": "zeros", "params": {"shape": None}},
+                    "terms": [
+                        {"kind": "scale", "params": {"c": "2", "x": None}},
+                        {"kind": "zeros", "params": {"shape": None}},
+                    ]
                 },
             },
-            "params.a.params.c",
+            "params.terms[0].params.c",
         ),
         (
             {
                 "kind": "add",
                 "params": {
-                    "a": {"kind": "zeros", "params": {"shape": None}},
-                    "b": {"kind": "bogus", "params": {}},
+                    "terms": [
+                        {"kind": "zeros", "params": {"shape": None}},
+                        {"kind": "bogus", "params": {}},
+                    ]
                 },
             },
-            "params.b.kind",
+            "params.terms[1].kind",
+        ),
+        (
+            {"kind": "add", "params": {"terms": [{"kind": "zeros", "params": {"shape": None}}]}},
+            "params.terms",
+        ),
+        (
+            {"kind": "add", "params": {"terms": {"kind": "zeros"}}},
+            "params.terms",
+        ),
+        (
+            {"kind": "eye", "params": {"n": 2, "m": 2, "k": 0, 1: 2}},
+            "params",
         ),
         (
             {
@@ -426,7 +440,7 @@ def test_resolve_import_threaded_to_children(monkeypatch: pytest.MonkeyPatch) ->
     def resolver(key: str) -> torch.Tensor:
         raise AssertionError("never called")
 
-    c = Add(Neg(Probe()), Scale(3.0, Transpose(Probe(), (1, 0))))
+    c = Add((Neg(Probe()), Scale(3.0, Transpose(Probe(), (1, 0)))))
     assert from_json(to_json(c), resolve_import=resolver) == c
     assert seen == [resolver, resolver]
     seen.clear()
@@ -435,6 +449,220 @@ def test_resolve_import_threaded_to_children(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_to_json_is_canonical_able() -> None:
-    c = Add(Scale(0.1, Transpose(literal([[1.0, math.inf]]), (1, 0))), diag([math.nan, -0.0]))
+    c = Add((Scale(0.1, Transpose(literal([[1.0, math.inf]]), (1, 0))), diag([math.nan, -0.0])))
     text = canonical_dumps(to_json(c))
     assert from_json(canonical_loads(text)) == c
+
+
+# --------------------------------------------------------------------------- n-ary add
+
+
+def test_thousand_term_sum_is_left_deep_bitwise() -> None:
+    rng = np.random.default_rng(0)
+    vals = [float(x) for x in rng.standard_normal(1000) * 10.0 ** rng.integers(-8, 8, 1000)]
+    terms = [full(v, (3,)) for v in vals]
+    c = terms[0]
+    for t in terms[1:]:
+        c = c + t
+    assert isinstance(c, Add)
+    assert len(c.terms) == 1000
+    assert base.depth(c) == 2
+    assert sum(terms) == c
+    ref = vals[0]
+    for v in vals[1:]:
+        ref = ref + v
+    out = c.evaluate((3,))
+    assert torch.equal(
+        out.view(torch.int64), torch.full((3,), ref, dtype=torch.float64).view(torch.int64)
+    )
+    assert from_json(canonical_loads(canonical_dumps(to_json(c)))) == c
+
+
+def test_add_only_flattens_leading_add() -> None:
+    a, b, c = full(1.0), full(1e16), full(-1e16)
+    left = a + b + c
+    right = a + (b + c)
+    assert left == Add((a, b, c))
+    assert right == Add((a, Add((b, c))))
+    assert left != right
+    assert Add((Add((a, b)), c)) == left  # canonicalized in __post_init__
+    # Rounding differs, which is why the right-hand Add must stay nested.
+    assert left.evaluate((1,)).item() == 0.0
+    assert right.evaluate((1,)).item() == 1.0
+    assert a - b - c == Add((a, Neg(b), Neg(c)))
+    nested = {"kind": "add", "params": {"terms": [to_json(Add((a, b))), to_json(c)]}}
+    with pytest.raises(RecipeError, match="canonical"):
+        from_json(nested)
+
+
+def test_radd_accepts_only_int_zero() -> None:
+    assert 0 + eye(2) == eye(2)
+    for bad in (1, 0.0, False, None):
+        with pytest.raises(TypeError):
+            bad + eye(2)  # type: ignore[operator]
+
+
+def test_add_term_shapes() -> None:
+    assert Add((zeros(), full(1.0), eye(2))).shape(None) == (2, 2)
+    with pytest.raises(RecipeError, match="differ"):
+        Add((eye(2), zeros(), eye(3))).shape(None)
+    with pytest.raises(RecipeError):
+        Add((eye(2),))
+    with pytest.raises(RecipeError):
+        Add((eye(2), 3.0))  # type: ignore[arg-type]
+
+
+def test_max_nodes_counts_shared_subtrees() -> None:
+    c: Construction = eye(2)
+    while base.node_count(c) * 2 + 1 <= base.MAX_NODES:
+        c = c + c  # same object twice: a DAG, its tree size doubles
+    assert base.depth(c) < 40
+    with pytest.raises(RecipeError, match="MAX_NODES"):
+        c + c
+
+
+# --------------------------------------------------------------------------- NaN policy
+
+_CANON_NAN = 0x7FF8000000000000
+
+
+def _bits(t: torch.Tensor) -> list[int]:
+    return [int(x) & 0xFFFFFFFFFFFFFFFF for x in t.reshape(-1).view(torch.int64).tolist()]
+
+
+def test_nan_canonicalized_everywhere() -> None:
+    neg_nan = -math.nan
+    payload = np.frombuffer(np.uint64(0x7FF0000000000123).tobytes(), dtype=np.float64)[0]
+    assert math.isnan(payload)
+    cases = [
+        full(neg_nan, (2,)),
+        full(float(payload), (2,)),
+        literal([neg_nan, float(payload)]),
+        diag([neg_nan, float(payload)]).T,
+        full(math.inf, (2,)) + full(-math.inf, (2,)),
+        -full(math.nan, (2,)),
+        Scale(neg_nan, eye(2)),
+    ]
+    for c in cases:
+        s = c.shape(None)
+        for d in (c, from_json(canonical_loads(canonical_dumps(to_json(c))))):
+            bits = _bits(d.evaluate(s))
+            nan_bits = [
+                b
+                for b in bits
+                if (b & 0x7FF0000000000000) == 0x7FF0000000000000 and b & 0xFFFFFFFFFFFFF
+            ]
+            assert nan_bits, c
+            assert all(b == _CANON_NAN for b in nan_bits), (c, [hex(b) for b in nan_bits])
+    for v in full(neg_nan).free_constants() + literal([float(payload)]).free_constants():
+        assert np.float64(v).view(np.uint64) == _CANON_NAN
+
+
+# --------------------------------------------------------------------------- generic hooks
+
+
+def test_overriding_evaluate_or_shape_rejected() -> None:
+    with pytest.raises(RecipeError, match="overrides evaluate"):
+
+        @dataclass(frozen=True, eq=False)
+        class OverEval(Construction):
+            kind: ClassVar[str] = "over_eval"
+
+            def evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:  # type: ignore[misc]
+                return torch.zeros(shape)
+
+    with pytest.raises(RecipeError, match="overrides shape"):
+
+        @dataclass(frozen=True, eq=False)
+        class OverShape(Construction):
+            kind: ClassVar[str] = "over_shape"
+
+            def shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...]:  # type: ignore[misc]
+                return ()
+
+    @dataclass(frozen=True, eq=False)
+    class Patched(Construction):
+        kind: ClassVar[str] = "patched_kind"
+
+        def _shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...] | None:
+            return expected
+
+        def _evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.float64)
+
+        def params(self) -> dict[str, Any]:
+            return {}
+
+    Patched.evaluate = lambda self, shape: torch.zeros(shape)  # type: ignore[method-assign]
+    with pytest.raises(RecipeError, match="overrides evaluate"):
+        register(Patched)
+    assert "patched_kind" not in registered_kinds()
+
+
+@dataclass(frozen=True, eq=False)
+class _Parts(Construction):
+    """Unregistered test composite holding children in a tuple of tuples."""
+
+    kind: ClassVar[str] = "parts_test"
+    parts: tuple[tuple[Construction, ...], ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "parts", tuple(tuple(p) for p in self.parts))
+
+    def _shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...] | None:
+        return expected
+
+    def _evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:
+        return torch.zeros(shape, dtype=torch.float64)
+
+    def params(self) -> dict[str, Any]:
+        return {"parts": [[to_json(c) for c in p] for p in self.parts]}
+
+
+def test_tuple_children_flattened_and_bounded_generically() -> None:
+    a, b, c = eye(2), full(1.0), zeros()
+    p = _Parts(((a, b), (c,)))
+    assert p.children() == (a, b, c)
+    assert base.depth(p) == 2
+    assert base.node_count(p) == 4
+    assert (0.5 * _Parts(((full(2.0),),))).free_constants() == (0.5, 2.0)
+    deep: Construction = eye(2)
+    for _ in range(base.MAX_DEPTH - 1):
+        deep = -deep
+    with pytest.raises(RecipeError, match="MAX_DEPTH") as ei:
+        _Parts(((a,), (b, deep)))
+    assert isinstance(ei.value, base.FieldError)
+    assert ei.value.field == "parts[1][1]"
+    big = Add(tuple(full(float(i)) for i in range(base.MAX_NODES // 2)))
+    with pytest.raises(RecipeError, match="MAX_NODES"):
+        _Parts(((big, big, big),))
+
+
+# --------------------------------------------------------------------------- devices / typing
+
+
+def test_evaluate_ignores_default_device() -> None:
+    c = Add((0.5 * eye(3, 4, 1), literal([[1.0, 2.0, 3.0, 4.0]] * 3), full(1.0), zeros()))
+    expected = c.evaluate((3, 4))
+    prev = torch.get_default_device()
+    torch.set_default_device("meta")
+    try:
+        cases = [
+            c,
+            diag([1.0, 2.0]),
+            permutation([1, 0]),
+            one_hot(3, 1),
+            eye(2, 3, -1).T,
+            full(math.nan, (2,)),
+        ]
+        outs = [x.evaluate(x.shape((3, 4)) if x is c else x.shape(None)) for x in cases]
+    finally:
+        torch.set_default_device(prev)
+    for o in outs:
+        assert o.device.type == "cpu"
+    assert torch.equal(outs[0], expected)
+
+
+def test_evaluate_requires_shape() -> None:
+    with pytest.raises(RecipeError, match="resolved shape"):
+        eye(2).evaluate(None)  # type: ignore[arg-type]

@@ -24,11 +24,12 @@ Contracts every construction obeys:
 
 from __future__ import annotations
 
+import functools
 import math
 import operator
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar, final
 
@@ -40,6 +41,7 @@ from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
 
 __all__ = [
     "MAX_DEPTH",
+    "MAX_NODES",
     "MAX_RANK",
     "Add",
     "Construction",
@@ -57,6 +59,7 @@ __all__ = [
     "check_shape",
     "depth",
     "from_json",
+    "node_count",
     "register",
     "registered_kinds",
     "to_json",
@@ -69,8 +72,15 @@ MAX_RANK = 64
 """Largest tensor rank a construction may have."""
 
 MAX_DEPTH = 128
-"""Deepest allowed construction tree (keeps every recursive walk well inside Python's
-recursion limit; a left-deep sum of more terms should be balanced or restructured)."""
+"""Deepest allowed construction tree. Keeps every recursive walk (evaluate, to_json,
+canonical encoding, equality) well inside Python's recursion limit. Sums do not nest:
+``a + b + c + ...`` is one n-ary :class:`Add`."""
+
+MAX_NODES = 2**16
+"""Largest allowed construction tree, in nodes, with shared subtrees counted every time
+they occur (so ``c = c + c`` repeated is rejected). Equality, hashing, ``to_json`` and
+``evaluate`` are linear in this count; 65536 nodes keeps canonical JSON to a few MB and
+small-tensor evaluation to about a second, far beyond any readable authored recipe."""
 
 _MAX_DIM = 2**63 - 1
 _KIND_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
@@ -117,8 +127,14 @@ def check_float(value: object, field: str) -> float:
 
     Floats and numpy floats are accepted if exactly representable as float64; ints are
     accepted if exactly representable (``2**53 + 1`` is not). bool is rejected. NaN and
-    infinities are allowed (they are legitimate authored values, such as ``-inf`` masks).
+    infinities are allowed (they are legitimate authored values, such as ``-inf`` masks);
+    every NaN (any sign or payload) becomes the one canonical ``math.nan``.
     """
+    f = _check_float(value, field)
+    return math.nan if math.isnan(f) else f
+
+
+def _check_float(value: object, field: str) -> float:
     if _is_bool(value):
         raise FieldError(field, f"{field} must be a real number, got bool {value!r}")
     if isinstance(value, float):
@@ -188,32 +204,70 @@ def check_shape(value: object, field: str = "shape") -> Shape:
     return dims
 
 
-def depth(c: Construction) -> int:
-    """Nesting depth of ``c`` (a leaf is 1); cached, and bounded by :data:`MAX_DEPTH`."""
-    cached = c.__dict__.get("_arah_depth")
-    if cached is None:
-        cached = 1 + max((depth(ch) for ch in c.children()), default=0)
-        object.__setattr__(c, "_arah_depth", cached)
-    return int(cached)
-
-
 def check_child(value: object, field: str) -> Construction:
-    """Validate a child construction; composites must call this for every child.
+    """Check that a child field holds a Construction (type only).
 
-    Enforces :data:`MAX_DEPTH`, so every recursive algorithm over a tree stays far from
-    Python's recursion limit.
+    Depth and node-count bounds are enforced generically for every construction by the base
+    class after ``__post_init__``; composites need not (and cannot forget to) check them.
     """
     if not isinstance(value, Construction):
         raise FieldError(
             field, f"{field} must be a Construction, got {type(value).__name__} {value!r}"
         )
-    if depth(value) >= MAX_DEPTH:
-        raise FieldError(
-            field,
-            f"construction nesting would exceed MAX_DEPTH = {MAX_DEPTH}; flatten the "
-            "expression (for example, balance long sums or use a literal or block)",
-        )
     return value
+
+
+def _child_items(value: object, field: str) -> Iterator[tuple[str, Construction]]:
+    """Constructions inside a field value, flattening (nested) tuples and lists."""
+    if isinstance(value, Construction):
+        yield field, value
+    elif isinstance(value, tuple | list):
+        for i, v in enumerate(value):
+            yield from _child_items(v, f"{field}[{i}]")
+
+
+def _tree_stats(c: Construction) -> tuple[int, int]:
+    cached = c.__dict__.get("_arah_tree")
+    if cached is None:
+        cached = _validate_tree(c)
+    return (int(cached[0]), int(cached[1]))
+
+
+def depth(c: Construction) -> int:
+    """Nesting depth of ``c`` (a leaf is 1); bounded by :data:`MAX_DEPTH`."""
+    return _tree_stats(c)[0]
+
+
+def node_count(c: Construction) -> int:
+    """Number of nodes in ``c`` with shared subtrees counted every time they occur.
+
+    Bounded by :data:`MAX_NODES`.
+    """
+    return _tree_stats(c)[1]
+
+
+def _validate_tree(c: Construction) -> tuple[int, int]:
+    """Enforce MAX_DEPTH / MAX_NODES for ``c`` (children already validated) and cache."""
+    d, n = 1, 1
+    for field, child in c._child_fields():
+        cd, cn = _tree_stats(child)
+        d = max(d, cd + 1)
+        n += cn
+        if d > MAX_DEPTH:
+            raise FieldError(
+                field,
+                f"construction nesting would exceed MAX_DEPTH = {MAX_DEPTH}; flatten the "
+                "expression (long sums are fine: a + b + c ... is one n-ary add)",
+            )
+        if n > MAX_NODES:
+            raise FieldError(
+                field,
+                f"construction would exceed MAX_NODES = {MAX_NODES} nodes (shared subtrees "
+                "count every time they occur); use a structured construction or imported",
+            )
+    stats = (d, n)
+    object.__setattr__(c, "_arah_tree", stats)
+    return stats
 
 
 # --------------------------------------------------------------------------- base class
@@ -239,6 +293,36 @@ class Construction(ABC):
     kind: ClassVar[str]
     transcendental: ClassVar[bool] = False
 
+    # ---- generic hooks (not for subclasses to override)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for name in ("evaluate", "shape"):
+            if name in cls.__dict__:
+                raise RecipeError(
+                    f"{cls.__name__} overrides {name}(); implement _{name}() instead "
+                    "(the base wrapper enforces the shape and evaluate contracts)"
+                )
+        own = cls.__dict__.get("__post_init__")
+        if own is not None and not getattr(own, "_arah_wrapped", False):
+
+            @functools.wraps(own)
+            def post_init(self: Construction) -> None:
+                own(self)
+                _validate_tree(self)
+
+            post_init._arah_wrapped = True  # type: ignore[attr-defined]
+            cls.__post_init__ = post_init  # type: ignore[method-assign]
+
+    def __post_init__(self) -> None:
+        """Validate tree bounds; subclass ``__post_init__`` methods are wrapped to do this."""
+        _validate_tree(self)
+
+    def _child_fields(self) -> Iterator[tuple[str, Construction]]:
+        """``(field path, child)`` pairs, flattening tuple and list fields."""
+        for f in fields(self):
+            yield from _child_items(getattr(self, f.name), f.name)
+
     # ---- subclass protocol
 
     @abstractmethod
@@ -251,7 +335,11 @@ class Construction(ABC):
 
     @abstractmethod
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        """Return the value at the resolved ``shape`` (float64, CPU, contiguous)."""
+        """Return the value at the resolved ``shape`` (float64, CPU, contiguous).
+
+        The tensor must be newly allocated and owned by the caller (never a view of stored
+        data): :meth:`evaluate` canonicalizes its NaNs in place.
+        """
 
     @abstractmethod
     def params(self) -> dict[str, Any]:
@@ -269,13 +357,8 @@ class Construction(ABC):
     # ---- public API
 
     def children(self) -> tuple[Construction, ...]:
-        """Direct sub-constructions, in field order."""
-        out: list[Construction] = []
-        for f in fields(self):
-            v = getattr(self, f.name)
-            if isinstance(v, Construction):
-                out.append(v)
-        return tuple(out)
+        """Direct sub-constructions in field order (tuple/list fields are flattened)."""
+        return tuple(c for _, c in self._child_fields())
 
     def free_constants(self) -> tuple[float, ...]:
         """Every authored float in the tree, pre-order (structural ints are not included)."""
@@ -304,7 +387,21 @@ class Construction(ABC):
 
     @final
     def evaluate(self, shape: Shape) -> torch.Tensor:
-        """Return the value as a new float64, CPU, contiguous tensor of exactly ``shape``."""
+        """Return the value as a new float64, CPU, contiguous tensor of exactly ``shape``.
+
+        ``shape`` is required (pass ``c.shape(None)`` for an intrinsically shaped
+        construction) and must agree with :meth:`shape`. Every NaN in the result is the
+        canonical quiet NaN (``0x7ff8000000000000``), whatever produced it, so values are
+        bit-identical across platforms and JSON round trips.
+
+        Allocation failures (a shape too large for memory) propagate as torch's own
+        ``RuntimeError``; bounding sizes is the loader's size policy, not this method's.
+        """
+        if shape is None:
+            raise RecipeError(
+                "evaluate needs the resolved shape; use c.evaluate(c.shape(None)) for a "
+                "construction with an intrinsic shape"
+            )
         s = self.shape(shape)
         out = self._evaluate(s)
         if not (
@@ -325,6 +422,8 @@ class Construction(ABC):
                 f"construction {self.kind!r} broke the evaluate contract: expected a "
                 f"float64 cpu contiguous tensor of shape {s} without grad, got {desc}"
             )
+        # _evaluate returns a tensor it owns (never an alias of stored data), so this is safe.
+        out.masked_fill_(out.isnan(), math.nan)
         return out
 
     # ---- equality
@@ -358,12 +457,18 @@ class Construction(ABC):
     def __add__(self, other: object) -> Construction:
         if not isinstance(other, Construction):
             return NotImplemented
-        return Add(self, other)
+        return Add((self, other))
+
+    def __radd__(self, other: object) -> Construction:
+        # Only the int 0, so that builtin sum(terms) works: sum(ts) == ts[0] + ts[1] + ...
+        if type(other) is int and other == 0:
+            return self
+        return NotImplemented
 
     def __sub__(self, other: object) -> Construction:
         if not isinstance(other, Construction):
             return NotImplemented
-        return Add(self, Neg(other))
+        return Add((self, Neg(other)))
 
     def __neg__(self) -> Construction:
         return Neg(self)
@@ -401,6 +506,11 @@ def register[C: type[Construction]](cls: C) -> C:
         raise RecipeError(
             f"{cls.__name__} overrides __eq__/__hash__; use @dataclass(frozen=True, eq=False) "
             "so equality stays canonical-JSON based"
+        )
+    if cls.evaluate is not Construction.evaluate or cls.shape is not Construction.shape:
+        raise RecipeError(
+            f"{cls.__name__} overrides evaluate()/shape(); implement _evaluate()/_shape() "
+            "instead (the base wrapper enforces the contracts)"
         )
     kind = cls.__dict__.get("kind")
     if not (isinstance(kind, str) and _KIND_RE.fullmatch(kind)):
@@ -510,11 +620,21 @@ class ParamReader:
             self.raw(field), self.path(field) + ".", self.resolve_import, self._level + 1
         )
 
+    def child_list(self, field: str) -> list[Construction]:
+        """Deserialize a required JSON list of nested constructions at ``field``."""
+        v = self.raw(field)
+        if type(v) is not list:
+            raise self.error(field, f"must be a list of constructions, got {type(v).__name__}")
+        return [
+            _from_json(x, f"{self.path(field)}[{i}].", self.resolve_import, self._level + 1)
+            for i, x in enumerate(v)
+        ]
+
     def check_all_used(self) -> None:
         """Raise if ``params`` has keys the construction did not read."""
         extra = set(self._params) - self._used
         if extra:
-            raise RecipeError(f"{self._prefix}params: unexpected keys {sorted(extra)}")
+            raise RecipeError(f"{self._prefix}params: unexpected keys {sorted(map(repr, extra))}")
 
 
 def _from_json(
@@ -617,40 +737,55 @@ class Scale(Construction):
 @register
 @dataclass(frozen=True, eq=False)
 class Add(Construction):
-    """``a + b`` elementwise; both operands must have the same shape."""
+    """``t0 + t1 + ... + tn`` elementwise, evaluated strictly left to right.
+
+    The value is ``((t0 + t1) + t2) + ...``, so it rounds exactly like the left-deep chain
+    ``a + b + c``. Canonical form: a leading Add term is flattened into this one (that is
+    the same left-to-right order); any other Add term stays nested, because
+    ``a + (b + c)`` rounds differently. All terms must have the same shape.
+    Repeated ``+`` copies the term tuple each time (quadratic); for thousands of terms
+    build ``Add(tuple(terms))`` directly.
+    """
 
     kind: ClassVar[str] = "add"
-    a: Construction
-    b: Construction
+    terms: tuple[Construction, ...]
 
     def __post_init__(self) -> None:
-        check_child(self.a, "a")
-        check_child(self.b, "b")
+        terms = [check_child(t, f"terms[{i}]") for i, t in enumerate(_as_list(self.terms, "terms"))]
+        if len(terms) < 2:
+            raise FieldError("terms", f"add needs at least 2 terms, got {len(terms)}")
+        head = terms[0]
+        if isinstance(head, Add):
+            terms = [*head.terms, *terms[1:]]
+        object.__setattr__(self, "terms", tuple(terms))
 
     def _shape(self, expected: Shape | None) -> Shape | None:
-        sa = _try_shape(self.a, expected)
-        sb = _try_shape(self.b, expected)
+        shapes = [_try_shape(t, expected) for t in self.terms]
         if expected is not None:
             return expected
-        if sa is not None and sb is not None:
-            if sa != sb:
-                raise RecipeError(f"add: operand shapes {sa} and {sb} differ")
-            return sa
-        if sa is not None:
-            return self.b.shape(sa)
-        if sb is not None:
-            return self.a.shape(sb)
-        return None
+        known = [s for s in shapes if s is not None]
+        if not known:
+            return None
+        s = known[0]
+        if any(k != s for k in known):
+            raise RecipeError(f"add: term shapes {[k for k in shapes]} differ")
+        for t, ts in zip(self.terms, shapes, strict=True):
+            if ts is None:
+                t.shape(s)
+        return s
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        return self.a.evaluate(shape) + self.b.evaluate(shape)
+        acc = self.terms[0].evaluate(shape)
+        for t in self.terms[1:]:
+            acc = acc + t.evaluate(shape)
+        return acc
 
     def params(self) -> dict[str, Any]:
-        return {"a": to_json(self.a), "b": to_json(self.b)}
+        return {"terms": [to_json(t) for t in self.terms]}
 
     @classmethod
     def _from_params(cls, r: ParamReader) -> dict[str, Any]:
-        return {"a": r.child("a"), "b": r.child("b")}
+        return {"terms": r.child_list("terms")}
 
 
 @register

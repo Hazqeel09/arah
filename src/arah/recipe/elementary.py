@@ -55,9 +55,11 @@ larger should be a structured construction (``eye``, ``diag``, ``block``, ``kron
 
 LiteralValue = float | tuple["LiteralValue", ...]
 
+_MAX_DIM = 2**63 - 1
+
 
 def _f64(shape: Shape) -> torch.Tensor:
-    return torch.zeros(shape, dtype=torch.float64)
+    return torch.zeros(shape, dtype=torch.float64, device="cpu")
 
 
 def _optional_shape(value: object) -> Shape | None:
@@ -107,7 +109,7 @@ class Full(Construction):
         return self.fixed_shape if self.fixed_shape is not None else expected
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        return torch.full(shape, self.value, dtype=torch.float64)
+        return torch.full(shape, self.value, dtype=torch.float64, device="cpu")
 
     def params(self) -> dict[str, Any]:
         return {
@@ -137,7 +139,10 @@ class Eye(Construction):
     def __post_init__(self) -> None:
         object.__setattr__(self, "n", check_int(self.n, "n", minimum=0))
         object.__setattr__(self, "m", check_int(self.m, "m", minimum=0))
-        object.__setattr__(self, "k", check_int(self.k, "k"))
+        k = check_int(self.k, "k")
+        if abs(k) > _MAX_DIM:
+            raise FieldError("k", f"eye diagonal offset k = {k} must satisfy |k| <= 2**63 - 1")
+        object.__setattr__(self, "k", k)
         check_shape((self.n, self.m))
 
     def _shape(self, expected: Shape | None) -> Shape | None:
@@ -147,7 +152,7 @@ class Eye(Construction):
         out = _f64(shape)
         lo, hi = max(0, -self.k), min(self.n, self.m - self.k)
         if hi > lo:
-            i = torch.arange(lo, hi)
+            i = torch.arange(lo, hi, device="cpu")
             out[i, i + self.k] = 1.0
         return out
 
@@ -177,8 +182,8 @@ class Diag(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         out = _f64(shape)
-        i = torch.arange(len(self.values))
-        out[i, i] = torch.tensor(self.values, dtype=torch.float64)
+        i = torch.arange(len(self.values), device="cpu")
+        out[i, i] = torch.tensor(self.values, dtype=torch.float64, device="cpu")
         return out
 
     def params(self) -> dict[str, Any]:
@@ -245,7 +250,10 @@ class Permutation(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         out = _f64(shape)
-        out[torch.arange(len(self.perm)), torch.tensor(self.perm, dtype=torch.int64)] = 1.0
+        out[
+            torch.arange(len(self.perm), device="cpu"),
+            torch.tensor(self.perm, dtype=torch.int64, device="cpu"),
+        ] = 1.0
         return out
 
     def params(self) -> dict[str, Any]:
@@ -332,7 +340,7 @@ class Literal(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         flat: tuple[float, ...] = self.__dict__["_flat"]
-        return torch.tensor(flat, dtype=torch.float64).reshape(shape).contiguous()
+        return torch.tensor(flat, dtype=torch.float64, device="cpu").reshape(shape).contiguous()
 
     def params(self) -> dict[str, Any]:
         return {"values": _to_lists(self.values)}

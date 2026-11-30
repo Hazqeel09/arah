@@ -75,8 +75,11 @@ def test_elementary_match_numpy(
 
 
 def test_eye_large_k_is_empty_diagonal() -> None:
-    np.testing.assert_array_equal(_np(eye(3, 4, 10**30), (3, 4)), np.zeros((3, 4)))
-    np.testing.assert_array_equal(_np(eye(3, 4, -(10**30)), (3, 4)), np.zeros((3, 4)))
+    np.testing.assert_array_equal(_np(eye(3, 4, 2**63 - 1), (3, 4)), np.zeros((3, 4)))
+    np.testing.assert_array_equal(_np(eye(3, 4, -(2**63 - 1)), (3, 4)), np.zeros((3, 4)))
+    for k in (2**63, -(2**63), 10**30):
+        with pytest.raises(RecipeError, match="offset"):
+            eye(3, 4, k)
 
 
 def test_literal_shapes() -> None:
