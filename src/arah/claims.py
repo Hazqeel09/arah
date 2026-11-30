@@ -54,8 +54,8 @@ class Exactness(enum.StrEnum):
 
 _VERIFIED = frozenset({Status.checked, Status.formal})
 _VERIFIER_TOKEN = object()
-_ALLOW_VERIFIED: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "arah_claim_allow_verified", default=False
+_ALLOW_VERIFIED: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_claim_allow_verified", default=None
 )
 _KEYS = frozenset(
     {
@@ -103,6 +103,12 @@ class Claim:
 
     ``evidence_json`` is the canonical JSON of the evidence list; read it via
     :attr:`evidence`, which returns fresh copies so stored evidence cannot be mutated.
+
+    Persistence uses :meth:`to_json` / :meth:`from_json`. ``copy``, ``deepcopy`` and pickle
+    round-trips of a legitimately verified claim preserve its status (they bypass
+    ``__post_init__``); unpickling untrusted bytes is outside the trust model.
+
+    ``withdrawn_from`` on a loaded withdrawn claim is history only, never a trusted status.
     """
 
     statement: str
@@ -119,7 +125,7 @@ class Claim:
         set_ = object.__setattr__
         set_(self, "exactness", _enum(Exactness, self.exactness, "claim exactness"))
         set_(self, "status", _enum(Status, self.status, "claim status"))
-        if self.status in _VERIFIED and not _ALLOW_VERIFIED.get():
+        if self.status in _VERIFIED and _ALLOW_VERIFIED.get() is not _VERIFIER_TOKEN:
             raise ClaimError(
                 f"a claim cannot be constructed with status {self.status.value!r}; only the "
                 "tool's own verifiers can raise status (author-asserted status is not trusted)"
@@ -208,7 +214,7 @@ class Claim:
         if not evidence:
             raise ClaimError("a verified claim needs non-empty evidence")
         ev = _encode_evidence(evidence)
-        reset = _ALLOW_VERIFIED.set(True)
+        reset = _ALLOW_VERIFIED.set(_VERIFIER_TOKEN)
         try:
             return cls(statement, exactness, status, error_bound, ev)
         finally:

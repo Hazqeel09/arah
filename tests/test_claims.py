@@ -224,3 +224,24 @@ def test_from_json_strict() -> None:
         with pytest.raises(ClaimError):
             Claim.from_json(bad)  # type: ignore[arg-type]
     assert issubclass(ClaimError, ArahError)
+
+
+def test_contextvar_flag_cannot_forge_checked() -> None:
+    reset = claims._ALLOW_VERIFIED.set(True)  # type: ignore[arg-type]
+    try:
+        with pytest.raises(ClaimError):
+            Claim("x", Exactness.exact, Status.checked, None, evidence_json='[{"a":1}]')
+    finally:
+        claims._ALLOW_VERIFIED.reset(reset)
+
+
+def test_copy_deepcopy_pickle_preserve_verified_status() -> None:
+    import copy
+    import pickle
+
+    c = Claim._from_verified(
+        "s", Exactness.exact, Status.checked, ({"p": 1},), None, claims._VERIFIER_TOKEN
+    )
+    for d in (copy.copy(c), copy.deepcopy(c), pickle.loads(pickle.dumps(c))):
+        assert d == c
+        assert d.status is Status.checked
