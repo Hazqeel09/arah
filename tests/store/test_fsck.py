@@ -6,6 +6,8 @@ import hashlib
 import importlib
 import os
 import struct
+import time
+import tracemalloc
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from arah.store import (
     FsckReport,
     GradientInfo,
     Harness,
+    Head,
     RecordObject,
     Store,
     TensorChange,
@@ -900,3 +903,201 @@ def test_argument_validation_and_closed_store(tmp_path: Path) -> None:
         fsck(s)
     assert ei3.value.code == "store.closed"
     assert objects_mod.UNSUPPORTED_FORMAT == "store.unsupported_format"
+
+
+# --------------------------------------------------------------------------- reflog streaming
+
+
+def test_reflog_sparse_large_file_linear_time_and_bounded_memory(tmp_path: Path) -> None:
+    """A large sparse reflog without newlines completes in O(N) time and O(1) memory."""
+    s = new_store(tmp_path)
+    _populate_rich_store(s, branch="main")
+    log_main = s.root / "logs" / "refs" / "heads" / "main"
+
+    # 1. 10 MiB sparse file (no newlines at all).
+    sparse_size = 10 * 1024 * 1024
+    with log_main.open("wb") as f:
+        os.ftruncate(f.fileno(), sparse_size)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        t0 = time.monotonic()
+        rep = fsck(s)
+        elapsed = time.monotonic() - t0
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert elapsed < 5.0
+    # Peak memory must stay well below the 10 MiB file size (O(1) bounded streaming buffer).
+    assert peak < 2 * 1024 * 1024
+    assert rep.ok
+    assert rep.errors == ()
+    main_warns = [w for w in rep.warnings if w.path == "logs/refs/heads/main"]
+    assert len(main_warns) == 1
+    assert main_warns[0].code == "fsck.reflog_corrupt"
+    assert "exceeds maximum line length" in main_warns[0].message
+
+    # 2. Multiple consecutive overlong lines (second overlong line must also skip in O(1) memory).
+    log_main.write_bytes(b"a" * 100_000 + b"\n" + b"b" * 100_000 + b"\n")
+    rep2 = fsck(s)
+    assert rep2.ok
+    main_warns2 = [w for w in rep2.warnings if w.path == "logs/refs/heads/main"]
+    assert len(main_warns2) == 1
+    assert main_warns2[0].code == "fsck.reflog_corrupt"
+
+    # 3. Many short/empty lines in one chunk must not trigger quadratic buffer slicing.
+    log_main.write_bytes(b"\n" * 200_000)
+    t1 = time.monotonic()
+    rep3 = fsck(s)
+    assert time.monotonic() - t1 < 5.0
+    assert rep3.ok
+    main_warns3 = [w for w in rep3.warnings if w.path == "logs/refs/heads/main"]
+    assert len(main_warns3) == 1
+    assert main_warns3[0].code == "fsck.reflog_corrupt"
+
+
+def test_reflog_overlong_line_tail_not_misparsed(tmp_path: Path) -> None:
+    """An overlong line whose tail resembles a valid reflog entry must be skipped whole."""
+    s = new_store(tmp_path)
+    ids = _populate_rich_store(s, branch="main")
+    c1 = ids["commit"]
+    c2 = s.put_json(_make_commit(s, parents=(c1,), tree_oid=ids["tree"], why="second"))
+    log_main = s.root / "logs" / "refs" / "heads" / "main"
+    ref_main = s.root / "refs" / "heads" / "main"
+
+    valid_c1 = f"{ZERO} {c1} 1700000000000000000 alice\tinit\n".encode()
+    fake_tail_c2 = f"{c1} {c2} 1700000000000000001 alice\tfake\n".encode()
+    overlong_with_c2_tail = b"x" * 100_000 + fake_tail_c2
+
+    # Case A: branch is at c1; overlong line 2 has a c2-looking tail -> NO spurious mismatch!
+    ref_main.write_text(f"{c1}\n", encoding="utf-8")
+    log_main.write_bytes(valid_c1 + overlong_with_c2_tail)
+    rep_a = fsck(s)
+    assert rep_a.ok
+    codes_a = [w.code for w in rep_a.warnings if w.path == "logs/refs/heads/main"]
+    assert codes_a == ["fsck.reflog_corrupt"]
+
+    # Case B: branch is at c2; line 1 is c1, overlong line 2 has a c2-looking tail ->
+    # MUST still emit real fsck.reflog_mismatch (not masked by the fake tail)!
+    ref_main.write_text(f"{c2}\n", encoding="utf-8")
+    log_main.write_bytes(valid_c1 + overlong_with_c2_tail)
+    rep_b = fsck(s)
+    assert rep_b.ok
+    codes_b = {w.code for w in rep_b.warnings if w.path == "logs/refs/heads/main"}
+    assert codes_b == {"fsck.reflog_corrupt", "fsck.reflog_mismatch"}
+
+    # Case C: a genuine valid line AFTER an overlong line IS still parsed cleanly.
+    real_c2 = f"{c1} {c2} 1700000000000000002 alice\treal\n".encode()
+    log_main.write_bytes(b"y" * 100_000 + valid_c1 + real_c2)
+    rep_c = fsck(s)
+    assert rep_c.ok
+    codes_c = [w.code for w in rep_c.warnings if w.path == "logs/refs/heads/main"]
+    assert codes_c == ["fsck.reflog_corrupt"]
+
+
+# --------------------------------------------------------------------------- HEAD & ref dirs
+
+
+def test_head_inside_existing_branch(tmp_path: Path) -> None:
+    """HEAD pointing inside an existing branch (e.g. main/sub when main exists) is fsck.bad_ref."""
+    s = new_store(tmp_path)
+    ids = _populate_rich_store(s, branch="main")
+    s.update_ref("exp/run1", ids["commit"], expected=None, author="alice", message="hier")
+
+    (s.root / "HEAD").write_text("ref: refs/heads/main/sub\n", encoding="utf-8")
+    rep1 = fsck(s)
+    assert not rep1.ok
+    assert any(
+        e.code == "fsck.bad_ref" and e.path == "HEAD" and "'main'" in e.message for e in rep1.errors
+    )
+
+    (s.root / "HEAD").write_text("ref: refs/heads/exp/run1/deep/leaf\n", encoding="utf-8")
+    rep2 = fsck(s)
+    assert not rep2.ok
+    assert any(
+        e.code == "fsck.bad_ref" and e.path == "HEAD" and "'exp/run1'" in e.message
+        for e in rep2.errors
+    )
+
+
+def test_head_unborn_with_empty_leftover_dir_ok(tmp_path: Path) -> None:
+    """Empty crash-leftover dirs under refs/heads/ do not make an unborn HEAD invalid."""
+    s = new_store(tmp_path)
+    c_oid = s.put_json(_make_commit(s, why="first"))
+
+    # Empty nested crash-leftover directory at refs/heads/exp/sub/
+    (s.root / "refs" / "heads" / "exp" / "sub").mkdir(parents=True)
+    (s.root / "HEAD").write_text("ref: refs/heads/exp\n", encoding="utf-8")
+
+    # Matches repo.py: Store.head() treats exp as unborn, and fsck reports no errors.
+    assert s.head() == Head("exp", None)
+    rep = fsck(s)
+    assert rep.ok
+    assert rep.errors == ()
+    assert rep.warnings == ()
+
+    # Directory containing only a stray .tmp- leftover ref file is also a benign leftover.
+    tmp_ref = s.root / "refs" / "heads" / "exp" / "run1.tmp-0123456789abcdef"
+    tmp_ref.write_text(f"{c_oid}\n", encoding="utf-8")
+    rep_tmp = fsck(s)
+    assert rep_tmp.ok
+    assert rep_tmp.errors == ()
+    assert any(
+        w.code == "fsck.tmp_leftover" and w.path == "refs/heads/exp/run1.tmp-0123456789abcdef"
+        for w in rep_tmp.warnings
+    )
+
+    # Matches repo.py: Store.update_ref('exp', ...) clears the leftovers and succeeds.
+    s.update_ref("exp", c_oid, expected=None, author="alice", message="create exp")
+    assert s.head() == Head("exp", c_oid)
+    assert fsck(s).ok
+
+
+def test_invalid_branch_and_reflog_directories(tmp_path: Path) -> None:
+    """Invalid-named dirs under refs/heads/ and logs/refs/heads/ are flagged cleanly."""
+    s = new_store(tmp_path)
+    ids = _populate_rich_store(s, branch="main")
+
+    # Valid branch prefixes whose bare name would be reserved/hex-like (HEAD/sub, abcdef0/run1)
+    # are accepted by repo.py and must pass fsck cleanly, including empty leftover dirs.
+    s.update_ref("HEAD/sub", ids["commit"], expected=None, author="alice", message="head prefix")
+    s.update_ref("abcdef0/run1", ids["commit"], expected=None, author="alice", message="hex prefix")
+    (s.root / "refs" / "heads" / "deadbeef").mkdir()
+    (s.root / "logs" / "refs" / "heads" / "deadbeef").mkdir()
+    rep_valid = fsck(s)
+    assert rep_valid.ok
+    assert rep_valid.errors == ()
+    assert rep_valid.warnings == ()
+
+    # Invalid empty directories under refs/heads/ -> fsck.bad_ref errors.
+    for rel in (".hidden", "bad.lock", "a..b", "exp/foo.tmp-0123456789abcdef"):
+        (s.root / "refs" / "heads" / rel).mkdir(parents=True, exist_ok=True)
+
+    # Invalid empty directories under logs/refs/heads/ -> fsck.reflog_corrupt warnings.
+    for rel in (".hidden", "bad.lock", "a..b", "exp/foo.tmp-0123456789abcdef"):
+        (s.root / "logs" / "refs" / "heads" / rel).mkdir(parents=True, exist_ok=True)
+
+    # Deeply nested directories exceeding BRANCH_MAX under both refs/heads/ and logs/refs/heads/.
+    deep_parts = ("a",) * 140
+    (s.root / "refs" / "heads").joinpath(*deep_parts).mkdir(parents=True)
+    (s.root / "logs" / "refs" / "heads").joinpath(*deep_parts).mkdir(parents=True)
+
+    rep = fsck(s)
+    assert not rep.ok
+    err_pairs = {(e.code, e.path) for e in rep.errors}
+    assert ("fsck.bad_ref", "refs/heads/.hidden") in err_pairs
+    assert ("fsck.bad_ref", "refs/heads/bad.lock") in err_pairs
+    assert ("fsck.bad_ref", "refs/heads/a..b") in err_pairs
+    assert ("fsck.bad_ref", "refs/heads/exp/foo.tmp-0123456789abcdef") in err_pairs
+    # Deeply nested dir hits length cap at 128 segments ("a/a/..." of length 255 > 253).
+    deep_128 = "/".join(("a",) * 128)
+    assert ("fsck.bad_ref", f"refs/heads/{deep_128}") in err_pairs
+
+    warn_pairs = {(w.code, w.path) for w in rep.warnings}
+    assert ("fsck.reflog_corrupt", "logs/refs/heads/.hidden") in warn_pairs
+    assert ("fsck.reflog_corrupt", "logs/refs/heads/bad.lock") in warn_pairs
+    assert ("fsck.reflog_corrupt", "logs/refs/heads/a..b") in warn_pairs
+    assert ("fsck.reflog_corrupt", "logs/refs/heads/exp/foo.tmp-0123456789abcdef") in warn_pairs
+    assert ("fsck.reflog_corrupt", f"logs/refs/heads/{deep_128}") in warn_pairs

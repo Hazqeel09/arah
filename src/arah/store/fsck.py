@@ -91,6 +91,7 @@ _TMP_REF_RE = re.compile(rf"{_SEGMENT}\.tmp-[0-9a-f]{{16}}")
 _HEAD_TMP_RE = re.compile(r"HEAD\.tmp-[0-9a-f]{16}")
 
 _LINE_MAX = 64 + 1 + 64 + 1 + 20 + 1 + 4 * AUTHOR_MAX + 1 + 4 * MESSAGE_MAX + 1
+_REFLOG_MIN_LEN = 64 + 1 + 64 + 1 + 1 + 1 + 0 + 1 + 0  # old SP new SP time SP author TAB msg
 _LOG_FIELD = r"(?:[^\\\t\n\r]|\\[\\ntr])*"
 _REFLOG_LINE = re.compile(
     rf"([0-9a-f]{{64}}) ([0-9a-f]{{64}}) (0|[1-9][0-9]{{0,19}}) ({_LOG_FIELD})\t({_LOG_FIELD})"
@@ -641,6 +642,7 @@ def _check_reflog_fd(fd: int, branch: str, path: str, ref_oid: str | None) -> li
             return [FsckIssue("fsck.reflog_corrupt", path, "reflog is empty")]
 
         buf = b""
+        skip_line = False
         line_no = 0
         last_new: str | None = None
         corrupt_reported = False
@@ -652,25 +654,46 @@ def _check_reflog_fd(fd: int, branch: str, path: str, ref_oid: str | None) -> li
                 return warns
             if not chunk:
                 break
-            buf += chunk
-            while True:
-                nl = buf.find(b"\n")
+
+            if skip_line:
+                nl = chunk.find(b"\n")
                 if nl < 0:
-                    if len(buf) >= _LINE_MAX and not corrupt_reported:
-                        warns.append(
-                            FsckIssue(
-                                "fsck.reflog_corrupt",
-                                path,
-                                f"reflog line {line_no + 1} exceeds maximum line length",
-                            )
-                        )
-                        corrupt_reported = True
-                        buf = b""
-                    break
-                raw_line = buf[:nl]
-                buf = buf[nl + 1 :]
+                    continue
                 line_no += 1
-                if len(raw_line) >= _LINE_MAX:
+                skip_line = False
+                data = chunk
+                pos = nl + 1
+            elif buf:
+                data = buf + chunk
+                buf = b""
+                pos = 0
+            else:
+                data = chunk
+                pos = 0
+
+            data_len = len(data)
+            while pos < data_len:
+                nl = data.find(b"\n", pos)
+                if nl < 0:
+                    if data_len - pos >= _LINE_MAX:
+                        if not corrupt_reported:
+                            warns.append(
+                                FsckIssue(
+                                    "fsck.reflog_corrupt",
+                                    path,
+                                    f"reflog line {line_no + 1} exceeds maximum line length",
+                                )
+                            )
+                            corrupt_reported = True
+                        skip_line = True
+                        buf = b""
+                    else:
+                        buf = data[pos:]
+                    break
+
+                line_len = nl - pos
+                line_no += 1
+                if line_len >= _LINE_MAX:
                     if not corrupt_reported:
                         warns.append(
                             FsckIssue(
@@ -680,7 +703,15 @@ def _check_reflog_fd(fd: int, branch: str, path: str, ref_oid: str | None) -> li
                             )
                         )
                         corrupt_reported = True
+                    pos = nl + 1
                     continue
+
+                if corrupt_reported and line_len < _REFLOG_MIN_LEN:
+                    pos = nl + 1
+                    continue
+
+                raw_line = data[pos:nl]
+                pos = nl + 1
                 try:
                     text = raw_line.decode("utf-8")
                 except UnicodeDecodeError:
@@ -708,7 +739,7 @@ def _check_reflog_fd(fd: int, branch: str, path: str, ref_oid: str | None) -> li
                     continue
                 last_new = m.group(2)
 
-        if buf and not corrupt_reported:
+        if buf and not skip_line and not corrupt_reported:
             warns.append(
                 FsckIssue(
                     "fsck.reflog_corrupt",
@@ -1135,6 +1166,33 @@ def _scan_tensor_objects(
 # --------------------------------------------------------------------------- refs & HEAD
 
 
+def _is_valid_branch_dir(rel_dir: str) -> bool:
+    """Return True iff ``rel_dir`` can be a directory prefix of a valid branch name.
+
+    Uses :func:`~arah.store.repo.check_branch` on ``f"{rel_dir}/a"`` so directory
+    prefixes that legitimately hold branches (such as ``HEAD/sub`` or ``abcdef0/run1``)
+    are accepted while invalid segments (``.hidden``, ``bad.lock``, ``a..b``, ``.tmp-``,
+    overlong segments, or paths too long to hold any branch) are rejected.
+    """
+    try:
+        check_branch(f"{rel_dir}/a")
+    except StoreError:
+        return False
+    return True
+
+
+def _proper_prefixes(name: str) -> list[str]:
+    """``a/b/c`` -> ``["a", "a/b"]``; ``a`` -> ``[]``."""
+    parts = name.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def _mark_nonempty_ancestors(parts: tuple[str, ...], branch_dirs: set[str]) -> None:
+    """Record every directory prefix of ``parts`` as containing non-leftover entries."""
+    for i in range(1, len(parts) + 1):
+        branch_dirs.add("/".join(parts[:i]))
+
+
 def _scan_refs_and_head(
     root_fd: int,
     valid_json: Mapping[str, StoreObject],
@@ -1145,6 +1203,7 @@ def _scan_refs_and_head(
 ) -> tuple[dict[str, str], set[str]]:
     """Scan ``refs/heads/**`` and ``HEAD``. Returns ``(branches, root_commits)``."""
     branches: dict[str, str] = {}
+    ref_files: set[str] = set()
     branch_dirs: set[str] = set()
     root_commits: set[str] = set()
 
@@ -1193,6 +1252,7 @@ def _scan_refs_and_head(
                                             "fsck.symlink", epath, f"ref is a symlink: {epath}"
                                         )
                                     )
+                                    _mark_nonempty_ancestors(parts, branch_dirs)
                                     continue
                                 if is_file and _TMP_REF_RE.fullmatch(ename):
                                     warnings.append(
@@ -1204,7 +1264,16 @@ def _scan_refs_and_head(
                                     )
                                     continue
                                 if is_dir:
-                                    branch_dirs.add(rel_branch)
+                                    if not _is_valid_branch_dir(rel_branch):
+                                        errors.append(
+                                            FsckIssue(
+                                                "fsck.bad_ref",
+                                                epath,
+                                                "invalid branch directory name: "
+                                                f"{rel_branch!r:.120}",
+                                            )
+                                        )
+                                        continue
                                     subdirs.append((*parts, ename))
                                     continue
                                 if not is_file:
@@ -1215,7 +1284,9 @@ def _scan_refs_and_head(
                                             f"ref is not a regular file: {epath}",
                                         )
                                     )
+                                    _mark_nonempty_ancestors(parts, branch_dirs)
                                     continue
+                                _mark_nonempty_ancestors(parts, branch_dirs)
                                 try:
                                     check_branch(rel_branch)
                                 except StoreError as e:
@@ -1225,6 +1296,7 @@ def _scan_refs_and_head(
                                         )
                                     )
                                     continue
+                                ref_files.add(rel_branch)
                                 fd, ferr = _open_reg_ro(dfd, ename)
                                 if fd is None:
                                     code = "fsck.symlink" if ferr == "symlink" else "fsck.bad_ref"
@@ -1338,7 +1410,21 @@ def _scan_refs_and_head(
                     f"HEAD points to {branch!r}, which is a directory of branches",
                 )
             )
-        # Note: if `branch` is not in `branches` and not a directory, HEAD is unborn (valid!).
+        else:
+            for prefix in _proper_prefixes(branch):
+                if prefix in ref_files:
+                    errors.append(
+                        FsckIssue(
+                            "fsck.bad_ref",
+                            "HEAD",
+                            f"HEAD points to {branch!r}, which sits inside existing branch "
+                            f"{prefix!r}",
+                        )
+                    )
+                    break
+        # Note: if `branch` is not in `branches`, not in `branch_dirs`, and does not sit
+        # inside an existing branch, HEAD is unborn (valid — including when an empty
+        # crash-leftover directory exists at refs/heads/<branch>).
     elif HEX64_RE.fullmatch(body):
         oid = body
         if oid in valid_json:
@@ -1745,6 +1831,15 @@ def _scan_tmp_and_reflogs(
                                 )
                                 continue
                             if is_dir:
+                                if not _is_valid_branch_dir(rel_branch):
+                                    warnings.append(
+                                        FsckIssue(
+                                            "fsck.reflog_corrupt",
+                                            epath,
+                                            f"invalid reflog directory name: {rel_branch!r:.120}",
+                                        )
+                                    )
+                                    continue
                                 subdirs.append((*parts, ename))
                                 continue
                             if not is_file:
