@@ -16,7 +16,7 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen --python ${{ matrix.python-version }}
-      - run: uv run ruff check
-      - run: uv run ruff format --check
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
       - run: uv run mypy --strict src
       - run: uv run pytest -q

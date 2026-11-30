@@ -27,6 +27,7 @@ packages = ["src/arah"]
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
+extend-exclude = ["docs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "PT"]
