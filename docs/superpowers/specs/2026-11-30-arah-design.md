@@ -187,14 +187,15 @@ class Router(arah.Module):
         self.proj = arah.weight(
             block([[eye(4), 0], [0, one_hot(4, 2)]]),
             why="route features 0-3 straight through; slot 4 reads token class 2",
-            claim=arah.exact("proj restricted to x[:4] is the identity"),
+            claims=[arah.exact("proj restricted to x[:4] is the identity")],
         )
     def forward(self, x): return x @ self.proj
 
 m = Router()
 with m.edit("strengthen class-2 read-out", author="claude") as tx:
-    tx.overlay("proj", region=(slice(4, 8), 2), value=arah.recipe.full(1.5),
-               why="dev recall on class 2 was 0.61; scale chosen as …")
+    tx.overlay("proj", (slice(4, 8), 2), arah.recipe.full(1.5),
+               why="dev recall on class 2 was 0.61; scale chosen as …",
+               claims=[arah.exact("proj[4:8, 2] reads token class 2 at scale 1.5")])
 arah.log(m); arah.blame(m, "proj", (5, 2)); arah.verify(m)
 ```
 

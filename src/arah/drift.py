@@ -128,6 +128,9 @@ def _drift_report(
             and base.ref() is t
             and t._version == base.version
             and t.data_ptr() == base.data_ptr
+            and t.device == base.device
+            and t.shape == base.shape
+            and t.stride() == base.stride
         ):
             continue
         known = None if digests is None else digests.get(id(t))

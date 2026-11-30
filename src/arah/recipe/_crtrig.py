@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import decimal
 import math
+import os
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from functools import lru_cache
 
@@ -77,8 +78,7 @@ def _atan_inv(x: int, ctx: Context) -> tuple[Decimal, Decimal]:
         return total, 2 * term + (k + 2) * u
 
 
-@lru_cache(maxsize=32)
-def _pi(prec: int) -> tuple[Decimal, Decimal]:
+def _pi_uncached(prec: int) -> tuple[Decimal, Decimal]:
     """``pi`` at ``prec`` digits (Machin: 16 atan(1/5) - 4 atan(1/239)) and its error bound."""
     # Plain operators here compute error bounds: round them up, whatever the caller's
     # context is.
@@ -89,6 +89,9 @@ def _pi(prec: int) -> tuple[Decimal, Decimal]:
         pi = ctx.subtract(ctx.multiply(16, a5), ctx.multiply(4, a239))
         # Two multiplications and a subtraction with results below 4: each rounds by <= 2u.
         return pi, 16 * e5 + 4 * e239 + 8 * _u(prec)
+
+
+_pi = lru_cache(maxsize=32)(_pi_uncached)
 
 
 def _taylor(y: Decimal, ctx: Context) -> tuple[Decimal, Decimal, Decimal, Decimal]:
@@ -142,8 +145,7 @@ def _neg(v: float) -> float:
     return 0.0 - v
 
 
-@lru_cache(maxsize=1 << 16)
-def _cos_sin_reduced_turn(a: int, b: int) -> tuple[float, float]:
+def _cos_sin_reduced_turn_uncached(a: int, b: int) -> tuple[float, float]:
     """Correctly rounded ``(cos, sin)`` of ``2*pi*a/b`` for ``0 < a/b <= 1/8`` (reduced)."""
     prec = START_DIGITS
     while prec <= MAX_DIGITS:
@@ -162,6 +164,21 @@ def _cos_sin_reduced_turn(a: int, b: int) -> tuple[float, float]:
             return fc, fs
         prec *= 2
     raise _too_precise()
+
+
+_cos_sin_reduced_turn = lru_cache(maxsize=1 << 16)(_cos_sin_reduced_turn_uncached)
+
+
+def _after_fork_in_child() -> None:
+    """Replace the C lru_cache wrappers in a forked child so an internal C lock held by
+    another thread in the parent can never deadlock the child."""
+    global _pi, _cos_sin_reduced_turn
+    _pi = lru_cache(maxsize=32)(_pi_uncached)
+    _cos_sin_reduced_turn = lru_cache(maxsize=1 << 16)(_cos_sin_reduced_turn_uncached)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def cr_cos_sin_turns(r: int, n: int) -> tuple[float, float]:

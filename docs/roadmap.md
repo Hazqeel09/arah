@@ -198,7 +198,7 @@ Each component consumes what earlier components produce. Read top to bottom, thi
 
 ---
 
-### HIST: History, transactions and the commit DAG (Phase 2a 🔨)
+### HIST: History, transactions and the commit DAG (Phase 2a ✅)
 
 **Purpose.** Replace the training loop's invisible updates with an inspect → propose → check → evaluate → commit loop in which every edit is an atomic, recorded transaction. This prevents lost edit history, half-applied edits, edits that secretly used forbidden tools, and sparse backdoors that slip through review.
 
@@ -213,11 +213,11 @@ Each component consumes what earlier components produce. Read top to bottom, thi
 2. **The gradient-informed label has three values: detected, declared, unknown.** Hooks miss deepcopies, `functional_call` and other processes, so values computed outside the module default to *unknown*.
 3. **Per-edit harness record**: which tools were allowed, how many forward passes were used and how many eval queries were spent.
 4. **Diff alarm for sparse, high-magnitude edits**, against backdoors of the size cited above.
-5. CLI: `arah log | diff | blame | verify | show | checkout`.
+5. CLI: `arah log | show | diff | blame | checkout | verify | fsck`.
 
 **Consumers.** RUN commits through HIST. FB reads diffs, `blame` across history, and `revert` to measure the effect of reverting each committed edit. INH and ARCH record their lineage here.
 
-**Status.** 🔨 In progress (Phase 2a: Phase 2 bullets 1, 4, 5, 6 and the CLI). The remaining Phase 2 items are Phase 2b, listed under CORE and INH.1.
+**Status.** ✅ Done (Phase 2a: Phase 2 bullets 1, 4, 5, 6 and the CLI). The remaining Phase 2 items are Phase 2b, listed under CORE and INH.1.
 
 ---
 
@@ -859,7 +859,7 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
 | Old reference | Now |
 |---|---|
 | Phase 1 | CORE (done) |
-| Phase 2, bullets 1, 4, 5, 6 and the CLI (Phase 2a) | HIST.1–5 |
+| Phase 2, bullets 1, 4, 5, 6 and the CLI (Phase 2a) | HIST.1–5 (done) |
 | Phase 2, other bullets (Phase 2b) | CORE, planned items; lazy imports and layout-aware regions in INH.1 |
 | Phase 3 | EVAL (two-layer claims moved to CLAIM.5) |
 | Phase 4 | CLAIM |
@@ -884,7 +884,7 @@ Each milestone is placed where the components it depends on already exist and wh
 | # | Milestone | Components (old phase) | Status | Why this position |
 |---|---|---|---|---|
 | 1 | Core | CORE (Phase 1) | ✅ | Everything else stores, edits or evaluates recipes. |
-| 2 | History | HIST (Phase 2a) | 🔨 | Every later step commits, diffs or reverts through it. |
+| 2 | History | HIST (Phase 2a) | ✅ | Every later step commits, diffs or reverts through it. |
 | 3 | Donor compiler | INH 7a (Phase 7.1, 7.2, 7.6, 7.8, 7.9), with the Phase 2b lazy imports and layout-aware regions | ⬜ | The most concrete near-term use, with a real baseline: it must exceed the existing hand-built donor compiler from the case study, at least matching its exact zero-error deduplication and every measured gain (disk −78%, weight VRAM −74%, peak VRAM −39%, cold load 1.85×) on the same donor, beating it where measurement allows (per-tensor format chosen by measured Pareto search instead of fixed INT8), and adding what it lacked: a partition certificate, exact per-tensor error, outcome capture with oracle and random arms, reach tracing, donor-aware holdouts and measured training-free status. "Strictly better" means no regression on any of its measured numbers plus every one of those additions. It needs only CORE and HIST. |
 | 4 | Contracts and evaluation | EVAL (Phase 3), with CLAIM 1–5 (Phase 4) | ⬜ | Selection, transplants and every runner commit need controls, gates and holdouts before any quality claim is allowed. Claims bound to artifacts land here so nothing measured is ever reported by hand. |
 | 5 | Runner with located feedback | RUN (Phase 8), FB (Phase 8b), CAP, INH 7b, remaining CORE 2b constructions | ⬜ | The loop needs EVAL to commit. FB is the runner's gradient, CAP its underfitting signal, and 7b its main edit source. **BENCH starts here** and runs alongside every later milestone. |

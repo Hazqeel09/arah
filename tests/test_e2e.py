@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -149,19 +152,24 @@ def test_imported_tensor_with_overlay_blame_roundtrip(tmp_path: Path) -> None:
 def test_public_api_surface() -> None:
     expected = sorted(
         [
+            "AlarmPolicy",
             "AuditReport",
             "Basis",
             "BufferDecl",
             "Claim",
+            "CommitLimits",
             "DriftEntry",
             "EvalBudget",
             "Exactness",
+            "Harness",
             "Manifest",
             "Module",
             "Overlay",
             "Recipe",
             "Region",
             "Status",
+            "Store",
+            "Transaction",
             "VerifyReport",
             "WeightDecl",
             "WeightRecord",
@@ -172,23 +180,291 @@ def test_public_api_surface() -> None:
             "author",
             "buffer",
             "cast",
+            "checkout",
             "digest",
             "drift",
             "drift_report",
+            "edit",
             "empirical",
             "errors",
             "exact",
             "load",
-            "records",
             "recipe",
+            "records",
+            "revert",
             "save",
             "speculative",
+            "switch",
+            "track",
+            "untrack",
             "verify",
             "weight",
         ]
     )
     assert sorted(arah.__all__) == expected
     assert arah.__all__ == sorted(arah.__all__)
+    assert dir(arah) == arah.__all__
     for name in arah.__all__:
         assert hasattr(arah, name), name
+    assert callable(arah.edit)
+    with pytest.raises(AttributeError):
+        _ = arah.does_not_exist  # type: ignore[attr-defined]
     assert eye(2).__class__.__module__.startswith("arah.recipe")
+
+
+def test_import_arah_does_not_import_store_or_fcntl() -> None:
+    # 1. Fresh process: importing arah must never eagerly import store, edit, or history.
+    code_lazy = (
+        "import sys, arah\n"
+        "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
+        "or m == 'arah.edit' or m.startswith('arah.edit.') "
+        "or m == 'arah.history' or m.startswith('arah.history.')]\n"
+        "assert not bad, bad\n"
+        "assert 'Store' in dir(arah) and 'edit' in dir(arah)\n"
+        "print('ok')\n"
+    )
+    res1 = subprocess.run(
+        [sys.executable, "-c", code_lazy], capture_output=True, text=True, check=False
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert res1.stdout.strip() == "ok"
+
+    # 2. Simulated off-POSIX (no fcntl): import arah and core authoring still succeed,
+    #    and only accessing the POSIX store raises UnsupportedPlatformError.
+    code_no_fcntl = (
+        "import sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "import arah\n"
+        "assert 'arah.store' not in sys.modules\n"
+        "assert 'arah.edit' not in sys.modules\n"
+        "assert 'arah.history' not in sys.modules\n"
+        "m = arah.Module()\n"
+        "m.w = arah.weight(arah.recipe.eye(2), why='identity', author='a')\n"
+        "assert arah.audit(m).ok\n"
+        "try:\n"
+        "    _ = arah.Store\n"
+        "except arah.errors.UnsupportedPlatformError:\n"
+        "    print('ok')\n"
+        "else:\n"
+        "    raise AssertionError('expected UnsupportedPlatformError')\n"
+    )
+    res2 = subprocess.run(
+        [sys.executable, "-c", code_no_fcntl], capture_output=True, text=True, check=False
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert res2.stdout.strip() == "ok"
+
+    # 3. Callable arah.edit module semantics in fresh processes across every import order.
+    cases = [
+        # Accessing arah.edit directly: callable, preserves signature, and is the subpackage.
+        (
+            "import inspect, sys, arah\n"
+            "from arah.edit.transaction import edit as edit_fn\n"
+            "assert callable(arah.edit)\n"
+            "assert arah.edit is sys.modules['arah.edit']\n"
+            "assert inspect.signature(arah.edit) == inspect.signature(edit_fn)\n"
+            "print('ok')\n"
+        ),
+        # Accessing arah.track first still keeps arah.edit callable.
+        ("import arah\n_ = arah.track\nassert callable(arah.edit)\nprint('ok')\n"),
+        # Importing arah.edit as a package exposes tracking, Transaction, and is callable.
+        (
+            "import arah.edit as edit_pkg\n"
+            "assert hasattr(edit_pkg, 'tracking')\n"
+            "assert hasattr(edit_pkg, 'Transaction')\n"
+            "assert callable(edit_pkg)\n"
+            "print('ok')\n"
+        ),
+        # Importing arah.edit.tracking with alias and via attribute chain.
+        ("import arah.edit.tracking as trk\nassert callable(trk.track)\nprint('ok')\n"),
+        (
+            "import arah.edit.tracking\n"
+            "assert callable(arah.edit.tracking.track)\n"
+            "assert callable(arah.edit)\n"
+            "print('ok')\n"
+        ),
+        # from arah.edit import Transaction, edit
+        (
+            "from arah.edit import Transaction, edit\n"
+            "assert callable(edit)\n"
+            "assert Transaction.__name__ == 'Transaction'\n"
+            "print('ok')\n"
+        ),
+        # Importing arah.edit.* after `import arah` keeps arah.edit callable & subpackage.
+        (
+            "import arah\n"
+            "from arah.edit.tracking import track\n"
+            "from arah.edit.transaction import edit as edit_fn\n"
+            "assert arah.track is track\n"
+            "assert callable(arah.edit) and arah.edit.__wrapped__ is edit_fn\n"
+            "print('ok')\n"
+        ),
+        # pytest.MonkeyPatch().setattr on arah.edit.tracking.track works cleanly.
+        (
+            "import pytest, arah\n"
+            "sentinel = object()\n"
+            "mp = pytest.MonkeyPatch()\n"
+            "orig = arah.edit.tracking.track\n"
+            "mp.setattr('arah.edit.tracking.track', sentinel)\n"
+            "assert arah.edit.tracking.track is sentinel\n"
+            "mp.undo()\n"
+            "assert arah.edit.tracking.track is orig\n"
+            "print('ok')\n"
+        ),
+        # unittest.mock.patch('arah.edit') works cleanly and restores callable module.
+        (
+            "import unittest.mock, arah\n"
+            "with unittest.mock.patch('arah.edit') as mocked:\n"
+            "    assert arah.edit is mocked\n"
+            "assert callable(arah.edit)\n"
+            "assert hasattr(arah.edit, 'tracking')\n"
+            "print('ok')\n"
+        ),
+    ]
+    for code in cases:
+        res = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        )
+        assert res.returncode == 0, (code, res.stdout, res.stderr)
+        assert res.stdout.strip() == "ok"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
+def test_fork_safety_registries_crtrig_fpenv_and_tracker(tmp_path: Path) -> None:
+    """Post-fork access to recipe registries, _crtrig caches, _fpenv guard and live Trackers
+    never deadlocks even when another thread held locks during fork()."""
+    (tmp_path / "fork_store").mkdir()
+    code = f"""
+import os, sys, tempfile, threading, time, warnings
+import torch
+torch.set_num_threads(1)  # avoid libgomp fork hazard in parent test process
+warnings.simplefilter("ignore", DeprecationWarning)
+
+import arah
+from arah import Module, weight, track
+from arah.recipe import full, from_json, registered_kinds, registered_functions
+from arah.recipe import _crtrig, base as recipe_base, external as recipe_ext
+from arah._fpenv import check_gradual_underflow, exact_fp, _ACTIVE
+from arah.store.repo import Store
+
+# Warm _crtrig caches in parent
+c0, s0 = _crtrig.cr_cos_sin_turns(1, 8)
+c1, s1 = _crtrig.cr_cos_sin(0.5)
+assert _crtrig._cos_sin_reduced_turn.cache_info().currsize > 0
+assert _crtrig._pi.cache_info().currsize > 0
+
+class Net(Module):
+    def __init__(self):
+        super().__init__()
+        self.w = weight(full(1.0, [2, 2]), why="w", author="a")
+
+store = Store.init({str(tmp_path / "fork_store")!r})
+m = Net()
+t = track(m, store)
+
+# Hold Tracker._lock and Tracker._sync_lock in a background thread across fork();
+# also briefly hold recipe locks so before-fork handlers synchronize cleanly.
+tracker_locked = threading.Event()
+release_tracker = threading.Event()
+def hold_tracker():
+    with t._lock, t._sync_lock:
+        tracker_locked.set()
+        release_tracker.wait(5.0)
+
+th_t = threading.Thread(target=hold_tracker)
+th_t.start()
+assert tracker_locked.wait(5.0)
+
+recipe_locked = threading.Event()
+def brief_recipe_locks():
+    with recipe_base._REGISTRY_LOCK, recipe_ext._FUNCTIONS_LOCK:
+        recipe_locked.set()
+        time.sleep(0.05)
+
+th_r = threading.Thread(target=brief_recipe_locks)
+th_r.start()
+assert recipe_locked.wait(5.0)
+
+try:
+    with exact_fp():
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                # 1. Recipe registries usable without deadlock
+                assert "full" in registered_kinds()
+                _ = registered_functions()
+                full_json = {{"kind": "full", "params": {{"value": 1.0, "shape": [2]}}}}
+                assert from_json(full_json) is not None
+                # 2. _crtrig caches replaced with fresh unlocked wrappers
+                assert _crtrig._cos_sin_reduced_turn.cache_info().currsize == 0
+                assert _crtrig._pi.cache_info().currsize == 0
+                assert _crtrig.cr_cos_sin_turns(1, 8) == (c0, s0)
+                assert _crtrig.cr_cos_sin(0.5) == (c1, s1)
+                # 3. _fpenv guard was reset in child and probes cleanly
+                assert _ACTIVE.get() is None
+                with exact_fp():
+                    check_gradual_underflow()
+                # 4. Tracker locks were reset in child (no deadlock even though held at fork)
+                assert t.needs_sync is True
+                _ = t.hook_events
+                assert t.hooked == 1
+                t.sync_hooks(m)
+                code = 0
+            except BaseException as e:
+                print("CHILD_ERR:", repr(e), file=sys.stderr)
+                code = 2
+            finally:
+                os._exit(code)
+    deadline = time.monotonic() + 15.0
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            raise AssertionError("forked child deadlocked")
+        time.sleep(0.01)
+    assert os.waitstatus_to_exitcode(status) == 0, status
+finally:
+    release_tracker.set()
+    th_t.join(5.0)
+    th_r.join(5.0)
+    store.close()
+
+# Parent locks remain usable after fork
+assert "full" in registered_kinds()
+_ = registered_functions()
+print("ok")
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    assert res.stdout.strip() == "ok"
+
+    # Simulated off-POSIX (no fcntl and no os.register_at_fork): import arah & recipe still works.
+    code_no_posix = (
+        "import os, sys, torch\n"
+        "sys.modules['fcntl'] = None\n"
+        "if hasattr(os, 'register_at_fork'):\n"
+        "    delattr(os, 'register_at_fork')\n"
+        "import arah\n"
+        "from arah.recipe import _crtrig, full, registered_kinds, registered_functions\n"
+        "from arah._fpenv import check_gradual_underflow\n"
+        "assert 'full' in registered_kinds()\n"
+        "assert isinstance(registered_functions(), tuple)\n"
+        "assert _crtrig.cr_cos_sin_turns(0, 4) == (1.0, 0.0)\n"
+        "check_gradual_underflow(pool=False)\n"
+        "print('ok')\n"
+    )
+    res2 = subprocess.run(
+        [sys.executable, "-c", code_no_posix],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert res2.returncode == 0, (res2.stdout, res2.stderr)
+    assert res2.stdout.strip() == "ok"

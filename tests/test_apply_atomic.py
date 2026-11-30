@@ -565,6 +565,28 @@ def test_atomic_exit_and_reuse_are_safe(net: Net) -> None:
     assert records(m)["a"].recipe.why == "set 1.0"
 
 
+def test_atomic_keep_is_the_commit_point(net: Net) -> None:
+    m = net
+    tx = _atomic(_plans(m, {"a": _decl(2.0, (3, 3))}), name="edit")
+    with pytest.raises(KeyboardInterrupt), tx:  # noqa: PT012
+        tx.keep()
+        tx.keep()  # idempotent
+        assert tx.state == "closed"
+        raise KeyboardInterrupt  # after the commit point nothing is rolled back
+    assert tx.state == "closed"
+    assert records(m)["a"].recipe.why == "set 2.0"
+    assert torch.equal(m.a.detach(), torch.full((3, 3), 2.0))
+    with pytest.raises(AuthoringError, match="nothing to roll back"):
+        tx.rollback("too late")
+    rolled = _atomic(_plans(m, {"a": _decl(3.0, (3, 3))}), name="edit")
+    with rolled:
+        rolled.rollback("refused")
+        with pytest.raises(AuthoringError, match="nothing to keep"):
+            rolled.keep()
+    with pytest.raises(AuthoringError, match="nothing to keep"):
+        _atomic([], name="edit").keep()
+
+
 def test_install_record_is_atomic(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
     m = net
     audit_before = audit(m)

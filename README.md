@@ -12,8 +12,9 @@ PyTorch made *training* a solved engineering problem. Arah aims to do the same f
 be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
-> **Status: early, in active development.** Phase 1 (the core) is done and later phases are planned; see
-> [what works today](#what-works-today) and the [roadmap](docs/roadmap.md). APIs will change. Not yet on PyPI.
+> **Status: early, in active development.** Phase 1 (the core) and Phase 2a (edit history) are done;
+> later phases are planned. See [what works today](#what-works-today) and the [roadmap](docs/roadmap.md).
+> APIs will change. Not yet on PyPI.
 
 ## Why
 
@@ -131,6 +132,31 @@ assert w.materialize()[3, 3] == 0.5
 assert digest(w.materialize()) == digest(type(w).from_json(w.to_json()).materialize())
 ```
 
+### History
+
+Every edit can run as an atomic transaction backed by a content-addressed store under `.arah/`.
+Failed checks or concurrent branch conflicts roll the live model back in place (keeping parameter
+objects intact); history can be inspected from Python or the `arah` CLI (`arah log | show | diff |
+blame | checkout | verify | fsck`):
+
+```python
+import arah
+from arah.recipe import eye, full
+
+net = arah.Module()
+net.w = arah.weight(eye(3), why="start from identity", author="you")
+
+with arah.Store.init(".") as store:
+    arah.track(net, store)
+    with net.edit("initial weights", author="you"):
+        pass  # root commit records the full model state
+    with net.edit("strengthen feature 1", author="you") as tx:
+        tx.overlay("w", (0, 1), full(0.5), why="read feature 1")
+    assert store.blame("w", (0, 1)).introduced_by == tx.commit_id
+    arah.revert(net, tx.commit_id, "undo feature 1 tweak", author="you")
+    assert net.w[0, 1] == 0.0 and store.fsck().ok
+```
+
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
 - **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
 - **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
@@ -145,6 +171,7 @@ assert digest(w.materialize()) == digest(type(w).from_json(w.to_json()).material
 - **Evaluation is budgeted.** Every recipe's peak memory and work are estimated from its structure, and `load`, `verify` and `materialize` refuse one over budget before evaluating anything, so a hostile manifest cannot exhaust memory. Raise the limit with `budget=EvalBudget(...)`.
 - **Strict canonical JSON** stores every float exactly. Loading never imports or runs code named in a file.
 - **Claims follow a status ladder** taken from mathematical practice: `speculative`, `heuristic`, `checked`, `formal`, `withdrawn`. `checked` and `formal` can only be granted by verifiers, never self-declared. A file cannot grant them either: when loaded, they are downgraded to `heuristic`, with the stored evidence kept as unverified.
+- **Edit transactions and history.** Track a model against a content-addressed `.arah/` store with `track` and `with model.edit(why, author=...) as tx:`. Every commit records its parent, tree, rationale, measured gradient label (`detected`, `declared`, or `unknown`), harness record, checks and sparse high-magnitude diff alarms. Ref updates use compare-and-swap under `flock`, failed transactions roll back atomically in place, and history is inspectable via `log`, `show`, `diff`, `blame`, `checkout`, `switch`, `revert`, `verify_commit`, `fsck` and the `arah` CLI.
 
 ## What arah does not claim
 
@@ -154,9 +181,9 @@ assert digest(w.materialize()) == digest(type(w).from_json(w.to_json()).material
 
 ## What's next
 
-Phases 2 to 4 are planned, not built:
+Phases 2b to 9 are planned, not built:
 
-- edit transactions and history;
+- edit-shape constructions and value-relative overlays;
 - contracts with independent, falsifiable oracles;
 - honest evaluation (matched controls, anytime-valid commit gates, holdout guard);
 - theorem links to Lean;

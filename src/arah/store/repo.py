@@ -113,9 +113,12 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
 
 import torch
+
+if TYPE_CHECKING:
+    from arah.history.blame import HistoryBlame
 
 from arah import _io
 from arah._canonical import canonical_dumps, canonical_loads
@@ -144,6 +147,12 @@ from arah.store.objects import (
     parse_object,
 )
 from arah.tensor_id import digest
+
+if TYPE_CHECKING:
+    from arah.edit.stats import AlarmPolicy
+    from arah.history.diff import Diff
+    from arah.recipe import EvalBudget
+    from arah.store.fsck import FsckReport
 
 try:
     import fcntl
@@ -285,7 +294,7 @@ def _install_fork_hook() -> None:
     two threads racing here may both register, which is harmless (the hooks are
     idempotent)."""
     global _fork_hook_installed
-    if not _fork_hook_installed:
+    if not _fork_hook_installed and hasattr(os, "register_at_fork"):
         os.register_at_fork(before=_before_fork, after_in_child=_after_fork_in_child)
         _fork_hook_installed = True
 
@@ -1550,7 +1559,7 @@ class Store:
                     if current != new:
                         try:
                             now = self._read_ref(branch)
-                        except StoreError:
+                        except (StoreError, OSError):
                             now = None  # unreadable (the failure itself): it did not move
                         if now == new:
                             return  # the ref did move (an interrupt right after the rename)
@@ -1857,6 +1866,57 @@ class Store:
                 raise cause from None
             raise _corrupt(f"record {oid} does not load: {e}", oid) from None
 
+    @_operation("blame a tensor")
+    def blame(self, name: str, index: Sequence[int], *, rev: str = "HEAD") -> HistoryBlame:
+        """Blame element ``index`` of tensor ``name`` at revision ``rev`` across history.
+
+        Thin wrapper around :func:`arah.history.blame.blame`.
+        """
+        from arah.history.blame import blame as _blame
+
+        return _blame(self, name, index, rev=rev)
+
+    def fsck(self, *, full: bool = True) -> FsckReport:
+        """Verify this store's integrity without modifying anything on disk.
+
+        See :func:`arah.store.fsck.fsck`.
+        """
+        from arah.store.fsck import fsck as _fsck
+
+        return _fsck(self, full=full)
+
+    def commits(self, rev: str = "HEAD", *, limit: int | None = None) -> Iterator[Commit]:
+        """Walk first-parent commits starting at ``rev`` (see :func:`arah.history.commits`)."""
+        from arah.history.log import commits as _commits
+
+        return _commits(self, rev, limit=limit)
+
+    def log(self, rev: str = "HEAD", *, max_commits: int = 20, max_chars: int = 4000) -> str:
+        """Bounded, deterministic commit log from ``rev`` (see :func:`arah.history.log`)."""
+        from arah.history.log import log as _log
+
+        return _log(self, rev, max_commits=max_commits, max_chars=max_chars)
+
+    def show(self, rev: str = "HEAD", *, max_chars: int = 4000) -> str:
+        """Bounded, deterministic details of commit ``rev`` (see :func:`arah.history.show`)."""
+        from arah.history.log import show as _show
+
+        return _show(self, rev, max_chars=max_chars)
+
+    def diff(
+        self,
+        a: str,
+        b: str,
+        *,
+        values: bool = True,
+        budget: EvalBudget | None = None,
+        alarm: AlarmPolicy | None = None,
+    ) -> Diff:
+        """Compare commits ``a`` and ``b`` (see :func:`arah.history.diff`)."""
+        from arah.history.diff import diff as _diff
+
+        return _diff(self, a, b, values=values, budget=budget, alarm=alarm)
+
 
 # --------------------------------------------------------------------------- ref helpers
 
@@ -1947,9 +2007,10 @@ def _write_all(fd: int, data: bytes) -> None:
 def _create_log(tmp_fd: int, dfd: int, name: str, line: bytes) -> None:
     """Create reflog ``name`` in directory ``dfd`` holding just ``line``: written to a new
     file in ``tmp/`` (directory ``tmp_fd``, named ``<name>-<16 hex>`` like every staged
-    object) and fsynced, renamed into place, then ``dfd`` fsynced. The caller holds the
-    lock and has proven the name free. The final name never holds less than the whole
-    line; a crash leaves at most a stray file in ``tmp/``, removed on any failure here."""
+    object) and fsynced, renamed into place, then ``dfd`` and ``tmp_fd`` fsynced. The
+    caller holds the lock and has proven the name free. The final name never holds less
+    than the whole line; a crash leaves at most a stray file in ``tmp/``, removed on any
+    failure here."""
     tmp = f"{name[:16]}-{secrets.token_hex(8)}"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _SAFE, 0o644, dir_fd=tmp_fd)
@@ -1963,6 +2024,7 @@ def _create_log(tmp_fd: int, dfd: int, name: str, line: bytes) -> None:
         _cleanup(e, [lambda: _unlink(tmp, tmp_fd)])
         raise
     _fsync_dir(dfd)
+    _fsync_dir(tmp_fd)
 
 
 def _append_log(dfd: int, name: str, line: bytes, where: str, before: list[int]) -> None:
@@ -2247,7 +2309,7 @@ def _read_blob(fd: int, what: str, oid: str) -> torch.Tensor:
         raise bad("changed size while it was read")
     try:
         h = json.loads(raw)
-    except ValueError as e:  # includes UnicodeDecodeError
+    except (ValueError, RecursionError) as e:  # includes UnicodeDecodeError
         raise bad(f"has a header that is not JSON: {e}") from None
     if type(h) is not dict or set(h) != {"__metadata__", "tensor"}:
         raise bad("must hold exactly the key 'tensor' and arah's metadata")

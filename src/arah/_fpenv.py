@@ -18,8 +18,9 @@ weight pays it per weight; to write many weights, use the batch form of
 
 :func:`exact_fp` guards a computation: it probes once on entry to the *outermost* guarded
 call and once on its successful exit, and not at all in nested calls (nesting is tracked
-with a ``ContextVar``). The exit probe re-checks the pool only when user code ran, so a
-weight function that enables FTZ mid-way is still caught.
+with a ``ContextVar``). The exit probe re-checks the pool only when user code ran (in the
+guard or in any call nested in it), so a weight function that enables FTZ mid-way is still
+caught.
 
 **Matrix products.** The same class of hazard hides in BLAS: a GEMM whose precision is set
 by the environment rather than by the code. arah records the results of exactly one kind of
@@ -56,8 +57,6 @@ __all__ = [
     "exact_fp",
     "gradual_underflow",
 ]
-
-_DEPTH: ContextVar[int] = ContextVar("arah_exact_fp_depth", default=0)
 
 POOL_PROBE_PER_THREAD = 65536
 """Subnormal products per intra-op thread in the pool probe (enough to engage every thread)."""
@@ -114,6 +113,28 @@ def check_gradual_underflow(*, pool: bool = True) -> None:
     )
 
 
+class _Guard:
+    """One outermost :func:`exact_fp` call: whether user code may run inside it."""
+
+    __slots__ = ("user_code",)
+
+    def __init__(self, user_code: bool) -> None:
+        self.user_code = user_code
+
+
+_ACTIVE: ContextVar[_Guard | None] = ContextVar("arah_exact_fp_guard", default=None)
+
+
+def _after_fork_in_child() -> None:
+    """Reset any inherited exact_fp guard in a forked child so it probes its own thread
+    and worker pool afresh."""
+    _ACTIVE.set(None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 @contextmanager
 def exact_fp(*, user_code: bool = True) -> Iterator[None]:
     """Guard an exact computation: probe on the outermost entry and on its successful exit.
@@ -123,17 +144,28 @@ def exact_fp(*, user_code: bool = True) -> Iterator[None]:
     guarded work may run user functions). Pool threads keep the mode they were created
     with and run only torch kernels, so without user code nothing in between can change
     them. No verdict is ever cached across calls: every outermost guard probes afresh.
+
+    **Re-entrant.** A call inside an active guard of the same thread (of the same
+    ``contextvars`` context: a new thread starts outside every guard) probes nothing, so a
+    caller that runs many guarded steps (a commit's statistics over 80,000 tensors) wraps
+    them in one guard and pays one pool probe. A nested ``user_code=True`` call marks the
+    outermost guard, whose exit probe then re-checks the pool as if it had been given
+    ``user_code=True`` itself. A failed body skips the exit probe (the error propagates).
     """
-    depth = _DEPTH.get()
-    if depth == 0:
-        check_gradual_underflow()
-    token = _DEPTH.set(depth + 1)
+    outer = _ACTIVE.get()
+    if outer is not None:
+        if user_code:
+            outer.user_code = True
+        yield
+        return
+    check_gradual_underflow()
+    guard = _Guard(user_code)
+    token = _ACTIVE.set(guard)
     try:
         yield
     finally:
-        _DEPTH.reset(token)
-    if depth == 0:
-        check_gradual_underflow(pool=user_code)
+        _ACTIVE.reset(token)
+    check_gradual_underflow(pool=guard.user_code)
 
 
 # --------------------------------------------------------------------------------------
