@@ -10,6 +10,8 @@ import os
 import pickle
 import stat
 import sys
+import threading
+import time
 import tracemalloc
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from safetensors.torch import save_file
 from torch import nn
 
 import arah.donor as donor_mod
+import arah.donor.handle as handle_mod
 from arah import _io, tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.donor import (
@@ -38,6 +41,7 @@ from arah.errors import (
     RegionError,
     ResidentBudgetError,
     UnsafeFormatError,
+    UnsupportedPlatformError,
 )
 from arah.meter import DatasetRef, ExposureLedger, item_digest
 from arah.region import Region
@@ -938,3 +942,362 @@ def test_unaccounted_propagated_and_argument_validation(tmp_path: Path) -> None:
         )
     with pytest.raises(DonorError):
         RootSummary(name="r", tensors=True, params=0, nbytes=0)
+    with pytest.raises(DonorError):
+        RootSummary(name=123, tensors=0, params=0, nbytes=0)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- regression tests
+
+
+def test_bare_tensor_checkpoint_and_empty_or_leading_dot_names(tmp_path: Path) -> None:
+    """H1: bare torch.save(tensor, p) and safetensors with '' / '.weight' work end-to-end."""
+    bare_t = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    bare_p = tmp_path / "bare.pt"
+    torch.save(bare_t, bare_p)
+
+    with donor_mod.open(bare_p, budget_bytes=4096) as d:
+        assert d.names() == ("",)
+        assert d.roots() == {"": RootSummary(name="", tensors=1, params=12, nbytes=48)}
+        assert d.info("").shape == (3, 4)
+        assert _same(d.view(""), bare_t)
+        assert _same(d.materialize(""), bare_t)
+        assert d.aliases() == AliasReport(groups=(), total_params_saved=0)
+        m = d.manifest()
+        assert canonical_loads(canonical_dumps(m)) == m
+        assert m["roots"] == {"": {"tensors": 1, "params": 12, "nbytes": 48}}
+
+    with donor_mod.open(bare_p, budget_bytes=4096, root="") as d_root:
+        assert d_root.root == ""
+        assert d_root.names() == ("",)
+        assert _same(d_root.view(""), bare_t)
+
+    # Safetensors with "", ".weight", ".bias", and "model.weight".
+    t_empty = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    t_bias = torch.ones(2, dtype=torch.float32)
+    t_model = torch.full((4,), 7.0, dtype=torch.float32)
+    st_p = tmp_path / "dots.safetensors"
+    save_file(
+        {
+            "": t_empty,
+            ".weight": t_empty.clone(),
+            ".bias": t_bias,
+            "model.weight": t_model,
+        },
+        str(st_p),
+    )
+
+    with donor_mod.open(st_p, budget_bytes=4096) as d_st:
+        assert d_st.names() == ("", ".bias", ".weight", "model.weight")
+        assert d_st.roots() == {
+            "": RootSummary(name="", tensors=3, params=14, nbytes=56),
+            "model": RootSummary(name="model", tensors=1, params=4, nbytes=16),
+        }
+        assert _same(d_st.view(""), t_empty)
+        assert _same(d_st.view(".weight"), t_empty)
+        assert _same(d_st.materialize(""), t_empty)
+        assert _same(d_st.materialize(".weight"), t_empty)
+        rep = d_st.aliases()
+        assert rep.groups == (
+            AliasGroup(canonical="", members=("", ".weight"), kind="equal_content", params_saved=6),
+        )
+        assert rep.total_params_saved == 6
+        m = d_st.manifest()
+        assert canonical_loads(canonical_dumps(m)) == m
+        assert set(m["roots"]) == {"", "model"}
+
+    # Scoping to root="" strips leading "." and keeps bare "".
+    with donor_mod.open(st_p, budget_bytes=4096, root="") as d_empty_root:
+        assert d_empty_root.root == ""
+        assert d_empty_root.names() == ("", "bias", "weight")
+        assert _same(d_empty_root.view(""), t_empty)
+        assert _same(d_empty_root.view("weight"), t_empty)
+        assert _same(d_empty_root.view("bias"), t_bias)
+        rep_scoped = d_empty_root.aliases()
+        assert rep_scoped.groups == (
+            AliasGroup(canonical="", members=("", "weight"), kind="equal_content", params_saved=6),
+        )
+
+    # Scoping to root="model" excludes empty-root tensors cleanly.
+    with donor_mod.open(st_p, budget_bytes=4096, root="model") as d_model_root:
+        assert d_model_root.names() == ("weight",)
+        assert _same(d_model_root.view("weight"), t_model)
+
+    # Ambiguous scoping when both "" and "." exist under root="".
+    ambig_p = tmp_path / "ambig.safetensors"
+    save_file({"": t_bias, ".": t_bias + 1.0}, str(ambig_p))
+    with pytest.raises(DonorError) as ei:
+        donor_mod.open(ambig_p, budget_bytes=4096, root="")
+    assert ei.value.code == "donor.ambiguous_path"
+
+    # Non-str root raises donor.invalid.
+    with pytest.raises(DonorError) as ei_bad_root:
+        donor_mod.open(st_p, budget_bytes=4096, root=123)  # type: ignore[arg-type]
+    assert ei_bad_root.value.code == "donor.invalid"
+
+
+def test_posix_open_flags_direct_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """H2: security open flags are read directly from os and fail with UnsupportedPlatformError."""
+    assert handle_mod._OPEN_FLAGS == (os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    assert handle_mod._DIR_FLAGS == (os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+    for flag_name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_DIRECTORY"):
+        with monkeypatch.context() as mp:
+            mp.delattr(os, flag_name)
+            with pytest.raises(UnsupportedPlatformError, match="POSIX"):
+                handle_mod._build_posix_flags()
+
+
+def test_aliases_chunked_concurrent_close_and_fd_reuse_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3: chunked aliases() holds Donor._lock around _check_file + pread_exact so close()
+    cannot close or reuse the fd mid-pread and the next chunk raises donor.closed."""
+    p = tmp_path / "dup.safetensors"
+    # Two 256-byte equal tensors under a 300-byte budget -> chunked path, take <= 150 (2 chunks).
+    t = torch.arange(64, dtype=torch.float32)
+    save_file({"a": t, "b": t.clone()}, str(p))
+
+    decoy_path = tmp_path / "decoy.bin"
+    decoy_path.write_bytes(b"\xff" * 4096)
+
+    real_pread_exact = handle_mod.pread_exact
+    calls = 0
+    close_thread: threading.Thread | None = None
+    decoy_fd: int | None = None
+
+    with donor_mod.open(p, budget_bytes=300) as d:
+        orig_fd = d._file_entries[0].fd
+
+        def racing_pread_exact(fd: int, n: int, offset: int, what: str) -> bytes:
+            nonlocal calls, close_thread, decoy_fd
+            calls += 1
+            if calls == 1:
+                # Start close() while we are inside pread_exact (holding d._lock).
+                close_thread = threading.Thread(target=d.close)
+                close_thread.start()
+                # Give close() time to contend on d._lock; it MUST remain blocked until we exit.
+                time.sleep(0.03)
+                assert close_thread.is_alive(), "close() must block while pread_exact holds _lock"
+            return real_pread_exact(fd, n, offset, what)
+
+        # After chunk 1's lock release, let close() finish and immediately reuse orig_fd.
+        orig_release = handle_mod._ResidentLedger.release
+
+        def release_and_reuse(self_ledger: handle_mod._ResidentLedger, nbytes: int) -> None:
+            nonlocal decoy_fd
+            orig_release(self_ledger, nbytes)
+            if self_ledger is d._ledger and close_thread is not None and decoy_fd is None:
+                close_thread.join(timeout=2.0)
+                assert not close_thread.is_alive()
+                # Re-open another file to reclaim the exact fd number just closed.
+                decoy_fd = os.open(decoy_path, os.O_RDONLY)
+
+        monkeypatch.setattr(handle_mod, "pread_exact", racing_pread_exact)
+        monkeypatch.setattr(handle_mod._ResidentLedger, "release", release_and_reuse)
+
+        try:
+            with pytest.raises(DonorError) as ei:
+                d.aliases()
+            assert ei.value.code == "donor.closed"
+            # Chunk 1 made both pread_exact calls safely; chunk 2 stopped before pread_exact.
+            assert calls == 2
+            assert d.resident_bytes() == 0
+            # Verify the fd number was actually closed (and likely reused by decoy_fd).
+            assert decoy_fd is not None
+            assert orig_fd >= 0
+        finally:
+            if decoy_fd is not None:
+                os.close(decoy_fd)
+
+
+def test_utime_restored_inplace_overwrite_raises_changed(tmp_path: Path) -> None:
+    """M1: in-place overwrite with restored mtime still changes st_ctime_ns -> donor.changed."""
+    p = tmp_path / "inplace.safetensors"
+    orig = torch.ones(4, dtype=torch.float32)
+    save_file({"w": orig}, str(p))
+
+    with donor_mod.open(p, budget_bytes=4096) as d:
+        st0 = os.stat(p)
+        assert _same(d.view("w"), orig)
+
+        # Wait until filesystem ctime tick advances before overwriting in place.
+        replacement_bytes = tmp_path / "tmp_same_size.safetensors"
+        save_file({"w": torch.full((4,), 9.0, dtype=torch.float32)}, str(replacement_bytes))
+        payload = replacement_bytes.read_bytes()
+        assert len(payload) == st0.st_size
+
+        deadline = time.monotonic() + 2.0
+        while True:
+            with open(p, "r+b") as f:
+                f.seek(0)
+                f.write(payload)
+                f.flush()
+            os.utime(p, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+            st1 = os.stat(p)
+            if st1.st_ctime_ns != st0.st_ctime_ns or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+
+        assert st1.st_dev == st0.st_dev
+        assert st1.st_ino == st0.st_ino
+        assert st1.st_size == st0.st_size
+        assert st1.st_mtime_ns == st0.st_mtime_ns
+        assert st1.st_ctime_ns != st0.st_ctime_ns
+
+        with pytest.raises(DonorError) as ei:
+            d.view("w")
+        assert ei.value.code == "donor.changed"
+        with pytest.raises(DonorError) as ei2:
+            d.materialize("w")
+        assert ei2.value.code == "donor.changed"
+
+
+def test_extract_region_no_double_alloc_and_exception_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: fancy-index regions do not double-allocate via .clone(), and exceptions during
+    extraction drop all views before mm.close() so no BufferError masks the real error."""
+    p = tmp_path / "reg.safetensors"
+    w = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    save_file({"w": w}, str(p))
+
+    with donor_mod.open(p, budget_bytes=4096) as d:
+        # 1) Fancy-index region must NOT call Tensor.clone() (selected is already owned).
+        clone_calls = 0
+        real_clone = torch.Tensor.clone
+
+        def spy_clone(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            nonlocal clone_calls
+            clone_calls += 1
+            return real_clone(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", spy_clone)
+
+        fancy = ([0, 1, 3], [0, 2, 5])
+        r_fancy = Region.parse(fancy, w.shape)
+        expected_fancy = w[r_fancy.apply(w)]
+
+        v_fancy = d.view("w", region=fancy)
+        m_fancy = d.materialize("w", region=fancy)
+        assert clone_calls == 0
+        assert _same(v_fancy, expected_fancy)
+        assert _same(m_fancy, expected_fancy)
+        assert v_fancy.is_contiguous()
+        assert m_fancy.is_contiguous()
+        # Both are owned and writable (not pointing at mm).
+        v_fancy[0, 0] = -1.0
+        m_fancy[0, 0] = -2.0
+        del v_fancy, m_fancy
+        gc.collect()
+        assert d.resident_bytes() == 0
+
+        # 2) Exception inside .clone() on a pure-slice view into mm must NOT raise BufferError
+        #    during mm.close(), and must release ledger reservation cleanly.
+        def fail_clone(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            raise RuntimeError("injected clone failure")
+
+        monkeypatch.setattr(torch.Tensor, "clone", fail_clone)
+        with pytest.raises(RuntimeError, match="injected clone failure"):
+            d.materialize("w", region=(slice(0, 2), slice(0, 3)))
+        assert d.resident_bytes() == 0
+
+        # 3) Exception inside torch.as_strided in _tensor_from_mmap must also close mm cleanly.
+        monkeypatch.setattr(torch.Tensor, "clone", real_clone)
+
+        def fail_as_strided(*_a: Any, **_k: Any) -> torch.Tensor:
+            raise RuntimeError("injected as_strided failure")
+
+        monkeypatch.setattr(torch, "as_strided", fail_as_strided)
+        with pytest.raises(RuntimeError, match="injected as_strided failure"):
+            d.view("w")
+        assert d.resident_bytes() == 0
+
+
+def test_aliases_chunked_respects_budget_and_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: chunked aliases() reserves 2*take in _ResidentLedger, works when budget_bytes=4
+    on 4-byte float32 tensors, raises ResidentBudgetError when budget_bytes=1, and allows
+    empty tensors under budget_bytes=0."""
+    # Case 1: two 4-byte float32 tensors with budget_bytes=4 -> chunk take=2, reserve=4.
+    p4 = tmp_path / "f32_4b.safetensors"
+    t4 = torch.tensor([3.25], dtype=torch.float32)  # 4 bytes
+    save_file({"a": t4, "b": t4.clone()}, str(p4))
+
+    real_pread_exact = handle_mod.pread_exact
+    observed: list[tuple[int, int]] = []
+
+    with donor_mod.open(p4, budget_bytes=4) as d4:
+
+        def spy_pread_exact(fd: int, n: int, offset: int, what: str) -> bytes:
+            observed.append((n, d4.resident_bytes()))
+            assert d4.resident_bytes() <= d4.budget_bytes
+            return real_pread_exact(fd, n, offset, what)
+
+        monkeypatch.setattr(handle_mod, "pread_exact", spy_pread_exact)
+        rep = d4.aliases()
+        assert rep.groups == (
+            AliasGroup(canonical="a", members=("a", "b"), kind="equal_content", params_saved=1),
+        )
+        assert rep.total_params_saved == 1
+        assert d4.resident_bytes() == 0
+        # 2 chunks x 2 sides = 4 calls, each reading 2 bytes with 4 bytes reserved on ledger.
+        assert len(observed) == 4
+        assert all(n == 2 and live == 4 for n, live in observed)
+
+    monkeypatch.undo()
+
+    # Case 2: two 1-byte uint8 tensors with budget_bytes=1 -> each digests under 1 B,
+    # but byte comparison requires at least 2 B -> ResidentBudgetError (never exceeds budget).
+    p1 = tmp_path / "u8_1b.safetensors"
+    t1 = torch.tensor([42], dtype=torch.uint8)  # 1 byte
+    save_file({"a": t1, "b": t1.clone()}, str(p1))
+
+    with donor_mod.open(p1, budget_bytes=1) as d1:
+        with pytest.raises(ResidentBudgetError) as ei:
+            d1.aliases()
+        assert ei.value.code == "donor.resident_budget"
+        assert d1.resident_bytes() == 0
+
+    # Case 3: two empty tensors under budget_bytes=0 still succeed without reserving.
+    p0 = tmp_path / "empty.safetensors"
+    t0 = torch.empty((0, 4), dtype=torch.float32)
+    save_file({"a": t0, "b": t0.clone()}, str(p0))
+
+    with donor_mod.open(p0, budget_bytes=0) as d0:
+        rep0 = d0.aliases()
+        assert rep0.groups == (
+            AliasGroup(canonical="a", members=("a", "b"), kind="equal_content", params_saved=0),
+        )
+        assert d0.resident_bytes() == 0
+
+
+def test_iter_tensors_invalid_names_and_non_ascii_iso_date(tmp_path: Path) -> None:
+    """L1: iter_tensors rejects non-iterables and bytearray with DonorError(donor.invalid),
+    and DonorExposure rejects non-ASCII digits in training_cutoff."""
+    p = tmp_path / "m.safetensors"
+    save_file({"w": torch.ones(2, dtype=torch.float32)}, str(p))
+
+    with donor_mod.open(p, budget_bytes=1024) as d:
+        for bad_names in (123, 3.14, object(), b"w", bytearray(b"w"), "w"):
+            with pytest.raises(DonorError) as ei:
+                d.iter_tensors(bad_names)  # type: ignore[arg-type]
+            assert ei.value.code == "donor.invalid"
+
+    # Non-ASCII digits (Arabic-Indic and fullwidth) must be rejected in training_cutoff.
+    for non_ascii_date in (
+        "\u0662\u0660\u0662\u0665-\u0660\u0666-\u0660\u0661",
+        "\uff12\uff10\uff12\uff15-\uff10\uff16-\uff10\uff11",
+    ):
+        with pytest.raises(DonorError) as ei_exp:
+            DonorExposure(training_cutoff=non_ascii_date)
+        assert ei_exp.value.code == "donor.exposure"
+
+    # PathLike returning a non-str/non-bytes raises DonorError(donor.invalid), not TypeError.
+    class _BadPathLike:
+        def __fspath__(self) -> object:
+            return 123
+
+    with pytest.raises(DonorError) as ei_path:
+        donor_mod.open(_BadPathLike(), budget_bytes=1024)  # type: ignore[arg-type]
+    assert ei_path.value.code == "donor.invalid"

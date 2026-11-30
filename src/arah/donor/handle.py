@@ -28,8 +28,8 @@ FIFOs, devices, and directories are refused without blocking or escaping. The fi
 descriptors are held open for the lifetime of :class:`Donor` (cleaned up by :meth:`Donor.close`,
 context-manager exit, and a ``weakref.finalize`` safety net). Before every read, both
 ``os.fstat(fd)`` and ``os.lstat(path)`` are checked against the ``(st_dev, st_ino,
-st_size, st_mtime_ns)`` recorded at open time; any replacement, unlink, truncation, or
-modification raises :class:`~arah.errors.DonorError` (code ``donor.changed``).
+st_size, st_mtime_ns, st_ctime_ns)`` recorded at open time; any replacement, unlink,
+truncation, or modification raises :class:`~arah.errors.DonorError` (code ``donor.changed``).
 """
 
 from __future__ import annotations
@@ -97,17 +97,26 @@ _EXPOSED_KINDS = frozenset({"unknown", "claimed-none", "claimed-overlap"})
 _EXPOSURE_KEYS = frozenset({"exposed", "training_cutoff", "claimed_sources", "evidence"})
 _LOADERS = frozenset({"auto", "safetensors", "torch_zip", "torchscript"})
 _ALIAS_KINDS = frozenset({"shared_storage", "equal_content"})
-_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _JSON_WS = frozenset(b" \t\r\n")
 _SHARDS_DIGEST_VERSION = "arah-donor-shards-v1"
 
-_OPEN_FLAGS: int = (
-    os.O_RDONLY
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_NONBLOCK", 0)
-    | getattr(os, "O_CLOEXEC", 0)
-)
-_DIR_FLAGS: int = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+def _build_posix_flags() -> tuple[int, int]:
+    try:
+        open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    except AttributeError as exc:
+        raise UnsupportedPlatformError(
+            "arah donors require POSIX open flags "
+            "(O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC, O_DIRECTORY); this platform is not supported"
+        ) from exc
+    return open_flags, dir_flags
+
+
+_OPEN_FLAGS: int
+_DIR_FLAGS: int
+_OPEN_FLAGS, _DIR_FLAGS = _build_posix_flags()
 
 # Guard warnings.catch_warnings() around torch.frombuffer on read-only mmaps.
 # Pre-compiled pattern avoids importing `re` inside warnings.filterwarnings on every view().
@@ -251,9 +260,9 @@ class RootSummary:
     nbytes: int
 
     def __post_init__(self) -> None:
-        if type(self.name) is not str or not self.name:
+        if type(self.name) is not str:
             raise DonorError(
-                f"RootSummary.name must be a non-empty string, got {self.name!r}",
+                f"RootSummary.name must be a string, got {self.name!r}",
                 code="donor.invalid",
             )
         for field_name in ("tensors", "params", "nbytes"):
@@ -347,7 +356,7 @@ class _FileEntry:
     path: Path
     fd: int
     size: int
-    stat_sig: tuple[int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns)
+    stat_sig: tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
     sha256: str
 
 
@@ -397,8 +406,8 @@ def _close_fds(fds: list[int]) -> None:
                 os.close(fd)
 
 
-def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int]:
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _to_abs_path(raw: object) -> Path:
@@ -412,7 +421,13 @@ def _to_abs_path(raw: object) -> Path:
             f"donor path must be str or PathLike[str], got {type(raw).__name__}",
             code="donor.invalid",
         )
-    s = os.fspath(raw)
+    try:
+        s = os.fspath(raw)
+    except TypeError:
+        raise DonorError(
+            f"donor path must be str or PathLike[str], got {type(raw).__name__}",
+            code="donor.invalid",
+        ) from None
     if type(s) is not str or not s or "\x00" in s:
         raise DonorError(
             f"donor path must be a non-empty string without NUL bytes, got {raw!r}",
@@ -473,7 +488,7 @@ def _open_regular(
     return fd, st
 
 
-def _verify_unchanged(path: Path, fd: int, expected_sig: tuple[int, int, int, int]) -> None:
+def _verify_unchanged(path: Path, fd: int, expected_sig: tuple[int, int, int, int, int]) -> None:
     """Confirm that both the held ``fd`` and ``path`` on disk match ``expected_sig``."""
     try:
         fst = os.fstat(fd)
@@ -510,7 +525,7 @@ def _verify_unchanged(path: Path, fd: int, expected_sig: tuple[int, int, int, in
 
 
 def _hash_fd(
-    fd: int, size: int, path: Path, expected_sig: tuple[int, int, int, int]
+    fd: int, size: int, path: Path, expected_sig: tuple[int, int, int, int, int]
 ) -> tuple[str, bytes]:
     """Stream sha256 of ``fd`` in ``_io.HASH_BUFFER`` chunks via ``os.pread``.
 
@@ -732,7 +747,19 @@ def _tensor_from_mmap(
         if isinstance(warnings.filters, list):
             warnings.filters.insert(0, ("ignore", _NOT_WRITABLE_RE, UserWarning, None, 0))
         base = torch.frombuffer(mm, dtype=dtype, count=count, offset=delta)
-    return torch.as_strided(base, shape, stride, 0)
+    try:
+        return torch.as_strided(base, shape, stride, 0)
+    finally:
+        del base
+
+
+def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """True when non-empty tensors ``a`` and ``b`` point at the same underlying storage."""
+    sa = a.untyped_storage()
+    sb = b.untyped_storage()
+    if sa.nbytes() == 0 or sb.nbytes() == 0:
+        return False
+    return sa.data_ptr() == sb.data_ptr()
 
 
 def _compute_roots(tensors: Mapping[str, TensorInfo]) -> dict[str, RootSummary]:
@@ -899,10 +926,11 @@ class Donor:
             )
 
     def _check_file(self, file_idx: int) -> _FileEntry:
-        self._check_open()
-        entry = self._file_entries[file_idx]
-        _verify_unchanged(entry.path, entry.fd, entry.stat_sig)
-        return entry
+        with self._lock:
+            self._check_open()
+            entry = self._file_entries[file_idx]
+            _verify_unchanged(entry.path, entry.fd, entry.stat_sig)
+            return entry
 
     def pin(self) -> str:
         """Return the digest string to paste into ``arah.donor.open(..., digest=...)``."""
@@ -1099,16 +1127,20 @@ class Donor:
         try:
             mm, delta = _mmap_slice(entry.fd, bbox_offset, bbox_extent, entry.path)
             v: torch.Tensor | None = None
+            selected: torch.Tensor | None = None
             try:
                 v = _tensor_from_mmap(mm, delta, bbox_extent, info.dtype, bbox_shape, info.stride)
                 if rel_reg is not None:
                     selected = v[rel_reg.apply(v)]
-                    out = selected.clone(memory_format=torch.contiguous_format)
-                    del selected
+                    if _shares_storage(selected, v):
+                        out = selected.clone(memory_format=torch.contiguous_format)
+                    else:
+                        out = selected.contiguous()
                 else:
                     out = v.clone(memory_format=torch.contiguous_format)
             finally:
                 # Release all views referencing mm before closing mm.
+                del selected
                 del v
                 mm.close()
             fin = weakref.finalize(out.untyped_storage(), self._ledger.release, out_bytes)
@@ -1160,13 +1192,22 @@ class Donor:
             )
         if names is None:
             target_names: list[str] = list(self._sorted_names)
-        elif isinstance(names, (str, bytes)):
+        elif isinstance(names, (str, bytes, bytearray)):
             raise DonorError(
-                "iter_tensors(names=...) expects an iterable of tensor names, not a single string",
+                "iter_tensors(names=...) expects an iterable of tensor names, "
+                f"not {type(names).__name__}",
                 code="donor.invalid",
             )
         else:
-            target_names = list(names)
+            try:
+                it = iter(names)
+            except TypeError:
+                raise DonorError(
+                    "iter_tensors(names=...) expects an iterable of tensor names, "
+                    f"got {type(names).__name__}",
+                    code="donor.invalid",
+                ) from None
+            target_names = list(it)
             for n in target_names:
                 self.info(n)
 
@@ -1181,7 +1222,8 @@ class Donor:
     def _stream_tensor_digest(self, name: str) -> str:
         info = self.info(name)
         if info.extent_bytes == 0:
-            self._check_file(info.file)
+            with self._lock:
+                self._check_file(info.file)
             return tensor_id.digest(torch.empty(info.shape, dtype=info.dtype, device="cpu"))
         v = self.view(name)
         try:
@@ -1195,8 +1237,9 @@ class Donor:
         if info_a.shape != info_b.shape or info_a.dtype != info_b.dtype:
             return False
         if info_a.nbytes == 0:
-            self._check_file(info_a.file)
-            self._check_file(info_b.file)
+            with self._lock:
+                self._check_file(info_a.file)
+                self._check_file(info_b.file)
             return True
 
         avail = self._ledger.budget - self._ledger.live
@@ -1221,19 +1264,35 @@ class Donor:
         if _is_c_contiguous(info_a.shape, info_a.stride) and _is_c_contiguous(
             info_b.shape, info_b.stride
         ):
-            ea = self._check_file(info_a.file)
-            eb = self._check_file(info_b.file)
-            if avail <= 0:
-                self._ledger.reserve(info_a.extent_bytes + info_b.extent_bytes, name=b)
-            step = min(tensor_id.CHUNK_BYTES, max(info_a.dtype.itemsize, avail // 2))
             pos = 0
             total = info_a.nbytes
             while pos < total:
-                take = min(step, total - pos)
-                ca = pread_exact(ea.fd, take, info_a.offset + pos, f"tensor {a!r}")
-                cb = pread_exact(eb.fd, take, info_b.offset + pos, f"tensor {b!r}")
-                if ca != cb:
-                    return False
+                remaining = total - pos
+                avail = self._ledger.budget - self._ledger.live
+                take = min(remaining, tensor_id.CHUNK_BYTES, avail // 2)
+                if take < 1:
+                    # Need at least 2 bytes (1 per side) to compare under budget; let the
+                    # ledger raise ResidentBudgetError if budget_bytes / available < 2.
+                    self._ledger.reserve(2, name=b)
+                    take = 1
+                    reserved = 2
+                else:
+                    reserved = 2 * take
+                    self._ledger.reserve(reserved, name=b)
+                ca = b""
+                cb = b""
+                try:
+                    with self._lock:
+                        ea = self._check_file(info_a.file)
+                        eb = ea if info_b.file == info_a.file else self._check_file(info_b.file)
+                        ca = pread_exact(ea.fd, take, info_a.offset + pos, f"tensor {a!r}")
+                        cb = pread_exact(eb.fd, take, info_b.offset + pos, f"tensor {b!r}")
+                    if ca != cb:
+                        return False
+                finally:
+                    ca = b""
+                    cb = b""
+                    self._ledger.release(reserved)
                 pos += take
             return True
 
@@ -1497,9 +1556,9 @@ def open(
             f"walk_budget must be a WalkBudget or None, got {type(walk_budget).__name__}",
             code="donor.invalid",
         )
-    if root is not None and (type(root) is not str or not root):
+    if root is not None and type(root) is not str:
         raise DonorError(
-            f"root must be a non-empty str or None, got {root!r}",
+            f"root must be str or None, got {root!r}",
             code="donor.invalid",
         )
     if digest is not None and type(digest) is not str:
