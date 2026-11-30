@@ -843,3 +843,148 @@ def test_cuda_graph_replay_is_a_blind_spot_caught_by_ablation() -> None:
         trace_reach(lin, run, max_ablations=8)
     assert e.value.code == "reach.blind_spot"
     assert _state_of(lin) == before
+
+
+# ---- structure and non-tensor state (fix round 2)
+
+
+def _structure(m: nn.Module) -> list[object]:
+    out: list[object] = []
+    for name, mod in m.named_modules():
+        out.append((name, mod.training, sorted(vars(mod))))
+        out.append([(k, id(v)) for k, v in mod._modules.items()])
+        out.append(
+            sorted((k, repr(v)) for k, v in vars(mod).items() if isinstance(v, int | float | str))
+        )
+    return out
+
+
+class AddsModule(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(3, 3)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.extra = nn.Linear(3, 3)
+        return self.lin(x)
+
+
+class LazyCache(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(3, 3)
+        self.cache: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.cache = x.detach() * 2  # HF-style lazy cache: refused, warm it before tracing
+        self.fresh = torch.ones(3)
+        return self.lin(x)
+
+
+class FlipsTraining(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(3, 3)
+        self.drop = nn.Dropout(0.5)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.train()
+        return self.lin(x)
+
+
+class Counts(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(3, 3)
+        self.n = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.n += 1
+        return self.lin(x) * (1 if self.n < 3 else 2)
+
+
+@pytest.mark.parametrize("cls", [AddsModule, LazyCache, FlipsTraining, Counts])
+def test_structure_and_python_state_changes_are_refused_and_restored(cls: type) -> None:
+    m = cls().eval()
+    before, structure = _state_of(m), _structure(m)
+    with pytest.raises(ReachError) as e:
+        trace_reach(m, lambda: m(X), max_ablations=50)
+    assert e.value.code == "reach.mutated"
+    assert _state_of(m) == before
+    assert _structure(m) == structure
+
+
+def test_full_digest_passes_only_when_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import arah.reach as reach
+
+    passes = 0
+    real = reach._Watch.full_check
+
+    def counting(self: reach._Watch, where: str) -> None:
+        nonlocal passes
+        passes += 1
+        real(self, where)
+
+    monkeypatch.setattr(reach._Watch, "full_check", counting)
+    m = nn.Sequential(*[nn.Linear(4, 4) for _ in range(10)]).eval()
+    trace_reach(m, lambda: m(torch.ones(1, 4)), ablate=False, max_ablations=0)
+    assert passes == 1  # the final one only: no raw escape, cheap checks per forward
+    passes = 0
+    trace_reach(m, lambda: m(torch.ones(1, 4)), max_ablations=50)
+    assert passes == 1
+
+    class Raw(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * sum(self.w.tolist())  # a raw value escape: digest after this forward
+
+    r = Raw()
+    passes = 0
+    trace_reach(r, lambda: r(X), ablate=False, max_ablations=0)
+    assert passes == 1  # after the escaping forward; nothing ran since, so no final pass
+    passes = 0
+    trace_reach(r, lambda: r(X), max_ablations=50)
+    assert passes >= 3  # every forward escapes
+
+
+def test_bool_flip_inverts_raw_bytes() -> None:
+    class Masked(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            raw = torch.tensor([2, 0, 1], dtype=torch.uint8)  # 2 is a non-canonical true
+            self.register_buffer("mask", raw.view(torch.bool))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.where(self.mask, x, torch.zeros_like(x))
+
+    m = Masked()
+    rep = trace_reach(m, lambda: m(X), max_ablations=8, snapshot_bytes=0)  # flip only
+    assert rep.reached == ("mask",)
+    assert m.mask.view(torch.uint8).tolist() == [2, 0, 1]
+
+
+def test_write_invisible_to_every_per_forward_check_is_caught_at_the_end() -> None:
+    class ThreadWrite(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(3))
+            self.register_buffer("c", torch.zeros(1))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            def poke() -> None:
+                self.c.numpy()[0] += 1  # no op, no version bump, not this thread's modes
+
+            worker = threading.Thread(target=poke)
+            worker.start()
+            worker.join()
+            return x * self.w
+
+    m = ThreadWrite()
+    before = _state_of(m)
+    with pytest.raises(ReachError, match="'c'") as e:
+        trace_reach(m, lambda: m(X), ablate=False, max_ablations=0)
+    assert e.value.code == "reach.mutated"
+    assert _state_of(m) == before

@@ -31,24 +31,51 @@ reached if any of its elements matters, so row- or slice-level reach inside an e
 or a fused weight is hidden. Region-level reach is a 7b extension.
 
 **The invariant.** ``trace_reach`` returns the model byte-identical to how it started, or
-it raises. Before ``run``, a snapshot is taken:
+it raises. Before ``run``, a snapshot is taken of:
 
 * every parameter, buffer and plain tensor attribute (audit's ``unchecked_state``
-  discovery), with each parameter's ``.grad``;
-* the registered dicts (``_parameters`` / ``_buffers``) and the tensor-holding attributes
-  of every submodule, compared by identity;
-* each tensor's storage, offset, shape, strides, ``requires_grad`` and digest. A CPU copy
-  is kept while the total stays within ``snapshot_bytes``.
+  discovery), and each parameter's ``.grad``;
+* for every module: the items of ``_parameters``, ``_buffers`` and ``_modules`` (names
+  and identities), the key set of ``vars(mod)`` and the identity of every value in it
+  (so a new attribute, a submodule added in ``forward`` or a lazily filled cache is
+  seen), the values of its scalars (``int``, ``float``, ``bool``, ``str``, ``None``) by
+  equality (so ``self.n += 1`` and ``self.train()`` are seen), and the contents of its
+  tensor-holding lists and dicts;
+* each watched tensor's storage, offset, shape, strides, dtype, ``requires_grad`` and
+  ``_version``, a CPU copy while the total stays within ``snapshot_bytes``, and a digest
+  for each tensor that is large or has no copy. Small tensors with a copy are compared
+  byte for byte, and on a full check all small tensors are hashed in one batch.
 
-After every forward the whole snapshot is checked by digest, not by ``_version``, which a
-``.numpy()`` write does not bump. On any change, everything is restored first (the
-original objects, the original storage after a ``.data =`` assignment, then the values
-from the CPU copies), and then ``reach.mutated`` is raised naming the tensors. A change
-to a tensor without a copy cannot be restored, and the error says so. A ``finally`` runs
-the same check on every exit, ``KeyboardInterrupt`` included. Every forward also runs
-under a dispatch mode that refuses an op whose schema declares a write (``Tensor(a!)``)
-to any watched tensor *before* the write happens. Examples are a ``BatchNorm`` in training
-mode, a cache updated in place, or a counter bumped only on an ablated branch.
+On any change, everything is restored first: the original objects and attributes, the
+original storage after a ``.data =`` assignment, then the values from the copies. Then
+``reach.mutated`` is raised, naming what changed. A change to a tensor without a copy
+cannot be restored, and the error says so. Hugging Face-style lazy caches (an attribute
+that is ``None`` until the first forward fills it) are therefore refused: warm them
+with one forward before tracing.
+
+*When values are compared, and why that is sound.* After each forward the cheap check
+compares structure, identities, layout (``_meta``) and ``_version``. It compares bytes
+only for a tensor whose ``_version`` moved, and re-baselines one whose bytes are
+unchanged (arah's own ablation writes, for example). A full byte comparison of
+everything runs after a forward during which a watched tensor's raw value or pointer
+escaped (``.numpy()``, ``.tolist()``, ``data_ptr()``, storage), and once at the end of
+``trace_reach``; that final pass is skipped when no forward has run since the last full
+one. Every way a forward can change a watched tensor's bytes is covered:
+
+1. an ATen op whose schema declares the write (``Tensor(a!)``, including ``out=``) is
+   refused by ``_Guard`` *before* it runs, so it never happens;
+2. ``.data =`` and object replacement change identity or ``_meta``, and the cheap check
+   catches them after that same forward;
+3. an ATen op that writes without declaring it is not refused and may bump no
+   version counter. A write outside ATen (a ``.numpy()`` view, a raw pointer, another thread, a
+   CUDA graph replay) is not refused either. Each of these is caught by the full check
+   after the forward if the escape went through the traced thread, and otherwise by the
+   final full check. That check restores the model and raises, so no report is returned
+   from a run that changed the model.
+
+The cost of case 3 being caught late is that the ablation forwards between the write and
+the final check may have run on altered state. Those measurements are then discarded
+along with the run, because the call raises.
 
 **Mechanism.** The traced forward pushes two modes for its duration only (``with``;
 nothing is installed at import and nothing global stays behind):
@@ -97,9 +124,9 @@ budget runs out, the remaining groups are reported as ``read_unablated``; they a
 dropped silently.
 
 **Overhead** (CPU, measured by ``benchmarks/reach_overhead.py``). For 100 parameter tensors
-(50 small ``Linear`` layers), tracing alone (``ablate=False``) took about 7 ms on a loaded
-machine, most of it the snapshot and its digest checks. Every further forward also
-digests the whole snapshot.
+(50 small ``Linear`` layers), tracing alone (``ablate=False``) took about 4.3 ms on a
+loaded machine (one full pass, two per-tensor digests). With ablation the cost is the
+forwards themselves; still one full pass, at the end.
 """
 
 from __future__ import annotations
@@ -343,9 +370,7 @@ def _layout(t: torch.Tensor) -> _Layout | None:
     if t.layout is not torch.strided or t.device.type == "meta" or t.numel() == 0:
         return None
     size = t.element_size()
-    dims = sorted(
-        (n, s * size) for n, s in zip(t.shape, t.stride(), strict=True) if n > 1 and s != 0
-    )
+    dims = [(n, s * size) for n, s in zip(t.shape, t.stride(), strict=True) if n > 1 and s != 0]
     dims.sort(key=lambda d: d[1])
     base = t.storage_offset() * size
     hi = base + sum((n - 1) * s for n, s in dims) + size
@@ -415,21 +440,47 @@ class _Held:
     ``.data =`` assignment can be undone."""
     layout: _Layout | None
     meta: tuple[Any, ...]
-    digest: str
+    version: int
+    """``tensor._version`` when its values were last verified by digest."""
+    digest: str | None
+    """The tensor's digest; None for a small tensor with a copy, compared byte for byte."""
     copy: torch.Tensor | None
+    small: bool
+    """Hashed with the other small tensors in one batch by :meth:`_Watch.full_check`."""
     group: _Group | None = None
+
+
+_SMALL_BYTES = 1 << 20
+"""Tensors up to this size are hashed together in one batch on a full check."""
+
+_SCALARS = (int, float, bool, str, type(None))
 
 
 def _meta(t: torch.Tensor) -> tuple[Any, ...]:
     return (
         str(t.device),
-        t.untyped_storage().data_ptr() if t.device.type != "meta" else 0,
+        t.untyped_storage().data_ptr(),
         t.storage_offset(),
         tuple(t.shape),
         t.stride(),
         t.dtype,
         t.requires_grad,
     )
+
+
+def _bytes(t: torch.Tensor) -> torch.Tensor:
+    t = t.detach()
+    if t.is_complex():
+        t = torch.view_as_real(t)
+    return t.reshape(-1).contiguous().view(torch.uint8)
+
+
+def _same(h: _Held) -> bool:
+    """Whether ``h``'s tensor still has its snapshot bytes (its layout is checked apart)."""
+    if h.digest is not None:
+        return digest(h.tensor.detach()) == h.digest
+    assert h.copy is not None
+    return torch.equal(_bytes(h.tensor).cpu(), _bytes(h.copy))
 
 
 def _container(v: object) -> bool:
@@ -440,6 +491,20 @@ def _container(v: object) -> bool:
     if isinstance(v, dict):
         return any(isinstance(x, torch.Tensor) for x in v.values())
     return False
+
+
+def _batch_digest(held: Sequence[_Held]) -> str:
+    """One sha256 over the bytes of every small tensor (per device, in a fixed order).
+    Shapes, strides and dtypes are checked separately (``_meta``), so bytes suffice."""
+    h = hashlib.sha256(b"arah-reach-batch-v1\n")
+    by_device: dict[str, list[torch.Tensor]] = {}
+    for x in held:
+        if x.small and x.tensor.numel():
+            by_device.setdefault(str(x.tensor.device), []).append(_bytes(x.tensor))
+    for device in sorted(by_device):
+        h.update(device.encode("ascii") + b"\n")
+        h.update(memoryview(torch.cat(by_device[device]).cpu().numpy()))
+    return h.hexdigest()
 
 
 @dataclass
@@ -458,11 +523,21 @@ class _Attr:
 class _Watch:
     groups: list[_Group] = field(default_factory=list)
     held: list[_Held] = field(default_factory=list)
+    modules: list[tuple[str, dict[str, Any], dict[str, Any]]] = field(default_factory=list)
+    """(label, ``vars(mod)``, a shallow copy): attribute keys, identities, scalar values."""
     dicts: list[tuple[str, dict[str, Any], list[tuple[str, Any]]]] = field(default_factory=list)
+    """``_parameters`` / ``_buffers`` / ``_modules`` of every module, items in order."""
     attrs: list[_Attr] = field(default_factory=list)
     grads: list[tuple[str, torch.Tensor, torch.Tensor | None]] = field(default_factory=list)
     index: dict[tuple[str, int], list[_Held]] = field(default_factory=dict)
     cache: dict[tuple[_Layout, int], bool] = field(default_factory=dict)
+    batch: str = ""
+    escaped: bool = False
+    """A raw value or pointer of a watched tensor was handed out since the last check."""
+    dirty: bool = False
+    """A forward ran since the last full check."""
+    busy: bool = False
+    """Set while arah's own modes inspect tensors, so :class:`_RawMode` ignores them."""
 
     def hits(self, t: torch.Tensor) -> list[_Held]:
         """The watched tensors sharing a byte with ``t``."""
@@ -483,9 +558,19 @@ class _Watch:
                 out.append(h)
         return out
 
-    def changed(self) -> list[str]:
-        """Names of everything that differs from the snapshot (by identity and digest)."""
+    def _structure(self) -> list[str]:
         out: list[str] = []
+        for label, d, snap in self.modules:
+            if list(d) != list(snap):
+                gone, new = set(snap) - set(d), set(d) - set(snap)
+                out.extend(f"{label}{k}" for k in sorted(gone | new) or ["(attribute order)"])
+            for k, v in snap.items():
+                now = d.get(k, _MISSING)
+                if now is v or now is _MISSING:
+                    continue
+                if isinstance(v, _SCALARS) and type(now) is type(v) and now == v:
+                    continue
+                out.append(f"{label}{k}")
         for name, d, items in self.dicts:
             now = list(d.items())
             if len(now) != len(items) or any(
@@ -501,13 +586,45 @@ class _Watch:
         for name, p, g in self.grads:
             if p.grad is not g:
                 out.append(f"{name}.grad")
-        for h in self.held:
-            if _meta(h.tensor) != h.meta or digest(h.tensor.detach()) != h.digest:
-                out.append(h.name)
         return out
+
+    def changed(self, *, full: bool) -> list[str]:
+        """Names of everything that differs from the snapshot.
+
+        Always: structure, identities, ``_meta``, and a digest of each tensor whose
+        ``_version`` moved (a moved version with equal bytes is re-baselined). With
+        ``full``: also the bytes of every tensor (small ones in one batched hash)."""
+        out = self._structure()
+        names = set(out)
+        for h in self.held:
+            t = h.tensor
+            if _meta(t) != h.meta:
+                out.append(h.name)
+            elif t._version != h.version and not (full and h.small):
+                if not _same(h):
+                    out.append(h.name)
+                else:
+                    h.version = t._version
+        if full:
+            for h in self.held:
+                if not h.small and h.name not in names and not _same(h):
+                    out.append(h.name)
+            if _batch_digest(self.held) != self.batch:
+                out.extend(
+                    h.name for h in self.held if h.small and not _same(h) and h.name not in out
+                )
+            else:
+                for h in self.held:
+                    if h.small and h.name not in out:
+                        h.version = h.tensor._version
+        return list(dict.fromkeys(out))
 
     def restore(self) -> list[str]:
         """Put everything back; the names that could not be restored."""
+        for _, d, snap in self.modules:
+            if list(d) != list(snap) or any(d.get(k, _MISSING) is not v for k, v in snap.items()):
+                d.clear()
+                d.update(snap)
         for _, d, items in self.dicts:
             d.clear()
             d.update(items)
@@ -529,20 +646,18 @@ class _Watch:
                     t.data = h.alias
                 if t.requires_grad != h.meta[6] and t.is_leaf:
                     t.requires_grad_(h.meta[6])
-                if digest(t.detach()) != h.digest:
+                if not _same(h):
                     if h.copy is None:
                         lost.append(h.name)
                         continue
                     _write_values(t, h.copy)
-                if _meta(t) != h.meta or digest(t.detach()) != h.digest:
+                if _meta(t) != h.meta or not _same(h):
                     lost.append(h.name)
+                else:
+                    h.version = t._version
         return lost
 
-    def check(self, where: str) -> None:
-        """Raise ``reach.mutated`` (after restoring) if anything changed."""
-        changed = self.changed()
-        if not changed:
-            return
+    def _raise(self, where: str, changed: list[str]) -> None:
         lost = self.restore()
         if lost:
             raise ReachError(
@@ -557,9 +672,27 @@ class _Watch:
             "model unchanged",
             code="reach.mutated",
             path=changed[0],
-            hint="call model.eval() and trace a pure forward (no in-place updates, no "
-            "backward, no optimizer step)",
+            hint="call model.eval(), warm lazy caches before tracing, and trace a pure "
+            "forward (no in-place updates, no new attributes, no backward, no optimizer step)",
         )
+
+    def check(self, where: str) -> None:
+        """After a forward: the cheap check, or a full one when a raw value or pointer of a
+        watched tensor escaped during it. Restores and raises ``reach.mutated`` on change."""
+        if self.escaped:
+            self.full_check(where)
+            return
+        changed = self.changed(full=False)
+        if changed:
+            self._raise(where, changed)
+
+    def full_check(self, where: str) -> None:
+        """Compare every byte of every watched tensor too (see :meth:`changed`)."""
+        self.escaped = False
+        self.dirty = False
+        changed = self.changed(full=True)
+        if changed:
+            self._raise(where, changed)
 
 
 _MISSING = object()
@@ -599,11 +732,22 @@ def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
                 path=name,
             )
         nbytes = t.numel() * t.element_size()
+        small = nbytes <= _SMALL_BYTES
         copy = None
         if nbytes <= budget[0]:
             copy = _cpu_copy(t)
             budget[0] -= nbytes
-        h = _Held(name, t, t.detach(), _layout(t), _meta(t), digest(t.detach()), copy)
+        h = _Held(
+            name,
+            t,
+            t.detach(),
+            _layout(t),
+            _meta(t),
+            t._version,
+            None if copy is not None and small else digest(t.detach()),
+            copy,
+            small,
+        )
         by_id[id(t)] = h
         w.held.append(h)
         if h.layout is not None:
@@ -617,8 +761,10 @@ def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
         w.groups.append(grp)
     for prefix, mod in model.named_modules():
         label = f"{prefix}." if prefix else ""
-        w.dicts.append((label, mod._parameters, list(mod._parameters.items())))
-        w.dicts.append((label, mod._buffers, list(mod._buffers.items())))
+        w.modules.append((label, mod.__dict__, dict(mod.__dict__)))
+        for dname in ("_parameters", "_buffers", "_modules"):
+            d = getattr(mod, dname)
+            w.dicts.append((label, d, list(d.items())))
         for k, v in vars(mod).items():
             if k in _MODULE_INTERNALS or not _container(v):
                 continue
@@ -636,6 +782,7 @@ def _watch(model: nn.Module, snapshot_bytes: int) -> _Watch:
             w.grads.append((grp.name, p, p.grad))
             if p.grad is not None:
                 hold(f"{grp.name}.grad", p.grad)
+    w.batch = _batch_digest(w.held)
     return w
 
 
@@ -702,7 +849,11 @@ class _Guard(TorchDispatchMode):  # type: ignore[no-untyped-call]
         kwargs = kwargs or {}
         info = self.info(func)
         if info.writes:
-            self.refuse_writes(func, info, args, kwargs)
+            self.watch.busy = True
+            try:
+                self.refuse_writes(func, info, args, kwargs)
+            finally:
+                self.watch.busy = False
         return func(*args, **kwargs)
 
 
@@ -714,8 +865,6 @@ class _ReachMode(_Guard):  # type: ignore[no-untyped-call]
         super().__init__(watch)
         self.inputs = hashlib.sha256(_INPUTS_VERSION)
         self.made: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-        self.busy = False
-        """Set while this tracer inspects tensors, so :class:`_RawMode` ignores it."""
 
     def __torch_dispatch__(
         self,
@@ -726,15 +875,15 @@ class _ReachMode(_Guard):  # type: ignore[no-untyped-call]
     ) -> Any:
         kwargs = kwargs or {}
         info = self.info(func)
-        self.busy = True
+        self.watch.busy = True
         try:
             if info.writes:
                 self.refuse_writes(func, info, args, kwargs)
             source = self._before(info, args, kwargs)
         finally:
-            self.busy = False
+            self.watch.busy = False
         out = func(*args, **kwargs)
-        self.busy = True
+        self.watch.busy = True
         try:
             for o in tree_leaves(out):
                 if isinstance(o, torch.Tensor):
@@ -744,7 +893,7 @@ class _ReachMode(_Guard):  # type: ignore[no-untyped-call]
                     if source and not info.name.startswith("empty"):
                         self._digest_input(o)
         finally:
-            self.busy = False
+            self.watch.busy = False
         return out
 
     def _before(self, info: _OpInfo, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
@@ -775,12 +924,15 @@ class _ReachMode(_Guard):  # type: ignore[no-untyped-call]
 
 
 class _RawMode(TorchFunctionMode):
-    """Marks groups whose values (``.tolist()``, ``.numpy()``, ...) or pointer
-    (``data_ptr()``, storage) are handed out with no ATen op the dispatch tracer could see."""
+    """Sees the Tensor methods that hand out values (``.tolist()``, ``.numpy()``, ...) or a
+    pointer (``data_ptr()``, storage) with no ATen op. On a watched tensor it flags the
+    forward for a full digest check; on the traced forward it also marks the group read
+    (a value) or pointer-used."""
 
-    def __init__(self, tracer: _ReachMode) -> None:
+    def __init__(self, watch: _Watch, *, mark: bool) -> None:
         super().__init__()
-        self.tracer = tracer
+        self.watch = watch
+        self.mark = mark
 
     def __torch_function__(
         self,
@@ -791,11 +943,12 @@ class _RawMode(TorchFunctionMode):
     ) -> Any:
         kwargs = kwargs or {}
         name = getattr(func, "__name__", None)
-        if not self.tracer.busy and (name in _RAW_VALUE or name in _RAW_POINTER):
+        if not self.watch.busy and (name in _RAW_VALUE or name in _RAW_POINTER):
             for a in tree_leaves((args, kwargs)):
                 if isinstance(a, torch.Tensor):
-                    for h in self.tracer.watch.hits(a):
-                        if h.group is None:
+                    for h in self.watch.hits(a):
+                        self.watch.escaped = True
+                        if not self.mark or h.group is None:
                             continue
                         if name in _RAW_VALUE:
                             h.group.read = True
@@ -834,17 +987,15 @@ def _int_view(t: torch.Tensor) -> torch.Tensor:
 def _flip(t: torch.Tensor) -> None:
     """Invert every bit of ``t`` in place (its own inverse: applying it twice restores)."""
     with torch.no_grad():
-        if t.dtype is torch.bool:
-            t.detach().logical_not_()
-        else:
-            _int_view(t).bitwise_not_()
+        _int_view(t).bitwise_not_()  # bool too: every raw byte, not just 0/1
 
 
 Outcome = Literal["changed", "same", "raised"]
 
 
 def _forward(watch: _Watch, run: Callable[[], Output]) -> tuple[str, ...]:
-    with _Guard(watch):
+    watch.dirty = True
+    with _RawMode(watch, mark=False), _Guard(watch):
         out = run()
     return _fingerprint(out)
 
@@ -947,7 +1098,7 @@ def trace_reach(
     try:
         report = _trace(watch, run, ablate, max_ablations, deadline, groups, allowance)
     except BaseException as exc:
-        changed = watch.changed()
+        changed = watch.changed(full=True)
         lost = watch.restore() if changed else []
         if lost:
             raise ReachError(
@@ -964,7 +1115,8 @@ def trace_reach(
                 path=changed[0],
             ) from exc
         raise
-    watch.check("trace_reach")
+    if watch.dirty:
+        watch.full_check("trace_reach")
     return report
 
 
@@ -983,7 +1135,8 @@ def _trace(
         if unknown:
             raise ReachError(f"groups names {unknown}, which are not tensors of the model")
     tracer = _ReachMode(watch)
-    with _RawMode(tracer), tracer:
+    watch.dirty = True
+    with _RawMode(watch, mark=True), tracer:
         base = _fingerprint(run())  # inside the modes: reading an output view is a read
     watch.check("run")
     inputs_digest = tracer.inputs.hexdigest()
