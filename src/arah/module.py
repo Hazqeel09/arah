@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import sys
 import weakref
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
@@ -32,7 +32,7 @@ from arah._fpenv import exact_fp
 from arah._util import HEX64_RE
 from arah.basis import Basis, check_basis, check_claims
 from arah.claims import Claim, Status
-from arah.errors import ArahError, AuthoringError, RecipeError
+from arah.errors import ArahError, AuthoringError, RecipeError, RollbackError
 from arah.recipe import Construction, EvalBudget, Imported, ImportResolver, Recipe
 from arah.tensor_id import TensorSpec, digest, dtype_name
 
@@ -545,6 +545,8 @@ class _Plan:
     requires_grad: bool | None = None
     values: torch.Tensor | None = None
     budget: EvalBudget | None = None
+    name: str | None = None
+    """The qualified name, when the caller knows it (used to name the tensor in errors)."""
 
 
 def _plan(
@@ -602,11 +604,27 @@ def _plan(
     return _Plan(owner, local_name, t, kind, recipe, check_claims(claims), b, c, d, aliases)
 
 
-def _commit(p: _Plan) -> WeightRecord:
-    """Write a planned (and materialized) value in place, record it, drop alias records."""
-    values = p.values if p.values is not None else p.recipe.materialize(budget=p.budget)
+_Write = Callable[[torch.Tensor, torch.Tensor], None]
+
+
+def _write_values(t: torch.Tensor, values: torch.Tensor) -> None:
+    """Copy ``values`` into ``t`` in place under ``no_grad``.
+
+    The single value write of every commit and every rollback restore, looked up at call
+    time, so tests can replace it to inject a failure at any write.
+    """
     with torch.no_grad():
-        p.t.copy_(values)
+        t.copy_(values)
+
+
+def _commit(p: _Plan, write: _Write | None = None) -> WeightRecord:
+    """Write a planned (and materialized) value in place, record it, drop alias records.
+
+    ``write`` performs the value copy (None: :func:`_write_values`). Not atomic by itself:
+    :func:`_apply_batch` undoes a partly done commit.
+    """
+    values = p.values if p.values is not None else p.recipe.materialize(budget=p.budget)
+    (_write_values if write is None else write)(p.t, values)
     rec = _make_record(
         p.recipe, p.claims, p.kind, p.basis, p.citation, p.derivation, p.t, digest(values)
     )
@@ -618,6 +636,338 @@ def _commit(p: _Plan) -> WeightRecord:
     if p.requires_grad is not None:
         p.t.requires_grad_(p.requires_grad)
     return rec
+
+
+# ---- atomic apply and rollback
+#
+# _apply_batch snapshots exactly the slots a batch touches, applies the batch, and on any
+# failure (including KeyboardInterrupt) puts every touched slot back: values bit-exactly
+# (dtype and device never change: writes are in place), the very record objects (drift
+# baselines included), requires_grad, and for a delete the slot's object, its position in
+# _parameters/_buffers and its non-persistent flag. Only the overwritten tensors' values
+# are copied (to the CPU); untouched tensors, alias slots and deleted slots copy nothing.
+# Nothing global is touched.
+
+
+@dataclass
+class _Snapshot:
+    """The state of one slot before an apply touched it (see :func:`_apply_batch`)."""
+
+    owner: nn.Module
+    local: str
+    name: str
+    """How errors name the slot: the plan's qualified name, else ``Owner.local``."""
+    step: int
+    """The index of the step (plans first, then deletes) that touches the slot."""
+    tensor: torch.Tensor
+    """The object in the slot (the same object, kept so it can be put back)."""
+    old_values: torch.Tensor | None
+    """A CPU copy of the values the step overwrites; None when it writes no values."""
+    old_record: WeightRecord | None
+    had_records: bool
+    """Whether ``owner`` had a records dict (a plain ``nn.Module`` may not)."""
+    requires_grad: bool | None
+    """The flag to restore; None when the step does not change it."""
+    kind: Kind | None = None
+    """For a delete: which of ``_parameters`` / ``_buffers`` held the slot."""
+    order: tuple[str, ...] | None = None
+    """For a delete: that dict's keys before the apply (one tuple shared per owner)."""
+    record_order: tuple[str, ...] | None = None
+    """When the step removes ``old_record``: the owner's record keys before the apply (one
+    tuple shared per owner)."""
+    non_persistent: bool = False
+    """For a delete: whether the name was in ``_non_persistent_buffers_set``."""
+    started: bool = False
+    """Set before the step mutates anything; only started steps are rolled back."""
+
+
+def _step_name(owner: nn.Module, local: str, name: str | None) -> str:
+    return name if name is not None else f"{type(owner).__name__}.{local}"
+
+
+def _cpu_copy(t: torch.Tensor) -> torch.Tensor | None:
+    """A CPU copy of ``t``'s values (None for a meta tensor, which has none)."""
+    if t.device.type == "meta":
+        return None
+    return t.detach().to("cpu", copy=True)
+
+
+def _check_batch(plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]]) -> None:
+    seen: dict[int, str] = {}
+    written: set[tuple[int, str]] = set()
+    for p in plans:
+        name = _step_name(p.owner, p.local, p.name)
+        other = seen.get(id(p.t))
+        if other is not None:
+            raise AuthoringError(
+                f"{name!r} and {other!r} reach the same tensor (the same name or a tie); write "
+                "it once per batch"
+            )
+        seen[id(p.t)] = name
+        written.add((id(p.owner), p.local))
+    gone: set[tuple[int, str]] = set()
+    for owner, local in deletes:
+        if not isinstance(owner, nn.Module) or not isinstance(local, str):
+            raise AuthoringError(
+                f"a delete is a (module, local name) pair, got ({type(owner).__name__}, {local!r})"
+            )
+        key = (id(owner), local)
+        if _slot(owner, local) is None:
+            raise AuthoringError(
+                f"{type(owner).__name__} has no parameter or buffer {local!r} to delete",
+                path=local,
+            )
+        if key in gone:
+            raise AuthoringError(f"{type(owner).__name__}.{local} is deleted twice", path=local)
+        if key in written:
+            raise AuthoringError(
+                f"{type(owner).__name__}.{local} is deleted by a batch that also writes it; "
+                "do one or the other",
+                path=local,
+            )
+        gone.add(key)
+
+
+def _snapshot(
+    plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]] = ()
+) -> list[_Snapshot]:
+    """Validate a batch and snapshot every slot it touches, in step order.
+
+    Raises :class:`~arah.errors.AuthoringError`, before copying anything, if two plans reach
+    one tensor, a delete names no parameter or buffer, names one slot twice, or names a
+    slot a plan writes. Each plan's tensor is copied to the CPU (the snapshot's only copy
+    of values); alias slots and deletes keep references, and a dict's key order is kept
+    once per owner, so a snapshot is linear in the batch.
+    """
+    _check_batch(plans, deletes)
+    record_orders: dict[int, tuple[str, ...]] = {}
+    store_orders: dict[tuple[int, str], tuple[str, ...]] = {}
+
+    def record_state(
+        mod: nn.Module, local: str, removes: bool
+    ) -> tuple[WeightRecord | None, bool, tuple[str, ...] | None]:
+        recs: dict[str, WeightRecord] | None = mod.__dict__.get(_RECORDS)
+        rec = None if recs is None else recs.get(local)
+        order = None
+        if removes and recs is not None and rec is not None:
+            order = record_orders.get(id(mod))
+            if order is None:
+                order = record_orders[id(mod)] = tuple(recs)
+        return rec, recs is not None, order
+
+    snaps: list[_Snapshot] = []
+    for i, p in enumerate(plans):
+        name = _step_name(p.owner, p.local, p.name)
+        rec, had, _ = record_state(p.owner, p.local, removes=False)  # replaced in place
+        old = _cpu_copy(p.t)
+        snaps.append(_Snapshot(p.owner, p.local, name, i, p.t, old, rec, had, p.t.requires_grad))
+        for mod, local in p.aliases:  # _commit drops their records
+            rec, had, rorder = record_state(mod, local, removes=True)
+            snaps.append(
+                _Snapshot(mod, local, name, i, p.t, None, rec, had, None, record_order=rorder)
+            )
+    for i, (owner, local) in enumerate(deletes, len(plans)):
+        kind, t = cast(tuple[Kind, torch.Tensor], _slot(owner, local))
+        store = owner._parameters if kind == "parameter" else owner._buffers
+        order = store_orders.get((id(owner), kind))
+        if order is None:
+            order = store_orders[(id(owner), kind)] = tuple(store)
+        rec, had, rorder = record_state(owner, local, removes=True)
+        snaps.append(
+            _Snapshot(
+                owner,
+                local,
+                _step_name(owner, local, None),
+                i,
+                t,
+                None,
+                rec,
+                had,
+                None,
+                kind=kind,
+                order=order,
+                record_order=rorder,
+                non_persistent=local in owner._non_persistent_buffers_set,
+            )
+        )
+    return snaps
+
+
+def _delete_slot(owner: nn.Module, local: str) -> None:
+    """Remove ``owner``'s parameter or buffer ``local`` and its record (one delete step)."""
+    store = owner._parameters if local in owner._parameters else owner._buffers
+    del store[local]
+    owner._non_persistent_buffers_set.discard(local)
+    recs = owner.__dict__.get(_RECORDS)
+    if recs is not None:
+        recs.pop(local, None)
+
+
+def _reorder(d: dict[str, Any], order: tuple[str, ...]) -> None:
+    """Reorder ``d`` in place to ``order`` (keys added since go last, keys gone are skipped)."""
+    new = {k: d[k] for k in order if k in d}
+    new.update(d)  # known keys keep their place in new; the rest are appended
+    if list(new) == list(d):
+        return
+    try:
+        d.clear()
+        d.update(new)
+    except BaseException:
+        d.update(new)  # never leave the dict emptied
+        raise
+
+
+def _restore_slot(s: _Snapshot) -> None:
+    """Put a deleted slot's tensor back (its position is restored by :func:`_rollback`)."""
+    store: dict[str, Any] = s.owner._parameters if s.kind == "parameter" else s.owner._buffers
+    store[s.local] = s.tensor
+    if s.non_persistent:
+        s.owner._non_persistent_buffers_set.add(s.local)
+
+
+def _restore_record(s: _Snapshot) -> None:
+    recs = s.owner.__dict__.get(_RECORDS)
+    if s.old_record is not None:
+        _records_of(s.owner)[s.local] = s.old_record  # the same object: baseline included
+    elif recs is not None:
+        recs.pop(s.local, None)
+        if not s.had_records and not recs:  # created by the apply: remove it again
+            s.owner.__dict__.pop(_RECORDS, None)
+
+
+def _restore(s: _Snapshot, write: _Write) -> list[BaseException]:
+    """Undo one snapshot's step; every part is attempted. Returns the parts' failures."""
+    errors: list[BaseException] = []
+    parts: list[Callable[[], object]] = []
+    if s.order is not None:
+        parts.append(lambda: _restore_slot(s))
+    if s.old_values is not None:
+        old = s.old_values
+        parts.append(lambda: write(s.tensor, old))
+    parts.append(lambda: _restore_record(s))
+    if s.requires_grad is not None:
+        flag: bool = s.requires_grad
+
+        def set_flag() -> None:
+            if s.tensor.requires_grad != flag:
+                s.tensor.requires_grad_(flag)
+
+        parts.append(set_flag)
+    for part in parts:
+        try:
+            part()
+        except BaseException as e:  # collected and reported in RollbackError
+            errors.append(e)
+    return errors
+
+
+def _rollback(
+    snaps: Sequence[_Snapshot], cause: BaseException, *, write: _Write | None = None
+) -> None:
+    """Undo every started step of ``snaps``, last first, then restore dict key orders.
+
+    Every slot is attempted even when another fails. If any part fails, raises
+    :class:`~arah.errors.RollbackError` chained to ``cause`` (the original failure, which is
+    never masked), whose ``path`` lists the names not fully restored.
+    """
+    w = _write_values if write is None else write
+    failed: list[str] = []
+    notes: list[str] = []
+
+    def fail(name: str, e: BaseException) -> None:
+        if name not in failed:
+            failed.append(name)
+        notes.append(f"{name}: {type(e).__name__}: {e}")
+
+    orders: dict[tuple[int, str], tuple[str, dict[str, Any], tuple[str, ...]]] = {}
+    for s in reversed(snaps):
+        if not s.started:
+            continue
+        for e in _restore(s, w):
+            fail(s.name, e)
+        if s.order is not None:
+            store = s.owner._parameters if s.kind == "parameter" else s.owner._buffers
+            orders.setdefault((id(s.owner), str(s.kind)), (s.name, store, s.order))
+        recs = s.owner.__dict__.get(_RECORDS)
+        if s.record_order is not None and recs is not None:
+            orders.setdefault((id(s.owner), _RECORDS), (s.name, recs, s.record_order))
+    for name, d, order in orders.values():  # once per dict: linear in the batch
+        try:
+            _reorder(d, order)
+        except BaseException as e:  # collected and reported in RollbackError
+            fail(name, e)
+    if failed:
+        raise RollbackError(
+            f"a write failed ({type(cause).__name__}: {cause}) and rolling it back failed too, "
+            f"so {failed} may still hold new or partly written values or records: "
+            f"{'; '.join(notes)}",
+            path=", ".join(failed),
+            hint="the model is partly modified; restore it from a checkpoint (arah.load) or a "
+            "commit before using it",
+        ) from cause
+
+
+def _apply_snapshotted(
+    snaps: Sequence[_Snapshot],
+    plans: Sequence[_Plan],
+    deletes: Sequence[tuple[nn.Module, str]],
+    write: _Write | None = None,
+) -> list[WeightRecord]:
+    """Apply ``plans`` (in order) then ``deletes``, as snapshotted by :func:`_snapshot`.
+
+    Each step's snapshots are marked started before it mutates anything. On any
+    ``BaseException`` the started steps are rolled back (:func:`_rollback`) and the
+    exception re-raised; a failed rollback raises ``RollbackError`` instead, chained.
+    """
+    w = _write_values if write is None else write
+    out: list[WeightRecord] = []
+    j = 0
+
+    def start(step: int) -> None:
+        nonlocal j
+        while j < len(snaps) and snaps[j].step == step:
+            snaps[j].started = True
+            j += 1
+
+    try:
+        for i, p in enumerate(plans):
+            start(i)
+            out.append(_commit(p, w))
+        for i, (owner, local) in enumerate(deletes, len(plans)):
+            start(i)
+            _delete_slot(owner, local)
+    except BaseException as exc:
+        _rollback(snaps, exc, write=w)
+        raise
+    return out
+
+
+def _apply_batch(
+    plans: Sequence[_Plan],
+    deletes: Sequence[tuple[nn.Module, str]] = (),
+    *,
+    write: _Write | None = None,
+) -> list[WeightRecord]:
+    """Atomically apply validated, materialized ``plans`` (in order), then ``deletes``.
+
+    Snapshots every touched slot first (:func:`_snapshot`), then commits each plan
+    (:func:`_commit`) and removes each deleted ``(module, local name)`` slot with its
+    record. On any ``BaseException`` (a failed ``copy_``, CUDA OOM, ``KeyboardInterrupt``)
+    every started step is rolled back, last first, and the exception re-raised: values are
+    restored bit-exactly through ``write`` (under ``no_grad``), the same record objects
+    (drift baselines included), ``requires_grad``, and a deleted slot's object, dict
+    position and non-persistent flag. Parameter objects are never replaced, so optimizers
+    stay valid. If the rollback itself fails, :class:`~arah.errors.RollbackError` (chained
+    to the original exception) names every slot not restored in its ``path``.
+
+    Returns the new records, one per plan. ``write`` copies values into a tensor (None:
+    :func:`_write_values`, looked up at call time). Peak memory: on top of the plans'
+    materialized values (which the caller holds), one CPU copy of every tensor a plan
+    overwrites, held until the batch completes; untouched tensors, tied alias slots and
+    deleted slots are not copied. Walks nothing: cost is linear in the batch.
+    """
+    snaps = _snapshot(plans, deletes)
+    return _apply_snapshotted(snaps, plans, deletes, write)
 
 
 def install_record(
@@ -779,9 +1129,14 @@ def author(
     Every call walks the model once to find ties, so authoring tensor by tensor costs
     O(model) per call. **Use the batch form to author a large model**: it walks once,
     validates and materializes every entry before writing anything, then writes them all
-    (linear overall, and atomic: any error leaves the model untouched). Atomicity holds all
-    the batch's new values in memory at once; split a batch to bound that. Two entries of
-    one batch that reach the same tensor (one name twice, or two tied names) raise.
+    (linear overall). It is atomic, also if a write fails mid-batch; it holds a CPU copy of
+    every overwritten tensor until the batch completes. Any error, including a failed
+    ``copy_`` or a ``KeyboardInterrupt`` during the writes, leaves the model as it was:
+    values bit-exact, the same parameter objects (so optimizers stay valid), records and
+    ``requires_grad``; if that restore itself fails, :class:`~arah.errors.RollbackError`
+    names what could not be restored. Atomicity holds all the batch's new values and the
+    CPU copies in memory at once; split a batch to bound that. Two entries of one batch
+    that reach the same tensor (one name twice, or two tied names) raise.
     """
     module = _unwrap(module)
     if isinstance(name, Mapping):
@@ -814,6 +1169,7 @@ def author(
                 "once"
             )
         seen[id(p.t)] = n
+        p.name = n
         plans.append(p)
         names.append(n)
     for n, p in zip(names, plans, strict=True):  # every budget before any evaluation
@@ -822,9 +1178,7 @@ def author(
     with exact_fp(user_code=user):  # one FTZ probe on entry and one on exit for the batch
         for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
             p.values = p.recipe.materialize(budget=p.budget)
-    for p in plans:
-        _commit(p)
-        p.values = None
+    _apply_batch(plans)
 
 
 # --------------------------------------------------------------------------- Module
