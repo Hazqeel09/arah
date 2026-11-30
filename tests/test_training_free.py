@@ -9,11 +9,15 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.autograd.graph as autograd_graph
 import torch.optim.optimizer as optim_mod
 from torch import nn
+from torch.func import functional_call
+from torch.func import grad as func_grad
+from torch.nn.utils import parametrize
 
 import arah
-from arah import weight
+from arah import training_free, weight
 from arah.edit.tracking import gradient_info, track, untrack
 from arah.errors import ArahError, CertificationError
 from arah.recipe import eye, zeros
@@ -44,9 +48,18 @@ def hook_counts(p: torch.Tensor) -> tuple[int, int]:
     return (len(acc) if acc else 0, len(tensor) if tensor else 0)
 
 
-def global_state() -> tuple[int, int]:
-    """(global optimizer step pre-hooks, torch-function modes on this thread's stack)."""
-    return (len(optim_mod._global_optimizer_pre_hooks), torch._C._len_torch_function_stack())
+ENGINE = autograd_graph._engine_run_backward  # torch's own, captured at import
+
+
+def global_state() -> tuple[int, int, bool, bool]:
+    """(global optimizer step pre-hooks, torch-function modes on this thread's stack, and
+    whether both engine entry slots hold torch's own function)."""
+    return (
+        len(optim_mod._global_optimizer_pre_hooks),
+        torch._C._len_torch_function_stack(),
+        torch.autograd._engine_run_backward is ENGINE,
+        autograd_graph._engine_run_backward is ENGINE,
+    )
 
 
 # --------------------------------------------------------------------------- verdicts
@@ -89,6 +102,7 @@ def test_lbfgs_fitted_at_inference() -> None:
     v = certify_training_free(lambda: opt.step(closure), model=m)
     assert v.verdict == "fitted-at-inference"
     assert v.optimizer_steps == 1
+    assert v.model_optimizer_steps == 0  # the optimizer holds no model tensor
     assert v.backward_calls >= 1
     assert v.weights_changed == ()
     assert v.hook_events == 0  # no stored weight received a gradient
@@ -218,8 +232,6 @@ def test_each_entry_point_counted() -> None:
 
 def test_torch_func_grad_detected_or_listed() -> None:
     m = Net()
-    from torch.func import functional_call
-    from torch.func import grad as func_grad
 
     def run() -> None:
         func_grad(lambda ps: functional_call(m, ps, (X,)).sum())(dict(m.named_parameters()))
@@ -261,10 +273,72 @@ def test_backward_in_another_thread_caught_by_parameter_hooks() -> None:
 
     v = certify_training_free(run, model=m)
     assert v.backward_calls == 0  # the mode is per thread
-    assert any("thread" in s for s in v.blind_spots)
-    assert v.optimizer_steps == 1  # the step pre-hook is process-wide
+    assert (v.engine_calls, v.engine_calls_other_threads) == (1, 1)  # the engine is not
+    assert v.optimizer_steps == v.model_optimizer_steps == 1  # the pre-hook is process-wide
     assert v.hook_events == 2  # the parameter hooks fire on any thread
     assert v.verdict == "trained"
+
+
+def _in_thread(work: object) -> None:
+    t = threading.Thread(target=work)  # type: ignore[arg-type]
+    t.start()
+    t.join()
+
+
+def test_thread_functorch_then_copy_is_trained() -> None:
+    m = Net()
+
+    def work() -> None:
+        ps = {k: v.detach() for k, v in m.named_parameters()}
+        g = func_grad(lambda q: functional_call(m, q, (X,)).pow(2).sum())(ps)
+        with torch.no_grad():
+            for k, p in m.named_parameters():
+                p.copy_(p - 0.1 * g[k])
+
+    v = certify_training_free(lambda: _in_thread(work), model=m)
+    assert (v.backward_calls, v.grad_calls, v.hook_events, v.optimizer_steps) == (0, 0, 0, 0)
+    assert v.engine_calls == v.engine_calls_other_threads == 1
+    assert v.weights_changed == ("b", "w")
+    assert v.verdict == "trained"
+
+
+def test_thread_clone_backward_then_copy_is_trained() -> None:
+    m = Net()
+
+    def work() -> None:
+        w = m.w.detach().clone().requires_grad_(True)
+        (X @ w).pow(2).sum().backward()
+        assert w.grad is not None
+        with torch.no_grad():
+            m.w.copy_(w - 0.1 * w.grad)
+
+    v = certify_training_free(lambda: _in_thread(work), model=m)
+    assert (v.backward_calls, v.hook_events, v.grads_changed) == (0, 0, ())
+    assert v.engine_calls_other_threads == 1
+    assert v.weights_changed == ("w",)
+    assert v.verdict == "trained"
+
+
+def test_direct_engine_call_is_listed() -> None:
+    m = Net()
+    m.requires_grad_(False)
+    z = torch.ones(3, requires_grad=True)
+
+    def run() -> None:
+        torch.autograd.Variable._execution_engine.run_backward(  # type: ignore[attr-defined]
+            (m(z).sum(),),
+            (torch.tensor(1.0),),
+            False,
+            False,
+            (),
+            allow_unreachable=True,
+            accumulate_grad=True,
+        )
+
+    v = certify_training_free(run, model=m)
+    assert (v.backward_calls, v.grad_calls, v.engine_calls) == (0, 0, 0)
+    assert any("run_backward" in s for s in v.blind_spots)
+    assert v.verdict == "no-training-observed"  # honest: listed, unseen
 
 
 def test_disabled_torch_function_caught_by_parameter_hooks() -> None:
@@ -275,8 +349,8 @@ def test_disabled_torch_function_caught_by_parameter_hooks() -> None:
             m(X).sum().backward()
 
     v = certify_training_free(run, model=m)
-    assert v.backward_calls == 0
-    assert any("DisableTorchFunction" in s for s in v.blind_spots)
+    assert v.backward_calls == 0  # the mode is bypassed ...
+    assert v.engine_calls == 1  # ... the engine wrapper is not
     assert v.hook_events == 2
     assert v.verdict == "fitted-at-inference"
 
@@ -357,9 +431,202 @@ def test_nested_calls_both_count() -> None:
 
     outer = certify_training_free(run, model=m)
     assert inner[0].backward_calls == outer.backward_calls == 1
+    assert inner[0].engine_calls == outer.engine_calls == 1
     assert inner[0].hook_events == outer.hook_events == 2
     assert global_state() == before
     assert hook_counts(m.w) == (0, 0)
+
+
+def test_concurrent_calls_keep_their_counts_and_restore() -> None:
+    before = global_state()
+    models = [Net(), Net()]
+    barrier = threading.Barrier(2)
+    out: dict[int, TrainingFreeVerdict] = {}
+    errors: list[BaseException] = []
+
+    def certify(i: int) -> None:
+        m = models[i]
+
+        def run() -> None:
+            barrier.wait()  # both certifications are active now
+            m(X).sum().backward()
+            barrier.wait()  # both backwards are done before either call ends
+
+        try:
+            out[i] = certify_training_free(run, model=m)
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=certify, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    for i in range(2):
+        # its own backward on its own thread, the other's seen process-wide
+        assert out[i].engine_calls == 2
+        assert out[i].engine_calls_other_threads == 1
+        assert out[i].backward_calls == 1
+        assert out[i].hook_events == 2
+    assert global_state() == before
+    assert training_free._ENGINE_ACTIVE == []
+
+
+def test_keyboard_interrupt_restores_the_engine() -> None:
+    m = Net()
+
+    def run() -> None:
+        assert not global_state()[2]  # installed during the run
+        m(X).sum().backward()
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        certify_training_free(run, model=m)
+    assert global_state()[2:] == (True, True)
+    assert training_free._ENGINE_ACTIVE == []
+
+
+def test_foreign_patch_is_never_clobbered() -> None:
+    m = Net()
+    seen: list[int] = []
+
+    def foreign(*args: object, **kwargs: object) -> object:
+        seen.append(1)
+        return inner(*args, **kwargs)
+
+    def run() -> None:
+        nonlocal inner
+        inner = torch.autograd._engine_run_backward
+        torch.autograd._engine_run_backward = foreign
+        m(X).sum().backward()
+
+    inner = ENGINE
+    try:
+        v = certify_training_free(run, model=m)
+        # Restoring would have dropped the foreign patch: it is left in place.
+        assert torch.autograd._engine_run_backward is foreign
+        assert v.engine_calls == 1
+        assert seen == [1]
+    finally:
+        torch.autograd._engine_run_backward = inner  # the foreign owner restores ...
+    # ... to arah's wrapper, now inert: it counts nothing and the next call reuses it.
+    m(X).sum().backward()
+    v = certify_training_free(lambda: m(X).sum().backward(), model=m)
+    assert v.engine_calls == 1
+    torch.autograd._engine_run_backward = ENGINE
+    assert global_state()[2:] == (True, True)
+
+
+def test_engine_symbol_missing_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    m = Net()
+    before = global_state()
+    monkeypatch.delattr(torch.autograd.graph, "_engine_run_backward")
+    with pytest.raises(CertificationError, match="_engine_run_backward") as e:
+        certify_training_free(lambda: None, model=m)
+    assert e.value.code == "training_free.torch_changed"
+    monkeypatch.undo()
+    assert global_state() == before
+    assert hook_counts(m.w) == (0, 0)
+
+
+def test_optimizer_hook_registration_interrupt_is_cleaned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = global_state()
+
+    def register_then_interrupt(hook: object) -> object:
+        optim_mod.register_optimizer_step_pre_hook(hook)  # type: ignore[arg-type]
+        raise KeyboardInterrupt  # before the handle reaches the caller
+
+    monkeypatch.setattr(training_free, "register_optimizer_step_pre_hook", register_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        certify_training_free(lambda: None, model=Net())
+    assert global_state() == before
+
+
+# --------------------------------------------------------------------------- what is stored
+
+
+class Scaled(nn.Module):
+    """The reviewer's case: a plain tensor attribute, trained, that forward uses."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(3, 3)
+        self.scale = torch.ones(3, requires_grad=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lin(x) * self.scale
+
+
+def test_trained_plain_tensor_attribute_is_trained() -> None:
+    m = Scaled()
+    m.lin.requires_grad_(False)
+    opt = torch.optim.Adam([m.scale], lr=0.1)
+
+    def run() -> None:
+        for _ in range(2):
+            opt.zero_grad()
+            m(X).pow(2).sum().backward()
+            opt.step()
+
+    v = certify_training_free(run, model=m)
+    assert arah.audit(m).unchecked_state == ["scale"]
+    assert v.weights_changed == ("scale",)
+    assert v.verdict == "trained"
+    assert v.model_optimizer_steps == 2  # the plain attribute counts as the model's
+
+
+def test_model_optimizer_steps_filtered() -> None:
+    m = nn.Linear(3, 3)
+    parametrize.register_parametrization(m, "weight", nn.Identity())
+    original = m.parametrizations.weight.original
+    own = torch.optim.SGD([original], lr=0.1)
+    z = torch.zeros(3, requires_grad=True)
+    other = torch.optim.SGD([z], lr=0.1)
+
+    def run() -> None:
+        m(X).sum().backward()
+        own.step()
+        z.sum().backward()
+        other.step()
+
+    v = certify_training_free(run, model=m)
+    assert (v.optimizer_steps, v.model_optimizer_steps) == (2, 1)
+    assert v.verdict == "trained"
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_graph_replay_is_listed_and_seen_only_by_digests() -> None:
+    m = nn.Linear(8, 8).cuda()
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    x = torch.randn(4, 8, device="cuda")
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            opt.zero_grad(set_to_none=True)
+            m(x).pow(2).sum().backward()
+            opt.step()
+    torch.cuda.current_stream().wait_stream(s)
+    opt.zero_grad(set_to_none=True)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        m(x).pow(2).sum().backward()
+        opt.step()
+
+    def run() -> None:
+        g.replay()
+        torch.cuda.synchronize()
+
+    v = certify_training_free(run, model=m)
+    # Replay runs captured kernels: no engine call, no step() call, no hook, no new .grad.
+    assert (v.engine_calls, v.optimizer_steps, v.hook_events, v.grads_changed) == (0, 0, 0, ())
+    assert v.weights_changed == ("bias", "weight")
+    assert v.verdict == "modified-without-gradient"  # the honest verdict: only digests see it
+    assert any("CUDA graph" in s for s in v.blind_spots)
 
 
 # --------------------------------------------------------------------------- the certificate
