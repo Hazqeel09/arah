@@ -75,6 +75,7 @@ from arah.edit.checks import (
     CommitLimits,
     VerifierResult,
     VerifyContext,
+    dropped_claims,
     structural_claims,
 )
 from arah.edit.stats import AlarmPolicy, build_changes, delta_stats, enforce_alarms, modified_change
@@ -295,6 +296,7 @@ class Transaction:
         self._state: Literal["new", "open", "committed", "failed"] = "new"
         self._pending: dict[str, _Pending] = {}
         self._deleted: dict[str, tuple[nn.Module, str, int]] = {}
+        self._withdraw: dict[str, str] = {}
         self._by_tensor: dict[int, str] = {}
         self._staged: list[StagedChange] = []
         self._index: _SlotIndex | None = None
@@ -582,14 +584,25 @@ class Transaction:
         for s in staged:
             self._stage(s, "author", f"{s.kind} {s.recipe.spec.shape} {s.recipe.spec.dtype}")
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str, *, withdraw: str | None = None) -> None:
         """Stage removing the parameter or buffer ``name`` and its record from its module.
-        Staging anything on ``name`` afterwards raises ``edit.staging``; so does deleting a
-        name with staged changes."""
+
+        A record with claims that are not withdrawn (its own or its overlays') needs
+        ``withdraw``, the reason its claims go with it (recorded in the commit's verifier
+        findings); without it the commit is refused (``edit.claims``). Staging anything on
+        ``name`` afterwards raises ``edit.staging``; so does deleting a name with staged
+        changes."""
         n, owner, local, t, kind = self._target(name)
+        if withdraw is not None:
+            try:
+                withdraw = check_text(withdraw, "withdraw")
+            except ArahError as e:
+                raise _staging(f"delete {n!r}: {e}", n) from None
         if n in self._pending:
             raise _staging(f"{n!r} has staged changes; it cannot also be deleted", n)
         self._deleted[n] = (owner, local, id(t))
+        if withdraw is not None:
+            self._withdraw[n] = withdraw
         self._by_tensor[id(t)] = n
         self._staged.append(StagedChange("delete", n, f"remove the {kind}"))
 
@@ -915,7 +928,27 @@ class Transaction:
             changed[n], previous[n] = live[g_name], self._previous(n, written, entry)
         for n in self._deleted:
             changed[n], previous[n] = None, entry.get(n)
-        ctx = VerifyContext(model, MappingProxyType(changed), MappingProxyType(previous))
+        # No claim disappears unless withdrawn with a reason, whatever the verifiers.
+        dropped = [
+            problem
+            for n in sorted(changed)
+            for problem in dropped_claims(n, previous[n], changed[n], self._withdraw.get(n))
+        ]
+        if dropped:
+            more = len(dropped) - 10
+            raise TransactionError(
+                "claims would be dropped without being withdrawn: "
+                + "; ".join(dropped[:10])
+                + (f" (+{more} more)" if more > 0 else ""),
+                code="edit.claims",
+                path="claims",
+            )
+        ctx = VerifyContext(
+            model,
+            MappingProxyType(changed),
+            MappingProxyType(previous),
+            MappingProxyType(dict(self._withdraw)),
+        )
         outcomes = self._run_verifiers(ctx)
         # 6. objects
         prepared = self._build(

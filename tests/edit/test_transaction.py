@@ -317,7 +317,7 @@ def test_claims_failure_rolls_back(store: Store) -> None:
 
     e = assert_refused(store, m, run, "edit.claims")
     assert "carry it in claims= or pass claim.withdraw(reason)" in str(e)
-    assert e.path == "structural_claims"
+    assert e.path == "claims"  # enforced by the transaction, whatever the verifiers
 
 
 def test_dropped_claim_refused_withdraw_accepted(store: Store) -> None:
@@ -712,7 +712,7 @@ def test_custom_verifier_sees_changed_and_previous(store: Store) -> None:
     assert ctx.previous["w"] is old
     out = store.commit(tx.commit_id).checks.verifiers
     assert [(o.name, o.version, o.kind, o.status) for o in out] == [
-        ("structural_claims", "1", "structural", "pass"),
+        ("structural_claims", "2", "structural", "pass"),
         ("recorder", "2", "sampled", "pass"),
     ]
     m2_store = store
@@ -1032,3 +1032,79 @@ def test_hook_sync_failure_after_the_commit_is_a_note(
         tx2.overlay("w", (1, 1), full(5.0), why="x")
     assert not tracker_of(m).needs_sync
     assert tx2.notes == ()
+
+
+# --------------------------------------------------------------------------- claims carried
+
+
+def _with_overlay_claim(store: Store) -> tuple[nn.Module, Any]:
+    m = tracked(store)
+    c = exact("w[0,0] is five")
+    with m.edit("claimed overlay", author="a") as tx:
+        tx.overlay("w", (0, 0), full(5.0), why="x", claims=[c])
+    return m, c
+
+
+def test_replace_dropping_an_overlay_claim_refused_withdraw_accepted(store: Store) -> None:
+    m, c = _with_overlay_claim(store)
+
+    def drop() -> None:
+        with m.edit("drop the overlay", author="a") as tx:
+            tx.replace("w", dataclasses.replace(tx.current("w"), overlays=()))
+
+    e = assert_refused(store, m, drop, "edit.claims")
+    assert "w[0,0] is five" in str(e)
+    assert "(overlay 0)" in str(e)
+    (own,) = arah.records(m)["w"].claims
+    with m.edit("drop it, withdrawing its claim", author="a") as tx:
+        tx.replace(
+            "w",
+            dataclasses.replace(tx.current("w"), overlays=()),
+            claims=[own, c.withdraw("the overlay is gone")],
+        )
+    assert arah.records(m)["w"].recipe.overlays == ()
+    assert m.w[0, 0].item() == 1.0
+
+
+def test_redeclaration_dropping_an_overlay_claim_refused(store: Store) -> None:
+    m, _ = _with_overlay_claim(store)
+    (own,) = arah.records(m)["w"].claims
+
+    def redeclare() -> None:
+        with m.edit("re-declare", author="a") as tx:
+            tx.author("w", weight(full(1.0, [4, 4]), why="ones", author="a", claims=[own]))
+
+    assert_refused(store, m, redeclare, "edit.claims")
+
+
+def test_dropped_claims_refused_even_without_verifiers(store: Store) -> None:
+    m, _ = _with_overlay_claim(store)
+
+    def drop() -> None:
+        with m.edit("no verifiers", author="a", verifiers=()) as tx:
+            tx.replace("w", dataclasses.replace(tx.current("w"), overlays=()))
+
+    assert_refused(store, m, drop, "edit.claims")
+
+
+def test_delete_with_claims_needs_a_withdraw_reason(store: Store) -> None:
+    m = tracked(store)
+
+    def plain_delete() -> None:
+        with m.edit("delete", author="a") as tx:
+            tx.delete("w")
+
+    e = assert_refused(store, m, plain_delete, "edit.claims")
+    assert "withdraw=reason" in str(e)
+    with m.edit("drop the bias", author="a") as tx:  # no claims: no reason needed
+        tx.delete("b")
+    with pytest.raises(TransactionError) as err, m.edit("blank", author="a") as tx:
+        tx.delete("w", withdraw=" ")
+    assert err.value.code == "edit.staging"
+    with m.edit("delete w", author="a") as tx:
+        tx.delete("w", withdraw="replaced by a learned-free lookup")
+    (outcome,) = store.commit(tx.commit_id).checks.verifiers
+    assert outcome.status == "pass"
+    assert outcome.findings == (
+        "w: deleted, withdrawing 1 claim(s): replaced by a learned-free lookup",
+    )

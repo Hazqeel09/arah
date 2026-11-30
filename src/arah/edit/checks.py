@@ -15,7 +15,7 @@ phases add verifiers that sample or prove claims; they implement the same protoc
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 
 from torch import nn
@@ -30,6 +30,8 @@ __all__ = [
     "CommitLimits",
     "VerifierResult",
     "VerifyContext",
+    "all_claims",
+    "dropped_claims",
     "structural_claims",
 ]
 
@@ -50,11 +52,14 @@ class VerifyContext:
       deleted one (names as staged);
     * ``previous``: ``{name: record before the edit}`` for the same names, ``None`` when the
       tensor had no record (a first authoring).
+    * ``withdrawn``: ``{name: reason}`` for each delete staged with
+      ``tx.delete(name, withdraw=reason)`` (its claims go with it, withdrawn).
     """
 
     model: nn.Module
     changed: Mapping[str, WeightRecord | None]
     previous: Mapping[str, WeightRecord | None]
+    withdrawn: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -135,8 +140,17 @@ def _round_trip_problem(c: Claim) -> str | None:
     return None if same else "reads back from its JSON as a different claim"
 
 
-def _carried(c: Claim, new: tuple[Claim, ...]) -> bool:
-    """Whether the new claims keep ``c``: unchanged, or withdrawn from it."""
+def all_claims(rec: WeightRecord) -> list[tuple[str, Claim]]:
+    """Every claim of ``rec`` with where it sits: ``""`` for the record's own claims,
+    ``" (overlay i)"`` for overlay ``i``'s."""
+    out = [("", c) for c in rec.claims]
+    for i, o in enumerate(rec.recipe.overlays):
+        out.extend((f" (overlay {i})", c) for c in o.claims)
+    return out
+
+
+def _carried(c: Claim, new: list[Claim]) -> bool:
+    """Whether the new claims keep ``c``: unchanged, or withdrawn from it (with a reason)."""
     for n in new:
         if n == c:
             return True
@@ -149,36 +163,72 @@ def _carried(c: Claim, new: tuple[Claim, ...]) -> bool:
     return False
 
 
+def dropped_claims(
+    name: str,
+    prev: WeightRecord | None,
+    new: WeightRecord | None,
+    withdraw: str | None = None,
+) -> list[str]:
+    """What an edit from ``prev`` to ``new`` drops without saying so (empty when nothing).
+
+    Every claim of ``prev`` that is not withdrawn, on the record or on any of its overlays,
+    must still be in ``new`` (on the record or any overlay, unchanged) or be there withdrawn
+    (``claim.withdraw(reason)``). This covers a ``replace`` or re-declaration that drops an
+    overlay with its claims. A delete (``new`` is None) drops every claim, so it needs the
+    reason ``withdraw`` (``tx.delete(name, withdraw=reason)``) when ``prev`` has a claim that
+    is not withdrawn. The transaction runs this for every changed tensor whatever its
+    verifiers (code ``edit.claims``).
+    """
+    if prev is None:
+        return []
+    live = [(where, c) for where, c in all_claims(prev) if not c.is_withdrawn]
+    if not live:
+        return []
+    if new is None:
+        if withdraw is not None:
+            return []
+        shown = "; ".join(f"{c.summary()!r}{where}" for where, c in live[:5])
+        return [
+            f"{name}: deleting it drops {len(live)} claim(s) that are not withdrawn ({shown}); "
+            "pass tx.delete(name, withdraw=reason)"
+        ]
+    kept = [c for _, c in all_claims(new)]
+    return [
+        f"{name}: the previous record's claim {c.summary()!r}{where} is dropped; carry it in "
+        "claims= or pass claim.withdraw(reason)" + (" (or keep its overlay)" if where else "")
+        for where, c in live
+        if not _carried(c, kept)
+    ]
+
+
 class _StructuralClaims:
     """The default verifier (see :data:`structural_claims`)."""
 
     name = "structural_claims"
-    version = "1"
+    version = "2"
     kind = "structural"
 
     def __call__(self, ctx: VerifyContext) -> VerifierResult:
         findings: list[str] = []
+        notes: list[str] = []
         for name in sorted(ctx.changed):
             rec = ctx.changed[name]
+            prev = ctx.previous.get(name)
+            reason = ctx.withdrawn.get(name)
+            findings.extend(dropped_claims(name, prev, rec, reason))
             if rec is None:
-                continue  # a delete removes the tensor and its claims together, explicitly
-            owned = [("", c) for c in rec.claims]
-            for i, o in enumerate(rec.recipe.overlays):
-                owned.extend((f" (overlay {i})", c) for c in o.claims)
-            for where, c in owned:
+                if prev is not None and reason is not None:
+                    n = sum(1 for _, c in all_claims(prev) if not c.is_withdrawn)
+                    if n:
+                        notes.append(f"{name}: deleted, withdrawing {n} claim(s): {reason}")
+                continue
+            for where, c in all_claims(rec):
                 problem = _round_trip_problem(c)
                 if problem is not None:
                     findings.append(f"{name}{where}: claim {c.summary()!r} {problem}")
-            prev = ctx.previous.get(name)
-            if prev is None:
-                continue
-            for c in prev.claims:
-                if not c.is_withdrawn and not _carried(c, rec.claims):
-                    findings.append(
-                        f"{name}: the previous record's claim {c.summary()!r} is dropped; carry "
-                        "it in claims= or pass claim.withdraw(reason)"
-                    )
-        return VerifierResult("fail" if findings else "pass", tuple(findings))
+        if findings:
+            return VerifierResult("fail", tuple(findings))
+        return VerifierResult("pass", tuple(notes))
 
     def __repr__(self) -> str:
         return "arah.edit.checks.structural_claims"
@@ -190,9 +240,11 @@ structural_claims: ClaimVerifier = _StructuralClaims()
 * a claim of a changed record, or of one of its overlays, does not read back equal from its
   JSON (``Claim.from_json(c.to_json()) == c``; ``checked`` and ``formal`` claims are
   compared at the ``heuristic`` level they load as);
-* a claim of the previous record that was not withdrawn is missing from the new record:
-  carry it in ``claims=`` or pass ``claim.withdraw(reason)``. A deleted tensor drops its
-  claims with it, explicitly, so a delete is not a dropped claim.
+* a claim is dropped without being withdrawn (:func:`dropped_claims`; the transaction also
+  enforces this itself, before any verifier).
+
+On a pass its findings list each delete that withdrew claims, with the reason, so the
+commit records why they went.
 """
 
 
