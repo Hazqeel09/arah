@@ -4,13 +4,13 @@ unpickles.
 Why arah has its own walker
 ---------------------------
 ``torch.load(weights_only=True)`` is a restricted *unpickler*: it resolves allow-listed
-globals to the real functions and calls them. CVE-2025-32434 (fixed in torch 2.6.0)
-showed that ``weights_only=True`` could still be driven to remote code execution in torch
-<= 2.5.1 (GitHub advisory GHSA-53q9-r3pm-6pq6, "torch.load with weights_only=True RCE"),
-and Hugging Face's pickle-scanning notes record custom ``Unpickler`` allow-lists
-being bypassed. arah therefore never calls ``pickle``, ``torch.load`` or any
-``find_class`` on donor data. This module reads the opcode stream with
-:func:`pickletools.genops` (which parses arguments and runs nothing) and interprets a
+globals to the real functions and calls them. GitHub advisory GHSA-53q9-r3pm-6pq6
+(CVE-2025-32434, "torch.load with weights_only=True RCE") reports that loading a model
+with ``weights_only=True`` could still reach remote code execution in torch <= 2.5.1; it
+was fixed in 2.6.0. Hugging Face's pickle-scanning notes also record custom
+``Unpickler`` allow-lists being bypassed. arah therefore never calls ``pickle``,
+``torch.load`` or any ``find_class`` on donor data. This module reads the opcode stream
+with :func:`pickletools.genops` (which parses arguments and runs nothing) and interprets a
 fixed opcode subset itself:
 
 * ``GLOBAL``/``STACK_GLOBAL``/``INST``/``OBJ`` never import: a name on the allow-list maps
@@ -41,16 +41,20 @@ allows (sparse, quantized, meta, subclass, numpy rebuilds, ``Counter``, ``comple
 ``Tensor``/``Parameter``/``Size``/``device`` constructors) is an :class:`Opaque` here:
 reported, never run.
 
-Bounds
-------
-The pickle is at most :data:`MAX_PICKLE_BYTES`; at most :data:`MAX_ELEMENTS` opcodes are
-interpreted; the memo holds at most :data:`MAX_MEMO` entries; ``MARK`` nesting is at most
-:data:`MAX_DEPTH`; integers have at most :data:`MAX_INT_BITS` bits. Dict keys and set
-members must be scalars or small tuples of scalars, so nothing deep is ever hashed. The
-finished object graph must be acyclic, at most :data:`MAX_DEPTH` deep, and expand to at
-most :data:`MAX_ELEMENTS` nodes as a tree (shared subobjects counted once per path), so
-recursive consumers and path enumeration stay bounded. The interpreter itself is
-iterative.
+Resource accounting
+-------------------
+One :class:`WalkBudget` bounds a walk. Every opcode, every container slot created or
+filled, every memo entry, every builder or placeholder call (charged by the size of its
+arguments, each time: a large value reached again through the memo is charged again),
+every ``BUILD`` state and every node :func:`iter_tree` visits costs *work units*; every
+string or bytes payload and builder output costs *bytes*. Going over either limit raises
+:class:`~arah.errors.UnsafeFormatError` with code ``donor.budget``. Memo reads share
+objects by reference and never copy. A second ``BUILD`` on one object (torch never writes
+one) is refused. Dict keys and set members must be scalars or small tuples of scalars
+(at most :attr:`WalkBudget.max_key_chars` characters in all), so nothing deep is hashed.
+The finished object graph must be acyclic and at most :attr:`WalkBudget.max_depth` deep.
+The interpreter and the tree walk are iterative; paths are parent-linked
+(:class:`PathNode`) and rendered only on request.
 """
 
 from __future__ import annotations
@@ -62,6 +66,7 @@ import struct
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
 import torch
@@ -70,33 +75,23 @@ from arah.errors import DonorError, UnsafeFormatError
 from arah.recipe.base import MAX_RANK
 
 __all__ = [
-    "MAX_DEPTH",
-    "MAX_ELEMENTS",
-    "MAX_INT_BITS",
-    "MAX_MEMO",
-    "MAX_PICKLE_BYTES",
+    "DEFAULT_BUDGET",
     "Opaque",
     "OpaqueObject",
+    "PathNode",
     "PickledOrderedDict",
     "StorageRef",
     "StorageTag",
     "TensorRef",
+    "WalkBudget",
     "iter_tree",
     "opaque_names",
+    "render_path",
     "show",
     "walk_pickle",
 ]
 
-MAX_PICKLE_BYTES: int = 256 * 1024 * 1024
-"""Largest pickle accepted (``data.pkl`` holds structure only; tensor bytes live apart)."""
-MAX_ELEMENTS: int = 5_000_000
-"""Most opcodes interpreted, and most nodes the object graph may expand to as a tree."""
-MAX_MEMO: int = 1_000_000
-"""Most memo entries."""
-MAX_DEPTH: int = 100
-"""Deepest ``MARK`` nesting and deepest object graph."""
-MAX_INT_BITS: int = 1024
-"""Largest integer (in bits) any number opcode may push."""
+MAX_INT_BITS = 1024
 MAX_NAME = 1024
 MAX_KEY_LEAVES = 64
 MAX_KEY_DEPTH = 4
@@ -106,6 +101,54 @@ HINT = (
     "the donor pickle uses a construct arah does not read; convert the checkpoint to "
     "safetensors in a sandbox with a trusted torch>=2.6"
 )
+
+
+@dataclass(frozen=True)
+class WalkBudget:
+    """The resources one pickle walk may use; pass a larger one explicitly to read a file
+    you trust to be bigger.
+
+    The defaults are sized against measured checkpoint structures (the charge depends on
+    the number of tensors and keys, not on their sizes; measured with
+    :func:`~arah.donor._torchzip.read_torch_zip`, the most any one phase needed):
+
+    * a 500M-parameter GPT-style state dict (48 layers, 586 storages, 63 KiB
+      ``data.pkl``): 44 thousand units, 19 KiB of bytes (180x headroom);
+    * the same model as a Lightning checkpoint with Adam state (2,329 storages, 196 KiB):
+      179 thousand units, 85 KiB (45x);
+    * a 7B-parameter 32-layer model with Adam state: 120 thousand units, 57 KiB (67x);
+    * a 200-layer model with Adam state (9,625 storages, 817 KiB): 739 thousand units,
+      357 KiB (11x).
+
+    Allocations are charged by size (about 64 bytes per unit), so on hostile input the
+    walker's own peak memory stays near 500 MiB at the default limits (measured: at most
+    372 MiB over seven worst-case opcode patterns, each under 8 s).
+    """
+
+    max_pickle_bytes: int = 64 * 1024 * 1024
+    """Largest pickle accepted (``data.pkl`` holds structure only)."""
+    max_units: int = 8_000_000
+    """Work units: opcodes, container slots, memo entries, call arguments (charged per
+    call), ``BUILD`` state entries and tree nodes visited."""
+    max_bytes: int = 128 * 1024 * 1024
+    """Bytes materialised: string and bytes payloads, builder outputs, rendered paths."""
+    max_memo: int = 1_000_000
+    """Most memo entries."""
+    max_depth: int = 100
+    """Deepest ``MARK`` nesting and deepest object graph."""
+    max_key_chars: int = 4096
+    """Most characters in one dict key or set member (all its strings together)."""
+    max_int_bits: int = MAX_INT_BITS
+    """Largest integer, in bits, any number opcode may push."""
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            v = getattr(self, name)
+            if type(v) is not int or v < 1:
+                raise DonorError(f"WalkBudget.{name} must be a positive int, got {v!r}")
+
+
+DEFAULT_BUDGET = WalkBudget()
 
 
 def show(v: object) -> str:
@@ -126,6 +169,57 @@ def show(v: object) -> str:
 
 def _unsafe(message: str) -> UnsafeFormatError:
     return UnsafeFormatError(message, code="donor.unsafe_format", hint=HINT)
+
+
+# Work units charged per allocation, roughly its size in 64-byte units, so the units
+# budget bounds memory as well as time (about 64 bytes per unit at worst).
+_W_LIST = 1
+_W_DICT = 3
+_W_SET = 4
+_W_OBJECT = 8
+_W_ODICT_ENTRY = 3  # an OrderedDict entry also holds a linked-list node
+
+
+class _Meter:
+    """Charges work units and bytes against a :class:`WalkBudget`."""
+
+    __slots__ = ("budget", "bytes", "units")
+
+    def __init__(self, budget: WalkBudget) -> None:
+        self.budget = budget
+        self.units = 0
+        self.bytes = 0
+
+    def work(self, n: int) -> None:
+        self.units += n
+        if self.units > self.budget.max_units:
+            raise UnsafeFormatError(
+                f"the pickle needs more than {self.budget.max_units} work units (opcodes, "
+                "container elements, call arguments, tree nodes)",
+                code="donor.budget",
+                hint="if you trust this file, pass a larger WalkBudget(max_units=...)",
+            )
+
+    def data(self, n: int) -> None:
+        self.bytes += n
+        if self.bytes > self.budget.max_bytes:
+            raise UnsafeFormatError(
+                f"the pickle materialises more than {self.budget.max_bytes} bytes of strings",
+                code="donor.budget",
+                hint="if you trust this file, pass a larger WalkBudget(max_bytes=...)",
+            )
+
+    def value(self, v: object) -> None:
+        """Charge one argument: its slot, plus its shallow size (elements or bytes)."""
+        if isinstance(v, str | bytes):
+            self.work(1)
+            self.data(len(v))
+        elif isinstance(v, list | tuple | dict | set | frozenset):
+            self.work(1 + len(v))
+        elif isinstance(v, OpaqueObject):
+            self.work(1 + len(v.args) + len(v.items) + len(v.listitems))
+        else:
+            self.work(1)
 
 
 # --------------------------------------------------------------------------- values
@@ -157,6 +251,7 @@ class OpaqueObject:
     state: Any = None
     items: dict[Any, Any] = field(default_factory=dict)
     listitems: list[Any] = field(default_factory=list)
+    built: bool = field(default=False, repr=False)
 
 
 class PickledOrderedDict(OrderedDict[Any, Any]):
@@ -164,6 +259,7 @@ class PickledOrderedDict(OrderedDict[Any, Any]):
     gave it (a state dict's ``_metadata``, for example), ``None`` if nothing."""
 
     pickle_state: Any = None
+    built: bool = False
 
 
 @dataclass(frozen=True)
@@ -207,6 +303,21 @@ class TensorRef:
         for d in self.shape:
             n *= d
         return n
+
+    @property
+    def extent_bytes(self) -> int:
+        """Bytes of the storage the view touches, from its first element to the end of its
+        last (strides are non-negative): ``0`` for an empty tensor."""
+        return _extent(self.shape, self.stride, self.dtype.itemsize)
+
+
+def _extent(shape: tuple[int, ...], stride: tuple[int, ...], item: int) -> int:
+    span = 0
+    for d, s in zip(shape, stride, strict=True):
+        if d == 0:
+            return 0
+        span += (d - 1) * s
+    return (span + 1) * item
 
 
 class _Builder(enum.Enum):
@@ -293,18 +404,24 @@ def _resolve(module: object, name: object, proto: int) -> object:
     return Opaque(module, name) if found is None else found
 
 
-def _check_key(key: object) -> None:
+def _check_key(key: object, max_chars: int) -> None:
     """Dict keys and set members: scalars, dtypes, or small tuples of those."""
     todo: list[tuple[object, int]] = [(key, 0)]
     leaves = 0
+    chars = 0
     while todo:
         k, depth = todo.pop()
         leaves += 1
         if leaves > MAX_KEY_LEAVES:
             raise _unsafe(f"a dict key or set member has more than {MAX_KEY_LEAVES} parts")
+        if isinstance(k, str | bytes):
+            chars += len(k)
+            if chars > max_chars:
+                raise _unsafe(f"a dict key or set member is longer than {max_chars} characters")
+            continue
         if isinstance(k, (_SCALARS, torch.dtype)):
             continue
-        if type(k) is tuple and depth < MAX_KEY_DEPTH:
+        if type(k) is tuple and depth < MAX_KEY_DEPTH and len(k) <= MAX_KEY_LEAVES:
             todo.extend((x, depth + 1) for x in k)
             continue
         raise _unsafe(
@@ -380,21 +497,18 @@ def _tensor(args: tuple[Any, ...], v3: bool) -> TensorRef:
             raise _unsafe("a _rebuild_tensor_v2 tensor views an untyped storage")
         dtype = storage.dtype
         _metadata(args[6] if len(args) == 7 else None)
-    numel = 1
-    last = offset
-    for d, s in zip(shape, stride, strict=True):
-        numel *= d
-        last += (d - 1) * s if d else 0
     item = dtype.itemsize
+    numel = 1
+    for d in shape:
+        numel *= d
     if numel * item > MAX_INDEX:
         raise _unsafe(f"a tensor's size {shape} is larger than any file")
-    if numel and (last + 1) * item > storage.nbytes:
+    extent = _extent(shape, stride, item)
+    if offset * item + extent > storage.nbytes:
         raise _unsafe(
             f"a tensor (offset {offset}, size {shape}, stride {stride}) reaches outside its "
-            f"storage {storage.key!r} of {storage.nbytes} bytes"
+            f"storage {show(storage.key)} of {storage.nbytes} bytes"
         )
-    if not numel and offset * item > storage.nbytes:
-        raise _unsafe(f"a tensor's storage offset {offset} is past its storage {storage.key!r}")
     return TensorRef(storage, dtype, offset, shape, stride, args[4])
 
 
@@ -425,117 +539,23 @@ def _members(args: tuple[Any, ...], what: str) -> list[Any]:
         return []
     if len(args) != 1 or type(args[0]) is not list:
         raise _unsafe(f"{what} must be called with () or (list,), got {len(args)} arguments")
-    return list(args[0])
-
-
-def _call(func: object, args: object, kwargs: dict[Any, Any] | None = None) -> object:
-    if type(args) is not tuple:
-        raise _unsafe(f"call arguments must be a tuple, got {type(args).__name__}")
-    if isinstance(func, Opaque):
-        return OpaqueObject(func.qualname, args, kwargs or {})
-    if isinstance(func, OpaqueObject):
-        return OpaqueObject(f"{func.name}()", args, kwargs or {})
-    if not isinstance(func, _Builder):
-        raise _unsafe(
-            f"the pickle tries to call {type(func).__name__} {show(func)}, not a function"
-        )
-    if kwargs:
-        raise _unsafe(f"{func.value} does not take keyword arguments here")
-    if func is _Builder.REBUILD_V2 or func is _Builder.REBUILD_V3:
-        return _tensor(args, func is _Builder.REBUILD_V3)
-    if func is _Builder.PARAMETER or func is _Builder.PARAMETER_STATE:
-        return _parameter(args, func is _Builder.PARAMETER_STATE)
-    if func is _Builder.ORDERED_DICT:
-        d = PickledOrderedDict()
-        for pair in _members(args, "OrderedDict"):
-            if type(pair) not in (tuple, list) or len(pair) != 2:
-                raise _unsafe("OrderedDict items must be (key, value) pairs")
-            _check_key(pair[0])
-            d[pair[0]] = pair[1]
-        return d
-    if func is _Builder.SET or func is _Builder.FROZENSET:
-        items = _members(args, func.value)
-        for x in items:
-            _check_key(x)
-        return set(items) if func is _Builder.SET else frozenset(items)
-    if func is _Builder.BYTES_TYPE or func is _Builder.BYTEARRAY:
-        # bytes() / bytearray(b) / bytearray(text, "latin-1"): how protocols 0-4 pickle
-        # empty bytes and bytearrays; a bytearray is read as (immutable) bytes.
-        if args == ():
-            return b""
-        if func is _Builder.BYTEARRAY and len(args) == 1 and type(args[0]) is bytes:
-            return args[0]
-        if func is _Builder.BYTES_TYPE:
-            raise _unsafe("builtins.bytes is read only as bytes()")
-    # _codecs.encode(text, "latin1"): how protocol 0-2 pickles carry bytes.
-    if len(args) != 2 or type(args[0]) is not str or args[1] not in ("latin1", "latin-1"):
-        raise _unsafe(f"{func.value} is read only as {func.value}(str, 'latin1')")
-    try:
-        return args[0].encode("latin-1")
-    except UnicodeEncodeError:
-        raise _unsafe("_codecs.encode got text that is not latin-1") from None
-
-
-def _build(inst: object, state: object) -> None:
-    if isinstance(inst, OpaqueObject):
-        if inst.state is None:
-            inst.state = state
-        elif type(inst.state) is dict and type(state) is dict:
-            inst.state = {**inst.state, **state}
-        else:
-            inst.state = state
-    elif isinstance(inst, PickledOrderedDict):
-        if type(state) is not dict:
-            raise _unsafe("BUILD on an OrderedDict needs a dict state")
-        inst.pickle_state = state
-    else:
-        raise _unsafe(f"BUILD on {type(inst).__name__} is refused")
-
-
-def _setitems(target: object, pairs: list[Any]) -> None:
-    if len(pairs) % 2:
-        raise _unsafe("SETITEMS needs key/value pairs")
-    if isinstance(target, dict):
-        d: dict[Any, Any] = target
-    elif isinstance(target, OpaqueObject):
-        d = target.items
-    else:
-        raise _unsafe(f"SETITEM on {type(target).__name__} is refused")
-    for i in range(0, len(pairs), 2):
-        _check_key(pairs[i])
-        d[pairs[i]] = pairs[i + 1]
-
-
-def _appends(target: object, items: list[Any]) -> None:
-    if type(target) is list:
-        target.extend(items)
-    elif isinstance(target, OpaqueObject):
-        target.listitems.extend(items)
-    else:
-        raise _unsafe(f"APPEND on {type(target).__name__} is refused")
-
-
-def _ops(data: bytes) -> Iterator[tuple[str, Any, int]]:
-    it = pickletools.genops(data)
-    while True:
-        try:
-            op, arg, pos = next(it)
-        except StopIteration:
-            return
-        except (ValueError, OverflowError, EOFError, struct.error, UnicodeError) as exc:
-            raise _unsafe(f"the pickle is malformed: {exc}") from None
-        yield op.name, arg, pos if pos is not None else 0
+    items: list[Any] = args[0]
+    return items
 
 
 class _Machine:
-    """The interpreter state: the stack, the ``MARK`` metastack and the memo."""
+    """The interpreter state: the stack, the ``MARK`` metastack, the memo and the meter."""
 
-    def __init__(self, persistent_load: Callable[[object], object]) -> None:
+    def __init__(self, persistent_load: Callable[[object], object], budget: WalkBudget) -> None:
         self.stack: list[Any] = []
         self.marks: list[list[Any]] = []
         self.memo: dict[int, Any] = {}
         self.proto = 0
         self.persistent_load = persistent_load
+        self.budget = budget
+        self.meter = _Meter(budget)
+
+    # ----------------------------------------------------------------- stack and memo
 
     def pop(self) -> Any:
         if not self.stack:
@@ -557,8 +577,8 @@ class _Machine:
     def put(self, index: object, value: Any) -> None:
         if type(index) is not int or index < 0:
             raise _unsafe(f"a memo index must be a non-negative int, got {show(index)}")
-        if index not in self.memo and len(self.memo) >= MAX_MEMO:
-            raise _unsafe(f"the pickle stores more than {MAX_MEMO} memo entries")
+        if index not in self.memo and len(self.memo) >= self.budget.max_memo:
+            raise _unsafe(f"the pickle stores more than {self.budget.max_memo} memo entries")
         self.memo[index] = value
 
     def get(self, index: object) -> Any:
@@ -566,9 +586,126 @@ class _Machine:
             raise _unsafe(f"the pickle reads memo entry {show(index)}, which it never stored")
         return self.memo[index]
 
+    def key(self, k: object) -> None:
+        _check_key(k, self.budget.max_key_chars)
+
+    # ----------------------------------------------------------------- object ops
+
+    def call(self, func: object, args: object, kwargs: dict[Any, Any] | None = None) -> object:
+        if type(args) is not tuple:
+            raise _unsafe(f"call arguments must be a tuple, got {type(args).__name__}")
+        # Every call is charged for its arguments, every time: a large value reached again
+        # through the memo costs again. The result (an object, a dict, a set...) is charged
+        # as one allocation of the largest kind.
+        self.meter.work(_W_OBJECT)
+        for a in args:
+            self.meter.value(a)
+        if kwargs:
+            self.meter.value(kwargs)
+        if isinstance(func, Opaque):
+            return OpaqueObject(func.qualname, args, kwargs or {})
+        if isinstance(func, OpaqueObject):
+            # Calling a call result: "name()" marks it once, however long the chain, so
+            # names never grow with repeated calls.
+            name = func.name if func.name.endswith("()") else f"{func.name}()"
+            return OpaqueObject(name, args, kwargs or {})
+        if not isinstance(func, _Builder):
+            raise _unsafe(
+                f"the pickle tries to call {type(func).__name__} {show(func)}, not a function"
+            )
+        if kwargs:
+            raise _unsafe(f"{func.value} does not take keyword arguments here")
+        if func is _Builder.REBUILD_V2 or func is _Builder.REBUILD_V3:
+            return _tensor(args, func is _Builder.REBUILD_V3)
+        if func is _Builder.PARAMETER or func is _Builder.PARAMETER_STATE:
+            return _parameter(args, func is _Builder.PARAMETER_STATE)
+        if func is _Builder.ORDERED_DICT:
+            pairs = _members(args, "OrderedDict")
+            self.meter.work(_W_ODICT_ENTRY * len(pairs))
+            d = PickledOrderedDict()
+            for pair in pairs:
+                if type(pair) not in (tuple, list) or len(pair) != 2:
+                    raise _unsafe("OrderedDict items must be (key, value) pairs")
+                self.key(pair[0])
+                d[pair[0]] = pair[1]
+            return d
+        if func is _Builder.SET or func is _Builder.FROZENSET:
+            items = _members(args, func.value)
+            self.meter.work(_W_SET + len(items))
+            for x in items:
+                self.key(x)
+            return set(items) if func is _Builder.SET else frozenset(items)
+        if func is _Builder.BYTES_TYPE or func is _Builder.BYTEARRAY:
+            # bytes() / bytearray(b) / bytearray(text, "latin-1"): how protocols 0-4 pickle
+            # empty bytes and bytearrays; a bytearray is read as (immutable) bytes.
+            if args == ():
+                return b""
+            if func is _Builder.BYTEARRAY and len(args) == 1 and type(args[0]) is bytes:
+                return args[0]
+            if func is _Builder.BYTES_TYPE:
+                raise _unsafe("builtins.bytes is read only as bytes()")
+        # _codecs.encode(text, "latin1"): how protocol 0-2 pickles carry bytes.
+        if len(args) != 2 or type(args[0]) is not str or args[1] not in ("latin1", "latin-1"):
+            raise _unsafe(f"{func.value} is read only as {func.value}(str, 'latin1')")
+        self.meter.data(len(args[0]))  # the new bytes object
+        try:
+            return args[0].encode("latin-1")
+        except UnicodeEncodeError:
+            raise _unsafe(f"{func.value} got text that is not latin-1") from None
+
+    def build(self, inst: object, state: object) -> None:
+        # torch never BUILDs one object twice; a second BUILD would merge states (work
+        # quadratic in repeats), so it is refused.
+        if isinstance(inst, OpaqueObject):
+            if inst.built:
+                raise _unsafe(f"the pickle BUILDs {show(inst.name)} twice")
+            self.meter.value(state)
+            inst.built = True
+            inst.state = state
+        elif isinstance(inst, PickledOrderedDict):
+            if inst.built:
+                raise _unsafe("the pickle BUILDs an OrderedDict twice")
+            if type(state) is not dict:
+                raise _unsafe("BUILD on an OrderedDict needs a dict state")
+            self.meter.value(state)
+            inst.built = True
+            inst.pickle_state = state
+        else:
+            raise _unsafe(f"BUILD on {type(inst).__name__} is refused")
+
+    def setitems(self, target: object, pairs: list[Any]) -> None:
+        if len(pairs) % 2:
+            raise _unsafe("SETITEMS needs key/value pairs")
+        odict = isinstance(target, PickledOrderedDict)
+        self.meter.work(len(pairs) // 2 * (_W_ODICT_ENTRY if odict else 2))
+        if isinstance(target, dict):
+            d: dict[Any, Any] = target
+        elif isinstance(target, OpaqueObject):
+            d = target.items
+        else:
+            raise _unsafe(f"SETITEM on {type(target).__name__} is refused")
+        for i in range(0, len(pairs), 2):
+            self.key(pairs[i])
+            d[pairs[i]] = pairs[i + 1]
+
+    def appends(self, target: object, items: list[Any]) -> None:
+        self.meter.work(len(items))
+        if type(target) is list:
+            target.extend(items)
+        elif isinstance(target, OpaqueObject):
+            target.listitems.extend(items)
+        else:
+            raise _unsafe(f"APPEND on {type(target).__name__} is refused")
+
+    def push_text(self, v: str | bytes) -> None:
+        self.meter.data(len(v))
+        self.stack.append(v)
+
     def number(self, v: object) -> None:
-        if type(v) is int and v.bit_length() > MAX_INT_BITS:
-            raise _unsafe(f"an integer has {v.bit_length()} bits, more than {MAX_INT_BITS}")
+        if type(v) is int and v.bit_length() > self.budget.max_int_bits:
+            raise _unsafe(
+                f"an integer has {v.bit_length()} bits, more than {self.budget.max_int_bits}"
+            )
         self.stack.append(v)
 
     def step(self, name: str, arg: Any) -> None:
@@ -581,9 +718,9 @@ class _Machine:
             "STRING", "BINSTRING", "SHORT_BINSTRING",
             "UNICODE", "BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8",
         ):  # fmt: skip
-            s.append(arg)
+            self.push_text(arg)
         elif name in ("BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"):
-            s.append(bytes(arg))
+            self.push_text(bytes(arg))
         elif name == "NONE":
             s.append(None)
         elif name == "NEWTRUE":
@@ -597,8 +734,8 @@ class _Machine:
         elif name == "FRAME":
             pass
         elif name == "MARK":
-            if len(self.marks) >= MAX_DEPTH:
-                raise _unsafe(f"MARK nesting is deeper than {MAX_DEPTH}")
+            if len(self.marks) >= self.budget.max_depth:
+                raise _unsafe(f"MARK nesting is deeper than {self.budget.max_depth}")
             self.marks.append(s)
             self.stack = []
         elif name == "POP":
@@ -611,18 +748,23 @@ class _Machine:
         elif name == "DUP":
             s.append(self.top())
         elif name == "EMPTY_LIST":
+            self.meter.work(_W_LIST)
             s.append([])
         elif name == "EMPTY_DICT":
+            self.meter.work(_W_DICT)
             s.append({})
         elif name == "EMPTY_TUPLE":
             s.append(())
         elif name == "EMPTY_SET":
+            self.meter.work(_W_SET)
             s.append(set())
         elif name == "LIST":
             items = self.pop_mark()
+            self.meter.work(len(items))
             self.stack.append(items)
         elif name == "TUPLE":
             items = self.pop_mark()
+            self.meter.work(len(items))
             self.stack.append(tuple(items))
         elif name in ("TUPLE1", "TUPLE2", "TUPLE3"):
             n = int(name[-1])
@@ -630,44 +772,48 @@ class _Machine:
                 raise _unsafe(f"{name} needs {n} stack items")
             items = s[-n:]
             del s[-n:]
+            self.meter.work(n)
             s.append(tuple(items))
         elif name == "DICT":
             items = self.pop_mark()
+            self.meter.work(_W_DICT)
             d: dict[Any, Any] = {}
-            _setitems(d, items)
+            self.setitems(d, items)
             self.stack.append(d)
         elif name == "APPEND":
             v = self.pop()
-            _appends(self.top(), [v])
+            self.appends(self.top(), [v])
         elif name == "APPENDS":
             items = self.pop_mark()
-            _appends(self.top(), items)
+            self.appends(self.top(), items)
         elif name == "SETITEM":
             v = self.pop()
             k = self.pop()
-            _setitems(self.top(), [k, v])
+            self.setitems(self.top(), [k, v])
         elif name == "SETITEMS":
             items = self.pop_mark()
-            _setitems(self.top(), items)
+            self.setitems(self.top(), items)
         elif name == "ADDITEMS":
             items = self.pop_mark()
             target = self.top()
             if type(target) is not set:
                 raise _unsafe(f"ADDITEMS on {type(target).__name__} is refused")
+            self.meter.work(len(items))
             for x in items:
-                _check_key(x)
+                self.key(x)
             target.update(items)
         elif name == "FROZENSET":
             items = self.pop_mark()
+            self.meter.work(_W_SET + len(items))
             for x in items:
-                _check_key(x)
+                self.key(x)
             self.stack.append(frozenset(items))
         elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
             self.put(arg, self.top())
         elif name == "MEMOIZE":
             self.put(len(self.memo), self.top())
         elif name in ("GET", "BINGET", "LONG_BINGET"):
-            s.append(self.get(arg))
+            s.append(self.get(arg))  # by reference, never copied
         elif name == "GLOBAL":
             if type(arg) is not str or arg.count(" ") != 1:
                 raise _unsafe(f"GLOBAL {show(arg)} is not 'module name'")
@@ -680,34 +826,35 @@ class _Machine:
         elif name == "REDUCE":
             args = self.pop()
             func = self.pop()
-            self.stack.append(_call(func, args))
+            self.stack.append(self.call(func, args))
         elif name == "NEWOBJ":
             args = self.pop()
             cls = self.pop()
-            self.stack.append(_call(cls, args))
+            self.stack.append(self.call(cls, args))
         elif name == "NEWOBJ_EX":
             kwargs = self.pop()
             args = self.pop()
             cls = self.pop()
             if type(kwargs) is not dict:
                 raise _unsafe("NEWOBJ_EX keyword arguments must be a dict")
-            self.stack.append(_call(cls, args, kwargs))
+            self.stack.append(self.call(cls, args, kwargs))
         elif name == "INST":
             if type(arg) is not str or arg.count(" ") != 1:
                 raise _unsafe(f"INST {show(arg)} is not 'module name'")
             module, attr = arg.split(" ")
             items = self.pop_mark()
-            self.stack.append(_call(_resolve(module, attr, self.proto), tuple(items)))
+            self.stack.append(self.call(_resolve(module, attr, self.proto), tuple(items)))
         elif name == "OBJ":
             items = self.pop_mark()
             if not items:
                 raise _unsafe("OBJ needs a class")
-            self.stack.append(_call(items[0], tuple(items[1:])))
+            self.stack.append(self.call(items[0], tuple(items[1:])))
         elif name == "BUILD":
             state = self.pop()
-            _build(self.top(), state)
+            self.build(self.top(), state)
         elif name == "BINPERSID":
             pid = self.pop()
+            self.meter.value(pid)
             self.stack.append(self.persistent_load(pid))
         else:
             # EXT1/2/4 resolve classes through copyreg's registry, PERSID is a text
@@ -716,23 +863,42 @@ class _Machine:
             raise _unsafe(f"the pickle opcode {name} is not read by arah")
 
 
-def walk_pickle(data: bytes, *, persistent_load: Callable[[object], object]) -> object:
+def _ops(data: bytes) -> Iterator[tuple[str, Any, int]]:
+    it = pickletools.genops(data)
+    while True:
+        try:
+            op, arg, pos = next(it)
+        except StopIteration:
+            return
+        except (ValueError, OverflowError, EOFError, struct.error, UnicodeError) as exc:
+            raise _unsafe(f"the pickle is malformed: {str(exc)[:200]}") from None
+        yield op.name, arg, pos if pos is not None else 0
+
+
+def walk_pickle(
+    data: bytes,
+    *,
+    persistent_load: Callable[[object], object],
+    budget: WalkBudget = DEFAULT_BUDGET,
+) -> object:
     """Interpret the pickle ``data`` without executing it and return the object tree.
 
     ``persistent_load`` receives each ``BINPERSID`` id (a walker-built value: for torch, a
     ``("storage", StorageTag, key, location, numel)`` tuple) and returns what to push; the
-    tensor builders require a :class:`StorageRef` there. Refusals raise
-    :class:`~arah.errors.UnsafeFormatError` (code ``donor.unsafe_format``); see the module
-    docstring for what is read, what becomes an :class:`Opaque`, and the bounds.
+    tensor builders require a :class:`StorageRef` there. ``budget`` bounds the work and
+    memory (see :class:`WalkBudget`). Refusals raise
+    :class:`~arah.errors.UnsafeFormatError` (code ``donor.unsafe_format``, or
+    ``donor.budget`` when a budget runs out); see the module docstring.
     """
     if type(data) is not bytes:
         raise TypeError(f"walk_pickle needs bytes, got {type(data).__name__}")
-    if len(data) > MAX_PICKLE_BYTES:
-        raise _unsafe(f"the pickle is {len(data)} bytes, more than the {MAX_PICKLE_BYTES} read")
-    m = _Machine(persistent_load)
-    for count, (name, arg, pos) in enumerate(_ops(data), 1):
-        if count > MAX_ELEMENTS:
-            raise _unsafe(f"the pickle has more than {MAX_ELEMENTS} elements (opcodes)")
+    if len(data) > budget.max_pickle_bytes:
+        raise _unsafe(
+            f"the pickle is {len(data)} bytes, more than the {budget.max_pickle_bytes} read"
+        )
+    m = _Machine(persistent_load, budget)
+    for name, arg, pos in _ops(data):
+        m.meter.work(1)
         if name in _REFUSED:
             raise _unsafe(f"the pickle opcode {name} is not read by arah")
         if name == "STOP":
@@ -741,7 +907,7 @@ def walk_pickle(data: bytes, *, persistent_load: Callable[[object], object]) -> 
                 raise _unsafe("the pickle leaves items on its stack at STOP")
             if pos + 1 != len(data):
                 raise _unsafe(f"{len(data) - pos - 1} bytes follow the pickle's STOP")
-            for _ in iter_tree(result):
+            for _ in _iter_tree(result, m.meter):
                 pass
             return result
         m.step(name, arg)
@@ -751,84 +917,114 @@ def walk_pickle(data: bytes, *, persistent_load: Callable[[object], object]) -> 
 # --------------------------------------------------------------------------- tree walk
 
 
-def _children(obj: object) -> list[tuple[str, object]] | None:
+@dataclass(frozen=True, slots=True)
+class PathNode:
+    """A path in a walked object tree, as a link to its parent plus one segment (a dict
+    key, a sequence index, or ``__args__``/``__kwargs__``/``__state__``). Render it with
+    :func:`render_path`; nothing is joined until then."""
+
+    parent: PathNode | None
+    segment: object
+
+
+def _segment(seg: object) -> str:
+    return seg if type(seg) is str else repr(seg)
+
+
+def render_path(path: PathNode | None) -> str:
+    """The ``"."``-joined form of ``path`` (``""`` for the root). Its length is bounded by
+    the graph depth times the key-length limit of the walk that produced it."""
+    parts: list[str] = []
+    while path is not None:
+        parts.append(_segment(path.segment))
+        path = path.parent
+    return ".".join(reversed(parts))
+
+
+def _children(obj: object) -> Iterator[tuple[object, object]] | None:
     if type(obj) is list or type(obj) is tuple:
-        return [(str(i), v) for i, v in enumerate(obj)]
+        return enumerate(obj)
     if isinstance(obj, dict):
-        kids = [(_segment(k), v) for k, v in obj.items()]
+        it: Iterator[tuple[object, object]] = iter(obj.items())
         if isinstance(obj, PickledOrderedDict) and obj.pickle_state is not None:
-            kids.append(("__state__", obj.pickle_state))
-        return kids
+            return chain(it, [("__state__", obj.pickle_state)])
+        return it
     if isinstance(obj, OpaqueObject):
-        kids = [("__args__", obj.args)] if obj.args else []
+        parts: list[Iterator[tuple[object, object]]] = []
+        if obj.args:
+            parts.append(iter([("__args__", obj.args)]))
         if obj.kwargs:
-            kids.append(("__kwargs__", obj.kwargs))
+            parts.append(iter([("__kwargs__", obj.kwargs)]))
         if type(obj.state) is dict:
-            kids.extend((_segment(k), v) for k, v in obj.state.items())
+            parts.append(iter(obj.state.items()))
         elif obj.state is not None:
-            kids.append(("__state__", obj.state))
-        kids.extend((_segment(k), v) for k, v in obj.items.items())
-        kids.extend((str(i), v) for i, v in enumerate(obj.listitems))
-        return kids
+            parts.append(iter([("__state__", obj.state)]))
+        parts.append(iter(obj.items.items()))
+        parts.append(enumerate(obj.listitems))
+        return chain.from_iterable(parts)
     if isinstance(obj, TensorRef):
-        return [("__state__", obj.param_state)] if obj.param_state is not None else []
+        return iter([("__state__", obj.param_state)] if obj.param_state is not None else [])
     return None
 
 
-def _segment(key: object) -> str:
-    return key if type(key) is str else repr(key)
+_END = object()
 
 
-_EXIT = object()
-
-
-def iter_tree(root: object) -> Iterator[tuple[str, object]]:
-    """Yield ``(path, node)`` for every node reachable from ``root``, depth first in
-    insertion order, iteratively. Path segments are dict keys (``repr`` for non-strings),
-    sequence indices, attribute names of :class:`OpaqueObject` states, ``__args__``,
-    ``__kwargs__`` and ``__state__``, joined with ``"."``; the root's path is ``""``.
-
-    A node shared by several parents is yielded once per path. A cycle, a graph deeper
-    than :data:`MAX_DEPTH`, or more than :data:`MAX_ELEMENTS` yielded nodes raises
-    :class:`~arah.errors.UnsafeFormatError`.
-    """
-    stack: list[tuple[object, object, str, int]] = [(None, root, "", 0)]
-    on_path: set[int] = set()
-    visits = 0
+def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, object]]:
+    max_depth = meter.budget.max_depth
+    meter.work(1)
+    yield None, root
+    kids = _children(root)
+    if kids is None:
+        return
+    on_path = {id(root)}
+    stack: list[tuple[Iterator[tuple[object, object]], PathNode | None, int, object]] = [
+        (kids, None, 0, root)
+    ]
     while stack:
-        tag, obj, path, depth = stack.pop()
-        if tag is _EXIT:
-            on_path.discard(id(obj))
+        it, path, depth, parent = stack[-1]
+        nxt = next(it, _END)
+        if nxt is _END:
+            stack.pop()
+            on_path.discard(id(parent))
             continue
-        visits += 1
-        if visits > MAX_ELEMENTS:
-            raise _unsafe(
-                f"the pickle's objects expand to more than {MAX_ELEMENTS} elements "
-                "(shared objects count once per path)"
-            )
-        if depth > MAX_DEPTH:
-            raise _unsafe(f"the pickle's objects nest too deep (more than {MAX_DEPTH} levels)")
-        yield path, obj
-        kids = _children(obj)
-        if kids is None:
+        assert isinstance(nxt, tuple)
+        seg, child = nxt
+        meter.work(1)  # counted before anything is built for the child
+        if depth + 1 > max_depth:
+            raise _unsafe(f"the pickle's objects nest too deep (more than {max_depth} levels)")
+        cpath = PathNode(path, seg)
+        yield cpath, child
+        ck = _children(child)
+        if ck is None:
             continue
-        if id(obj) in on_path:
-            raise _unsafe(f"the pickle's objects form a cycle at {path or '<root>'!r}")
-        on_path.add(id(obj))
-        stack.append((_EXIT, obj, path, depth))
-        for seg, child in reversed(kids):
-            stack.append((None, child, f"{path}.{seg}" if path else seg, depth + 1))
+        if id(child) in on_path:
+            raise _unsafe(f"the pickle's objects form a cycle at {show(render_path(cpath))}")
+        on_path.add(id(child))
+        stack.append((ck, cpath, depth + 1, child))
 
 
-def opaque_names(root: object) -> tuple[str, ...]:
+def iter_tree(
+    root: object, budget: WalkBudget = DEFAULT_BUDGET
+) -> Iterator[tuple[PathNode | None, object]]:
+    """Yield ``(path, node)`` for every node reachable from ``root``, depth first in
+    insertion order, iteratively; the root's path is ``None``. Segments are dict keys,
+    sequence indices, attribute names of :class:`OpaqueObject` states, ``__args__``,
+    ``__kwargs__`` and ``__state__``.
+
+    A node shared by several parents is yielded once per path, each visit charged to
+    ``budget``. A cycle, a graph deeper than ``budget.max_depth`` or more visits than
+    ``budget.max_units`` raises :class:`~arah.errors.UnsafeFormatError`.
+    """
+    return _iter_tree(root, _Meter(budget))
+
+
+def opaque_names(root: object, budget: WalkBudget = DEFAULT_BUDGET) -> tuple[str, ...]:
     """The sorted names of every :class:`Opaque` and :class:`OpaqueObject` in the tree."""
     names: set[str] = set()
-    for _, node in iter_tree(root):
+    for _, node in iter_tree(root, budget):
         if isinstance(node, Opaque):
             names.add(node.qualname)
         elif isinstance(node, OpaqueObject):
-            name = node.name
-            while name.endswith("()"):
-                name = name[:-2]
-            names.add(name)
+            names.add(node.name.removesuffix("()"))
     return tuple(sorted(names))

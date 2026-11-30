@@ -322,3 +322,94 @@ def tripwires(calls: list[str]) -> Iterator[None]:
     finally:
         for obj, attr, value in reversed(saved):
             setattr(obj, attr, value)
+
+
+# --------------------------------------------------------------------------- resource probes
+# Hostile files from the security review (fix round 1): each must be refused with bounded
+# memory and time. ``put``/``get`` are LONG_BINPUT/LONG_BINGET; ``bu`` is BINUNICODE8.
+
+
+def _bu(s: str) -> bytes:
+    b = s.encode()
+    return b"\x8d" + struct.pack("<Q", len(b)) + b
+
+
+def _put(i: int) -> bytes:
+    return b"r" + struct.pack("<I", i)
+
+
+def _get(i: int) -> bytes:
+    return b"j" + struct.pack("<I", i)
+
+
+def probe_pickle(which: str, k: int, n: int) -> bytes:
+    """The walker blow-ups: ``path`` (a long key over a list of ``n`` memo references),
+    ``encode`` (``_codecs.encode`` of one ``k``-char string ``n`` times through the memo),
+    ``odict`` (``OrderedDict`` of one ``k``-pair list ``n`` times) and ``build`` (``n``
+    BUILDs of one ``k``-entry state on one object)."""
+    p = b"\x80\x04"
+    if which == "path":
+        lst = b"]" + b"N" + _put(0) + b"0" + b"(" + _get(0) * n + b"e"
+        return p + b"}" + _bu("A" * k) + lst + b"s."
+    if which == "encode":
+        p += b"c_codecs\nencode\n" + _put(0) + b"0" + _bu("A" * k) + _bu("latin1") + b"\x86"
+        p += _put(1) + b"0"
+        return p + b"](" + (_get(0) + _get(1) + b"R") * n + b"e."
+    if which == "odict":
+        p += b"ccollections\nOrderedDict\n" + _put(0) + b"0" + b"]("
+        p += b"".join(b"J" + struct.pack("<i", i) + b"N\x86" for i in range(k))
+        p += b"e\x85" + _put(1) + b"0"
+        return p + b"](" + (_get(0) + _get(1) + b"R") * n + b"e."
+    if which == "build":
+        p += b"}(" + b"".join(_bu(f"k{i}") + b"N" for i in range(k)) + b"u" + _put(0) + b"0"
+        return p + b"cfoo\nBar\n)R" + (_get(0) + b"b") * n + b"."
+    raise ValueError(which)
+
+
+def bigint_safetensors(path: Path, digits: int = 5000) -> None:
+    """A safetensors header with a ``digits``-digit shape entry."""
+    h = b'{"a":{"dtype":"F32","shape":[1' + b"0" * digits + b'],"data_offsets":[0,4]}}'
+    path.write_bytes(struct.pack("<Q", len(h)) + h + b"\0" * 4)
+
+
+def zip64_lie(path: Path, extra_entries: int = 50) -> None:
+    """A zip whose classic end record claims 1 entry while a zip64 end record (which
+    CPython's zipfile prefers) lists them all."""
+    import io
+    import pickle
+    import zipfile
+
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr("a/data.pkl", pickle.dumps({"x": 1}, protocol=2))
+        for i in range(extra_entries):
+            z.writestr(f"a/extra{i}", b"")
+    raw = b.getvalue()
+    e = raw.rfind(b"PK\x05\x06")
+    _, _, _, _, cnt, cds, cdo, _ = struct.unpack("<IHHHHIIH", raw[e : e + 22])
+    z64 = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, cnt, cnt, cds, cdo)
+    loc = struct.pack("<IIQI", 0x07064B50, 0, e, 1)
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, cds, cdo, 0)
+    path.write_bytes(raw[:e] + z64 + loc + eocd)
+
+
+def deep_path_pickle(depth: int, key_chars: int, copies: int) -> bytes:
+    """A tensor nested ``depth`` dicts deep under ``key_chars``-char keys, referenced
+    ``copies`` times from a list: every copy has a long path to render."""
+    p = (
+        b"\x80\x02"
+        + global_("torch._utils", "_rebuild_tensor_v2")
+        + b"(("
+        + unicode("storage")
+        + global_("torch", "FloatStorage")
+        + unicode("0")
+        + unicode("cpu")
+        + b"K\x02tQK\x00K\x02\x85K\x01\x85\x89"
+        + global_("collections", "OrderedDict")
+        + b")RtR"
+    )
+    key = "k" * key_chars
+    for _ in range(depth):
+        p += _put(0) + b"0" + b"}" + unicode(key) + _get(0) + b"s"
+    p += _put(0) + b"0" + b"](" + _get(0) * copies + b"e."
+    return p

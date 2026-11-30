@@ -21,6 +21,7 @@ import torch
 
 from arah import _io
 from arah._io import ST_DTYPE
+from arah.donor._pickle import show
 from arah.errors import DonorError
 from arah.recipe.base import MAX_RANK
 
@@ -52,9 +53,13 @@ class TensorInfo:
     """Where one donor tensor's bytes are, without the bytes.
 
     ``file`` indexes the donor's files (shards); ``offset`` is the absolute byte offset of
-    the element at index ``(0, ..., 0)``; ``nbytes`` is ``numel * itemsize``; ``stride``
-    is in elements. Tensors that share bytes share ``storage_key`` (in a torch file, views
-    of one storage; in safetensors, never: the key is the tensor's own name).
+    the element at index ``(0, ..., 0)``; ``stride`` is in elements (never negative).
+    ``nbytes`` is the tensor's logical size, ``numel * itemsize``; it is **not** a read
+    range: a strided view (zero strides, transposes, slices) touches ``extent_bytes``
+    bytes starting at ``offset``, which can be more or fewer than ``nbytes`` (``0`` for an
+    empty tensor). Bounds checks and reads use ``offset`` and ``extent_bytes``. Tensors
+    that share bytes share ``storage_key`` (in a torch file, views of one storage; in
+    safetensors, never: the key is the tensor's own name).
     """
 
     name: str
@@ -65,6 +70,7 @@ class TensorInfo:
     nbytes: int
     stride: tuple[int, ...]
     storage_key: str
+    extent_bytes: int
 
 
 @dataclass(frozen=True)
@@ -106,12 +112,29 @@ def _no_constants(name: str) -> Any:
     raise _invalid(f"the header is not strict JSON: {name} is not allowed")
 
 
+MAX_INT_DIGITS = 20
+"""Longest JSON integer accepted (2**63 has 19 digits); longer ones are refused before
+Python converts them (which is quadratic, and raises ValueError past 4300 digits)."""
+
+
+def _bounded_int(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_INT_DIGITS:
+        raise _invalid(f"a JSON integer has more than {MAX_INT_DIGITS} digits")
+    return int(text)
+
+
+def _bounded_float(text: str) -> float:
+    if len(text) > 64:
+        raise _invalid("a JSON number is longer than 64 characters")
+    return float(text)
+
+
 def _strict_json(raw: bytes, what: str) -> Any:
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         d: dict[str, Any] = {}
         for k, v in items:
             if k in d:
-                raise _invalid(f"{what} has a duplicate key {k!r}")
+                raise _invalid(f"{what} has a duplicate key {show(k)}")
             d[k] = v
         return d
 
@@ -120,9 +143,15 @@ def _strict_json(raw: bytes, what: str) -> Any:
     except UnicodeDecodeError:
         raise _invalid(f"{what} is not UTF-8") from None
     try:
-        return json.loads(text, object_pairs_hook=pairs, parse_constant=_no_constants)
-    except (json.JSONDecodeError, RecursionError) as exc:
-        raise _invalid(f"{what} is not valid JSON: {exc}") from None
+        return json.loads(
+            text,
+            object_pairs_hook=pairs,
+            parse_constant=_no_constants,
+            parse_int=_bounded_int,
+            parse_float=_bounded_float,
+        )
+    except (ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError
+        raise _invalid(f"{what} is not valid JSON: {str(exc)[:200]}") from None
 
 
 def _shape(v: object, where: str) -> tuple[int, ...]:
@@ -130,7 +159,9 @@ def _shape(v: object, where: str) -> tuple[int, ...]:
         raise _invalid(f"{where}: shape must be a list of at most {MAX_RANK} ints", where)
     for d in v:
         if type(d) is not int or d < 0 or d > MAX_OFFSET:
-            raise _invalid(f"{where}: shape entries must be non-negative ints, got {v!r}", where)
+            raise _invalid(
+                f"{where}: shape entries must be non-negative ints, got {show(v)}", where
+            )
     return tuple(v)
 
 
@@ -169,13 +200,13 @@ def read_safetensors_header(fd: int, *, file: int = 0) -> dict[str, TensorInfo]:
             if type(e) is not dict or any(type(v) is not str for v in e.values()):
                 raise _invalid("__metadata__ must map strings to strings", "__metadata__")
             continue
-        where = repr(name)
+        where = show(name)
         if type(e) is not dict or set(e) != _ENTRY_KEYS:
             got = sorted(e) if type(e) is dict else type(e).__name__
             raise _invalid(f"{where}: needs exactly the keys {sorted(_ENTRY_KEYS)}, got {got}")
         dt = e["dtype"]
         if type(dt) is not str or dt not in _ST_TO_DTYPE:
-            raise _invalid(f"{where}: unknown dtype {dt!r}", where)
+            raise _invalid(f"{where}: unknown dtype {show(dt)}", where)
         dtype = _ST_TO_DTYPE[dt]
         shape = _shape(e["shape"], where)
         offs = e["data_offsets"]
@@ -210,15 +241,16 @@ def read_safetensors_header(fd: int, *, file: int = 0) -> dict[str, TensorInfo]:
             nbytes=nbytes,
             stride=tuple(reversed(stride)),
             storage_key=name,
+            extent_bytes=nbytes,  # contiguous: the view covers exactly its bytes
         )
         spans.append((offs[0], offs[1], name))
     spans.sort()
     pos = 0
     for begin, end, name in spans:
         if begin < pos:
-            raise _invalid(f"{name!r} overlaps the tensor before it (data_offsets)", repr(name))
+            raise _invalid(f"{show(name)} overlaps the tensor before it (data_offsets)", show(name))
         if begin > pos:
-            raise _invalid(f"a gap of {begin - pos} bytes precedes {name!r}", repr(name))
+            raise _invalid(f"a gap of {begin - pos} bytes precedes {show(name)}", show(name))
         pos = end
     if pos > data_len:
         raise _invalid(f"the tensors end at {pos} bytes, past the end of the data ({data_len})")
@@ -257,7 +289,7 @@ def read_index(path: Path) -> SafetensorsIndex:
     out: dict[str, int] = {}
     for name, shard in wm.items():
         if type(shard) is not str or not _SHARD_NAME.fullmatch(shard) or ".." in shard:
-            raise _invalid(f"weight_map[{name!r}]: {shard!r} is not a shard file name")
+            raise _invalid(f"weight_map[{show(name)}]: {show(shard)} is not a shard file name")
         if shard not in pos:
             pos[shard] = len(shards)
             shards.append(path.parent / shard)

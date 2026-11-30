@@ -4,6 +4,7 @@ nothing imported or called."""
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import json
 import os
@@ -27,12 +28,14 @@ from safetensors.torch import save_file
 
 from arah.donor import _pickle, _safetensors, _torchzip
 from arah.donor._pickle import (
+    DEFAULT_BUDGET,
     Opaque,
     OpaqueObject,
     PickledOrderedDict,
     StorageRef,
     StorageTag,
     TensorRef,
+    WalkBudget,
     walk_pickle,
 )
 from arah.donor._safetensors import TensorInfo, read_index, read_safetensors_header
@@ -98,8 +101,8 @@ def any_pid(pid: object) -> object:
     return StorageRef(key="0", dtype=torch.float32, location="cpu", nbytes=64)
 
 
-def walk(data: bytes, pid: Any = no_pid) -> object:
-    return walk_pickle(data, persistent_load=pid)
+def walk(data: bytes, pid: Any = no_pid, budget: WalkBudget = DEFAULT_BUDGET) -> object:
+    return walk_pickle(data, persistent_load=pid, budget=budget)
 
 
 # --------------------------------------------------------------------------- safetensors
@@ -430,10 +433,11 @@ def test_memo_and_size_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         walk(b"h\x07.")  # BINGET of nothing
     with pytest.raises(UnsafeFormatError, match="memo"):
         walk(b"Np-1\n.")  # negative PUT
-    monkeypatch.setattr(_pickle, "MAX_MEMO", 10)
     with pytest.raises(UnsafeFormatError, match="memo"):
-        walk(b"N" + b"".join(b"q" + bytes([i]) for i in range(11)) + b".")
-    monkeypatch.undo()
+        walk(
+            b"N" + b"".join(b"q" + bytes([i]) for i in range(11)) + b".",
+            budget=WalkBudget(max_memo=10),
+        )
     # Lengths that claim far more than the data holds fail without allocating.
     for data in [
         b"X\xff\xff\xff\xff.",  # BINUNICODE 4 GiB
@@ -450,9 +454,8 @@ def test_memo_and_size_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
         walk(b"\x8b\x00\x10\x00\x00" + b"\x01" * 4096 + b".")  # a 32768-bit LONG4
     with pytest.raises(UnsafeFormatError):
         walk(b"L" + b"9" * 100_000 + b"L\n.")  # a 100k-digit decimal LONG
-    monkeypatch.setattr(_pickle, "MAX_PICKLE_BYTES", 8)
     with pytest.raises(UnsafeFormatError, match="bytes"):
-        walk(b"N" * 9)
+        walk(b"N" * 9, budget=WalkBudget(max_pickle_bytes=8))
 
 
 def test_nesting_cycles_and_amplification_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -471,7 +474,7 @@ def test_nesting_cycles_and_amplification_bounded(monkeypatch: pytest.MonkeyPatc
         walk(b"\x80\x02" + fx.global_("m", "C") + b")\x81q\x00}" + fx.unicode("me") + b"h\x00sb.")
     # Billion laughs: each level holds the previous one twice, 2**60 leaves in a few bytes.
     laughs = b"N" + b"".join(b"q" + bytes([i]) + b"h" + bytes([i]) + b"\x86" for i in range(60))
-    with pytest.raises(UnsafeFormatError, match="elements"):
+    with pytest.raises(UnsafeFormatError, match="work units"):
         walk(laughs + b".")
     # An unhashable or deep key is refused before anything hashes it.
     with pytest.raises(UnsafeFormatError, match="key"):
@@ -483,9 +486,9 @@ def test_nesting_cycles_and_amplification_bounded(monkeypatch: pytest.MonkeyPatc
         walk(b"N.junk")
     with pytest.raises(UnsafeFormatError, match="STOP"):
         walk(b"NN.")  # leftover stack
-    monkeypatch.setattr(_pickle, "MAX_ELEMENTS", 100)
-    with pytest.raises(UnsafeFormatError, match="elements"):
-        walk(b"N" * 101 + b".")
+    with pytest.raises(UnsafeFormatError, match="work units") as ei:
+        walk(b"N" * 101 + b".", budget=WalkBudget(max_units=100))
+    assert ei.value.code == "donor.budget"
 
 
 _OPS = [op.code.encode("latin-1") for op in pickletools.opcodes] + [b"\xff"]
@@ -620,11 +623,17 @@ def test_legacy_tar_refused(tmp_path: Path, fd_of: Any) -> None:
         assert "torch>=2.6" in ei.value.hint
 
 
-def _zip_case(tmp_path: Path, fd_of: Any, entries: list[fx.RawEntry], **kw: Any) -> None:
+def _zip_case(
+    tmp_path: Path,
+    fd_of: Any,
+    entries: list[fx.RawEntry],
+    budget: WalkBudget = DEFAULT_BUDGET,
+    **kw: Any,
+) -> TorchArchive:
     p = tmp_path / "case.pt"
     p.unlink(missing_ok=True)
     fx.raw_zip(p, entries, **kw)
-    read_torch_zip(fd_of(p))
+    return read_torch_zip(fd_of(p), budget=budget)
 
 
 @pytest.mark.parametrize(
@@ -691,10 +700,8 @@ def test_huge_counts_and_zip_bomb(
     # limit is refused; a declared size that lies small stops reading at the lie.
     bomb = fx.minimal_archive()
     bomb[0] = fx.RawEntry("archive/data.pkl", b"\0" * (4 << 20), method=zipfile.ZIP_DEFLATED)
-    monkeypatch.setattr(_pickle, "MAX_PICKLE_BYTES", 1 << 20)
     with pytest.raises(UnsafeFormatError, match="bytes"):
-        _zip_case(tmp_path, fd_of, bomb)
-    monkeypatch.undo()
+        _zip_case(tmp_path, fd_of, bomb, budget=WalkBudget(max_pickle_bytes=1 << 20))
     bomb[0].declared_size = 100
     with pytest.raises(DonorError):
         _zip_case(tmp_path, fd_of, bomb)
@@ -721,13 +728,13 @@ def test_torchscript_archive_tensors(
     p = tmp_path / "scripted.pt"
     scripted.save(str(p))
     read_names: list[str] = []
-    real_open = zipfile.ZipFile.open
+    real_read = _torchzip._read_member
 
-    def spy(self: zipfile.ZipFile, name: Any, *a: Any, **k: Any) -> Any:
-        read_names.append(name if isinstance(name, str) else name.filename)
-        return real_open(self, name, *a, **k)
+    def spy(fd: int, e: Any, limit: int) -> bytes:
+        read_names.append(e.name)
+        return real_read(fd, e, limit)
 
-    monkeypatch.setattr(zipfile.ZipFile, "open", spy)
+    monkeypatch.setattr(_torchzip, "_read_member", spy)
     arch = read_torch_zip(fd_of(p))
     monkeypatch.undo()
     assert arch.kind == "torchscript"
@@ -873,3 +880,270 @@ def test_fuzz_torch_zip_bytes(
     finally:
         os.close(fd)
     assert calls == []
+
+
+# --------------------------------------------------------------------------- fix round 1:
+# resource accounting. Each hostile file from the security review is read in a child
+# process capped at 2 GiB of data memory; it must be refused with a DonorError, using
+# bounded extra memory and time.
+
+_CHILD = r"""
+import json, os, resource, sys, time
+resource.setrlimit(resource.RLIMIT_DATA, (2 << 30, 2 << 30))
+from arah.donor._pickle import walk_pickle
+from arah.donor._safetensors import read_safetensors_header
+from arah.donor._torchzip import read_torch_zip
+from arah.errors import DonorError
+kind, path = sys.argv[1], sys.argv[2]
+data = open(path, "rb").read() if kind == "pickle" else None
+def rss_kib():
+    with open("/proc/self/status") as f:
+        return next(int(x.split()[1]) for x in f if x.startswith("VmRSS:"))
+r0 = rss_kib()  # current, not peak: growth is measured from here
+t0 = time.perf_counter()
+out = {}
+try:
+    if kind == "pickle":
+        walk_pickle(data, persistent_load=lambda p: p)
+    else:
+        fd = os.open(path, os.O_RDONLY)
+        (read_torch_zip if kind == "zip" else read_safetensors_header)(fd)
+    out["result"] = "accepted"
+except DonorError as e:
+    out.update(result="refused", code=e.code, message=str(e)[:300])
+except BaseException as e:
+    out.update(result="leak", error=type(e).__name__, message=str(e)[:300])
+out["seconds"] = time.perf_counter() - t0
+out["extra_mib"] = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - r0) / 1024
+print(json.dumps(out))
+"""
+
+
+def _capped(kind: str, path: Path) -> dict[str, Any]:
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _CHILD, kind, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    out: dict[str, Any] = json.loads(proc.stdout.strip().splitlines()[-1])
+    return out
+
+
+@pytest.mark.parametrize(
+    ("kind", "build", "needle"),
+    [
+        # C1: a 4000-char key over a list of 5M memo references: work units, not paths.
+        ("pickle", lambda p: p.write_bytes(fx.probe_pickle("path", 4000, 5_000_000)), "work units"),
+        # C1: the same key at 1M chars is refused as a key before anything joins it.
+        ("pickle", lambda p: p.write_bytes(fx.probe_pickle("path", 1_000_000, 1000)), "characters"),
+        # C2: _codecs.encode of one 1 MB string 2000 times through the memo.
+        ("pickle", lambda p: p.write_bytes(fx.probe_pickle("encode", 1_000_000, 2000)), "bytes"),
+        # C2: OrderedDict of one 100k-pair list 1000 times through the memo.
+        ("pickle", lambda p: p.write_bytes(fx.probe_pickle("odict", 100_000, 1000)), "work units"),
+        # C3: 10k BUILDs of one 10k-entry state on one object.
+        ("pickle", lambda p: p.write_bytes(fx.probe_pickle("build", 10_000, 10_000)), "twice"),
+        # I1: a 5000-digit JSON integer.
+        ("safetensors", fx.bigint_safetensors, "digits"),
+        # I2: a classic end record that hides 51 entries behind a zip64 one.
+        ("zip", fx.zip64_lie, "disagree"),
+    ],
+    ids=["path", "long-key", "encode", "odict", "build", "json-int", "zip64"],
+)
+def test_review_probes_refused_with_bounded_resources(
+    tmp_path: Path, kind: str, build: Any, needle: str
+) -> None:
+    p = tmp_path / "probe"
+    build(p)
+    out = _capped(kind, p)
+    assert out["result"] == "refused", out
+    assert needle in out["message"], out
+    assert out["extra_mib"] < 768, out
+    assert out["seconds"] < 30, out
+
+
+def test_deep_tensor_paths_charged(tmp_path: Path) -> None:
+    entries = fx.minimal_archive()
+    entries[0] = fx.RawEntry("archive/data.pkl", fx.deep_path_pickle(99, 4000, 400))
+    p = tmp_path / "deep.pt"
+    fx.raw_zip(p, entries)
+    out = _capped("zip", p)
+    assert out["result"] == "refused", out
+    assert "tensor paths" in out["message"], out
+    assert out["extra_mib"] < 768, out
+    # A few copies read fine, with every path rendered in full.
+    entries[0] = fx.RawEntry("archive/data.pkl", fx.deep_path_pickle(99, 4000, 3))
+    p2 = tmp_path / "deep2.pt"
+    fx.raw_zip(p2, entries)
+    fd = os.open(p2, os.O_RDONLY)
+    try:
+        arch = read_torch_zip(fd)
+    finally:
+        os.close(fd)
+    assert len(arch.tensors) == 3
+    assert all(len(n) == len("0.") + 99 * 4000 + 98 for n in arch.tensors)
+
+
+def test_memo_reuse_is_charged_every_time() -> None:
+    small = WalkBudget(max_units=50_000, max_bytes=1_000_000)
+    walk(fx.probe_pickle("encode", 1000, 10), budget=small)  # 10 kB: fine
+    with pytest.raises(UnsafeFormatError, match="bytes") as ei:
+        walk(fx.probe_pickle("encode", 1000, 2000), budget=small)  # 2 MB of copies
+    assert ei.value.code == "donor.budget"
+    walk(fx.probe_pickle("odict", 100, 10), budget=small)
+    with pytest.raises(UnsafeFormatError, match="work units"):
+        walk(fx.probe_pickle("odict", 100, 1000), budget=small)
+    obj = walk(fx.probe_pickle("build", 3, 1))
+    assert isinstance(obj, OpaqueObject)
+    assert obj.state == {"k0": None, "k1": None, "k2": None}
+    with pytest.raises(UnsafeFormatError, match="twice"):
+        walk(fx.probe_pickle("build", 3, 2))
+    with pytest.raises(UnsafeFormatError, match="twice"):
+        walk(pickle.dumps(collections.OrderedDict(a=1), protocol=2)[:-1] + b"}b}b.")
+
+
+def test_budget_is_validated_and_raisable() -> None:
+    with pytest.raises(DonorError):
+        WalkBudget(max_units=0)
+    with pytest.raises(DonorError):
+        WalkBudget(max_bytes=True)  # type: ignore[arg-type]
+    data = fx.probe_pickle("path", 10, 5000)
+    with pytest.raises(UnsafeFormatError, match="work units"):
+        walk(data, budget=WalkBudget(max_units=1000))
+    assert walk(data, budget=WalkBudget(max_units=100_000)) == {"A" * 10: [None] * 5000}
+
+
+def test_realistic_checkpoint_fits_well_inside_default_budget(tmp_path: Path) -> None:
+    """A 500M-parameter GPT-style Lightning checkpoint structure (48 layers, Adam state;
+    tiny tensors, since the charge depends only on structure) reads within a twentieth of
+    the default budget."""
+    sd: collections.OrderedDict[str, torch.Tensor] = collections.OrderedDict()
+    names = [
+        f"{m}.{p}"
+        for m in ("ln_1", "attn.c_attn", "attn.c_proj", "ln_2", "mlp.c_fc", "mlp.c_proj")
+        for p in ("weight", "bias")
+    ]
+    sd["transformer.wte.weight"] = torch.zeros(1)
+    for i in range(48):
+        for n in names:
+            sd[f"transformer.h.{i}.{n}"] = torch.zeros(1)
+    sd["lm_head.weight"] = sd["transformer.wte.weight"]
+    state = {
+        i: {"step": torch.tensor(1.0), "exp_avg": torch.zeros(1), "exp_avg_sq": torch.zeros(1)}
+        for i in range(len(sd))
+    }
+    ckpt = {
+        "state_dict": sd,
+        "optimizer_states": [
+            {"state": state, "param_groups": [{"lr": 1e-4, "params": list(range(len(sd)))}]}
+        ],
+    }
+    p = tmp_path / "gpt.ckpt"
+    torch.save(ckpt, p)
+    d = DEFAULT_BUDGET
+    budget = WalkBudget(max_units=d.max_units // 20, max_bytes=d.max_bytes // 20)
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        arch = read_torch_zip(fd, budget=budget)
+    finally:
+        os.close(fd)
+    assert len(arch.tensors) == len(sd) + 3 * len(sd)
+    assert arch.unaccounted == ()
+
+
+def test_extent_bytes_for_strided_views(tmp_path: Path, fd_of: Any) -> None:
+    base = torch.arange(24.0).reshape(4, 6)
+    sd = {
+        "base": base,
+        "expanded": torch.arange(3.0).unsqueeze(0).expand(5, 3),  # stride (0, 1)
+        "transposed": base.t(),  # stride (1, 6)
+        "cols": base[:, ::2],  # stride (6, 2)
+        "empty_offset": base[2:2],  # no elements, storage offset 12
+        "tail": base[3, 4:],  # offset 22, two elements
+    }
+    p = tmp_path / "views.pt"
+    torch.save(sd, p)
+    arch = read_torch_zip(fd_of(p))
+    t = arch.tensors
+    assert (t["expanded"].nbytes, t["expanded"].extent_bytes) == (60, 12)
+    assert (t["transposed"].nbytes, t["transposed"].extent_bytes) == (96, 96)
+    assert (t["cols"].nbytes, t["cols"].extent_bytes) == (48, 92)
+    assert (t["empty_offset"].nbytes, t["empty_offset"].extent_bytes) == (0, 0)
+    assert t["empty_offset"].offset == t["base"].offset + 12 * 4
+    assert (t["tail"].nbytes, t["tail"].extent_bytes) == (8, 8)
+    raw = p.read_bytes()
+    for name, info in t.items():
+        # Reading exactly [offset, offset + extent_bytes) is enough to rebuild the view.
+        chunk = bytearray(raw[info.offset : info.offset + info.extent_bytes])
+        flat = torch.frombuffer(chunk, dtype=info.dtype) if chunk else torch.empty(0)
+        got = torch.as_strided(flat, info.shape, info.stride) if info.extent_bytes else flat
+        assert torch.equal(got.reshape(info.shape), sd[name]), name
+    # A view whose extent passes its storage's end is refused, though nbytes would fit.
+    data = _tensor_pickle(b"K\x00", b"K\x02K\x02\x86", b"K\x0fK\x01\x86", b"\x89", _HOOKS)
+    with pytest.raises(UnsafeFormatError, match="outside its storage"):
+        walk(data, storage_pid)  # 2x2 view spanning 17 of 16 elements
+
+
+def test_storage_key_under_two_dtypes_refused(tmp_path: Path, fd_of: Any) -> None:
+    def ref(tag: str) -> bytes:
+        return (
+            fx.global_("torch._utils", "_rebuild_tensor_v2")
+            + b"(("
+            + fx.unicode("storage")
+            + fx.global_("torch", tag)
+            + fx.unicode("0")
+            + fx.unicode("cpu")
+            + b"K\x02tQK\x00K\x02\x85K\x01\x85\x89"
+            + _HOOKS
+            + b"tR"
+        )
+
+    entries = fx.minimal_archive()
+    entries[0] = fx.RawEntry(
+        "archive/data.pkl", b"\x80\x02" + ref("FloatStorage") + ref("IntStorage") + b"\x86."
+    )
+    with pytest.raises(UnsafeFormatError, match="used as both"):
+        _zip_case(tmp_path, fd_of, entries)
+
+
+def test_unaccounted_signals(tmp_path: Path, fd_of: Any) -> None:
+    entries = fx.minimal_archive()
+    assert _zip_case(tmp_path, fd_of, entries).unaccounted == ()
+    entries.append(fx.RawEntry("archive/data/1", b"\0" * 8))  # a storage nothing views
+    entries[0] = fx.RawEntry(
+        "archive/data.pkl",
+        entries[0].data[:-1]  # drop STOP: the dict is on the stack
+        + fx.unicode("q")
+        + fx.global_("torch._utils", "_rebuild_qtensor")
+        + b")Rs.",
+    )
+    arch = _zip_case(tmp_path, fd_of, entries)
+    assert arch.unaccounted == ("opaque:torch._utils._rebuild_qtensor", "storage:data/1")
+    assert set(arch.tensors) == {"w"}
+
+
+def test_safetensors_and_index_json_bounded(tmp_path: Path, fd_of: Any) -> None:
+    p = tmp_path / "big.safetensors"
+    fx.bigint_safetensors(p)
+    with pytest.raises(DonorError, match="digits"):
+        read_safetensors_header(fd_of(p))
+    deep = b"[" * 100_000 + b"]" * 100_000
+    _st_file(p, deep, b"")
+    with pytest.raises(DonorError, match="JSON"):
+        read_safetensors_header(fd_of(p))
+    _st_file(p, {"a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4.0]}}, b"\0" * 4)
+    with pytest.raises(DonorError, match="data_offsets"):
+        read_safetensors_header(fd_of(p))
+    long_key = "x" * 10_000_000
+    _st_file(p, {long_key: {"dtype": "F3", "shape": [1], "data_offsets": [0, 4]}}, b"\0" * 4)
+    with pytest.raises(DonorError) as ei:
+        read_safetensors_header(fd_of(p))
+    assert len(str(ei.value)) < 1000
+    idx = tmp_path / "m.safetensors.index.json"
+    idx.write_text('{"weight_map": {"a": "m.safetensors"}, "metadata": {"n": 1' + "0" * 5000 + "}}")
+    with pytest.raises(DonorError, match="digits"):
+        read_index(idx)

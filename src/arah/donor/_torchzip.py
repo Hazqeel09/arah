@@ -4,20 +4,26 @@ A torch file saved with ``torch.save`` (torch >= 1.6) or ``torch.jit.save`` is a
 archive ``<prefix>/data.pkl`` + ``<prefix>/data/<key>`` (one stored entry per storage)
 and, for TorchScript, ``constants.pkl``, ``constants/<key>`` and ``code/``. This reader:
 
-* checks the end-of-central-directory record itself before ``zipfile`` parses anything
-  (bounded entry count and directory size), then lets ``zipfile`` parse the central
-  directory on the descriptor;
+* parses the zip structure itself, with positioned reads and fixed bounds, and never
+  hands the file to :mod:`zipfile`. CPython 3.13's ``zipfile`` looks for a zip64 locator
+  before every end record (``_EndRecData`` always calls ``_EndRecData64``) and then reads
+  central-directory records ``while total < size_cd``, building a ``ZipInfo`` for each
+  whatever the entry count says; a check made outside it can therefore disagree with
+  what it parses. Here the one parser enforces :data:`MAX_ENTRIES` and
+  :data:`MAX_CENTRAL_DIRECTORY_BYTES` from the end record (zip64 included) before
+  reading the directory, requires the zip64 and classic end records to agree, and reads
+  exactly the declared number of records, which must fill the declared size;
 * checks every entry's name (one prefix, no ``..``, no absolute or backslash names, no
   duplicates), its local header (signature, name, method and sizes match the central
   directory) and that no two entries' bytes overlap;
 * requires every storage entry to be ``ZIP_STORED``, so a tensor's bytes are a plain
   byte range of the file (``offset`` = local header offset + header length);
-* walks ``data.pkl`` (and ``constants.pkl``) with :func:`arah.donor._pickle.walk_pickle`,
-  and never reads ``code/`` (TorchScript code is never loaded).
+* reads ``data.pkl`` and ``constants.pkl`` (stored or deflated) with a bounded inflate and
+  a CRC check, walks them with :func:`arah.donor._pickle.walk_pickle`, and never reads
+  ``code/`` (TorchScript code is never loaded).
 
 A file that is not a zip (a legacy tar checkpoint, a raw pickle from
-``_use_new_zipfile_serialization=False``) is refused: those formats are the path
-CVE-2025-32434 used, and arah reads only the zip format.
+``_use_new_zipfile_serialization=False``) is refused: arah reads only the zip format.
 """
 
 from __future__ import annotations
@@ -26,17 +32,20 @@ import itertools
 import os
 import re
 import struct
-import zipfile
+import zlib
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from arah.donor import _pickle
 from arah.donor._pickle import (
+    DEFAULT_BUDGET,
     StorageRef,
     StorageTag,
     TensorRef,
+    WalkBudget,
     iter_tree,
     opaque_names,
+    render_path,
     show,
 )
 from arah.donor._safetensors import TensorInfo, pread_exact
@@ -50,9 +59,9 @@ __all__ = [
     "read_torch_zip",
 ]
 
-MAX_ENTRIES: int = 1_000_000
-"""Most zip entries accepted."""
-MAX_CENTRAL_DIRECTORY_BYTES: int = 256 * 1024 * 1024
+MAX_ENTRIES: int = 262_144
+"""Most zip entries accepted (a torch file has one per storage, plus a few)."""
+MAX_CENTRAL_DIRECTORY_BYTES: int = 64 * 1024 * 1024
 """Largest zip central directory accepted."""
 
 CONVERT_HINT = (
@@ -62,7 +71,10 @@ CONVERT_HINT = (
 _EOCD = b"PK\x05\x06"
 _ZIP64_LOCATOR = b"PK\x06\x07"
 _ZIP64_EOCD = b"PK\x06\x06"
+_CENTRAL = b"PK\x01\x02"
 _LOCAL = 0x04034B50
+_STORED = 0
+_DEFLATED = 8
 _KEY = re.compile(r"[A-Za-z0-9_]{1,256}")
 
 
@@ -85,8 +97,14 @@ class TorchArchive:
     in that tree (see :func:`~arah.donor._pickle.iter_tree`; ``<constants>.`` prefixes
     TorchScript constants) to its :class:`TensorInfo`; a tensor reachable by two paths
     appears under both, and views of one storage share ``storage_key``. ``storages``
-    maps storage keys (``data/<key>``, ``constants/<key>``) to their byte ranges.
-    ``opaque`` lists every unresolved class or function the pickles name.
+    maps the storage keys the pickles use (``data/<key>``, ``constants/<key>``) to their
+    byte ranges. ``opaque`` lists every unresolved class or function the pickles name.
+
+    ``unaccounted`` lists what may hold weights the descriptors do not cover:
+    ``opaque:<name>`` for each opaque name under ``torch.`` (a tensor rebuilt some way
+    arah does not read: sparse, quantized, subclass...) and ``storage:<key>`` for each
+    storage entry in the archive that no :class:`TensorRef` views. An empty tuple means
+    every storage is covered by a described tensor.
     """
 
     roots: object
@@ -95,6 +113,19 @@ class TorchArchive:
     kind: Literal["pickle_zip", "torchscript"]
     storages: dict[str, StorageInfo]
     constants: object = None
+    unaccounted: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class _Entry:
+    name: str
+    method: int
+    flags: int
+    crc: int
+    csize: int
+    usize: int
+    header_offset: int
+    data_start: int = 0
 
 
 def _unsafe(message: str, hint: str = CONVERT_HINT) -> UnsafeFormatError:
@@ -120,34 +151,128 @@ def _not_zip(fd: int, size: int) -> UnsafeFormatError:
     return _unsafe(f"the donor file is {what}; arah reads only torch's zip format")
 
 
-def _check_eocd(fd: int, size: int) -> None:
-    """Bound the central directory from the EOCD record before ``zipfile`` reads it."""
+# --------------------------------------------------------------------------- directory
+
+
+def _end_record(fd: int, size: int) -> tuple[int, int, int]:
+    """Find and check the end records; return (entry count, directory size, offset)."""
     tail_len = min(size, 22 + 65535)
     tail = pread_exact(fd, tail_len, size - tail_len, "the zip end record")
     at = tail.rfind(_EOCD)
-    if at < 0 or at + 22 > len(tail):
-        raise _invalid("the zip has no end-of-central-directory record")
-    _, _, _, _, count, cd_size, cd_off, _ = struct.unpack("<IHHHHIIH", tail[at : at + 22])
+    while at >= 0:
+        # The end record is the last thing in the file: its comment must end at EOF.
+        if at + 22 <= len(tail):
+            (clen,) = struct.unpack_from("<H", tail, at + 20)
+            if at + 22 + clen == len(tail):
+                break
+        at = tail.rfind(_EOCD, 0, at)
+    if at < 0:
+        raise _invalid("the zip has no end-of-central-directory record at its end")
+    disk, cd_disk, n_disk, count, cd_size, cd_off = struct.unpack_from("<HHHHII", tail, at + 4)
     eocd_pos = size - tail_len + at
-    if count == 0xFFFF or cd_size == 0xFFFFFFFF or cd_off == 0xFFFFFFFF:
-        if eocd_pos < 20:
-            raise _invalid("the zip64 locator is missing")
+    cd_end = eocd_pos
+    # Like CPython's zipfile, look for a zip64 locator before every end record, whatever
+    # the classic fields say; when present its values are the real ones.
+    if eocd_pos >= 20:
         loc = pread_exact(fd, 20, eocd_pos - 20, "the zip64 locator")
         if loc[:4] == _ZIP64_LOCATOR:
-            (z64_off,) = struct.unpack("<Q", loc[8:16])
-            if z64_off + 56 > size:
-                raise _invalid("the zip64 end record is past the end of the file")
+            _, z_disk, z64_off, disks = struct.unpack("<IIQI", loc)
+            if z_disk != 0 or disks != 1:
+                raise _unsafe("the zip spans several disks")
+            if z64_off + 56 > eocd_pos - 20:
+                raise _invalid("the zip64 end record is not before its locator")
             rec = pread_exact(fd, 56, z64_off, "the zip64 end record")
-            if rec[:4] != _ZIP64_EOCD:
-                raise _invalid("the zip64 end record has a bad signature")
-            count, cd_size, cd_off = struct.unpack("<QQQ", rec[32:56])
-    if count > MAX_ENTRIES:
-        raise _unsafe(f"the zip claims {count} entries, more than the {MAX_ENTRIES} read")
-    if cd_size > MAX_CENTRAL_DIRECTORY_BYTES or cd_off + cd_size > size:
+            sig, rec_size, _, _, disk64, cd_disk64, n_disk64, count64, size64, off64 = (
+                struct.unpack("<4sQHHIIQQQQ", rec)
+            )
+            if sig != _ZIP64_EOCD or z64_off + 12 + rec_size != eocd_pos - 20:
+                raise _invalid("the zip64 end record is malformed")
+            for classic, wide, sentinel, what in (
+                (count, count64, 0xFFFF, "entry count"),
+                (n_disk, n_disk64, 0xFFFF, "entry count"),
+                (cd_size, size64, 0xFFFFFFFF, "directory size"),
+                (cd_off, off64, 0xFFFFFFFF, "directory offset"),
+            ):
+                if classic not in (sentinel, wide):
+                    raise _unsafe(
+                        f"the zip64 end record and the end record disagree on the {what} "
+                        f"({wide} vs {classic})"
+                    )
+            disk, cd_disk, n_disk, count = disk64, cd_disk64, n_disk64, count64
+            cd_size, cd_off, cd_end = size64, off64, z64_off
+    if disk or cd_disk:
+        raise _unsafe("the zip spans several disks")
+    if n_disk != count:
+        raise _invalid("the zip end record has two different entry counts")
+    max_entries = MAX_ENTRIES
+    if count > max_entries:
+        raise _unsafe(f"the zip claims {count} entries, more than the {max_entries} read")
+    max_cd = MAX_CENTRAL_DIRECTORY_BYTES
+    if cd_size > max_cd or cd_off + cd_size != cd_end:
         raise _unsafe(
-            f"the zip central directory claims {cd_size} bytes at {cd_off}, past the file "
-            f"or above the {MAX_CENTRAL_DIRECTORY_BYTES}-byte limit"
+            f"the zip central directory claims {cd_size} bytes at {cd_off}; it must end at "
+            f"the end record ({cd_end}) and be at most {max_cd} bytes"
         )
+    if cd_size < 46 * count:
+        raise _invalid(f"the zip central directory is too small for {count} entries")
+    return count, cd_size, cd_off
+
+
+def _zip64_extra(extra: bytes, usize: int, csize: int, off: int) -> tuple[int, int, int]:
+    pos = 0
+    while pos + 4 <= len(extra):
+        tag, n = struct.unpack_from("<HH", extra, pos)
+        body = extra[pos + 4 : pos + 4 + n]
+        if len(body) != n:
+            raise _invalid("a zip extra field runs past its record")
+        if tag == 1:
+            vals: list[int] = []
+            for i in range(0, n - n % 8, 8):
+                vals.append(struct.unpack_from("<Q", body, i)[0])
+            it = iter(vals)
+            try:
+                if usize == 0xFFFFFFFF:
+                    usize = next(it)
+                if csize == 0xFFFFFFFF:
+                    csize = next(it)
+                if off == 0xFFFFFFFF:
+                    off = next(it)
+            except StopIteration:
+                raise _invalid("a zip64 extra field is too short") from None
+        pos += 4 + n
+    return usize, csize, off
+
+
+def _directory(fd: int, size: int) -> list[_Entry]:
+    count, cd_size, cd_off = _end_record(fd, size)
+    cd = pread_exact(fd, cd_size, cd_off, "the zip central directory")
+    entries: list[_Entry] = []
+    pos = 0
+    for _ in range(count):
+        if pos + 46 > cd_size or cd[pos : pos + 4] != _CENTRAL:
+            raise _invalid("a zip central directory record is missing or malformed")
+        (_, _, _, flags, method, _, _, crc, csize, usize, nlen, elen, clen, disk, _, _, off) = (
+            struct.unpack_from("<4sHHHHHHIIIHHHHHII", cd, pos)
+        )
+        end = pos + 46 + nlen + elen + clen
+        if end > cd_size:
+            raise _invalid("a zip central directory record runs past the directory")
+        raw_name = cd[pos + 46 : pos + 46 + nlen]
+        extra = cd[pos + 46 + nlen : pos + 46 + nlen + elen]
+        pos = end
+        if disk not in (0, 0xFFFF):
+            raise _unsafe("the zip spans several disks")
+        usize, csize, off = _zip64_extra(extra, usize, csize, off)
+        try:
+            name = raw_name.decode("utf-8") if flags & 0x800 else raw_name.decode("cp437")
+        except UnicodeDecodeError:
+            raise _unsafe(f"the zip entry name {show(raw_name)} is not valid UTF-8") from None
+        entries.append(_Entry(name, method, flags, crc, csize, usize, off))
+    if pos != cd_size:
+        raise _invalid(
+            f"the zip central directory holds {cd_size - pos} bytes beyond its {count} records"
+        )
+    return entries
 
 
 def _check_name(name: str) -> None:
@@ -160,63 +285,77 @@ def _check_name(name: str) -> None:
         or any(p in ("", ".", "..") for p in parts[:-1])
         or parts[-1] in (".", "..")
     ):
-        raise _unsafe(f"the zip entry name {name!r} is not a plain relative path")
+        raise _unsafe(f"the zip entry name {show(name)} is not a plain relative path")
 
 
-def _local_span(fd: int, size: int, info: zipfile.ZipInfo) -> tuple[int, int, int]:
-    """Check ``info``'s local header against the central record; return the offsets of
-    the header, the first data byte and the byte after the data."""
-    off = info.header_offset
-    if off < 0 or off + 30 > size:
-        raise _unsafe(f"the zip entry {info.filename!r} has its local header past the file")
-    hdr = pread_exact(fd, 30, off, f"the local header of {info.filename!r}")
+def _local_span(fd: int, size: int, e: _Entry) -> tuple[int, int, int]:
+    """Check ``e``'s local header against the central record; return the offsets of the
+    header, the first data byte and the byte after the data."""
+    off = e.header_offset
+    where = show(e.name)
+    if off + 30 > size:
+        raise _unsafe(f"the zip entry {where} has its local header past the file")
+    hdr = pread_exact(fd, 30, off, f"the local header of {where}")
     sig, _, flags, method, _, _, _, csize, usize, nlen, elen = struct.unpack("<IHHHHHIIIHH", hdr)
     if sig != _LOCAL:
-        raise _unsafe(f"the zip entry {info.filename!r} has no local header at its offset")
-    raw = pread_exact(fd, nlen, off + 30, f"the local name of {info.filename!r}")
+        raise _unsafe(f"the zip entry {where} has no local header at its offset")
+    raw = pread_exact(fd, nlen, off + 30, f"the local name of {where}")
     name = raw.decode("utf-8" if flags & 0x800 else "cp437", errors="replace")
-    if name != info.orig_filename or method != info.compress_type:
+    if name != e.name or method != e.method:
         raise _unsafe(
-            f"the zip entry {info.filename!r} has a local header that disagrees with the "
+            f"the zip entry {where} has a local header that disagrees with the "
             "central directory (name or compression method)"
         )
-    if (
-        not flags & 0x08
-        and csize != 0xFFFFFFFF
-        and (csize != info.compress_size or usize != info.file_size)
-    ):
-        raise _unsafe(f"the zip entry {info.filename!r} has local sizes that disagree")
+    if not flags & 0x08 and csize != 0xFFFFFFFF and (csize != e.csize or usize != e.usize):
+        raise _unsafe(f"the zip entry {where} has local sizes that disagree")
     start = off + 30 + nlen + elen
-    end = start + info.compress_size
+    end = start + e.csize
     if end > size:
-        raise _unsafe(f"the zip entry {info.filename!r} runs past the end of the file")
+        raise _unsafe(f"the zip entry {where} runs past the end of the file")
     return off, start, end
 
 
-def _read_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
-    if info.file_size > limit:
-        raise _unsafe(f"{info.filename!r} is {info.file_size} bytes, more than the {limit} read")
-    try:
-        with zf.open(info) as f:
-            data = f.read(limit + 1)
-    except (zipfile.BadZipFile, OSError, EOFError, ValueError, NotImplementedError) as exc:
-        raise _invalid(f"cannot read {info.filename!r}: {exc}") from None
-    if len(data) > limit:
-        raise _unsafe(f"{info.filename!r} is more than the {limit} bytes read")
+def _read_member(fd: int, e: _Entry, limit: int) -> bytes:
+    """The bytes of a small entry (stored or deflated): bounded inflate, CRC checked."""
+    where = show(e.name)
+    if e.usize > limit or e.csize > limit:
+        raise _unsafe(f"{where} is {max(e.usize, e.csize)} bytes, more than the {limit} read")
+    raw = pread_exact(fd, e.csize, e.data_start, where)
+    if e.method == _STORED:
+        data = raw
+    else:
+        d = zlib.decompressobj(-15)
+        try:
+            data = d.decompress(raw, limit + 1)
+        except zlib.error as exc:
+            raise _invalid(f"{where} does not inflate: {exc}") from None
+        if len(data) > limit:
+            raise _unsafe(f"{where} inflates to more than the {limit} bytes read")
+        if not d.eof:
+            raise _invalid(f"{where} does not inflate to its declared size")
+    if len(data) != e.usize:
+        raise _invalid(f"{where} holds {len(data)} bytes, not the declared {e.usize}")
+    if zlib.crc32(data) != e.crc:
+        raise _invalid(f"{where} fails its CRC check")
     return data
 
 
-def read_torch_zip(fd: int, *, file: int = 0) -> TorchArchive:
+# --------------------------------------------------------------------------- reader
+
+
+def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGET) -> TorchArchive:
     """Describe the torch zip checkpoint or TorchScript archive open on ``fd``.
 
     Nothing in the file is executed or imported: the pickles are walked by
-    :func:`~arah.donor._pickle.walk_pickle`, TorchScript ``code/`` is never read, and
-    tensors are returned as :class:`TensorInfo` byte ranges (``file`` copied into each).
+    :func:`~arah.donor._pickle.walk_pickle` under ``budget`` (also charged for tree
+    walks and rendered paths), TorchScript ``code/`` is never read, and tensors are
+    returned as :class:`TensorInfo` byte ranges (``file`` copied into each).
 
-    Raises :class:`~arah.errors.UnsafeFormatError` (code ``donor.unsafe_format``) for a
-    non-zip file, a compressed storage entry, hostile zip structure or a refused pickle
-    construct, and :class:`~arah.errors.DonorError` (code ``donor.invalid``) for a damaged
-    or inconsistent archive.
+    Raises :class:`~arah.errors.UnsafeFormatError` (code ``donor.unsafe_format``, or
+    ``donor.budget``) for a non-zip file, a compressed storage entry, hostile zip
+    structure, a refused pickle construct or an exhausted budget, and
+    :class:`~arah.errors.DonorError` (code ``donor.invalid``) for a damaged or
+    inconsistent archive.
     """
     try:
         size = os.fstat(fd).st_size
@@ -224,73 +363,50 @@ def read_torch_zip(fd: int, *, file: int = 0) -> TorchArchive:
         raise DonorError(f"cannot stat the donor file: {exc}", code="donor.io") from None
     if size < 4 or pread_exact(fd, 4, 0, "the file start") != b"PK\x03\x04":
         raise _not_zip(fd, size)
-    _check_eocd(fd, size)
-    try:
-        dup = os.dup(fd)
-    except OSError as exc:
-        raise DonorError(f"cannot open the donor file: {exc}", code="donor.io") from None
-    try:
-        fobj = open(dup, "rb")  # noqa: SIM115 - closed by the with below
-    except OSError as exc:
-        os.close(dup)
-        raise DonorError(f"cannot open the donor file: {exc}", code="donor.io") from None
-    with fobj:
-        try:
-            zf = zipfile.ZipFile(fobj)
-        except (
-            zipfile.BadZipFile,
-            zipfile.LargeZipFile,
-            EOFError,
-            OSError,
-            struct.error,
-            NotImplementedError,
-            ValueError,  # includes UnicodeDecodeError for a bad UTF-8 entry name
-            OverflowError,
-        ) as exc:
-            raise _invalid(f"the zip central directory cannot be read: {exc}") from None
-        with zf:
-            return _read(fd, size, zf, file)
-
-
-def _read(fd: int, size: int, zf: zipfile.ZipFile, file: int) -> TorchArchive:
-    infos = zf.infolist()
-    if len(infos) > MAX_ENTRIES:
-        raise _unsafe(f"the zip has {len(infos)} entries, more than the {MAX_ENTRIES} read")
-    by_name: dict[str, zipfile.ZipInfo] = {}
-    for info in infos:
-        _check_name(info.filename)
-        if info.filename in by_name:
-            raise _unsafe(f"the zip lists {info.filename!r} twice")
-        if info.flag_bits & 0x1:
-            raise _unsafe(f"the zip entry {info.filename!r} is encrypted")
-        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            raise _unsafe(
-                f"the zip entry {info.filename!r} uses compression method {info.compress_type}"
-            )
-        if info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size:
-            raise _unsafe(f"the stored zip entry {info.filename!r} has two different sizes")
-        by_name[info.filename] = info
+    by_name: dict[str, _Entry] = {}
+    for e in _directory(fd, size):
+        _check_name(e.name)
+        if e.name in by_name:
+            raise _unsafe(f"the zip lists {show(e.name)} twice")
+        if e.flags & 0x1:
+            raise _unsafe(f"the zip entry {show(e.name)} is encrypted")
+        if e.method not in (_STORED, _DEFLATED):
+            raise _unsafe(f"the zip entry {show(e.name)} uses compression method {e.method}")
+        if e.method == _STORED and e.csize != e.usize:
+            raise _unsafe(f"the stored zip entry {show(e.name)} has two different sizes")
+        by_name[e.name] = e
     pickles = [n for n in by_name if n.count("/") == 1 and n.endswith("/data.pkl")]
     if len(pickles) != 1:
         raise _invalid(f"a torch zip has exactly one <prefix>/data.pkl; found {len(pickles)}")
     prefix = pickles[0][: -len("data.pkl")]
     spans: list[tuple[int, int, str]] = []
-    data_at: dict[str, int] = {}
-    for name, info in by_name.items():
+    for name, e in by_name.items():
         if not name.startswith(prefix):
-            raise _unsafe(f"the zip entry {name!r} is outside the archive folder {prefix!r}")
-        start, data_at[name], end = _local_span(fd, size, info)
+            raise _unsafe(
+                f"the zip entry {show(name)} is outside the archive folder {show(prefix)}"
+            )
+        start, e.data_start, end = _local_span(fd, size, e)
         spans.append((start, end, name))
     spans.sort()
     for (_, end_a, a), (start_b, _, b) in itertools.pairwise(spans):
         if start_b < end_a:
-            raise _unsafe(f"the zip entries {a!r} and {b!r} overlap")
+            raise _unsafe(f"the zip entries {show(a)} and {show(b)} overlap")
+    storage_entries: list[str] = []
+    for name, e in by_name.items():
+        rel = name[len(prefix) :]
+        if rel.startswith(("data/", "constants/")):
+            if e.method != _STORED:
+                raise _unsafe(
+                    f"compressed entry {show(name)}: storage bytes must be stored "
+                    "uncompressed so they can be read in place"
+                )
+            storage_entries.append(rel)
     torchscript = f"{prefix}constants.pkl" in by_name or any(
         n.startswith(f"{prefix}code/") for n in by_name
     )
     order = by_name.get(f"{prefix}byteorder")
     if order is not None:
-        value = _read_member(zf, order, 16).strip()
+        value = _read_member(fd, order, 16).strip()
         if value == b"big":
             raise DonorError(
                 "the donor was saved on a big-endian machine; arah reads little-endian files",
@@ -298,8 +414,9 @@ def _read(fd: int, size: int, zf: zipfile.ZipFile, file: int) -> TorchArchive:
                 hint="re-save it on a little-endian machine",
             )
         if value != b"little":
-            raise _invalid(f"the byteorder entry says {value!r}, not little or big")
+            raise _invalid(f"the byteorder entry says {show(value)}, not little or big")
     storages: dict[str, StorageInfo] = {}
+    key_dtype: dict[str, object] = {}
 
     def loader(folder: str) -> Any:
         def persistent_load(pid: object) -> object:
@@ -318,57 +435,59 @@ def _read(fd: int, size: int, zf: zipfile.ZipFile, file: int) -> TorchArchive:
                 raise _unsafe(f"a persistent id is not a torch storage id: {show(pid)}")
             tag: StorageTag = pid[1]
             key = f"{folder}{pid[2]}"
-            info = by_name.get(f"{prefix}{key}")
-            if info is None:
-                raise _invalid(f"the pickle refers to storage {key!r}, which is missing")
-            if info.compress_type != zipfile.ZIP_STORED:
+            if key_dtype.setdefault(key, tag.dtype) != tag.dtype:
                 raise _unsafe(
-                    f"compressed entry {info.filename!r}: storage bytes must be stored "
-                    "uncompressed so they can be read in place"
+                    f"storage {show(key)} is used as both {key_dtype[key]} and {tag.dtype}"
                 )
+            e = by_name.get(f"{prefix}{key}")
+            if e is None:
+                raise _invalid(f"the pickle refers to storage {show(key)}, which is missing")
             item = 1 if tag.dtype is None else tag.dtype.itemsize
             nbytes = pid[4] * item
-            if nbytes != info.file_size:
+            if nbytes != e.usize:
                 raise _invalid(
-                    f"storage {key!r} is {info.file_size} bytes but its id says {pid[4]} "
+                    f"storage {show(key)} is {e.usize} bytes but its id says {pid[4]} "
                     f"x {item} bytes"
                 )
-            storages[key] = StorageInfo(key, file, data_at[info.filename], nbytes)
+            storages[key] = StorageInfo(key, file, e.data_start, nbytes)
             return StorageRef(key=key, dtype=tag.dtype, location=pid[3], nbytes=nbytes)
 
         return persistent_load
 
-    for name, info in by_name.items():
-        rel = name[len(prefix) :]
-        if (rel.startswith("data/") or rel.startswith("constants/")) and (
-            info.compress_type != zipfile.ZIP_STORED
-        ):
-            raise _unsafe(
-                f"compressed entry {name!r}: storage bytes must be stored uncompressed "
-                "so they can be read in place"
-            )
-    limit = _pickle.MAX_PICKLE_BYTES
+    limit = budget.max_pickle_bytes
     roots = _pickle.walk_pickle(
-        _read_member(zf, by_name[f"{prefix}data.pkl"], limit),
+        _read_member(fd, by_name[f"{prefix}data.pkl"], limit),
         persistent_load=loader("data/"),
+        budget=budget,
     )
     constants: object = None
-    const_info = by_name.get(f"{prefix}constants.pkl")
-    if const_info is not None:
+    const_entry = by_name.get(f"{prefix}constants.pkl")
+    if const_entry is not None:
         constants = _pickle.walk_pickle(
-            _read_member(zf, const_info, limit), persistent_load=loader("constants/")
+            _read_member(fd, const_entry, limit),
+            persistent_load=loader("constants/"),
+            budget=budget,
         )
     tensors: dict[str, TensorInfo] = {}
+    path_bytes = 0
     for root, base in ((roots, ""), (constants, "<constants>")):
-        for path, node in iter_tree(root):
+        for path, node in iter_tree(root, budget):
             if not isinstance(node, TensorRef):
                 continue
-            full = f"{base}.{path}" if base and path else (base or path)
+            rel = render_path(path)
+            full = f"{base}.{rel}" if base and rel else (base or rel)
+            path_bytes += len(full)
+            if path_bytes > budget.max_bytes:
+                raise UnsafeFormatError(
+                    f"the tensor paths take more than {budget.max_bytes} bytes",
+                    code="donor.budget",
+                    hint="if you trust this file, pass a larger WalkBudget(max_bytes=...)",
+                )
             if full in tensors:
                 raise DonorError(
-                    f"two tensors have the path {full!r} (a key contains '.')",
+                    f"two tensors have the path {show(full)} (a key contains '.')",
                     code="donor.ambiguous_path",
-                    path=full,
+                    path=full[:200],
                     hint="rename the keys so no key path is the dotted form of another",
                 )
             s = storages[node.storage.key]
@@ -381,8 +500,16 @@ def _read(fd: int, size: int, zf: zipfile.ZipFile, file: int) -> TorchArchive:
                 nbytes=node.numel * node.dtype.itemsize,
                 stride=node.stride,
                 storage_key=node.storage.key,
+                extent_bytes=node.extent_bytes,
             )
-    opaque = tuple(sorted(set(opaque_names(roots)) | set(opaque_names(constants))))
+    opaque = tuple(sorted(set(opaque_names(roots, budget)) | set(opaque_names(constants, budget))))
+    viewed = {t.storage_key for t in tensors.values()}
+    unaccounted = tuple(
+        sorted(
+            [f"opaque:{n}" for n in opaque if n.startswith("torch.")]
+            + [f"storage:{k}" for k in storage_entries if k not in viewed]
+        )
+    )
     return TorchArchive(
         roots=roots,
         tensors=tensors,
@@ -390,4 +517,5 @@ def _read(fd: int, size: int, zf: zipfile.ZipFile, file: int) -> TorchArchive:
         kind="torchscript" if torchscript else "pickle_zip",
         storages=storages,
         constants=constants,
+        unaccounted=unaccounted,
     )
