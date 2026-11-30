@@ -588,7 +588,8 @@ imported: imp
 not_portable: -
 non_finite: -
 free_constants: lit(10)=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, ...(+2)]; pi(1)=[3.0]
-dead_overlays: -"""
+dead_overlays: -
+dead_overlays_unknown: -"""
 
 
 def test_audit_summary_is_stable() -> None:
@@ -659,3 +660,132 @@ def test_any_construction_binds_and_round_trips(pair: tuple[object, tuple[int, .
     c2 = copy.deepcopy(m)
     assert drift(c2) == []
     assert records(c2)["w"].recipe == r
+
+
+def test_author_through_tied_alias_keeps_one_record() -> None:
+    class LM(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(3, 3)
+            self.head = nn.Linear(3, 3, bias=False)
+            self.head.weight = self.emb.weight
+
+    m = LM()
+    author(m, "emb.weight", weight(eye(3), why="identity", author="alice"))
+    author(m, "head.weight", weight(full(2.0), why="doubled", author="alice", shape=(3, 3)))
+    assert "weight" not in m.emb._arah_records  # the stale alias record was dropped
+    recs = records(m)
+    assert list(recs) == ["emb.weight"]
+    assert recs["emb.weight"].recipe.why == "doubled"
+    assert torch.equal(m.emb.weight, torch.full((3, 3), 2.0))
+    from arah.drift import drift
+
+    assert drift(m) == []
+    # and back again through the first name
+    author(m, "emb.weight", weight(eye(3), why="identity again", author="alice"))
+    assert "weight" not in m.head._arah_records
+    assert records(m)["emb.weight"].recipe.why == "identity again"
+    assert drift(m) == []
+
+
+def test_install_record_drops_alias_records_under_owner() -> None:
+    m = arah.Module()
+    m.a = weight(eye(2), why="identity", author="alice")
+    m.b = m.a
+    r = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float32, shape=(2, 2))
+    install_record(m, "b", r, (), "parameter")
+    assert list(m._arah_records) == ["b"]
+    assert records(m)["a"].recipe == r
+
+
+def test_audit_summary_bounded_for_large_models() -> None:
+    m = arah.Module()
+    for i in range(1000):
+        r = Recipe.of(full(float(i)), why="base", author="alice", dtype=torch.float32, shape=(2,))
+        for j in range(12):  # each later overlay fully shadows the earlier ones
+            r = r.with_overlay(
+                Overlay(Region.parse((slice(None),), (2,)), full(float(j)), "poke", "alice")
+            )
+        setattr(m, f"w{i:04d}", weight(r, why="base", author="alice"))
+    rep = audit(m)
+    assert len(rep.dead_overlays) == 1000
+    assert rep.dead_overlays["w0000"] == list(range(11))
+    s = rep.summary()
+    lines = s.splitlines()
+    assert len(lines) == 14
+    assert len(s) < 2500
+    fc = next(x for x in lines if x.startswith("free_constants:"))
+    assert fc.endswith("...(+990)")
+    assert fc.count("w0") == 10
+    assert "w0000(13)=[0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, ...(+5)]" in fc
+    do = next(x for x in lines if x.startswith("dead_overlays:"))
+    assert do.startswith("dead_overlays: w0000[0, 1, 2, 3, 4, 5, 6, 7, ...(+3)]; w0001[")
+    assert do.endswith("...(+990)")
+
+
+def test_dead_overlays_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    import arah.recipe.recipe as recipe_mod
+
+    r = Recipe.of(zeros(), why="base", author="alice", dtype=torch.float32, shape=(8,))
+    r = r.with_overlay(Overlay(Region.parse((slice(0, 5),), (8,)), full(1.0), "a", "alice"))
+    r = r.with_overlay(Overlay(Region.parse((slice(3, 8),), (8,)), full(2.0), "b", "alice"))
+    m = arah.Module()
+    m.w = weight(r, why="base", author="alice")
+    m.v = weight(eye(2), why="identity", author="alice")
+    monkeypatch.setattr(recipe_mod, "SHADOW_MAX_CELLS", 1)
+    with pytest.raises(RecipeError):
+        r.shadowed_fully()
+    rep = audit(m)
+    assert rep.dead_overlays_unknown == ["w"]
+    assert rep.dead_overlays == {}
+    assert rep.ok
+    assert "dead_overlays_unknown: w" in rep.summary().splitlines()
+
+
+def test_unchecked_state_walks_containers_one_level() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lst = [torch.ones(1), 3, [torch.ones(1)]]  # the nested list is not walked
+            self.tup = (torch.ones(1),)
+            self.dct = {"k": torch.ones(1), "n": 1}
+
+    assert audit(M()).unchecked_state == ["lst[0]", "tup[0]", "dct['k']"]
+
+
+def test_load_state_dict_assign_refused_on_authored_names() -> None:
+    m = Twin()
+    sd = {k: v.clone() for k, v in m.state_dict().items()}
+    with pytest.raises(RuntimeError, match="authored by a recipe"):
+        m.load_state_dict(sd, assign=True)
+    assert records(m)["w"].digest == digest(m.w)
+    m.load_state_dict(sd)  # the in-place default is allowed; drift checks the values
+    from arah.drift import drift
+
+    assert drift(m) == []
+
+
+def test_non_finite_skips_meta_and_checks_in_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import arah.tensor_id as tid
+
+    meta = nn.Linear(2, 2, device="meta")
+    assert audit(meta).non_finite == []
+    monkeypatch.setattr(tid, "CHUNK_BYTES", 8)
+    m = nn.Module()
+    t = torch.zeros(4, 5)
+    t[3, 4] = float("nan")
+    m.register_buffer("late", t.t())  # non-contiguous, the NaN in the last chunk
+    m.register_buffer("clean", torch.zeros(7))
+    assert audit(m).non_finite == ["late"]
+
+
+def test_compiled_module_names_are_unwrapped() -> None:
+    m = Router()
+    c = torch.compile(m)
+    assert list(records(c)) == ["proj"]
+    assert audit(c).ok
+    from arah.drift import drift
+
+    assert drift(c) == []
+    author(c, "proj", weight(zeros(), why="off", author="alice", shape=(8, 5)))
+    assert records(m)["proj"].recipe.why == "off"

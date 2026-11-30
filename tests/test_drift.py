@@ -187,3 +187,78 @@ def test_device_move_not_drift() -> None:
     assert drift(m) == []
     m.cpu()
     assert drift(m) == []
+
+
+def test_half_then_edit_then_cast_raises() -> None:
+    m = Net()
+    m.half()
+    with torch.no_grad():
+        m.w.add_(1)
+    with pytest.raises(DriftError, match="'w'"):
+        cast(m, torch.float16)
+    assert m.w.dtype == torch.float16
+    assert m.w[0, 0].item() == 2.0
+
+
+def test_drift_names_tied_tensors_like_records() -> None:
+    class LM(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(3, 3)
+            self.head = nn.Linear(3, 3, bias=False)
+            self.head.weight = self.emb.weight
+            author(self, "head.weight", weight(eye(3), why="identity", author="alice"))
+
+    m = LM()
+    assert list(records(m)) == ["emb.weight"]
+    with torch.no_grad():
+        m.head.weight.mul_(2)
+    assert drift(m, full=False) == ["emb.weight"]
+    assert drift(m) == ["emb.weight"]
+
+
+def test_new_object_at_reused_address_is_checked() -> None:
+    import dataclasses
+
+    lin = nn.Linear(2, 2)
+    author(lin, "weight", weight(eye(2), why="identity"))
+    old = lin.weight
+    rec = lin._arah_records["weight"]
+    new = nn.Parameter(torch.zeros(2, 2))
+    lin.weight = new
+    # simulate an allocator that handed the new object the old address and version
+    lin._arah_records["weight"] = dataclasses.replace(
+        rec, version=new._version, data_ptr=new.data_ptr()
+    )
+    assert lin._arah_records["weight"].ref is not None
+    assert lin._arah_records["weight"].ref() is old
+    assert drift(lin, full=False) == ["weight"]
+
+
+def test_pickle_round_trip_invalidates_fast_baseline() -> None:
+    import io
+
+    m = Net()
+    buf = io.BytesIO()
+    torch.save(m, buf)
+    buf.seek(0)
+    loaded = torch.load(buf, weights_only=False)
+    assert all(r.ref is None for r in loaded._arah_records.values())
+    with torch.no_grad():
+        loaded.w.data.add_(1)  # invisible to _version
+    assert drift(loaded, full=False) == ["w"]
+    assert drift(loaded) == ["w"]
+
+
+def test_deepcopy_invalidates_fast_baseline() -> None:
+    import copy
+
+    c = copy.deepcopy(Net())
+    assert c._arah_records["w"].ref is None
+    with torch.no_grad():
+        c.w.data.add_(1)
+    assert drift(c, full=False) == ["w"]
+    clean = copy.deepcopy(Net())
+    assert drift(clean, full=False) == []
+    assert clean._arah_records["w"].ref is not None  # rebaselined after the digest check
+    assert clean._arah_records["w"].ref() is clean.w

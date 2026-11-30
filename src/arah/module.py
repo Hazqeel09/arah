@@ -19,6 +19,8 @@ casting live in :mod:`arah.drift`.
 from __future__ import annotations
 
 import enum
+import sys
+import weakref
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
@@ -26,8 +28,9 @@ from typing import Any, Literal, cast
 import torch
 from torch import nn
 
+from arah import tensor_id
 from arah.claims import Claim
-from arah.errors import AuthoringError
+from arah.errors import AuthoringError, RecipeError
 from arah.recipe import Construction, Imported, Recipe
 from arah.tensor_id import TensorSpec, digest, dtype_name
 
@@ -304,6 +307,10 @@ class WeightRecord:
     version: int
     data_ptr: int
     device: torch.device = field(compare=False)
+    ref: weakref.ref[torch.Tensor] | None = field(default=None, compare=False, repr=False)
+    """The verified tensor object itself (weakly). The fast drift path trusts ``version``
+    and ``data_ptr`` only for this very object; ``None`` (after ``copy.deepcopy``,
+    pickling or any ``__setstate__``) forces a digest check."""
 
     def __post_init__(self) -> None:
         if not isinstance(self.recipe, Recipe):
@@ -329,6 +336,18 @@ class WeightRecord:
             raise AuthoringError(f"WeightRecord.digest must be a sha256 hex, got {self.digest!r}")
         if not isinstance(self.device, torch.device):
             raise AuthoringError(f"WeightRecord.device must be a torch.device, got {self.device!r}")
+        if self.ref is not None and not isinstance(self.ref, weakref.ref):
+            raise AuthoringError(f"WeightRecord.ref must be a weakref or None, got {self.ref!r}")
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["ref"] = None  # weakrefs cannot be pickled, and a copy is another tensor
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for k, v in state.items():
+            object.__setattr__(self, k, v)
+        object.__setattr__(self, "ref", None)  # a restored baseline is never trusted fast
 
     def rebaselined(self, t: torch.Tensor, value_digest: str) -> WeightRecord:
         """This record with the drift baseline taken from ``t`` (whose digest is given)."""
@@ -338,6 +357,7 @@ class WeightRecord:
             version=t._version,
             data_ptr=t.data_ptr(),
             device=t.device,
+            ref=weakref.ref(t),
         )
 
 
@@ -381,7 +401,19 @@ def _make_record(
         version=t._version,
         data_ptr=t.data_ptr(),
         device=t.device,
+        ref=weakref.ref(t),
     )
+
+
+def _drop_alias_records(root: nn.Module, t: torch.Tensor, owner: nn.Module, local: str) -> None:
+    """Remove the records of every other slot under ``root`` that holds the object ``t``."""
+    for mod in root.modules():
+        recs = mod.__dict__.get(_RECORDS)
+        if not recs:
+            continue
+        for name, v in [*mod._parameters.items(), *mod._buffers.items()]:
+            if v is t and not (mod is owner and name == local):
+                recs.pop(name, None)
 
 
 def install_record(
@@ -393,6 +425,8 @@ def install_record(
     basis: Basis = Basis.author_choice,
     citation: str | None = None,
     derivation: str | None = None,
+    *,
+    root: nn.Module | None = None,
 ) -> WeightRecord:
     """Write ``recipe`` into ``owner``'s existing ``local_name`` in place and record it.
 
@@ -400,6 +434,10 @@ def install_record(
     under ``no_grad``), so optimizers and compiled graphs holding it stay valid. Its kind,
     shape and dtype must equal ``kind`` and ``recipe.spec``. Sets the drift baseline and
     returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch.
+
+    A tied tensor gets exactly one record: the records of every other slot holding the same
+    object under ``root`` (default: ``owner``) are dropped. Pass the model as ``root`` so
+    ties across submodules are found.
     """
     slot = _slot(owner, local_name)
     if slot is None:
@@ -428,8 +466,23 @@ def install_record(
     with torch.no_grad():
         t.copy_(values)
     rec = _make_record(recipe, claims_t, kind, b, c, d, t, digest(values))
+    _drop_alias_records(owner if root is None else _unwrap(root), t, owner, local_name)
     _records_of(owner)[local_name] = rec
     return rec
+
+
+def _unwrap(model: nn.Module) -> nn.Module:
+    """The module a ``torch.compile`` wrapper (``OptimizedModule``) holds, else ``model``.
+
+    Names then stay those of the original module (no ``_orig_mod.`` prefix). Without
+    ``torch._dynamo`` imported, nothing can be such a wrapper.
+    """
+    if not isinstance(model, nn.Module):
+        raise AuthoringError(f"expected an nn.Module, got {type(model).__name__}")
+    ev = sys.modules.get("torch._dynamo.eval_frame")
+    while ev is not None and isinstance(model, ev.OptimizedModule):
+        model = model._orig_mod
+    return model
 
 
 def _resolve(module: nn.Module, name: str) -> tuple[nn.Module, str]:
@@ -463,6 +516,7 @@ def author(module: nn.Module, name: str, decl: WeightDecl | BufferDecl) -> None:
             f"author() takes a WeightDecl or BufferDecl (from weight() or buffer()), got "
             f"{type(decl).__name__}"
         )
+    module = _unwrap(module)
     owner, local = _resolve(module, name)
     slot = _slot(owner, local)
     if slot is None:
@@ -500,7 +554,15 @@ def author(module: nn.Module, name: str, decl: WeightDecl | BufferDecl) -> None:
     if isinstance(decl, WeightDecl) and decl.requires_grad and not t.dtype.is_floating_point:
         raise AuthoringError(f"{name!r} is {t.dtype}; pass requires_grad=False")
     install_record(
-        owner, local, recipe, decl.claims, kind, decl.basis, decl.citation, decl.derivation
+        owner,
+        local,
+        recipe,
+        decl.claims,
+        kind,
+        decl.basis,
+        decl.citation,
+        decl.derivation,
+        root=module,
     )
     if isinstance(decl, WeightDecl):
         t.requires_grad_(decl.requires_grad)
@@ -517,6 +579,15 @@ class Module(nn.Module):
     Re-declaring a name replaces the record; ``del`` removes it. Assigning anything else to
     an authored name raises :class:`~arah.errors.AuthoringError`: re-write it with
     :func:`author` or delete it first.
+
+    ``load_state_dict(..., assign=True)`` replaces tensors through ``setattr`` and is
+    therefore refused on authored names (torch reports it as a ``RuntimeError`` carrying
+    this message). Use the default ``load_state_dict`` (an in-place copy, which
+    :func:`arah.drift.drift` then checks) or arah's checkpoint loader, which re-installs
+    records.
+
+    "Zero training" is measured, not asserted: a model is written and unchanged exactly
+    when ``audit(model).ok and drift(model) == []``.
     """
 
     _arah_records: dict[str, WeightRecord]
@@ -616,8 +687,7 @@ class _Entry:
 
 def _slots(model: nn.Module) -> Iterator[_Entry]:
     """Every parameter then every buffer slot, duplicates included, in torch's order."""
-    if not isinstance(model, nn.Module):
-        raise AuthoringError(f"expected an nn.Module, got {type(model).__name__}")
+    model = _unwrap(model)
     for prefix, owner in model.named_modules(remove_duplicate=False):
         for local, p in owner._parameters.items():
             if p is not None:
@@ -677,16 +747,22 @@ class AuditReport:
     """What :func:`audit` found. Name lists are qualified names in model order.
 
     * ``unauthored``: parameters and persistent buffers with no record;
-    * ``unchecked_state``: unauthored non-persistent buffers and plain tensor attributes:
-      they can change ``forward`` yet escape checkpoints;
+    * ``unchecked_state``: unauthored non-persistent buffers, plain tensor attributes, and
+      tensors directly inside a list, tuple or dict attribute (one level deep, named
+      ``attr[0]`` / ``attr['key']``; deeper nesting is not walked). They can change
+      ``forward`` yet escape checkpoints;
     * ``unspecified_author``: records whose base or any overlay has the default author;
     * ``free_constants``: every authored float of each record (base then overlays);
-    * ``not_portable``: records whose recipe has flags (``transcendental``, ``user_code``);
-    * ``non_finite``: floating tensors whose live values hold an inf or NaN;
+    * ``not_portable``: records whose recipe has flags (``transcendental``, ``user_code``),
+      so a rebuild is not guaranteed bit-identical everywhere;
+    * ``non_finite``: floating tensors whose live values hold an inf or NaN (meta tensors,
+      which have no values, are skipped);
     * ``origins``: ``authored`` or ``imported`` per record;
     * ``basis_counts`` and ``author_choice``: records per :class:`Basis`, and the names of
       the ``author_choice`` ones;
-    * ``dead_overlays``: overlay indices fully shadowed by later overlays, per record.
+    * ``dead_overlays``: overlay indices fully shadowed by later overlays, per record;
+    * ``dead_overlays_unknown``: records whose overlays are too complex to analyse exactly
+      (:meth:`~arah.recipe.Recipe.shadowed_fully` refused); their dead overlays are unknown.
 
     ``ok`` is True iff nothing is unauthored.
     """
@@ -701,6 +777,7 @@ class AuditReport:
     basis_counts: dict[str, int]
     author_choice: list[str]
     dead_overlays: dict[str, list[int]]
+    dead_overlays_unknown: list[str]
 
     @property
     def ok(self) -> bool:
@@ -710,17 +787,29 @@ class AuditReport:
     def summary(self) -> str:
         """A short, stable, line-oriented text summary (for people and LLM authors).
 
-        Every line is always present; ``-`` means none. Name lists show at most
-        :data:`SUMMARY_MAX_NAMES` names and constant lists :data:`SUMMARY_MAX_VALUES` values,
-        followed by ``...(+N)``.
+        Every line is always present; ``-`` means none. Its size is bounded whatever the
+        model: each line shows at most :data:`SUMMARY_MAX_NAMES` names (or records), each
+        record at most :data:`SUMMARY_MAX_VALUES` constants or overlay indices, and the
+        rest as ``...(+N)``.
         """
         n_auth = len(self.origins)
         imported = [k for k, v in self.origins.items() if v == "imported"]
-        consts = "; ".join(
-            f"{k}({len(v)})=[{_cap([repr(x) for x in v], SUMMARY_MAX_VALUES)}]"
-            for k, v in self.free_constants.items()
+        consts = _cap(
+            [
+                f"{k}({len(v)})=[{_cap([repr(x) for x in v], SUMMARY_MAX_VALUES)}]"
+                for k, v in self.free_constants.items()
+            ],
+            SUMMARY_MAX_NAMES,
+            "; ",
         )
-        dead = "; ".join(f"{k}{v}" for k, v in self.dead_overlays.items())
+        dead = _cap(
+            [
+                f"{k}[{_cap([str(i) for i in v], SUMMARY_MAX_VALUES)}]"
+                for k, v in self.dead_overlays.items()
+            ],
+            SUMMARY_MAX_NAMES,
+            "; ",
+        )
         basis = " ".join(f"{b.value}={self.basis_counts.get(b.value, 0)}" for b in Basis)
         lines = [
             f"arah audit: {'ok' if self.ok else 'NOT OK'}",
@@ -734,32 +823,29 @@ class AuditReport:
             f"imported: {_names(imported)}",
             f"not_portable: {_names(self.not_portable)}",
             f"non_finite: {_names(self.non_finite)}",
-            f"free_constants: {_cap_entries(consts)}",
+            f"free_constants: {consts or '-'}",
             f"dead_overlays: {dead or '-'}",
+            f"dead_overlays_unknown: {_names(self.dead_overlays_unknown)}",
         ]
         return "\n".join(lines)
 
 
 SUMMARY_MAX_NAMES = 10
-"""Most names :meth:`AuditReport.summary` prints per line."""
+"""Most names (or records) :meth:`AuditReport.summary` prints per line."""
 
 SUMMARY_MAX_VALUES = 8
-"""Most constants :meth:`AuditReport.summary` prints per record."""
+"""Most constants or overlay indices :meth:`AuditReport.summary` prints per record."""
 
 
-def _cap(items: Sequence[str], n: int) -> str:
+def _cap(items: Sequence[str], n: int, sep: str = ", ") -> str:
     shown = list(items[:n])
     if len(items) > n:
         shown.append(f"...(+{len(items) - n})")
-    return ", ".join(shown)
+    return sep.join(shown)
 
 
 def _names(items: Sequence[str]) -> str:
     return _cap(items, SUMMARY_MAX_NAMES) if items else "-"
-
-
-def _cap_entries(text: str) -> str:
-    return text or "-"
 
 
 def _overlay_authors(recipe: Recipe) -> Iterator[str]:
@@ -768,8 +854,39 @@ def _overlay_authors(recipe: Recipe) -> Iterator[str]:
         yield o.author
 
 
+def _has_non_finite(t: torch.Tensor) -> bool:
+    """True if a floating or complex tensor holds an inf or NaN; checked in chunks."""
+    if not (t.is_floating_point() or t.is_complex()) or t.device.type == "meta":
+        return False
+    x = t.detach()
+    step = max(1, tensor_id.CHUNK_BYTES // x.element_size())
+    return any(not bool(torch.isfinite(piece).all()) for piece in tensor_id._pieces(x, step))
+
+
+_MODULE_INTERNALS = frozenset({"_parameters", "_buffers", "_modules", _RECORDS})
+
+
+def _loose_tensors(prefix: str, mod: nn.Module) -> Iterator[str]:
+    """Plain tensor attributes of ``mod``, and tensors one level inside list/tuple/dict ones."""
+    for k, v in vars(mod).items():
+        if k in _MODULE_INTERNALS:
+            continue
+        name = _qual(prefix, k)
+        if isinstance(v, torch.Tensor):
+            yield name
+        elif isinstance(v, list | tuple):
+            for i, item in enumerate(v):
+                if isinstance(item, torch.Tensor):
+                    yield f"{name}[{i}]"
+        elif isinstance(v, dict):
+            for key, item in v.items():
+                if isinstance(item, torch.Tensor):
+                    yield f"{name}[{key!r}]"
+
+
 def audit(model: nn.Module) -> AuditReport:
     """Report how ``model``'s tensors are bound to recipes (see :class:`AuditReport`)."""
+    model = _unwrap(model)
     unauthored: list[str] = []
     unchecked: list[str] = []
     unspecified: list[str] = []
@@ -780,10 +897,10 @@ def audit(model: nn.Module) -> AuditReport:
     basis_counts = {b.value: 0 for b in Basis}
     choice: list[str] = []
     dead: dict[str, list[int]] = {}
+    dead_unknown: list[str] = []
     for g in _groups(model):
         name, e, rec = g.names[0], g.first, g.record
-        t = e.tensor
-        if (t.is_floating_point() or t.is_complex()) and not bool(torch.isfinite(t).all()):
+        if _has_non_finite(e.tensor):
             non_finite.append(name)
         if rec is None:
             persistent = e.kind == "parameter" or e.local not in e.owner._non_persistent_buffers_set
@@ -803,13 +920,15 @@ def audit(model: nn.Module) -> AuditReport:
         basis_counts[rec.basis.value] += 1
         if rec.basis is Basis.author_choice:
             choice.append(name)
-        shadowed = r.shadowed_fully()
+        try:
+            shadowed = r.shadowed_fully()
+        except RecipeError:  # the grid is beyond SHADOW_MAX_CELLS: unknown, and reported
+            dead_unknown.append(name)
+            continue
         if shadowed:
             dead[name] = shadowed
     for prefix, mod in model.named_modules():
-        for k, v in vars(mod).items():
-            if isinstance(v, torch.Tensor):
-                unchecked.append(_qual(prefix, k))
+        unchecked.extend(_loose_tensors(prefix, mod))
     return AuditReport(
         unauthored=unauthored,
         unchecked_state=unchecked,
@@ -821,4 +940,5 @@ def audit(model: nn.Module) -> AuditReport:
         basis_counts=basis_counts,
         author_choice=choice,
         dead_overlays=dead,
+        dead_overlays_unknown=dead_unknown,
     )

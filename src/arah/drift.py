@@ -26,7 +26,7 @@ import torch
 from torch import nn
 
 from arah.errors import AuthoringError, DriftError
-from arah.module import _RECORDS, WeightRecord, _qual, _slot
+from arah.module import _RECORDS, WeightRecord, _groups, _qual, _slot, _unwrap
 from arah.recipe import Recipe
 from arah.tensor_id import TensorSpec, digest
 
@@ -34,13 +34,20 @@ __all__ = ["cast", "drift"]
 
 
 def _record_sites(model: nn.Module) -> Iterator[tuple[str, nn.Module, str, WeightRecord]]:
-    """Every record of every (deduplicated) submodule: (qualified name, owner, local, rec)."""
-    if not isinstance(model, nn.Module):
-        raise AuthoringError(f"expected an nn.Module, got {type(model).__name__}")
+    """Every record of every (deduplicated) submodule: (name, owner, local, rec).
+
+    ``name`` follows :func:`arah.module.records`: a tied tensor is named by its first name
+    in ``named_parameters(remove_duplicate=False)`` / ``named_buffers`` order, whichever
+    alias holds the record; a record whose tensor is gone keeps its own qualified name.
+    """
+    model = _unwrap(model)
+    first = {id(g.first.tensor): g.names[0] for g in _groups(model)}
     for prefix, owner in model.named_modules():
         recs: dict[str, WeightRecord] = owner.__dict__.get(_RECORDS, {})
         for local, rec in list(recs.items()):
-            yield _qual(prefix, local), owner, local, rec
+            t = _live(owner, local, rec)
+            name = _qual(prefix, local) if t is None else first.get(id(t), _qual(prefix, local))
+            yield name, owner, local, rec
 
 
 def _live(owner: nn.Module, local: str, rec: WeightRecord) -> torch.Tensor | None:
@@ -53,22 +60,33 @@ def _live(owner: nn.Module, local: str, rec: WeightRecord) -> torch.Tensor | Non
 def drift(model: nn.Module, *, full: bool = True) -> list[str]:
     """Qualified names of every recorded tensor whose value is not what its recipe wrote.
 
-    Records are checked per owning module in ``named_modules()`` order. A missing tensor
-    or a changed kind or dtype is always drift. Otherwise the fast path (``full=False``)
-    trusts an unchanged ``_version`` and ``data_ptr``; any other case, and every case with
+    Records are checked per owning module in ``named_modules()`` order; tied tensors are
+    named as :func:`arah.module.records` names them. A missing tensor or a changed kind or
+    dtype is always drift. Otherwise the fast path (``full=False``) trusts the baseline
+    only for the very tensor object it was taken from (held weakly, and dropped by
+    ``copy.deepcopy`` and pickling) with unchanged ``_version`` and ``data_ptr``, so a new
+    object at a reused address is still checked. Any other case, and every case with
     ``full=True``, compares the content digest, refreshing the baseline when it matches.
     """
     out: list[str] = []
     for name, owner, local, rec in _record_sites(model):
         t = _live(owner, local, rec)
         if t is None or t.dtype != rec.recipe.spec.dtype:
-            out.append(name)
+            if name not in out:
+                out.append(name)
             continue
-        if not full and t._version == rec.version and t.data_ptr() == rec.data_ptr:
+        if (
+            not full
+            and rec.ref is not None
+            and rec.ref() is t
+            and t._version == rec.version
+            and t.data_ptr() == rec.data_ptr
+        ):
             continue
         d = digest(t)
         if d != rec.digest:
-            out.append(name)
+            if name not in out:
+                out.append(name)
             continue
         owner.__dict__[_RECORDS][local] = rec.rebaselined(t, d)
     return out
@@ -81,19 +99,29 @@ def cast(model: nn.Module, dtype: torch.dtype) -> None:
     re-materialized with a single correct rounding from float64 (never by casting the live
     value), then installed on the tensor's device: a parameter keeps its object (its
     ``.data`` is replaced, like ``module.half()``), a buffer is replaced in every slot that
-    held it. Integer and bool records are untouched. A tensor that only changed dtype (for
-    example after ``module.half()``) is restored; one whose values drifted at the recipe's
-    own dtype raises :class:`~arah.errors.DriftError` and nothing is changed. All values
-    are computed before any tensor is touched, so a refused cast changes nothing.
+    held it. Integer and bool records are untouched. A tensor that changed only by a
+    plain dtype conversion (``module.half()``, ``.to(dtype)``: its value equals the
+    recipe's value converted the same way on its device) is restored. Any other change,
+    at the recipe's dtype or after a conversion, raises :class:`~arah.errors.DriftError`
+    and nothing is changed: cast never discards a change silently. All values are
+    computed before any tensor is touched, so a refused cast changes nothing.
     """
     if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
         raise AuthoringError(f"cast needs a floating torch.dtype, got {dtype!r}")
     TensorSpec((), dtype)  # unsupported dtypes raise RecipeError
+    model = _unwrap(model)
     sites = list(_record_sites(model))
     drifted: list[str] = []
     for name, owner, local, rec in sites:
         t = _live(owner, local, rec)
-        if t is None or (t.dtype == rec.recipe.spec.dtype and digest(t) != rec.digest):
+        if t is None:
+            ok = False
+        elif t.dtype == rec.recipe.spec.dtype:
+            ok = digest(t) == rec.digest
+        else:  # reproduce the plain conversion (module.half(), .to(dtype)) on its device
+            converted = rec.recipe.materialize().to(device=t.device, dtype=t.dtype)
+            ok = digest(t) == digest(converted)
+        if not ok and name not in drifted:
             drifted.append(name)
     if drifted:
         raise DriftError(
@@ -105,7 +133,8 @@ def cast(model: nn.Module, dtype: torch.dtype) -> None:
         if not rec.recipe.spec.dtype.is_floating_point:
             continue
         t = _live(owner, local, rec)
-        assert t is not None  # checked above
+        if t is None:  # unreachable: a missing tensor raised DriftError above
+            raise DriftError(f"{local!r} disappeared during cast")
         recipe = replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype))
         plan.append((owner, local, rec, recipe, t, recipe.materialize()))
     replaced: dict[int, torch.Tensor] = {}
