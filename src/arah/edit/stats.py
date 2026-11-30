@@ -30,6 +30,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields
+from fractions import Fraction
 from typing import Any, Literal
 
 import numpy as np
@@ -193,7 +194,8 @@ def _aligned(old: torch.Tensor, new: torch.Tensor) -> Iterator[tuple[np.ndarray,
 
 
 def _values(raw: np.ndarray, dtype: torch.dtype) -> np.ndarray:
-    """The elements of ``raw`` (little-endian bytes) as float64 (complex128 if complex)."""
+    """The elements of ``raw`` (little-endian bytes) of a floating or complex dtype as
+    float64 (complex128 if complex); widening is exact."""
     np_dtype = _NP_DTYPES.get(dtype)
     if np_dtype is not None:
         wide = np.complex128 if dtype.is_complex else np.float64
@@ -205,6 +207,43 @@ def _values(raw: np.ndarray, dtype: torch.dtype) -> np.ndarray:
     return out
 
 
+def _int_values(raw: np.ndarray, dtype: torch.dtype) -> np.ndarray:
+    """The elements of an integer or bool dtype, exactly: int64 if signed, else uint64."""
+    unsigned = dtype == torch.bool or not dtype.is_signed
+    v: np.ndarray = raw.view(_NP_DTYPES[dtype]).astype(np.uint64 if unsigned else np.int64)
+    return v
+
+
+def _int_abs_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact ``|a - b|`` as uint64 (it is below 2**64 for any two int64 or uint64 values):
+    the larger minus the smaller, in modular uint64 arithmetic."""
+    au, bu = a.astype(np.uint64), b.astype(np.uint64)  # int64 -> uint64 is mod 2**64
+    d: np.ndarray = np.where(a >= b, au - bu, bu - au)
+    return d
+
+
+def _int_magnitude(a: np.ndarray) -> np.ndarray:
+    """Exact ``|a|`` as uint64 (``|int64 min|`` is 2**63, which fits)."""
+    if a.dtype == np.uint64:
+        return a
+    au = a.astype(np.uint64)
+    m: np.ndarray = np.where(a < 0, ~au + np.uint64(1), au)
+    return m
+
+
+def _int_sum_squares(m: np.ndarray) -> int:
+    """Exact ``sum(m * m)`` of a uint64 array as a Python int: each value is split into four
+    16-bit limbs, and each limb-product sum (below 2**32 * ``_SUB_ELEMENTS``) fits uint64."""
+    limbs = [(m >> np.uint64(16 * i)) & np.uint64(0xFFFF) for i in range(4)]
+    live = [i for i in range(4) if limbs[i].any()]
+    total = 0
+    for x, i in enumerate(live):
+        for j in live[x:]:
+            s = int(np.sum(limbs[i] * limbs[j], dtype=np.uint64))
+            total += (s if i == j else 2 * s) << (16 * (i + j))
+    return total
+
+
 def _sum_squares(v: np.ndarray) -> int:
     """Exact sum of ``x * x`` (each square rounded once to float64, without overflow or
     underflow) over the finite float64 array ``v``, as an integer times 2**_SCALE.
@@ -213,6 +252,7 @@ def _sum_squares(v: np.ndarray) -> int:
     53-bit integer significand ``m``; so ``x * x = m * 2**(2e + e2 - 53)``. Significands are
     split into 27- and 26-bit halves and summed per exponent with float64 bincounts (exact:
     at most ``_SUB_ELEMENTS`` terms below 2**27 each), then combined as Python integers.
+    The squares of float32 and narrower values are exact, so their sum is too.
     """
     v = v[v != 0]
     if v.size == 0:
@@ -229,14 +269,33 @@ def _sum_squares(v: np.ndarray) -> int:
     return total
 
 
-def _rms(total: int, n: int) -> float:
-    """``sqrt(total * 2**_SCALE / n)`` as a float (deterministic, within about one ulp)."""
-    if n == 0 or total == 0:
+def _sqrt_ratio(num: int, den: int, e2: int = 0) -> float:
+    """``sqrt(num / den) * 2**e2``, correctly rounded to a float (inf if it overflows).
+
+    The integer square root is taken with about 65 bits, and a sticky bit records an inexact
+    root, so the final rounding (Python's correctly rounded int division) never meets a
+    false tie. Host-independent: integer arithmetic only.
+    """
+    if num == 0:
         return 0.0
-    p = (130 - (total.bit_length() - n.bit_length())) // 2
-    scaled = (total << (2 * p)) if p >= 0 else (total >> (-2 * p))
-    r = math.isqrt(scaled // n)
-    return math.ldexp(float(r), -p + _SCALE // 2)
+    p = (130 - (num.bit_length() - den.bit_length())) // 2
+    big, small = (num << (2 * p), den) if p >= 0 else (num, den << (-2 * p))
+    r = math.isqrt(big // small)
+    r2 = (r << 1) | (r * r * small != big)  # sqrt(num/den) * 2**(p + 1), sticky last bit
+    shift = p + 1 - e2
+    try:
+        return r2 / (1 << shift) if shift >= 0 else float(r2 << -shift)
+    except OverflowError:
+        return math.inf
+
+
+def _two_diff(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``a - b == s + e`` exactly (Knuth's TwoSum), unless ``s`` overflows."""
+    s = a - b
+    bv = s - a
+    av = s - bv
+    e = (a - av) + (-b - bv)
+    return s, e
 
 
 @dataclass
@@ -244,18 +303,70 @@ class _Acc:
     changed: int = 0
     changed_finite: int = 0
     max_delta: float = 0.0
+    max_int_delta: int = 0
+    max_complex_sq: Fraction = Fraction(0)
     nonfinite_old: int = 0
     nonfinite_new: int = 0
     introduced: int = 0
     finite_old: int = 0
     squares: int = 0
+    int_squares: int = 0
 
 
-def _block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, size: int, acc: _Acc) -> None:
+def _neq(a: np.ndarray, b: np.ndarray, size: int) -> np.ndarray:
     if size > 8:  # complex128: two 64-bit words per element
-        neq = (a.view(np.uint64) != b.view(np.uint64)).reshape(-1, size // 8).any(axis=1)
-    else:
-        neq = a.view(_BITS[size]) != b.view(_BITS[size])
+        out: np.ndarray = (
+            (a.view(np.uint64) != b.view(np.uint64)).reshape(-1, size // 8).any(axis=1)
+        )
+        return out
+    bits: np.ndarray = a.view(_BITS[size]) != b.view(_BITS[size])
+    return bits
+
+
+def _int_block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, acc: _Acc) -> None:
+    """Integer and bool dtypes: every value is finite; deltas and squares are exact."""
+    xo, xn = _int_values(a, dtype), _int_values(b, dtype)
+    acc.finite_old += xo.shape[0]
+    acc.int_squares += _int_sum_squares(_int_magnitude(xo))
+    neq = xo != xn
+    n_changed = int(np.count_nonzero(neq))
+    if n_changed:
+        acc.changed += n_changed
+        acc.changed_finite += n_changed
+        acc.max_int_delta = max(acc.max_int_delta, int(_int_abs_diff(xo[neq], xn[neq]).max()))
+
+
+def _complex_max_sq(xo: np.ndarray, xn: np.ndarray) -> Fraction | None:
+    """The exact largest ``|xn - xo|**2`` (``None`` if a difference overflows).
+
+    Differences are split exactly (TwoSum); an approximate magnitude picks the candidates
+    within a relative 1e-9 of the largest, and only those (deduplicated) are evaluated
+    exactly with fractions, so the result never depends on the host's ``hypot``."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        sr, er = _two_diff(xn.real, xo.real)
+        si, ei = _two_diff(xn.imag, xo.imag)
+        approx = np.hypot(sr, si)
+    if not np.isfinite(approx).all():
+        return None
+    top = float(approx.max())
+    pick = approx >= top * (1 - 1e-9)
+    rows = np.stack([sr[pick], er[pick], si[pick], ei[pick]], axis=1)
+    sign = np.where(rows[:, 0] < 0, -1.0, 1.0)
+    rows[:, 0] *= sign
+    rows[:, 1] *= sign
+    sign = np.where(rows[:, 2] < 0, -1.0, 1.0)
+    rows[:, 2] *= sign
+    rows[:, 3] *= sign
+    best = Fraction(0)
+    for r_s, r_e, i_s, i_e in np.unique(rows, axis=0).tolist():
+        dr = Fraction(r_s) + Fraction(r_e)
+        di = Fraction(i_s) + Fraction(i_e)
+        best = max(best, dr * dr + di * di)
+    return best
+
+
+def _float_block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, size: int, acc: _Acc) -> None:
+    neq = _neq(a, b, size)
     n_changed = int(np.count_nonzero(neq))
     xo, xn = _values(a, dtype), _values(b, dtype)
     fo, fn = np.isfinite(xo), np.isfinite(xn)
@@ -276,9 +387,15 @@ def _block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, size: int, acc: _Ac
     both = neq & fo & fn
     n_both = int(np.count_nonzero(both))
     acc.changed_finite += n_both
-    if n_both:
+    if n_both and dtype.is_complex:
+        sq = _complex_max_sq(xo[both], xn[both])
+        if sq is None:
+            acc.max_delta = math.inf
+        else:
+            acc.max_complex_sq = max(acc.max_complex_sq, sq)
+    elif n_both:
         with np.errstate(over="ignore", invalid="ignore"):
-            d = np.abs(xn[both] - xo[both])
+            d = np.abs(xn[both] - xo[both])  # one correctly rounded subtraction each
         acc.max_delta = max(acc.max_delta, float(d.max()))
     if n_both < n_changed:
         intro = neq & ~fn & ~(np.isnan(xo) & np.isnan(xn))
@@ -292,10 +409,20 @@ def delta_stats(old: torch.Tensor, new: torch.Tensor) -> DeltaStats:
     walked together in row-major chunks of :data:`arah.tensor_id.CHUNK_BYTES`, copied to the
     CPU one chunk at a time, so no full float64 copy is ever made. ``changed`` counts **bit**
     differences (elements compared as unsigned integers of the element size), so canonical
-    NaNs equal NaNs and ``-0.0`` differs from ``+0.0``. Floats are taken in float64; integer
-    and bool dtypes go through float64 too (recipes keep them below 2**53); a complex
-    element's change is ``|new - old|`` and its square is ``re**2 + im**2``. Non-finite
-    values never make a statistic NaN and never raise (see the module docstring).
+    NaNs equal NaNs and ``-0.0`` differs from ``+0.0``.
+
+    Every statistic is host-independent, and each float is one rounding of an exact value:
+
+    * floating dtypes: ``max_abs_delta`` is the largest correctly rounded ``|new - old|``
+      (float64 subtraction), and ``old_rms`` the correctly rounded root of the exact mean of
+      the float64 squares (each rounded once; exact for float32 and narrower);
+    * integer and bool dtypes: deltas and squares are exact integers at every width
+      (int64 and uint64 included), each statistic rounded once;
+    * complex dtypes: ``max_abs_delta`` is the correctly rounded root of the exact largest
+      ``re**2 + im**2`` of the exact differences (never libm ``hypot``), and a square is
+      ``re**2 + im**2``.
+
+    Non-finite values never make a statistic NaN and never raise (see the module docstring).
 
     Raises :class:`~arah.errors.TransactionError` (code ``edit.stats``) for a shape or dtype
     mismatch and :class:`~arah.errors.RecipeError` for a tensor that cannot be read as
@@ -310,18 +437,32 @@ def delta_stats(old: torch.Tensor, new: torch.Tensor) -> DeltaStats:
         )
     for t in (old, new):
         tensor_id._check_supported(t)
-    tensor_id.dtype_name(old.dtype)  # unsupported dtypes raise RecipeError
+    dtype = old.dtype
+    tensor_id.dtype_name(dtype)  # unsupported dtypes raise RecipeError
+    integral = not (dtype.is_floating_point or dtype.is_complex)
     size = old.element_size()
     step = _SUB_ELEMENTS * size
     acc = _Acc()
     for a, b in _aligned(old, new):
         for i in range(0, a.size, step):
-            _block(a[i : i + step], b[i : i + step], old.dtype, size, acc)
+            if integral:
+                _int_block(a[i : i + step], b[i : i + step], dtype, acc)
+            else:
+                _float_block(a[i : i + step], b[i : i + step], dtype, size, acc)
+    if integral:
+        max_delta = float(acc.max_int_delta)  # below 2**64: one correct rounding
+        rms = _sqrt_ratio(acc.int_squares, acc.finite_old) if acc.finite_old else 0.0
+    else:
+        max_delta = acc.max_delta
+        if dtype.is_complex and max_delta != math.inf and acc.max_complex_sq:
+            sq = acc.max_complex_sq
+            max_delta = _sqrt_ratio(sq.numerator, sq.denominator)
+        rms = _sqrt_ratio(acc.squares, acc.finite_old, _SCALE // 2) if acc.finite_old else 0.0
     return DeltaStats(
         numel=old.numel(),
         changed=acc.changed,
-        max_abs_delta=acc.max_delta,
-        old_rms=_rms(acc.squares, acc.finite_old),
+        max_abs_delta=max_delta,
+        old_rms=rms,
         nonfinite_old=acc.nonfinite_old,
         nonfinite_new=acc.nonfinite_new,
         nonfinite_introduced=acc.introduced,
@@ -341,10 +482,10 @@ class AlarmPolicy:
     * **sparse**: ``0 < changed <= max(max_changed_elements,
       floor(max_changed_fraction * numel))``; and
     * **high**: it introduces non-finite values (``nonfinite_introduced > 0``), or
-      ``max_abs_delta > magnitude_ratio * old_rms``, or ``old_rms == 0`` while some element
-      finite on both sides changed (``changed_finite > 0``).
+      ``max_abs_delta > magnitude_ratio * old_rms``. On an old tensor with ``old_rms == 0``
+      (all zeros, or no finite value) that means any change of non-zero finite magnitude.
 
-    Two semantics are deliberate:
+    Three semantics are deliberate:
 
     * ``max_abs_delta`` covers only changed elements that are **finite on both sides**. A
       change to or from NaN/inf has no finite magnitude; a non-finite value written by the
@@ -352,9 +493,12 @@ class AlarmPolicy:
       turns a statistic into NaN.
     * **A NaN repair never raises the alarm.** An element that was non-finite and is now
       finite is counted in ``changed``, but it is neither introduced nor part of
-      ``max_abs_delta``, and it alone never makes the edit "high" (an all-NaN old tensor has
-      ``old_rms == 0`` but no element finite on both sides changed). So a NaN in the old
-      value can never fire the alarm, and never block a commit under ``on_alarm="block"``.
+      ``max_abs_delta``, so it alone never makes the edit "high" (an all-NaN old tensor has
+      ``old_rms == 0`` but ``max_abs_delta == 0``). So a NaN in the old value can never
+      fire the alarm, and never block a commit under ``on_alarm="block"``.
+    * **A zero-magnitude change never raises the alarm**: a ``-0.0``/``+0.0`` flip or a
+      NaN payload change alters bits (it is counted in ``changed``) but has
+      ``max_abs_delta == 0`` and introduces nothing, even on an all-zero tensor.
 
     The defaults follow the backdoor-edit research the roadmap cites: backdoors implanted by
     changing 6 parameters, or 0.02% of the weights (arXiv 2611.17395; the figures are
@@ -390,11 +534,7 @@ class AlarmPolicy:
         """Whether the alarm fires for ``s`` (sparse and high, see the class docstring)."""
         limit = max(self.max_changed_elements, math.floor(self.max_changed_fraction * s.numel))
         sparse = 0 < s.changed <= limit
-        high = (
-            s.nonfinite_introduced > 0
-            or s.max_abs_delta > self.magnitude_ratio * s.old_rms
-            or (s.old_rms == 0.0 and s.changed_finite > 0)
-        )
+        high = s.nonfinite_introduced > 0 or s.max_abs_delta > self.magnitude_ratio * s.old_rms
         return sparse and high
 
 
@@ -402,10 +542,16 @@ def enforce_alarms(alarms: Iterable[str], on_alarm: Literal["record", "block"]) 
     """Apply ``on_alarm`` to the names whose alarm fired: ``"record"`` (the default in a
     transaction) does nothing here, as the alarms are recorded in the commit;
     ``"block"`` raises :class:`~arah.errors.TransactionError` with code ``edit.alarm``
-    when any fired."""
+    when any fired. ``alarms`` must be an iterable of tensor names (a bare string is
+    refused, as it would be read as its characters): else code ``edit.stats``."""
     if on_alarm not in ("record", "block"):
         raise _bad(f"on_alarm must be 'record' or 'block', got {on_alarm!r}")
-    names = sorted(alarms)
+    if isinstance(alarms, str | bytes) or not isinstance(alarms, Iterable):
+        raise _bad(f"alarms must be an iterable of tensor names, got {type(alarms).__name__}")
+    names = list(alarms)
+    if not all(isinstance(n, str) for n in names):
+        raise _bad("alarms must hold tensor names (str) only")
+    names.sort()
     if on_alarm == "block" and names:
         shown = ", ".join(names[:10]) + (f", ... (+{len(names) - 10})" if len(names) > 10 else "")
         raise TransactionError(

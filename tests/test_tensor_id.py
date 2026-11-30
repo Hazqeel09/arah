@@ -1,4 +1,6 @@
 import hashlib
+import json
+import subprocess
 import sys
 
 import numpy as np
@@ -103,6 +105,65 @@ def test_conj_view_resolved() -> None:
     assert digest(lazy) == digest(torch.tensor([1 - 2j, 3 + 4j], dtype=torch.complex64))
     neg = torch.tensor([1.0, -2.0]).neg()
     assert digest(neg) == digest(torch.tensor([-1.0, 2.0]))
+
+
+LAZY_VIEW_GOLDEN = {
+    "conj": "09326643c01d745d189186fb07589ebcef3c37ce81f4d7a25d73e55c81e4dd42",
+    "conj_t": "6b9b18a0afae55af4f83ddb762f4565bace0aa7947f9dcdd0f0bcc48d8c9ecae",
+    "conj_slice": "c82709bc428d3e294f2bfd410ef3a69285ca57de3077e0419c7b1401c3f1e64f",
+    "neg_conj": "848388b422cb0053c6a7a6476dfc4a2ae887da1219fab80315c930c715dcf246",
+    "neg_real": "d1663fa3358891015f5d751937ca7ba1b1a0fee76ea8f6b9ab40356a6fdb3317",
+}
+"""Digests of lazy conj/neg views, pinned from the whole-tensor-resolve implementation:
+resolving per chunk must give the same bytes."""
+
+
+@pytest.mark.parametrize("chunk_bytes", [None, 64, 200])
+def test_lazy_views_resolved_per_chunk_same_digest(
+    chunk_bytes: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if chunk_bytes is not None:
+        monkeypatch.setattr(tensor_id, "CHUNK_BYTES", chunk_bytes)
+    g = torch.Generator().manual_seed(7)
+    z = torch.complex(torch.randn(37, 23, generator=g), torch.randn(37, 23, generator=g))
+    cases = {
+        "conj": z.conj(),
+        "conj_t": z.t().conj(),
+        "conj_slice": z.conj()[:, ::3],
+        "neg_conj": torch._neg_view(z.conj()),
+        "neg_real": torch._neg_view(torch.randn(41, 7, generator=g).t()),
+    }
+    for name, view in cases.items():
+        assert view.is_conj() or view.is_neg()
+        assert digest(view) == LAZY_VIEW_GOLDEN[name], name
+        resolved = view.resolve_conj().resolve_neg()
+        assert digest(resolved) == LAZY_VIEW_GOLDEN[name], name
+
+
+_CONJ_MEM_SCRIPT = """
+import json, resource
+import torch
+from arah.tensor_id import digest
+
+n = 50_000_000  # 400 MB of complex64
+z = torch.zeros(n, dtype=torch.complex64)
+z.real.fill_(1.0)
+lazy = z.conj()
+digest(lazy[:1000])
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+digest(lazy)
+after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+print(json.dumps({"delta_kib": after - before}))
+"""
+
+
+def test_conj_view_digest_memory_bounded() -> None:
+    # resolving the whole conj view would copy 400 MB; per chunk it is one 16 MiB chunk
+    out = subprocess.run(
+        [sys.executable, "-c", _CONJ_MEM_SCRIPT], capture_output=True, text=True, check=True
+    )
+    delta = json.loads(out.stdout.strip().splitlines()[-1])["delta_kib"]
+    assert delta < 100 * 1024, delta
 
 
 @pytest.mark.filterwarnings("ignore:torch.quantize_per_tensor")

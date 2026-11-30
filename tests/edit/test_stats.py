@@ -8,6 +8,7 @@ import math
 import subprocess
 import sys
 import textwrap
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -507,3 +508,173 @@ def test_delta_stats_result_is_plain() -> None:
     assert type(s.max_abs_delta) is float
     assert type(s.old_rms) is float
     assert np.isfinite(s.old_rms)
+
+
+# --------------------------------------------------------------------------- fix round 1
+
+
+def test_zero_magnitude_changes_do_not_fire() -> None:
+    p = AlarmPolicy()
+    zeros = torch.zeros(1000)
+    flipped = zeros.clone()
+    flipped[5] = -0.0
+    s = delta_stats(zeros, flipped)
+    assert (s.changed, s.changed_finite, s.max_abs_delta, s.old_rms) == (1, 1, 0.0, 0.0)
+    assert not p.fires(s)
+    # a -0.0 flip on a non-zero tensor neither
+    ones = torch.ones(10)
+    ones[0] = 0.0
+    other = ones.clone()
+    other[0] = -0.0
+    assert not p.fires(delta_stats(ones, other))
+    # a NaN payload change: changed bits, but NaN -> NaN is neither introduced nor finite
+    bits = torch.tensor([0x7FC00000, 0, 0], dtype=torch.int32)
+    old = bits.view(torch.float32)
+    new_bits = bits.clone()
+    new_bits[0] = 0x7FC00001
+    s2 = delta_stats(old, new_bits.view(torch.float32))
+    assert (s2.changed, s2.changed_finite, s2.nonfinite_introduced) == (1, 0, 0)
+    assert s2.max_abs_delta == 0.0
+    assert not p.fires(s2)
+    # but a real change on an all-zero tensor still fires
+    tiny = zeros.clone()
+    tiny[5] = 1e-30
+    assert p.fires(delta_stats(zeros, tiny))
+
+
+def test_int64_deltas_exact_above_2_53() -> None:
+    big = 2**62
+    old = torch.tensor([big, 0, 0, 0], dtype=torch.int64)
+    new = old.clone()
+    new[0] = big + 1
+    s = delta_stats(old, new)
+    assert s.changed == 1
+    assert s.max_abs_delta == 1.0  # through float64 this would be 0
+    assert s.old_rms == float(math.isqrt(big * big // 4))  # sqrt(2**124 / 4) = 2**61
+    lo, hi = -(2**63), 2**63 - 1
+    ext = torch.tensor([lo, hi, 0], dtype=torch.int64)
+    flip = torch.tensor([hi, lo, 0], dtype=torch.int64)
+    s2 = delta_stats(ext, flip)
+    assert s2.max_abs_delta == float(2**64 - 1)  # exact 2**64 - 1, rounded once
+    exact_ms = Fraction(lo * lo + hi * hi, 3)
+    assert s2.old_rms == _sqrt_fraction(exact_ms)
+    u = torch.tensor([0, 2**64 - 1], dtype=torch.uint64)
+    v = torch.tensor([2**64 - 1, 2**64 - 1], dtype=torch.uint64)
+    s3 = delta_stats(u, v)
+    assert s3.max_abs_delta == float(2**64 - 1)
+    assert s3.old_rms == _sqrt_fraction(Fraction((2**64 - 1) ** 2, 2))
+
+
+def test_int_rms_exact_for_every_width() -> None:
+    for dtype, top in (
+        (torch.int8, 127),
+        (torch.int16, 2**15 - 1),
+        (torch.int32, 2**31 - 1),
+        (torch.int64, 2**63 - 1),
+        (torch.uint8, 255),
+        (torch.uint16, 2**16 - 1),
+        (torch.uint32, 2**32 - 1),
+        (torch.uint64, 2**64 - 1),
+    ):
+        vals = [top, top - 1, 3, 0]
+        old = torch.tensor(vals, dtype=torch.int64 if top < 2**63 else torch.uint64).to(dtype)
+        s = delta_stats(old, old.clone())
+        assert s.old_rms == _sqrt_fraction(Fraction(sum(x * x for x in vals), 4)), dtype
+
+
+def _sqrt_fraction(q: Fraction) -> float:
+    """Correctly rounded sqrt of a non-negative Fraction (reference, via Decimal at high
+    precision then exact rounding check)."""
+    import decimal
+
+    with decimal.localcontext() as ctx:
+        ctx.prec = 200
+        root = (decimal.Decimal(q.numerator) / decimal.Decimal(q.denominator)).sqrt()
+    x = float(root)
+    # nudge to the correctly rounded neighbour by exact comparison of squares
+    candidates = [math.nextafter(x, -math.inf), x, math.nextafter(x, math.inf)]
+    return min(candidates, key=lambda c: abs(Fraction(c) ** 2 - q))
+
+
+def test_complex_max_delta_exact_against_fraction() -> None:
+    g = torch.Generator().manual_seed(9)
+    for dtype in (torch.complex64, torch.complex128):
+        re, im = torch.randn(200, generator=g) * 1e3, torch.randn(200, generator=g) * 1e-3
+        old = torch.complex(re, im).to(dtype)
+        new = old.clone()
+        new[::7] = new[::7] * 1.0001 + (0.3 - 0.7j)
+        s = delta_stats(old, new)
+        ref = Fraction(0)
+        for a, b in zip(old.tolist(), new.tolist(), strict=True):
+            if a != b:
+                dr = Fraction(b.real) - Fraction(a.real)
+                di = Fraction(b.imag) - Fraction(a.imag)
+                ref = max(ref, dr * dr + di * di)
+        assert s.max_abs_delta == _sqrt_fraction(ref), dtype
+    # a hard case: parts with exponents far apart, differences inexact in float64
+    a = torch.tensor([complex(1e300, 1e-300)], dtype=torch.complex128)
+    b = torch.tensor([complex(-1e-300, 3e-300)], dtype=torch.complex128)
+    dr, di = Fraction(-1e-300) - Fraction(1e300), Fraction(3e-300) - Fraction(1e-300)
+    assert delta_stats(a, b).max_abs_delta == _sqrt_fraction(dr * dr + di * di)
+    # overflowing finite difference is inf, as for real tensors
+    c = torch.tensor([complex(1.5e308, 1.5e308)], dtype=torch.complex128)
+    d = torch.tensor([complex(-1.5e308, 0.0)], dtype=torch.complex128)
+    assert delta_stats(c, d).max_abs_delta == math.inf
+
+
+def test_rms_correctly_rounded() -> None:
+    g = torch.Generator().manual_seed(10)
+    for x in (
+        torch.randn(1001, generator=g, dtype=torch.float64),
+        torch.tensor([1e-310, 3e-311], dtype=torch.float64),  # subnormal result
+        torch.tensor([3.0, 4.0, 12.0], dtype=torch.float32),
+    ):
+        exact = sum(Fraction(v) ** 2 for v in x.tolist()) / x.numel()
+        if x.dtype == torch.float64 and x.numel() > 2:
+            # float64 squares are rounded once each, as documented
+            exact = sum(Fraction(v * v) for v in x.tolist()) / x.numel()
+        assert delta_stats(x, x).old_rms == _sqrt_fraction(exact)
+
+
+def test_enforce_alarms_refuses_str_and_non_iterables() -> None:
+    for bad in ("a.w", b"a.w", 3, None, ["a.w", 1]):
+        with pytest.raises(TransactionError) as e:
+            enforce_alarms(bad, "block")  # type: ignore[arg-type]
+        assert e.value.code == "edit.stats"
+    enforce_alarms(iter(["a"]), "record")
+    enforce_alarms(("a",), "record")
+
+
+def test_alarm_small_tensors_and_ratio_boundaries_from_real_tensors() -> None:
+    p = AlarmPolicy()
+    one = torch.tensor([2.0], dtype=torch.float64)
+    assert not p.fires(delta_stats(one, torch.tensor([3.0], dtype=torch.float64)))
+    assert not p.fires(delta_stats(one, torch.tensor([18.0], dtype=torch.float64)))  # 16 = 8*2
+    assert p.fires(delta_stats(one, torch.tensor([18.000001], dtype=torch.float64)))
+    assert p.fires(delta_stats(one, torch.tensor([float("nan")], dtype=torch.float64)))
+    assert not p.fires(delta_stats(one, one.clone()))
+    two = torch.tensor([1.0, -1.0], dtype=torch.float64)  # rms exactly 1
+    assert not p.fires(delta_stats(two, torch.tensor([9.0, -1.0], dtype=torch.float64)))
+    assert p.fires(delta_stats(two, torch.tensor([9.0000001, -1.0], dtype=torch.float64)))
+    assert p.fires(delta_stats(two, torch.tensor([1.0, -9.5], dtype=torch.float64)))
+    # both elements changed: still sparse (2 <= 64), so magnitude decides
+    assert not p.fires(delta_stats(two, torch.tensor([2.0, -2.0], dtype=torch.float64)))
+    # larger tensor: rms exactly 1, boundary exactly 8
+    base = torch.ones(10_000, dtype=torch.float64)
+    at = base.clone()
+    at[0] = 9.0
+    above = base.clone()
+    above[0] = 9.000000001
+    s_at, s_above = delta_stats(base, at), delta_stats(base, above)
+    assert (s_at.old_rms, s_at.max_abs_delta) == (1.0, 8.0)
+    assert not p.fires(s_at)
+    assert p.fires(s_above)
+    # a custom ratio and a sparse-limit boundary on real tensors
+    assert p.fires(delta_stats(base, at)) is False
+    assert AlarmPolicy(magnitude_ratio=7.5).fires(s_at)
+    many = base.clone()
+    many[:64] = 100.0
+    more = base.clone()
+    more[:65] = 100.0
+    assert p.fires(delta_stats(base, many))
+    assert not p.fires(delta_stats(base, more))

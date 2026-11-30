@@ -184,15 +184,16 @@ def chunks(t: torch.Tensor) -> Iterator[torch.Tensor]:
 def byte_chunks(t: torch.Tensor) -> Iterator[memoryview]:
     """The raw little-endian bytes of ``t``'s values in row-major order, one chunk of about
     :data:`CHUNK_BYTES` at a time (copied to the CPU per chunk). Lazy conjugate/negation
-    views are resolved and complex values interleaved (real, imag), as the digest layout
-    says; this is what :func:`digest` hashes and what checkpoints write."""
-    x = t.detach()
-    if x.is_conj():
-        x = x.resolve_conj()
-    if x.is_neg():
-        x = x.resolve_neg()
-    for piece in chunks(x):
-        chunk = piece.cpu().contiguous()
+    views are resolved per chunk (never as a whole-tensor copy) and complex values
+    interleaved (real, imag), as the digest layout says; this is what :func:`digest` hashes
+    and what checkpoints write."""
+    for piece in chunks(t):
+        chunk = piece.cpu()
+        if chunk.is_conj():
+            chunk = chunk.resolve_conj()
+        if chunk.is_neg():
+            chunk = chunk.resolve_neg()
+        chunk = chunk.contiguous()
         if chunk.stride(-1) != 1:  # size-1 views can keep a stray stride and still be "contiguous"
             chunk = chunk.clone(memory_format=torch.contiguous_format)
         if chunk.is_complex():
