@@ -807,8 +807,11 @@ def load(
     tensor's digest must equal the manifest's; and every recipe is rebuilt (imported blobs
     read from the file) and must reproduce that digest. Only then are the values copied
     into the existing tensors (devices and tensor objects are kept; ``requires_grad`` is
-    restored) and the records replaced. On any failure nothing is mutated and
-    :class:`~arah.errors.CheckpointError` names the offending tensor or key.
+    restored) and the records replaced. On any failure before those writes nothing is mutated
+    and :class:`~arah.errors.CheckpointError` names the offending tensor or key. The writes
+    themselves are not atomic (no old values are held for a whole model): a failure while
+    writing raises :class:`~arah.errors.CheckpointError` (code ``checkpoint.partial``, hint
+    "model partly loaded") naming the tensor, with the model partly loaded.
 
     Every recipe is parsed and its static cost checked against ``budget`` (the default
     :class:`~arah.recipe.EvalBudget` per record when None) before any is rebuilt; an
@@ -867,7 +870,18 @@ def load(
                         f"{WEIGHTS_FILE} changed while loading: {name!r} no longer matches the "
                         "digest checked moments ago; the model may be partly loaded, load again"
                     )
-                _commit(p)
+                try:
+                    _commit(p)
+                except (OSError, CheckpointError):
+                    raise
+                except Exception as exc:  # not atomic: earlier tensors are already written
+                    raise CheckpointError(
+                        f"writing {name!r} into the model failed: {type(exc).__name__}: {exc}",
+                        code="checkpoint.partial",
+                        path=name,
+                        hint="model partly loaded; load again, or restore the model before "
+                        "using it",
+                    ) from exc
                 p.values = None
     except OSError as exc:
         raise CheckpointError(f"cannot read the checkpoint at {root}: {exc}") from exc

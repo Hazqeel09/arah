@@ -604,27 +604,19 @@ def _plan(
     return _Plan(owner, local_name, t, kind, recipe, check_claims(claims), b, c, d, aliases)
 
 
-_Write = Callable[[torch.Tensor, torch.Tensor], None]
-
-
 def _write_values(t: torch.Tensor, values: torch.Tensor) -> None:
-    """Copy ``values`` into ``t`` in place under ``no_grad``.
-
-    The single value write of every commit and every rollback restore, looked up at call
-    time, so tests can replace it to inject a failure at any write.
-    """
+    """Copy ``values`` into ``t`` in place under ``no_grad`` (every commit and restore)."""
     with torch.no_grad():
         t.copy_(values)
 
 
-def _commit(p: _Plan, write: _Write | None = None) -> WeightRecord:
+def _commit(p: _Plan) -> WeightRecord:
     """Write a planned (and materialized) value in place, record it, drop alias records.
 
-    ``write`` performs the value copy (None: :func:`_write_values`). Not atomic by itself:
-    :func:`_apply_batch` undoes a partly done commit.
+    Not atomic by itself: :func:`_atomic` undoes a partly done commit.
     """
     values = p.values if p.values is not None else p.recipe.materialize(budget=p.budget)
-    (_write_values if write is None else write)(p.t, values)
+    _write_values(p.t, values)
     rec = _make_record(
         p.recipe, p.claims, p.kind, p.basis, p.citation, p.derivation, p.t, digest(values)
     )
@@ -835,7 +827,7 @@ def _restore_record(s: _Snapshot) -> None:
             s.owner.__dict__.pop(_RECORDS, None)
 
 
-def _restore(s: _Snapshot, write: _Write) -> list[BaseException]:
+def _restore(s: _Snapshot) -> list[BaseException]:
     """Undo one snapshot's step; every part is attempted. Returns the parts' failures."""
     errors: list[BaseException] = []
     parts: list[Callable[[], object]] = []
@@ -843,7 +835,7 @@ def _restore(s: _Snapshot, write: _Write) -> list[BaseException]:
         parts.append(lambda: _restore_slot(s))
     if s.old_values is not None:
         old = s.old_values
-        parts.append(lambda: write(s.tensor, old))
+        parts.append(lambda: _write_values(s.tensor, old))
     parts.append(lambda: _restore_record(s))
     if s.requires_grad is not None:
         flag: bool = s.requires_grad
@@ -856,118 +848,203 @@ def _restore(s: _Snapshot, write: _Write) -> list[BaseException]:
     for part in parts:
         try:
             part()
-        except BaseException as e:  # collected and reported in RollbackError
+        except BaseException as e:  # collected; re-raised or reported by _rollback
             errors.append(e)
     return errors
 
 
 def _rollback(
-    snaps: Sequence[_Snapshot], cause: BaseException, *, write: _Write | None = None
+    snaps: Sequence[_Snapshot], cause: BaseException | None, *, reason: str, what: str
 ) -> None:
     """Undo every started step of ``snaps``, last first, then restore dict key orders.
 
-    Every slot is attempted even when another fails. If any part fails, raises
-    :class:`~arah.errors.RollbackError` chained to ``cause`` (the original failure, which is
-    never masked), whose ``path`` lists the names not fully restored.
+    ``cause`` is the exception that made the rollback necessary (None for an explicit
+    rollback, whose ``reason`` says why). Every slot is attempted even when another fails,
+    even when a part is interrupted (``KeyboardInterrupt``): each slot's bookkeeping and each
+    reorder is guarded, so the only unguarded window is the few statements between them.
+
+    When nothing failed this returns (the caller re-raises ``cause``). When a part failed:
+
+    * if ``cause`` is not an ``Exception`` (``KeyboardInterrupt``, ``SystemExit``), or else
+      a failed part raised one, that interrupt is raised (never converted into an
+      ``Exception`` an ``except Exception`` could swallow), with the
+      :class:`~arah.errors.RollbackError` text added as a note and the RollbackError
+      reachable from it (its ``__context__`` when the interrupt is ``cause``, else its
+      ``__cause__``, itself chained to ``cause``);
+    * otherwise :class:`~arah.errors.RollbackError` is raised, chained to ``cause``.
+
+    The RollbackError's ``path`` lists the names not fully restored.
     """
-    w = _write_values if write is None else write
     failed: list[str] = []
     notes: list[str] = []
+    part_errors: list[BaseException] = []
 
     def fail(name: str, e: BaseException) -> None:
+        part_errors.append(e)
         if name not in failed:
             failed.append(name)
         notes.append(f"{name}: {type(e).__name__}: {e}")
 
     orders: dict[tuple[int, str], tuple[str, dict[str, Any], tuple[str, ...]]] = {}
     for s in reversed(snaps):
-        if not s.started:
-            continue
-        for e in _restore(s, w):
+        try:
+            if not s.started:
+                continue
+            for e in _restore(s):
+                fail(s.name, e)
+            if s.order is not None:
+                store = s.owner._parameters if s.kind == "parameter" else s.owner._buffers
+                orders.setdefault((id(s.owner), str(s.kind)), (s.name, store, s.order))
+            recs = s.owner.__dict__.get(_RECORDS)
+            if s.record_order is not None and recs is not None:
+                orders.setdefault((id(s.owner), _RECORDS), (s.name, recs, s.record_order))
+        except BaseException as e:  # an interrupt in the bookkeeping: record it, go on
             fail(s.name, e)
-        if s.order is not None:
-            store = s.owner._parameters if s.kind == "parameter" else s.owner._buffers
-            orders.setdefault((id(s.owner), str(s.kind)), (s.name, store, s.order))
-        recs = s.owner.__dict__.get(_RECORDS)
-        if s.record_order is not None and recs is not None:
-            orders.setdefault((id(s.owner), _RECORDS), (s.name, recs, s.record_order))
-    for name, d, order in orders.values():  # once per dict: linear in the batch
+    for name, d, order in list(orders.values()):  # once per dict: linear in the batch
         try:
             _reorder(d, order)
-        except BaseException as e:  # collected and reported in RollbackError
+        except BaseException as e:  # recorded; rollback continues
             fail(name, e)
-    if failed:
-        raise RollbackError(
-            f"a write failed ({type(cause).__name__}: {cause}) and rolling it back failed too, "
-            f"so {failed} may still hold new or partly written values or records: "
-            f"{'; '.join(notes)}",
-            path=", ".join(failed),
-            hint="the model is partly modified; restore it from a checkpoint (arah.load) or a "
-            "commit before using it",
-        ) from cause
+    if not failed:
+        return
+    why = reason if cause is None else f"{reason}: {type(cause).__name__}: {cause}"
+    err = RollbackError(
+        f"{what}: rolling back ({why}) failed, so {failed} may still hold new or partly "
+        f"written values or records: {'; '.join(notes)}",
+        path=", ".join(failed),
+        hint="the model is partly modified; restore it from a checkpoint (arah.load) or a "
+        "commit before using it",
+    )
+    first_base = cause if cause is not None and not isinstance(cause, Exception) else None
+    if first_base is None:
+        first_base = next((e for e in part_errors if not isinstance(e, Exception)), None)
+    if first_base is None:
+        raise err from cause
+    first_base.add_note(f"{type(err).__name__} (path {err.path!r}): {err}")
+    if first_base is cause:
+        err.__context__ = cause.__context__
+        cause.__context__ = err  # raised while handling cause, so Python keeps this
+        raise cause
+    err.__cause__ = cause
+    raise first_base from err
 
 
-def _apply_snapshotted(
-    snaps: Sequence[_Snapshot],
-    plans: Sequence[_Plan],
-    deletes: Sequence[tuple[nn.Module, str]],
-    write: _Write | None = None,
-) -> list[WeightRecord]:
-    """Apply ``plans`` (in order) then ``deletes``, as snapshotted by :func:`_snapshot`.
+class _Atomic:
+    """One atomic apply of a batch: see :func:`_atomic`."""
 
-    Each step's snapshots are marked started before it mutates anything. On any
-    ``BaseException`` the started steps are rolled back (:func:`_rollback`) and the
-    exception re-raised; a failed rollback raises ``RollbackError`` instead, chained.
+    def __init__(
+        self, plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]], name: str
+    ) -> None:
+        self.name = name
+        self._plans = list(plans)
+        self._deletes = list(deletes)
+        self._snaps: list[_Snapshot] | None = None
+        self._state: Literal["new", "applied", "rolled_back", "closed"] = "new"
+        self.records: list[WeightRecord] = []
+        """The new records, one per plan, in order (after entering)."""
+
+    @property
+    def state(self) -> str:
+        """``new``, ``applied``, ``rolled_back`` or ``closed`` (exited after success)."""
+        return self._state
+
+    def __enter__(self) -> _Atomic:
+        if self._state != "new":
+            raise AuthoringError(f"{self.name}: an atomic apply can be entered only once")
+        snaps = _snapshot(self._plans, self._deletes)  # may raise: nothing is mutated yet
+        j = 0
+
+        def start(step: int) -> None:  # mark before the step mutates anything
+            nonlocal j
+            while j < len(snaps) and snaps[j].step == step:
+                snaps[j].started = True
+                j += 1
+
+        try:
+            for i, p in enumerate(self._plans):
+                start(i)
+                self.records.append(_commit(p))
+            for i, (owner, local) in enumerate(self._deletes, len(self._plans)):
+                start(i)
+                _delete_slot(owner, local)
+        except BaseException as exc:
+            self._state = "rolled_back"
+            self.records = []
+            _rollback(snaps, exc, reason="the apply failed", what=self.name)
+            raise
+        self._snaps = snaps
+        self._state = "applied"
+        return self
+
+    def rollback(self, reason: str) -> None:
+        """Undo the whole applied batch (a failed check, a lost ref update).
+
+        Raises :class:`~arah.errors.RollbackError` (or the interrupt that stopped it; see
+        :func:`_rollback`) only if the restore fails. A second call is a no-op; after a
+        successful exit the snapshots are gone and this raises
+        :class:`~arah.errors.AuthoringError`.
+        """
+        if self._state == "rolled_back":
+            return
+        if self._state != "applied" or self._snaps is None:
+            raise AuthoringError(
+                f"{self.name}: nothing to roll back (the apply is {self._state}); roll back "
+                "inside the with block"
+            )
+        snaps, self._snaps = self._snaps, None
+        self._state = "rolled_back"
+        self.records = []
+        _rollback(snaps, None, reason=reason, what=self.name)
+
+    def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
+        snaps, self._snaps = self._snaps, None  # dropped on exit, whatever happens
+        if self._state != "applied" or snaps is None:
+            return  # already rolled back, or a repeated exit
+        if exc is None:
+            self._state = "closed"
+            return
+        self._state = "rolled_back"
+        self.records = []
+        _rollback(snaps, exc, reason="the with body raised", what=self.name)
+        # returning None re-raises exc
+
+
+def _atomic(
+    plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]] = (), *, name: str
+) -> _Atomic:
+    """The atomic apply: ``with _atomic(plans, deletes, name=...) as tx:``.
+
+    On enter, validates the batch and snapshots every slot it touches (:func:`_snapshot`),
+    then commits each validated, materialized plan in order (:func:`_commit`) and removes
+    each deleted ``(module, local name)`` slot with its record; ``tx.records`` holds the
+    new records. A failure while applying, an exception in the body, or
+    ``tx.rollback(reason)`` rolls every started step back, last first: values bit-exactly
+    (in place, so dtype and device never change), the same record objects (drift baselines
+    included), ``requires_grad``, and a deleted slot's object, dict position and
+    non-persistent flag. Parameter objects are never replaced, so optimizers stay valid.
+    Nothing global is touched. A failed apply or body exception is re-raised after the
+    rollback; if the rollback itself fails see :func:`_rollback` (a ``RollbackError``
+    naming every slot not restored, or the interrupt, never masked). ``name`` names the
+    operation in errors. Snapshots are dropped on exit; exiting twice is harmless.
+
+    Peak memory: on top of the plans' materialized values (which the caller holds), one
+    CPU copy of every tensor a plan overwrites, held from enter until exit, so across the
+    whole body (a transaction's checks included). Untouched tensors, tied alias slots and
+    deleted slots are not copied. No model walk: the cost is linear in the batch.
     """
-    w = _write_values if write is None else write
-    out: list[WeightRecord] = []
-    j = 0
-
-    def start(step: int) -> None:
-        nonlocal j
-        while j < len(snaps) and snaps[j].step == step:
-            snaps[j].started = True
-            j += 1
-
-    try:
-        for i, p in enumerate(plans):
-            start(i)
-            out.append(_commit(p, w))
-        for i, (owner, local) in enumerate(deletes, len(plans)):
-            start(i)
-            _delete_slot(owner, local)
-    except BaseException as exc:
-        _rollback(snaps, exc, write=w)
-        raise
-    return out
+    return _Atomic(plans, deletes, name)
 
 
 def _apply_batch(
     plans: Sequence[_Plan],
     deletes: Sequence[tuple[nn.Module, str]] = (),
     *,
-    write: _Write | None = None,
+    name: str = "batch write",
 ) -> list[WeightRecord]:
-    """Atomically apply validated, materialized ``plans`` (in order), then ``deletes``.
-
-    Snapshots every touched slot first (:func:`_snapshot`), then commits each plan
-    (:func:`_commit`) and removes each deleted ``(module, local name)`` slot with its
-    record. On any ``BaseException`` (a failed ``copy_``, CUDA OOM, ``KeyboardInterrupt``)
-    every started step is rolled back, last first, and the exception re-raised: values are
-    restored bit-exactly through ``write`` (under ``no_grad``), the same record objects
-    (drift baselines included), ``requires_grad``, and a deleted slot's object, dict
-    position and non-persistent flag. Parameter objects are never replaced, so optimizers
-    stay valid. If the rollback itself fails, :class:`~arah.errors.RollbackError` (chained
-    to the original exception) names every slot not restored in its ``path``.
-
-    Returns the new records, one per plan. ``write`` copies values into a tensor (None:
-    :func:`_write_values`, looked up at call time). Peak memory: on top of the plans'
-    materialized values (which the caller holds), one CPU copy of every tensor a plan
-    overwrites, held until the batch completes; untouched tensors, tied alias slots and
-    deleted slots are not copied. Walks nothing: cost is linear in the batch.
-    """
-    snaps = _snapshot(plans, deletes)
-    return _apply_snapshotted(snaps, plans, deletes, write)
+    """Apply a batch atomically and return its records (``with _atomic(...)`` and an empty
+    body; same guarantees and peak memory, held until it returns)."""
+    with _atomic(plans, deletes, name=name) as tx:
+        return tx.records
 
 
 def install_record(
@@ -988,7 +1065,9 @@ def install_record(
     The tensor object, its device and its ``requires_grad`` are kept (values are copied
     under ``no_grad``), so optimizers and compiled graphs holding it stay valid. Its kind,
     shape and dtype must equal ``kind`` and ``recipe.spec``. Sets the drift baseline and
-    returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch.
+    returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch. Atomic:
+    a failure while writing (or an interrupt) leaves the tensor and every record as they
+    were (it holds a CPU copy of the tensor meanwhile).
 
     ``root`` (required) is the model that contains ``owner``. A tied tensor gets exactly one
     record: the records of every other slot under ``root`` holding the same object are
@@ -1011,7 +1090,9 @@ def install_record(
         derivation,
     )
     p.budget = _check_budget(budget)
-    return _commit(p)
+    p.name = f"{type(owner).__name__}.{local_name}"
+    p.values = recipe.materialize(budget=p.budget)  # before anything is written
+    return _apply_batch([p], name="install_record")[0]
 
 
 def _unwrap(model: nn.Module) -> nn.Module:
@@ -1178,7 +1259,7 @@ def author(
     with exact_fp(user_code=user):  # one FTZ probe on entry and one on exit for the batch
         for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
             p.values = p.recipe.materialize(budget=p.budget)
-    _apply_batch(plans)
+    _apply_batch(plans, name="author")
 
 
 # --------------------------------------------------------------------------- Module

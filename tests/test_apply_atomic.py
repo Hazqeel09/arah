@@ -1,10 +1,15 @@
-"""Atomic batch apply with rollback: a failure at any step leaves the model as it was."""
+"""Atomic batch apply with rollback: a failure at any step leaves the model as it was.
+
+Failures are injected without any arah seam: ``torch.Tensor.copy_`` is patched for the
+model's own tensors only, or a ``__torch_function__`` Parameter subclass raises on it.
+"""
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from typing import Any
+from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
 import torch
@@ -12,13 +17,15 @@ from torch import nn
 
 import arah
 from arah import module as module_mod
+from arah.checkpoint import load, save
 from arah.drift import drift
-from arah.errors import AuthoringError, RollbackError
+from arah.errors import AuthoringError, CheckpointError, RollbackError
 from arah.module import (
     BufferDecl,
     WeightDecl,
     WeightRecord,
     _apply_batch,
+    _atomic,
     _Plan,
     _plan_decl,
     _slot_index,
@@ -26,10 +33,11 @@ from arah.module import (
     audit,
     author,
     buffer,
+    install_record,
     records,
     weight,
 )
-from arah.recipe import eye, full
+from arah.recipe import Recipe, eye, full
 from arah.tensor_id import digest
 
 
@@ -121,32 +129,38 @@ def _assert_restored(m: nn.Module, before: dict[str, Any], audit_before: Any) ->
     assert drift(m, full=False) == []
 
 
-def _copy(t: torch.Tensor, values: torch.Tensor) -> None:
-    with torch.no_grad():
-        t.copy_(values)
+_REAL_COPY = torch.Tensor.copy_
 
 
-class _FailOn:
-    """A ``write`` seam that raises ``exc`` on every call whose 1-based number ``fail`` accepts."""
+class _CopyFails:
+    """Patch ``torch.Tensor.copy_`` so that, counting only copies into ``m``'s own tensors,
+    every call whose 1-based number ``fail`` accepts raises ``exc`` (other copies pass)."""
 
     def __init__(
-        self, fail: Callable[[int], bool], exc: type[BaseException] = RuntimeError
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        m: nn.Module,
+        fail: Callable[[int], bool],
+        exc: type[BaseException] = RuntimeError,
     ) -> None:
         self.calls = 0
-        self.fail = fail
-        self.exc = exc
+        self.targets = {id(t) for _, t in _slots(m)}
 
-    def __call__(self, t: torch.Tensor, values: torch.Tensor) -> None:
-        self.calls += 1
-        if self.fail(self.calls):
-            raise self.exc(f"injected write failure #{self.calls}")
-        _copy(t, values)
+        def copy_(t: torch.Tensor, src: torch.Tensor, non_blocking: bool = False) -> Any:
+            if id(t) in self.targets:
+                self.calls += 1
+                if fail(self.calls):
+                    raise exc(f"injected copy_ failure #{self.calls}")
+            return _REAL_COPY(t, src, non_blocking)
+
+        monkeypatch.setattr(torch.Tensor, "copy_", copy_)
 
 
 def _plans(m: nn.Module, entries: dict[str, WeightDecl | BufferDecl]) -> list[_Plan]:
     index = _slot_index(m)
     plans = [_plan_decl(index, m, n, d) for n, d in entries.items()]
-    for p in plans:
+    for n, p in zip(entries, plans, strict=True):
+        p.name = n
         p.values = p.recipe.materialize(budget=p.budget)
     return plans
 
@@ -160,9 +174,8 @@ def test_author_batch_mid_copy_failure_restores_everything(
     audit_before = audit(m)
     before = _state(m)
     params = dict(m.named_parameters(remove_duplicate=False))
-    seam = _FailOn(lambda n: n == k)
-    monkeypatch.setattr(module_mod, "_write_values", seam)
-    with pytest.raises(RuntimeError, match=f"injected write failure #{k}$"):
+    seam = _CopyFails(monkeypatch, m, lambda n: n == k)
+    with pytest.raises(RuntimeError, match=f"injected copy_ failure #{k}$"):
         author(m, _batch())
     monkeypatch.undo()
     assert seam.calls == 2 * k  # k writes (the k-th failed), then k restores
@@ -170,22 +183,63 @@ def test_author_batch_mid_copy_failure_restores_everything(
     _assert_restored(m, before, audit_before)
 
 
+class _FailingCopy(nn.Parameter):
+    """A Parameter whose ``copy_`` raises on the calls numbered in ``fail_on``."""
+
+    fail_on: ClassVar[set[int]] = set()
+    calls: ClassVar[int] = 0
+
+    @classmethod
+    def __torch_function__(cls, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        if func is torch.Tensor.copy_:
+            cls.calls += 1
+            if cls.calls in cls.fail_on:
+                raise RuntimeError(f"injected copy_ failure #{cls.calls}")
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+@pytest.mark.parametrize("fail_on", [{1}, {1, 2}])
+def test_torch_function_parameter_copy_failure(fail_on: set[int]) -> None:
+    m = nn.Module()
+    m.a = nn.Parameter(torch.zeros(3))
+    m.b = _FailingCopy(torch.arange(3.0))
+    m.c = nn.Parameter(torch.ones(2))
+    before = _state(m)
+    _FailingCopy.calls, _FailingCopy.fail_on = 0, fail_on
+    entries: dict[str, WeightDecl | BufferDecl] = {
+        "a": _decl(1.0, (3,)),
+        "b": _decl(2.0, (3,)),
+        "c": _decl(3.0, (2,)),
+    }
+    if fail_on == {1}:  # the apply fails on b; a is restored
+        with pytest.raises(RuntimeError, match="#1"):
+            author(m, entries)
+        assert _state(m) == before
+    else:  # b's restore fails too: only b is named, a is restored
+        with pytest.raises(RollbackError) as info:
+            author(m, entries)
+        assert info.value.path == "b"
+        assert digest(m.a) == before["slots"][0][2]
+    assert records(m) == {}
+
+
 def test_partly_written_tensor_is_restored(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
-    """A write that changes part of the tensor and then fails is still undone."""
+    """A copy that changes part of the tensor and then fails is still undone."""
     m = net
     audit_before = audit(m)
     before = _state(m)
+    targets = {id(t) for _, t in _slots(m)}
     calls = [0]
 
-    def half_write(t: torch.Tensor, values: torch.Tensor) -> None:
-        calls[0] += 1
-        if calls[0] == 2:
-            with torch.no_grad():
+    def half_copy(t: torch.Tensor, src: torch.Tensor, non_blocking: bool = False) -> Any:
+        if id(t) in targets:
+            calls[0] += 1
+            if calls[0] == 2:
                 t.view(-1)[0] = 123.0
-            raise RuntimeError("CUDA out of memory (injected)")
-        _copy(t, values)
+                raise RuntimeError("CUDA out of memory (injected)")
+        return _REAL_COPY(t, src, non_blocking)
 
-    monkeypatch.setattr(module_mod, "_write_values", half_write)
+    monkeypatch.setattr(torch.Tensor, "copy_", half_copy)
     with pytest.raises(RuntimeError, match="out of memory"):
         author(m, _batch())
     monkeypatch.undo()
@@ -226,15 +280,77 @@ def test_failure_at_any_commit_step_restores(
     _assert_restored(m, before, audit_before)
 
 
-def test_keyboard_interrupt_mid_batch_rolls_back(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_keyboard_interrupt_mid_batch_rolls_back(
+    monkeypatch: pytest.MonkeyPatch, net: Net, exc: type[BaseException]
+) -> None:
     m = net
     audit_before = audit(m)
     before = _state(m)
-    monkeypatch.setattr(module_mod, "_write_values", _FailOn(lambda n: n == 4, KeyboardInterrupt))
-    with pytest.raises(KeyboardInterrupt):
+    _CopyFails(monkeypatch, m, lambda n: n == 4, exc)
+    with pytest.raises(exc):
         author(m, _batch())
     monkeypatch.undo()
     _assert_restored(m, before, audit_before)
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_interrupt_with_failed_rollback_stays_an_interrupt(
+    monkeypatch: pytest.MonkeyPatch, net: Net, exc: type[BaseException]
+) -> None:
+    """An ``except Exception`` must never swallow Ctrl-C, even when the rollback fails."""
+    m = net
+    _CopyFails(monkeypatch, m, lambda n: n >= 3, exc)
+
+    def guarded() -> None:
+        try:
+            author(m, _batch())
+        except Exception:  # the point: this must not catch the interrupt
+            pytest.fail("an interrupt was converted into an Exception")
+
+    with pytest.raises(exc) as info:
+        guarded()
+    monkeypatch.undo()
+    err = info.value
+    assert str(err) == "injected copy_ failure #3"  # the original interrupt itself
+    assert any("RollbackError" in n and "head.weight, b, a" in n for n in err.__notes__)
+    assert isinstance(err.__context__, RollbackError)
+    assert err.__context__.path == "head.weight, b, a"
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_interrupt_during_restore_ends_as_interrupt(
+    monkeypatch: pytest.MonkeyPatch, net: Net, exc: type[BaseException]
+) -> None:
+    """A second Ctrl-C while restoring one slot: every other slot is still restored."""
+    m = net
+    before = {n: digest(t) for n, t in _slots(m)}
+    raw = _raw_records(m)
+    seen: Counter[int] = Counter()
+
+    def copy_(t: torch.Tensor, src: torch.Tensor, non_blocking: bool = False) -> Any:
+        seen[id(t)] += 1
+        if t is m.lin.bias and seen[id(t)] == 1:
+            raise RuntimeError("injected apply failure")
+        if t is m.b and seen[id(t)] == 2:
+            raise exc("interrupted while restoring")
+        return _REAL_COPY(t, src, non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
+    with pytest.raises(exc) as info:
+        author(m, _batch())
+    monkeypatch.undo()
+    err = info.value
+    assert str(err) == "interrupted while restoring"
+    rb = err.__cause__
+    assert isinstance(rb, RollbackError)
+    assert rb.path == "b"
+    assert isinstance(rb.__cause__, RuntimeError)
+    assert str(rb.__cause__) == "injected apply failure"
+    assert any("RollbackError" in n for n in err.__notes__)
+    after = {n: digest(t) for n, t in _slots(m)}
+    assert {n for n in before if before[n] != after[n]} == {"b"}
+    assert _raw_records(m) == raw
 
 
 def test_apply_batch_with_deletes_succeeds(net: Net) -> None:
@@ -311,7 +427,7 @@ def test_optimizer_still_valid_after_rollback(monkeypatch: pytest.MonkeyPatch, n
         if p.requires_grad:
             p.grad = torch.ones_like(p)
     old = {n: p.detach().clone() for n, p in m.named_parameters()}
-    monkeypatch.setattr(module_mod, "_write_values", _FailOn(lambda n: n == 3))
+    _CopyFails(monkeypatch, m, lambda n: n == 3)
     with pytest.raises(RuntimeError, match="injected"):
         author(m, _batch())
     monkeypatch.undo()
@@ -324,7 +440,7 @@ def test_optimizer_still_valid_after_rollback(monkeypatch: pytest.MonkeyPatch, n
 
 def test_rollback_failure_raises_rollback_error(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
     m = net
-    monkeypatch.setattr(module_mod, "_write_values", _FailOn(lambda n: n >= 3))
+    _CopyFails(monkeypatch, m, lambda n: n >= 3)
     with pytest.raises(RollbackError) as info:
         author(m, _batch())
     monkeypatch.undo()
@@ -332,8 +448,9 @@ def test_rollback_failure_raises_rollback_error(monkeypatch: pytest.MonkeyPatch,
     assert err.code == "edit.rollback"
     assert err.path == "head.weight, b, a"  # the started steps, undone in reverse order
     assert isinstance(err.__cause__, RuntimeError)
-    assert str(err.__cause__) == "injected write failure #3"
-    assert "injected write failure #3" in str(err)
+    assert str(err.__cause__) == "injected copy_ failure #3"
+    assert "injected copy_ failure #3" in str(err)
+    assert str(err).startswith("author: ")
 
 
 def test_rollback_failure_restores_what_it_can(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
@@ -343,15 +460,15 @@ def test_rollback_failure_restores_what_it_can(monkeypatch: pytest.MonkeyPatch, 
     raw = _raw_records(m)
     seen: Counter[int] = Counter()
 
-    def seam(t: torch.Tensor, values: torch.Tensor) -> None:
+    def copy_(t: torch.Tensor, src: torch.Tensor, non_blocking: bool = False) -> Any:
         seen[id(t)] += 1
         if t is m.lin.bias and seen[id(t)] == 1:
             raise RuntimeError("injected apply failure")
         if t is m.b and seen[id(t)] == 2:
             raise RuntimeError("injected restore failure")
-        _copy(t, values)
+        return _REAL_COPY(t, src, non_blocking)
 
-    monkeypatch.setattr(module_mod, "_write_values", seam)
+    monkeypatch.setattr(torch.Tensor, "copy_", copy_)
     with pytest.raises(RollbackError) as info:
         author(m, _batch())
     monkeypatch.undo()
@@ -389,6 +506,103 @@ def test_successful_batch_returns_records_and_keeps_objects(net: Net) -> None:
     assert drift(m) == []
 
 
+# ---- the _atomic context manager (the primitive transactions and checkout use)
+
+
+def test_atomic_body_exception_rolls_back_after_successful_apply(net: Net) -> None:
+    m = net
+    audit_before = audit(m)
+    before = _state(m)
+    tx = _atomic(_plans(m, _batch()), [(m, "cache")], name="edit")
+
+    def failing_check() -> None:
+        with tx:
+            assert tx.records[0].recipe.why == "set 7.0"
+            assert digest(m.a) != before["slots"][0][2]  # applied
+            raise ValueError("check failed")
+
+    with pytest.raises(ValueError, match="check failed"):
+        failing_check()
+    assert tx.state == "rolled_back"
+    assert tx.records == []
+    _assert_restored(m, before, audit_before)
+
+
+def test_atomic_explicit_rollback_with_reason(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
+    m = net
+    audit_before = audit(m)
+    before = _state(m)
+    with _atomic(_plans(m, _batch()), name="edit") as tx:
+        tx.rollback("the ref moved (lost CAS)")
+        assert tx.state == "rolled_back"
+        tx.rollback("again")  # a second rollback is a no-op
+    _assert_restored(m, before, audit_before)
+    # an explicit rollback whose restore fails raises RollbackError naming the reason
+    _CopyFails(monkeypatch, m, lambda n: n > 5)  # the 5 applies pass, every restore fails
+    with _atomic(_plans(m, _batch()), name="edit") as tx, pytest.raises(RollbackError) as info:
+        tx.rollback("audit failed")
+    monkeypatch.undo()
+    assert "edit: rolling back (audit failed) failed" in str(info.value)
+    assert info.value.__cause__ is None
+    assert info.value.path == "scale, lin.bias, head.weight, b, a"
+
+
+def test_atomic_exit_and_reuse_are_safe(net: Net) -> None:
+    m = net
+    tx = _atomic(_plans(m, {"a": _decl(1.0, (3, 3))}), name="edit")
+    with tx:
+        pass
+    assert tx.state == "closed"
+    after = _state(m)
+    tx.__exit__(None, None, None)  # a repeated exit does nothing
+    tx.__exit__(ValueError, ValueError("late"), None)
+    assert _state(m) == after
+    with pytest.raises(AuthoringError, match="nothing to roll back"):
+        tx.rollback("too late: the snapshots are gone")
+    with pytest.raises(AuthoringError, match="only once"):
+        tx.__enter__()
+    assert _state(m) == after
+    assert records(m)["a"].recipe.why == "set 1.0"
+
+
+def test_install_record_is_atomic(monkeypatch: pytest.MonkeyPatch, net: Net) -> None:
+    m = net
+    audit_before = audit(m)
+    before = _state(m)
+    r = Recipe.of(full(6.0), why="six", author="bob", dtype=torch.float32, shape=(3, 3))
+
+    def broken(*args: object) -> WeightRecord:
+        raise OSError("injected")
+
+    monkeypatch.setattr(module_mod, "_make_record", broken)
+    with pytest.raises(OSError, match="injected"):  # after the copy: the values must come back
+        install_record(m.head, "weight", r, (), "parameter", root=m)
+    monkeypatch.undo()
+    _assert_restored(m, before, audit_before)
+
+
+class Small(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.x = weight(full(1.0), why="one", author="alice", shape=(2,))
+        self.y = weight(full(2.0), why="two", author="alice", shape=(2,))
+
+
+def test_checkpoint_load_write_failure_is_reported_partial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    save(Small(), tmp_path / "c")
+    m = Small()
+    author(m, {"x": _decl(5.0, (2,)), "y": _decl(5.0, (2,))})
+    _CopyFails(monkeypatch, m, lambda n: n == 2)
+    with pytest.raises(CheckpointError, match="model partly loaded") as info:
+        load(m, tmp_path / "c")
+    monkeypatch.undo()
+    assert info.value.code == "checkpoint.partial"
+    assert info.value.path in {"x", "y"}
+    assert isinstance(info.value.__cause__, RuntimeError)
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("k", [1, 3, 5])
@@ -397,7 +611,7 @@ def test_cuda_rollback(monkeypatch: pytest.MonkeyPatch, net: Net, k: int) -> Non
     assert drift(m) == []
     audit_before = audit(m)
     before = _state(m)
-    monkeypatch.setattr(module_mod, "_write_values", _FailOn(lambda n: n == k))
+    _CopyFails(monkeypatch, m, lambda n: n == k)
     with pytest.raises(RuntimeError, match="injected"):
         author(m, _batch())
     monkeypatch.undo()
