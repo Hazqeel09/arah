@@ -1,9 +1,9 @@
 """Composite constructions: block, kron, givens, dft.
 
 ``block`` and ``kron`` are exact (index copies and one IEEE multiply per element).
-``givens`` and ``dft`` evaluate cosines and sines, so they set ``transcendental = True``:
-their values come from the platform's math library and may differ in the last bit across
-machines or torch builds.
+``givens`` and ``dft`` need cosines and sines; they use correctly rounded values computed
+in pure Python (:mod:`arah.recipe._crtrig`), never the platform math library, so they are
+bit-identical on every machine and are not ``transcendental``.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Any, ClassVar, Literal
 import torch
 
 from arah.errors import RecipeError
+from arah.recipe._crtrig import cr_cos_sin, cr_cos_sin_turns
 from arah.recipe.base import (
     MAX_NODES,
     Construction,
@@ -297,13 +298,13 @@ class Givens(Construction):
     """``(n, n)`` Givens rotation in the plane ``(i, j)``.
 
     The identity except ``G[i, i] = G[j, j] = c``, ``G[i, j] = -s`` and ``G[j, i] = s`` with
-    ``c = math.cos(angle)`` and ``s = math.sin(angle)`` (Python's libm, one call each), so
-    ``G @ x`` rotates the ``(x_i, x_j)`` components by ``angle`` (counter-clockwise when
-    ``i < j``). ``i != j``; ``angle`` must be finite. Transcendental.
+    ``c`` and ``s`` the correctly rounded float64 cosine and sine of ``angle`` (taken
+    exactly), so they are the same bits on every machine; ``G @ x`` rotates the
+    ``(x_i, x_j)`` components by ``angle`` (counter-clockwise when ``i < j``). ``i != j``;
+    ``angle`` must be finite.
     """
 
     kind: ClassVar[str] = "givens"
-    transcendental: ClassVar[bool] = True
     n: int
     i: int
     j: int
@@ -331,7 +332,7 @@ class Givens(Construction):
         return (self.n, self.n)
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        c, s = math.cos(self.angle), math.sin(self.angle)
+        c, s = cr_cos_sin(self.angle)
         out = _f64(shape)
         idx = torch.arange(self.n, device="cpu")
         out[idx, idx] = 1.0
@@ -373,19 +374,20 @@ class Dft(Construction):
 
     ``F[j, k] = exp(-2πi·jk/n)``, so ``part="real"`` is ``cos(θ)`` and ``part="imag"`` is
     ``-sin(θ)`` with ``θ = 2*pi*r/n`` where ``r = (j*k) % n`` is reduced with exact integer
-    arithmetic first (so large ``jk`` lose nothing). ``θ`` is computed in float64 as
-    ``(2*pi*r)/n``, and cos/sin come from torch float64 on CPU, evaluated once per residue
-    ``r`` and gathered, so entries with equal residues are bit-identical (``F`` is exactly
-    symmetric).
+    arithmetic first (so large ``jk`` lose nothing). Each value is the correctly rounded
+    float64 cos/sin of the exact angle ``2*pi*r/n`` (pure Python, see
+    :mod:`arah.recipe._crtrig`), computed once per residue (folded to the first octant by
+    exact symmetries) and gathered, so ``F`` is bit-identical on every machine and exactly
+    symmetric. Exact values stay exact: ``r = 0`` gives ``1`` and ``0``, quarter turns give
+    exact zeros and ones (``+0.0``, never ``-0.0``).
 
     ``norm="backward"`` (numpy's default) leaves ``F`` unscaled. ``norm="ortho"`` multiplies
-    every entry by the single Python float ``1 / math.sqrt(n)``, computed once: one rounding
-    per entry on top of the cos/sin value. ``n = 0`` gives a ``(0, 0)`` matrix.
-    Transcendental.
+    every entry by the single Python float ``1 / math.sqrt(n)`` (correctly rounded sqrt and
+    divide, computed once): one more IEEE rounding per entry, identical everywhere.
+    ``n = 0`` gives a ``(0, 0)`` matrix.
     """
 
     kind: ClassVar[str] = "dft"
-    transcendental: ClassVar[bool] = True
     n: int
     part: Literal["real", "imag"]
     norm: Literal["backward", "ortho"] = "backward"
@@ -405,9 +407,9 @@ class Dft(Construction):
         out = _f64(shape)
         if n == 0:
             return out
-        r = torch.arange(n, dtype=torch.float64, device="cpu")
-        theta = (2 * math.pi) * r / n  # r < 2**53, so exact as float64; two roundings
-        table = torch.cos(theta) if self.part == "real" else -torch.sin(theta)
+        pairs = [cr_cos_sin_turns(r, n) for r in range(n)]  # cached per reduced angle
+        vals = [c for c, _ in pairs] if self.part == "real" else [0.0 - s for _, s in pairs]
+        table = torch.tensor(vals, dtype=torch.float64, device="cpu")
         if self.norm == "ortho":
             table = table * (1 / math.sqrt(n))
         idx = torch.arange(n, dtype=torch.int64, device="cpu")

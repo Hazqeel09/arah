@@ -93,3 +93,13 @@ def make_closure() -> object:
 def unregistered(shape: tuple[int, ...]) -> torch.Tensor:
     """A real module-level function that is deliberately not registered."""
     return torch.zeros(shape, dtype=torch.float64)
+
+
+def make_real_closure() -> object:
+    """Return a true closure over a local variable."""
+    value = 1.0
+
+    def inner(shape: tuple[int, ...]) -> torch.Tensor:
+        return torch.full(shape, value, dtype=torch.float64)
+
+    return inner

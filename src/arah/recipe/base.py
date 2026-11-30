@@ -13,9 +13,10 @@ Contracts every construction obeys:
   the subclass's ``_evaluate`` and verifies the result is exactly that shape, float64, CPU,
   contiguous and not requiring grad. Only exact elementwise/indexing ops are used
   (no matmul, no reductions), so values are bit-identical on every machine. The exceptions
-  are flagged per kind: ``transcendental`` kinds use the platform math library and
-  ``user_code`` kinds run user functions; a rebuild is guaranteed bit-exact only for trees
-  with neither flag (:attr:`Construction.rebuild_bit_exact`).
+  are flagged per kind: ``transcendental`` kinds would use the platform math library (no
+  built-in kind does: ``givens`` and ``dft`` use correctly rounded pure-Python cos/sin)
+  and ``user_code`` kinds run user functions; a rebuild is guaranteed bit-exact only for
+  trees with neither flag (:attr:`Construction.rebuild_bit_exact`).
 * **Equality.** Two constructions are equal iff their canonical JSON is identical: equal
   structure and bit-identical floats (``0.0 != -0.0``; every NaN equals every NaN, matching
   the canonical JSON NaN policy). Constructions are hashable.
@@ -40,6 +41,7 @@ import numpy as np
 import torch
 
 from arah._canonical import canonical_dumps
+from arah._nan import canonicalize_nan
 from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
 
 __all__ = [
@@ -306,7 +308,9 @@ class Construction(ABC):
 
     kind: ClassVar[str]
     transcendental: ClassVar[bool] = False
-    """True for kinds whose values come from the platform math library (cos, sin...)."""
+    """True for kinds whose values come from the platform math library, which may differ in
+    the last bit across machines. No built-in kind sets it (``givens``/``dft`` compute
+    correctly rounded values in pure Python); it exists for kinds that cannot."""
     user_code: ClassVar[bool] = False
     """True for kinds whose values come from user code arah cannot vouch for."""
 
@@ -474,10 +478,7 @@ class Construction(ABC):
                 f"construction {self.kind!r} broke the evaluate contract: expected a "
                 f"float64 cpu contiguous tensor of shape {s} without grad, got {desc}"
             )
-        nan = out.isnan()
-        if bool(nan.any()):  # out of place: never mutate storage _evaluate may share
-            out = torch.where(nan, math.nan, out)
-        return out
+        return canonicalize_nan(out)  # out of place: never mutates storage _evaluate shares
 
     # ---- equality
 
@@ -495,6 +496,10 @@ class Construction(ABC):
 
     def __hash__(self) -> int:
         return hash(self._identity())
+
+    def _repr_pretty_(self, p: Any, cycle: bool) -> None:
+        """IPython/hypothesis pretty printing: the plain repr (never walks dataclass fields)."""
+        p.text(repr(self))
 
     # ---- operators
 

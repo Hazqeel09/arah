@@ -29,6 +29,7 @@ from arah.recipe import (
     to_json,
     zeros,
 )
+from arah.recipe._crtrig import cr_cos_sin, cr_cos_sin_turns
 
 EPS = float(np.finfo(np.float64).eps)
 finite = st.floats(-1e100, 1e100, width=64)  # products stay finite
@@ -172,7 +173,9 @@ def test_givens_orthogonal(n: int, i: int, j: int, angle: float) -> None:
     g = givens(n, i, j, angle).evaluate((n, n))
     gram = (g.T @ g).numpy()
     np.testing.assert_allclose(gram, np.eye(n), rtol=0, atol=4 * EPS)
-    c, s = math.cos(angle), math.sin(angle)
+    c, s = cr_cos_sin(angle)  # correctly rounded (checked against mpmath in test_crtrig)
+    assert abs(c - math.cos(angle)) <= math.ulp(c)
+    assert abs(s - math.sin(angle)) <= math.ulp(s)
     ref = torch.zeros((n, n), dtype=torch.float64)
     for r in range(n):
         for k in range(n):
@@ -222,22 +225,18 @@ def test_dft_angle_reduction_exact() -> None:
     n = 10**4
     re = dft(n, "real", "backward").evaluate((n, n))
     im = dft(n, "imag", "backward").evaluate((n, n))
-    # Reference table: torch float64 cos/sin of 2*pi*r/n for every residue r (same op order).
-    r = torch.arange(n, dtype=torch.float64)
-    angles = (2 * math.pi) * r / n
-    cos_t, sin_t = torch.cos(angles), torch.sin(angles)
     rng = np.random.default_rng(0)
-    entries = [(n - 1, n - 1), (9999, 9998), (5000, 2), (1, 1), (0, 7), (7, 0)]
+    entries = [(n - 1, n - 1), (9999, 9998), (5000, 2), (1, 1), (0, 7), (7, 0), (2500, 1)]
     entries += [tuple(int(v) for v in rng.integers(0, n, 2)) for _ in range(200)]
     for j, k in entries:
-        res = (j * k) % n
+        res = (j * k) % n  # the exact integer residue, never a float j*k
+        c, s = cr_cos_sin_turns(res, n)
+        assert re[j, k].item() == c
+        assert im[j, k].item() == 0.0 - s
         ref = 2 * math.pi * res / n
-        assert ref == float(angles[res])
-        assert re[j, k].item() == cos_t[res].item()
-        assert im[j, k].item() == -sin_t[res].item()
-        # Within one ulp of the libm value (torch's vectorized cos is accurate to 1 ulp).
-        assert abs(re[j, k].item() - math.cos(ref)) <= math.ulp(math.cos(ref)) + 1e-300
-        assert abs(im[j, k].item() + math.sin(ref)) <= math.ulp(math.sin(ref)) + 1e-300
+        assert abs(c - math.cos(ref)) <= 4 * math.ulp(1.0)
+    assert im[2500, 1].item() == -1.0  # quarter turn: exact
+    assert re[2500, 1].item() == 0.0
     # Entries with equal residues are bit-identical (the matrix is exactly symmetric).
     assert torch.equal(_bits(re), _bits(re.T))
     del re, im
@@ -269,8 +268,11 @@ def test_dft_ortho_single_scale() -> None:
 def test_transcendental_flags() -> None:
     from arah.recipe import FromFunction, Imported
 
-    assert Givens.transcendental is True
-    assert Dft.transcendental is True
+    # Correctly rounded in pure Python: portable, so not transcendental.
+    assert Givens.transcendental is False
+    assert Dft.transcendental is False
+    assert givens(3, 0, 1, 0.5).rebuild_bit_exact
+    assert dft(4, "imag").rebuild_bit_exact
     assert Block.transcendental is False
     assert Kron.transcendental is False
     assert Imported.transcendental is False

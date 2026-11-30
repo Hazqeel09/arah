@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib
 import inspect
 import math
 import sys
 import types
+from pathlib import Path
+from typing import ClassVar
 
 import pytest
 import torch
@@ -127,7 +130,9 @@ def test_from_function_json_strict() -> None:
 )
 def test_from_json_never_imports_named_modules(module: str, qualname: str) -> None:
     before = set(sys.modules)
-    with pytest.raises(RecipeError, match="is not registered in this process"):
+    with pytest.raises(
+        RecipeError, match=r"not registered in this process|dotted Python identifier"
+    ):
         from_json(_ff_json(module, qualname))
     assert set(sys.modules) == before
     assert "arah_never_imported_zq81" not in sys.modules
@@ -157,19 +162,70 @@ def test_from_function_requires_registration() -> None:
     assert register_function is weight_function
 
 
-def test_weight_function_reregistration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_weight_function_reregistration_latest_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ext, "_FUNCTIONS", dict(ext._FUNCTIONS))
-    assert weight_function(_funcs.ramp) is _funcs.ramp  # idempotent
-    # A different function object under the same key raises.
-    clone = types.FunctionType(_funcs.ramp.__code__, _funcs.ramp.__globals__, "ramp")
-    clone.__qualname__ = "ramp"
+    key = f"{_funcs.__name__}:ramp"
+    old_node = from_function(_funcs.ramp, (2,))
+    assert weight_function(_funcs.ramp) is _funcs.ramp  # same object: no-op
+    # A different function object under the same key replaces the entry.
+    clone = types.FunctionType(
+        _funcs.ramp.__code__, _funcs.ramp.__globals__, "ramp", _funcs.ramp.__defaults__
+    )
     clone.__module__ = _funcs.__name__
-    with pytest.raises(RecipeError, match="already registered"):
-        weight_function(clone)
-    # The same object with a different source hash raises.
+    assert weight_function(clone) is clone
+    assert ext._FUNCTIONS[key][0] is clone
+    with pytest.raises(RecipeError, match=f"stale reference: {key} was re-registered"):
+        from_function(_funcs.ramp, (2,))
+    assert from_function(clone, (2,)).evaluate((2,)).tolist() == [0.0, 1.0]
+    assert old_node.evaluate((2,)).tolist() == [0.0, 1.0]  # built nodes keep working
+    # Even a changed source hash replaces (latest wins).
     monkeypatch.setattr(inspect, "getsource", lambda fn: "changed\n")
-    with pytest.raises(RecipeError, match="already registered"):
-        weight_function(_funcs.ramp)
+    weight_function(_funcs.ramp)
+    assert ext._FUNCTIONS[key] == (_funcs.ramp, hashlib.sha256(b"changed\n").hexdigest())
+    with pytest.raises(RecipeError, match="source_sha256"):
+        from_json(to_json(old_node))
+
+
+_RELOAD_SRC = """
+import torch
+from arah.recipe import weight_function
+
+
+@weight_function
+def made(shape):
+    return torch.full(shape, {value}, dtype=torch.float64)
+"""
+
+
+def test_reload_fixture_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "arah_reload_fixture_k27"
+    path = tmp_path / f"{name}.py"
+    path.write_text(_RELOAD_SRC.format(value="1.0"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(ext, "_FUNCTIONS", dict(ext._FUNCTIONS))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    try:
+        mod = importlib.import_module(name)
+        old = from_function(mod.made, (2,))
+        old_json = to_json(old)
+        # A plain reload works: a new object replaces the entry, same hash.
+        mod = importlib.reload(mod)
+        assert from_json(old_json) == old
+        with pytest.raises(RecipeError, match="stale reference"):
+            from_function(old.fn, (2,))
+        # Edit and reload: old nodes keep the old hash; old JSON fails the drift check.
+        path.write_text(_RELOAD_SRC.format(value="2.50"))
+        mod = importlib.reload(mod)
+        assert old.source_sha256 == old_json["params"]["source_sha256"]
+        assert old.evaluate((2,)).tolist() == [1.0, 1.0]
+        with pytest.raises(RecipeError, match="changed"):
+            from_json(old_json)
+        fresh = from_function(mod.made, (2,))
+        assert fresh.source_sha256 != old.source_sha256
+        assert fresh.evaluate((2,)).tolist() == [2.5, 2.5]
+        assert from_json(to_json(fresh)) == fresh
+    finally:
+        sys.modules.pop(name, None)
 
 
 def test_from_function_rejects_lambda_and_closure() -> None:
@@ -185,6 +241,25 @@ def test_from_function_rejects_lambda_and_closure() -> None:
         weight_function(math.cos)
     with pytest.raises(RecipeError, match="source"):
         from_function(math.cos, (1,))  # type: ignore[arg-type]
+    # A lambda renamed to look like a def is still a lambda (checked on the code object).
+    renamed = lambda shape: torch.zeros(shape, dtype=torch.float64)  # noqa: E731
+    renamed.__name__ = renamed.__qualname__ = "renamed"
+    with pytest.raises(RecipeError, match="lambda"):
+        weight_function(renamed)
+    # A rewritten __qualname__ is refused.
+    fake = types.FunctionType(_funcs.unregistered.__code__, _funcs.__dict__, "unregistered")
+    fake.__qualname__ = "other_name"
+    with pytest.raises(RecipeError, match="__qualname__ was rewritten"):
+        weight_function(fake)
+    # A closure disguised with a module-level qualname is refused.
+    inner = _funcs.make_real_closure()
+    assert isinstance(inner, types.FunctionType)
+    code = inner.__code__.replace(co_qualname="inner")
+    disguised = types.FunctionType(code, _funcs.__dict__, "inner", None, inner.__closure__)
+    assert "<locals>" not in disguised.__qualname__
+    assert disguised.__closure__ is not None
+    with pytest.raises(RecipeError, match="closure"):
+        weight_function(disguised)
     ns: dict[str, object] = {"__name__": "__main__"}
     exec("import torch\ndef f(shape):\n    return torch.zeros(shape, dtype=torch.float64)\n", ns)
     with pytest.raises(RecipeError, match="__main__"):
@@ -219,7 +294,21 @@ def test_from_function_wrong_dtype_or_shape_raises() -> None:
 
 
 def test_from_function_user_code_flag() -> None:
-    from arah.recipe import Construction, dft
+    from arah.recipe import Construction
+
+    @dataclasses.dataclass(frozen=True, eq=False)
+    class Libm(Construction):  # not registered: a stand-in for a platform-libm kind
+        kind: ClassVar[str] = "libm_probe"
+        transcendental: ClassVar[bool] = True
+
+        def _shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...] | None:
+            return (3, 3)
+
+        def _evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.float64)
+
+        def params(self) -> dict[str, object]:
+            return {}
 
     assert FromFunction.user_code is True
     assert FromFunction.transcendental is False
@@ -232,7 +321,7 @@ def test_from_function_user_code_flag() -> None:
     assert user.contains_user_code
     assert not user.contains_transcendental
     assert not user.rebuild_bit_exact
-    trans = 2.0 * (eye(3) + dft(3, "real"))
+    trans = 2.0 * (eye(3) + Libm())
     assert trans.contains_transcendental
     assert not trans.contains_user_code
     assert not trans.rebuild_bit_exact
@@ -409,3 +498,71 @@ def test_imported_validation() -> None:
     with pytest.raises(RecipeError, match="expected"):
         c.evaluate((3, 2))
     assert c.shape(None) == (2, 3)
+
+
+def test_imported_repr_and_replace_guard() -> None:
+    import copy
+
+    t = torch.ones(2, 3, dtype=torch.float32)
+    c = imported(t, "blob:a")
+    r = repr(c)
+    assert c.tensor_digest in r
+    assert "shape=(2, 3)" in r
+    assert "torch.float32" in r
+    assert "blob:a" in r
+    with pytest.raises(RecipeError, match=r"dataclasses\.replace is unsupported"):
+        dataclasses.replace(c, source="other")
+    with pytest.raises(RecipeError, match=r"dataclasses\.replace is unsupported"):
+        dataclasses.replace(c)
+    if hasattr(copy, "replace"):
+        with pytest.raises(RecipeError, match="unsupported"):
+            copy.replace(c, source="other")
+
+
+def test_pretty_printing_uses_repr() -> None:
+    from hypothesis.vendor.pretty import pretty
+
+    c = eye(2) + imported(torch.ones(2, 2), "x")
+    assert pretty(c) == repr(c)
+    i = imported(torch.ones(2), "y")
+    assert pretty(i) == repr(i)
+
+
+def test_imported_load_copies_and_digests_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    t = torch.arange(4, dtype=torch.float64)
+    d = to_json(imported(t, "x"))
+    calls: list[int] = []
+    real_digest = tensor_id.digest
+    real_clone = torch.Tensor.clone
+
+    def counting_digest(x: torch.Tensor) -> str:
+        calls.append(0)
+        return real_digest(x)
+
+    clones: list[int] = []
+
+    depth = [0]
+
+    def counting_clone(self: torch.Tensor, *a: object, **k: object) -> torch.Tensor:
+        # Count outermost calls only (a torch function mode may re-dispatch to this patch).
+        if depth[0] == 0:
+            clones.append(0)
+        depth[0] += 1
+        try:
+            return real_clone(self, *a, **k)  # type: ignore[arg-type]
+        finally:
+            depth[0] -= 1
+
+    monkeypatch.setattr(tensor_id, "digest", counting_digest)
+    blob = t.clone()
+    monkeypatch.setattr(torch.Tensor, "clone", counting_clone)
+    back = from_json(d, resolve_import=lambda k: blob)
+    monkeypatch.undo()
+    assert len(calls) == 1
+    assert len(clones) == 1
+    assert torch.equal(back.evaluate((4,)), t)
+    # A corrupted blob is caught by that single digest, reported at params.digest.
+    bad = t.clone()
+    bad[0] = 9.0
+    with pytest.raises(RecipeError, match=r"params\.digest: .*recipe pins digest"):
+        from_json(d, resolve_import=lambda k: bad)
