@@ -156,6 +156,88 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
    - A transfer's reliability under distribution shift uses the weighted-conformal ESS barrier, which refuses to give an interval when the effective sample size is too small.
 5. **Representation-similarity metrics are kept apart from transfer.** Both sources show that geometric similarity (mKNN, CKA) and functional interchangeability come apart. arah will not let a similarity score be reported as evidence of transfer; only a measured transfer with controls counts.
 
+## Phase 7: Knowledge inheritance by reasoning, not training (⬜)
+
+**The goal.** A user hands arah one or more pretrained *donor* models. An LLM, working through arah, reads them and decides which parts are worth keeping, then transplants and compresses those parts into a target. This does the work distillation and quantization do, but through reasoning and closed-form analysis, without a GPU training loop.
+
+**Status in the field.** Every step of this has published precedent; what is missing is the tooling. Examples:
+- Selecting a subset of a larger model's weights: [Xu et al., ICLR 2024](https://arxiv.org/abs/2311.18823).
+- Training-free pruning: Wanda, FLAP, SlimGPT, SliceGPT.
+- Expert pruning: REAP, FN-Prune.
+- Function-preserving growth: Net2Net, LLaMA Pro, MSG.
+- Merging: TIES, DARE, Git Re-Basin.
+
+Each comes as a one-off script. None records which donor weights were used, why, against which controls, or whether the transplanted part still computes what it computed in the donor.
+
+1. **Donor handles: lazy, pinned and bounded.**
+   - `arah.donor.open(path, digest=…, budget_bytes=…)` reads the header only and streams the content digest. It never calls `read_bytes()` on a multi-gigabyte file and never uses `torch.load(weights_only=False)`.
+   - Layout adapters give **logical names** for fused or packed storage (fused QKV, gated MLPs, MoE expert stacks, TorchScript archives), and `reach()` shows what an edit to a packed tensor really touches.
+   - Tied and fused groups are tracked, so a transplant cannot silently break a tie.
+   - `convert(src, to="safetensors")` streams the conversion and records the source digest.
+   - Inside a recipe, `slice_of(imported_lazy(donor, unit), region)` rebuilds transplanted weights from the pinned donor, and blame points into the donor.
+2. **Inspection built for an LLM reader.** `inspect(donor, units=…)` returns a compact, bounded summary of each module: shapes, norms, spectra (power-law α, stable and effective rank), outlier channels, and the same statistics for an entry-shuffled baseline. Everything is labelled *descriptive*, and none of it can back a capability claim.
+3. **Selection records with mandatory controls.**
+   - `select(candidates, signal=…, rule=…, controls=…)` produces a `SelectionRecord` holding:
+     - the donor digest and the unit grammar;
+     - **every** candidate's signal value, not only the winners, so the rule can be re-run;
+     - the rule's source hash;
+     - the calibration-data hash;
+     - forward and backward pass counts;
+     - seeds;
+     - the operator that replaces removed units. MoE gate renormalisation alone swings results by 0.8–8.5 points ([2610.41366](https://arxiv.org/abs/2610.41366)).
+   - Required controls:
+     - **a random selection of the same size, matched per layer;**
+     - **magnitude-only selection**, a classically strong baseline;
+     - **a calibration swap.**
+
+     Selections justified by an LLM reading weights get a blinded, permuted-label control as well ([2611.08070](https://arxiv.org/abs/2611.08070)). Selections justified by SAE features get a random-init-model control ([2501.17727](https://arxiv.org/abs/2501.17727)).
+   - A selection justified only by reading, SAE features or knowledge neurons stays **heuristic** until it beats these controls under the anytime-valid gate.
+4. **Transplants with local-equivalence contracts.** `plan_transplant(...)` followed by `check_local_equivalence(plan, probes=…)` verifies that a transplanted unit, behind its interface maps, computes on probe inputs at the donor's input site what it computed in the donor.
+   - With exact interfaces (identity, permutation, a certified rotation), the claim is **exact**.
+   - With fitted interfaces, it is **empirical**, using n ≥ ⌈ln δ / ln(1−α)⌉ probes (59 at 5%/95%).
+   - Local equivalence is never reported as whole-model quality; that is a separate claim.
+5. **Function-preserving growth with float-level preconditions.** These are *beyond current practice*; the papers state their guarantees over ℝ only. Each transform declares the conditions under which it is exact:
+   - `widen_replicate`: dyadic splits only.
+   - `insert_identity_block`: value-exact but not bit-exact, since −0 + 0 = +0, and inner activations must be finite because 0·∞ = NaN.
+   - `permute_units`: bit-exact only for elementwise operations.
+   - `rotate_residual`: orthogonality certified exactly.
+
+   Initialization-only methods (weight selection, depth up-scaling, Learngene) carry no function claim.
+6. **Compression as recipe steps with exact error.**
+   - The weight-level error is computed **exactly**, since stored floats are dyadic rationals: Frobenius, max, ‖·‖₁ and ‖·‖∞. The spectral norm gets the rigorous upper bound √(‖ΔW‖₁‖ΔW‖∞).
+   - Methods fall into three classes, which are recorded:
+     - closed-form: SVD, round-to-nearest, magnitude;
+     - calibrated: Wanda, ASVD, SVD-LLM, SliceGPT;
+     - fitted: GPTQ, AWQ, SpinQuant. Fitted results are pinned by hash, because BLAS and LAPACK fits are not bit-reproducible.
+   - Function error is empirical and must be measured on probes **disjoint from the calibration set**.
+7. **Merges as multi-parent recipes.** Each records its parents, the per-parent alignment, coefficients and seeds. The alignment step is exact; the averaging is empirical. Before merging, the ensemble-ambiguity identity (Krogh–Vedelsby) shows whether a merge can beat its best parent at all.
+8. **Budgets and roles.**
+   - `with_budget(forward=N)` meters forward passes by instrumentation, not by declaration.
+   - Calibration data is its own dataset role. Using holdout data for calibration is refused, and calibration overlap taints later metrics.
+   - Comparison records mark every arm as *measured* or *cached*, with a cache key and input hash, so cached and measured numbers are never mixed unlabeled.
+   - Information budgets are matched by default. Each arm's inputs are converted from the same parsed source, which is better than common practice in the literature.
+9. **Training-free certification by measurement.**
+   - `certify_training_free(model, run=…)` detects optimizer steps, LBFGS or Adam inner loops, and backward passes during a run. There is no author-settable "zero training" field.
+   - Inference-time optimization is legitimate, but it is labelled *fitted at inference*.
+   - The verdict is `elicited-only` when the donor already had the capability and the target only exposes it, and `inherited` when a capability moves to a target that lacked it. Each verdict is checked against a donor-ceiling arm and a matched-noise floor.
+10. **Signal discipline**, from the formal math catalogue:
+    - Spearman–Brown replicate counts for stable importance scores.
+    - The surrogate-paradox cone (ρ₁² + ρ₂² > 1) before a proxy chain is trusted.
+    - Smith-rule cascades: cheap signals first, expensive ablations last.
+    - Value-of-information stopping.
+    - A χ²/ESS Goodhart bound on top-k proxy selection.
+11. **Rationale bound to evidence.** `Rationale(author, text, inputs=<digests of the records read>)` ties an LLM's stated reasoning to exactly the inspection and selection records it saw. Every free hyperparameter (k, rank, bits, thresholds) needs either a reason or a guarded sweep record.
+12. **Distillation** is supported only as the explicitly labelled *trained* pathway. Its minimum record is:
+    - teacher and student-init digests;
+    - trainable regions;
+    - data and teacher-cache hashes;
+    - optimizer configuration, steps and seeds;
+    - hardware.
+
+    A distilled model can never be presented as written.
+
+Licensing is out of scope. The project using arah owns license compliance for its donors; arah records only donor provenance (digests and sources).
+
 ---
 
 ## What arah does not claim
