@@ -54,7 +54,7 @@ __all__ = [
 _KWARGS_MAX_DEPTH = 32
 _EXACT_INT_LIMIT = 2**53
 # 64-bit integer dtypes can hold values float64 cannot represent; narrower ones cannot.
-_WIDE_INTS = tuple(d for d in (torch.int64, getattr(torch, "uint64", None)) if d is not None)
+_WIDE_INTS = (torch.int64, torch.uint64)
 
 
 # --------------------------------------------------------------------------- from_function

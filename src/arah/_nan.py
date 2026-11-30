@@ -23,18 +23,14 @@ _BITS: dict[torch.dtype, int] = {
     torch.float32: 0x7FC00000,
     torch.float16: 0x7E00,
     torch.bfloat16: 0x7FC0,
+    torch.float8_e4m3fn: 0x7F,
+    torch.float8_e5m2: 0x7F,
+    torch.float8_e4m3fnuz: 0x80,
+    torch.float8_e5m2fnuz: 0x80,
 }
-for _name, _bits in (
-    ("float8_e4m3fn", 0x7F),
-    ("float8_e5m2", 0x7F),
-    ("float8_e4m3fnuz", 0x80),
-    ("float8_e5m2fnuz", 0x80),
-):
-    if hasattr(torch, _name):
-        _BITS[getattr(torch, _name)] = _bits
 
 CANONICAL_NAN_BITS: Mapping[torch.dtype, int] = MappingProxyType(_BITS)
-"""Canonical NaN bit pattern per floating dtype (only dtypes this torch build has)."""
+"""Canonical NaN bit pattern per floating dtype."""
 
 _INT_OF_SIZE = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 

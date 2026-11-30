@@ -70,18 +70,14 @@ ST_DTYPE: dict[torch.dtype, str] = {
     torch.int8: "I8",
     torch.uint8: "U8",
     torch.bool: "BOOL",
+    torch.float8_e4m3fn: "F8_E4M3",
+    torch.float8_e5m2: "F8_E5M2",
+    torch.float8_e4m3fnuz: "F8_E4M3FNUZ",
+    torch.float8_e5m2fnuz: "F8_E5M2FNUZ",
+    torch.uint16: "U16",
+    torch.uint32: "U32",
+    torch.uint64: "U64",
 }
-for _torch_name, _st_name in (
-    ("float8_e4m3fn", "F8_E4M3"),
-    ("float8_e5m2", "F8_E5M2"),
-    ("float8_e4m3fnuz", "F8_E4M3FNUZ"),
-    ("float8_e5m2fnuz", "F8_E5M2FNUZ"),
-    ("uint16", "U16"),
-    ("uint32", "U32"),
-    ("uint64", "U64"),
-):
-    if hasattr(torch, _torch_name):
-        ST_DTYPE[getattr(torch, _torch_name)] = _st_name
 
 # Data-section order of safetensors.torch.save_file: its Rust dtype enum, largest first
 # (itemsize descending, so every tensor starts at a multiple of its itemsize), then key.
@@ -376,7 +372,7 @@ def write_bytes(path: Path, data: bytes) -> None:
 
 def fsync_dir(path: Path) -> None:
     """fsync the directory ``path`` so its entries are durable."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:

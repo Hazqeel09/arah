@@ -50,17 +50,17 @@ _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "complex64": torch.complex64,
     "complex128": torch.complex128,
 }
-for _n in (
-    "float8_e4m3fn",
-    "float8_e5m2",
-    "float8_e4m3fnuz",
-    "float8_e5m2fnuz",
-    "uint16",
-    "uint32",
-    "uint64",
-):
-    if hasattr(torch, _n):
-        _DTYPE_BY_NAME[_n] = getattr(torch, _n)
+_DTYPE_BY_NAME.update(
+    {
+        "float8_e4m3fn": torch.float8_e4m3fn,
+        "float8_e5m2": torch.float8_e5m2,
+        "float8_e4m3fnuz": torch.float8_e4m3fnuz,
+        "float8_e5m2fnuz": torch.float8_e5m2fnuz,
+        "uint16": torch.uint16,
+        "uint32": torch.uint32,
+        "uint64": torch.uint64,
+    }
+)
 
 _NAME_BY_DTYPE: dict[torch.dtype, str] = {v: k for k, v in _DTYPE_BY_NAME.items()}
 

@@ -9,6 +9,9 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
+import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -295,12 +298,6 @@ def test_get_json_verifies_content_and_size(tmp_path: Path) -> None:
             s2.commit(c)
     assert reads == []
 
-    link = _json_path(s, "ab" * 32)
-    link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(_json_path(s, good))
-    with pytest.raises(StoreCorruptError):
-        s.get_json("ab" * 32)
-
 
 def test_unknown_claim_status_reads_as_unsupported(tmp_path: Path) -> None:
     s = new_store(tmp_path)
@@ -514,9 +511,7 @@ def test_create_branch_refuses_existing(tmp_path: Path) -> None:
     assert ei.value.code == "store.head"
     s.delete_branch("dev", expected=b, author="a")
     assert "dev" not in s.branches()
-    assert s.reflog("dev")[0] == RefLogEntry(
-        b, None, s.reflog("dev")[0].time_ns, "a", "branch: deleted"
-    )
+    assert s.reflog("dev") == []  # deleted with the branch, as in git
     with pytest.raises(StoreConflictError):
         s.delete_branch("dev", expected=b, author="a")
 
@@ -524,15 +519,21 @@ def test_create_branch_refuses_existing(tmp_path: Path) -> None:
 def test_branch_name_grammar(tmp_path: Path) -> None:
     s = new_store(tmp_path)
     (a,) = chain(s, 1)
-    ok = ("dev", "feature-1", "v1.2", "A_b", "x" * 100, "release.2026_11")
+    ok = ("dev", "feature-1", "v1.2", "A_b", "x" * 100, "release.2026_11", "run-7/island-3")
     bad = (
         "",
         ".hidden",
         "-dash",
         "a..b",
         "x.lock",
-        "a/b",
         "a b",
+        "a//b",
+        "/a",
+        "a/",
+        "a/../b",
+        "a/.b",
+        "a/b.lock/c",
+        "a/" + "b" * 254,
         "x" * 101,
         "HEAD",
         "a~1",
@@ -720,10 +721,14 @@ def test_lock_times_out_while_held(tmp_path: Path) -> None:
     (a,) = chain(s, 1)
     other = Store.open(tmp_path / "proj")
     other.lock_timeout = 0.1
+    other.lock_timeout = 30.0
     with s.locked(), s.locked():  # re-entrant in one thread
+        # A second instance in the same thread fails at once instead of waiting.
+        t0 = time.monotonic()
         with pytest.raises(StoreError) as ei:
             other.update_ref("main", a, expected=a, author="a", message="m")
         assert ei.value.code == "store.locked"
+        assert time.monotonic() - t0 < 1.0
     other.update_ref("main", a, expected=a, author="a", message="m")
 
 
@@ -825,3 +830,347 @@ def test_no_global_side_effects() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert out.stdout.strip() == "ok", out.stderr
+
+
+# --------------------------------------------------------------------------- fix round 1
+
+
+def _outside(tmp_path: Path, name: str, data: bytes) -> Path:
+    victim = tmp_path / "outside" / name
+    victim.parent.mkdir(exist_ok=True)
+    victim.write_bytes(data)
+    return victim
+
+
+def _swap_for_link(path: Path, target: Path) -> None:
+    path.chmod(0o644)
+    path.unlink()
+    path.symlink_to(target)
+
+
+def test_symlinks_with_valid_targets_are_never_followed(tmp_path: Path) -> None:
+    """Every link points at a file whose content is valid, so only O_NOFOLLOW (and the
+    directory checks) can refuse it."""
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    heads = s.root / "refs" / "heads"
+    logs = s.root / "logs" / "refs" / "heads"
+
+    # refs: a valid ref file outside, linked in as a branch
+    _swap_for_link(heads / "main", _outside(tmp_path, "ref", f"{b}\n".encode()))
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.head()
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.branches()
+    (heads / "main").unlink()
+    (heads / "main").write_bytes(f"{b}\n".encode())
+
+    # a symlinked directory of refs holding a valid ref
+    team = tmp_path / "outside" / "team"
+    team.mkdir()
+    (team / "x").write_bytes(f"{a}\n".encode())
+    (heads / "team").symlink_to(team)
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.resolve("team/x")
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.branches()
+    (heads / "team").unlink()
+
+    # HEAD: a valid HEAD outside
+    head = s.root / "HEAD"
+    _swap_for_link(head, _outside(tmp_path, "HEAD", b"ref: refs/heads/main\n"))
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.head()
+    head.unlink()
+    head.write_bytes(b"ref: refs/heads/main\n")
+
+    # reflog: a copy of the real log outside; update_ref must not touch the victim
+    victim = _outside(tmp_path, "log", (logs / "main").read_bytes())
+    before = victim.read_bytes()
+    _swap_for_link(logs / "main", victim)
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.reflog("main")
+    c = make_commit(s, (b,))
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    assert victim.read_bytes() == before
+    assert s.branches()["main"] == b
+    (logs / "main").unlink()
+    (logs / "main").write_bytes(before)
+
+    # LOCK: a dangling link must not create a file outside
+    lock_target = tmp_path / "outside" / "LOCK"
+    _swap_for_link(s.root / "LOCK", lock_target)
+    with pytest.raises(StoreCorruptError, match="symlink"), s.locked():
+        pass
+    assert not lock_target.exists()
+    lock_target.write_bytes(b"")  # and a valid existing one is refused as well
+    with pytest.raises(StoreCorruptError, match="symlink"), s.locked():
+        pass
+    (s.root / "LOCK").unlink()
+    (s.root / "LOCK").write_bytes(b"")
+
+    # JSON object: an exact copy of the object's own bytes, outside
+    jp = _json_path(s, c)
+    _swap_for_link(
+        jp, _outside(tmp_path, "commit", Store.open(tmp_path / "proj").commit(c).to_bytes())
+    )
+    fresh = Store.open(tmp_path / "proj")
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        fresh.get_json(c)
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        fresh.commit(c)
+    assert fresh.put_json(s.commit(c)) == c  # put replaces the link
+    assert not jp.is_symlink()
+    assert Store.open(tmp_path / "proj").commit(c) == s.commit(c)
+
+    # tensor blob: an exact copy of a valid blob, outside
+    t = torch.arange(6.0)
+    oid = s.put_tensor(t)
+    tp = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    _swap_for_link(tp, _outside(tmp_path, "blob", tp.read_bytes()))
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        s.get_tensor(oid)
+
+    # format file: a valid format file outside
+    _swap_for_link(s.root / "format", _outside(tmp_path, "format", b"arah-store-v1\n"))
+    with pytest.raises(StoreCorruptError, match="symlink"):
+        Store.open(tmp_path / "proj")
+
+
+def test_fifos_are_refused_without_hanging(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    os.mkfifo(s.root / "refs" / "heads" / "fifo")
+    with pytest.raises(StoreCorruptError):
+        s.resolve("fifo")
+    with pytest.raises(StoreCorruptError):
+        s.branches()
+    os.unlink(s.root / "refs" / "heads" / "fifo")
+
+    oid = "ab" * 32
+    p = _json_path(s, oid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(p)
+    with pytest.raises(StoreCorruptError):
+        s.get_json(oid)
+    tp = s.root / "objects" / "tensor" / "cd" / ("cd" * 31 + ".safetensors")
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(tp)
+    with pytest.raises(StoreCorruptError):
+        s.get_tensor("cd" * 32)
+    (s.root / "logs" / "refs" / "heads" / "main").unlink()
+    os.mkfifo(s.root / "logs" / "refs" / "heads" / "main")
+    with pytest.raises(StoreCorruptError):
+        s.reflog("main")
+    os.unlink(s.root / "LOCK")
+    os.mkfifo(s.root / "LOCK")
+    with pytest.raises(StoreCorruptError), s.locked():
+        pass
+    os.unlink(s.root / "LOCK")
+    os.unlink(s.root / "format")
+    os.mkfifo(s.root / "format")
+    with pytest.raises(StoreCorruptError):
+        Store.open(tmp_path / "proj")
+    assert a
+
+
+@pytest.mark.parametrize("op", ["update", "delete"])
+def test_failure_after_the_ref_moved_keeps_the_reflog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str
+) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    s.create_branch("dev", a, author="a")
+    c = make_commit(s, (b,))
+    log = s.root / "logs" / "refs" / "heads" / "main"
+    before = log.read_bytes()
+
+    def boom(path: Path) -> None:
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(repo_mod._io, "fsync_dir", boom)
+
+    def run() -> None:
+        if op == "update":
+            s.update_ref("main", c, expected=b, author="a", message="m")
+        else:
+            s.delete_branch("dev", expected=a, author="a")
+
+    with pytest.raises(StoreError) as ei:
+        run()
+    monkeypatch.undo()
+    assert ei.value.code == "store.durability"
+    assert isinstance(ei.value.__cause__, OSError)
+    if op == "update":
+        assert "DID move" in str(ei.value)
+        assert c in str(ei.value)
+        assert s.branches()["main"] == c
+        assert log.read_bytes().startswith(before)
+        assert s.reflog("main")[0].new == c
+    else:
+        assert "WAS deleted" in str(ei.value)
+        assert "dev" not in s.branches()
+
+
+def test_interrupt_after_the_ref_moved_keeps_the_reflog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    _a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+
+    def interrupt(path: Path) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(repo_mod._io, "fsync_dir", interrupt)
+    with pytest.raises(KeyboardInterrupt) as ei:
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    monkeypatch.undo()
+    assert any("DID move" in n for n in ei.value.__notes__)
+    assert s.branches()["main"] == c
+    assert s.reflog("main")[0].new == c
+
+
+def test_put_tensor_rewrites_a_bad_blob_path(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    t = torch.arange(10.0)
+    oid = s.put_tensor(t)
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    good = p.read_bytes()
+
+    p.chmod(0o644)
+    os.truncate(p, len(good) - 4)
+    assert s.put_tensor(t) == oid
+    assert p.read_bytes() == good
+
+    p.chmod(0o644)
+    p.unlink()
+    p.mkdir()
+    assert s.put_tensor(t) == oid
+    assert p.read_bytes() == good
+
+    victim = _outside(tmp_path, "victim", good)
+    _swap_for_link(p, victim)
+    assert s.put_tensor(t) == oid
+    assert not p.is_symlink()
+    assert p.read_bytes() == good
+    assert torch.equal(s.get_tensor(oid), t)
+
+
+FORK_WARNING = r"This process .* is multi-threaded, use of fork\(\) may lead to deadlocks"
+
+
+def _fork(child: Any) -> int:
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=FORK_WARNING, category=DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:  # pragma: no cover - runs in the child
+        code = 1
+        try:
+            code = child()
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status)
+
+
+def test_lock_is_not_inherited_across_fork(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    b = make_commit(s, (a,))
+
+    def child_refuses() -> int:
+        try:
+            with s.locked():
+                return 1
+        except StoreError as e:
+            return 0 if e.code == "store.forked" else 2
+
+    with s.locked():
+        assert _fork(child_refuses) == 0
+
+    def child_updates() -> int:  # an instance forked while unlocked works in the child
+        s.update_ref("main", b, expected=a, author="child", message="m")
+        return 0
+
+    assert _fork(child_updates) == 0
+    assert s.branches()["main"] == b
+
+
+def test_one_deadline_covers_thread_lock_and_flock(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with s.locked():
+            held.set()
+            release.wait(30)
+
+    th = threading.Thread(target=holder)
+    th.start()
+    try:
+        assert held.wait(30)
+        for store in (s, Store.open(tmp_path / "proj")):
+            store.lock_timeout = 0.3
+            t0 = time.monotonic()
+            with pytest.raises(StoreError) as ei:
+                store.update_ref("main", a, expected=a, author="a", message="m")
+            assert ei.value.code == "store.locked"
+            assert time.monotonic() - t0 < 0.55
+    finally:
+        release.set()
+        th.join()
+
+
+def test_hierarchical_branches(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    s.create_branch("run-7/island-3", a, author="runner")
+    s.create_branch("run-7/island-4", b, author="runner")
+    assert (s.root / "refs" / "heads" / "run-7" / "island-3").read_bytes() == f"{a}\n".encode()
+    assert s.branches() == {"main": b, "run-7/island-3": a, "run-7/island-4": b}
+    assert s.resolve("run-7/island-4~1") == a
+    assert s.reflog("run-7/island-3")[0].author == "runner"
+    s.set_head("run-7/island-3")
+    assert s.head() == Head("run-7/island-3", a)
+    s.set_head("main")
+
+    for name, why in (
+        ("run-7", "directory"),
+        ("run-7/island-3/x", "inside"),
+        ("main/x", "inside"),
+        ("Main", "case"),
+        ("RUN-7/island-9", "case"),
+        ("run-7/Island-3", "case"),
+        ("/".join(["x" * 100] * 3), "match"),
+    ):
+        with pytest.raises(StoreError, match=why) as ei:
+            s.create_branch(name, a, author="a")
+        assert ei.value.code == "store.invalid_name", name
+
+    # Deleting prunes empty directories (and the reflog), so the names free up.
+    s.delete_branch("run-7/island-3", expected=a, author="a")
+    s.delete_branch("run-7/island-4", expected=b, author="a")
+    assert not (s.root / "refs" / "heads" / "run-7").exists()
+    assert not (s.root / "logs" / "refs" / "heads" / "run-7").exists()
+    s.create_branch("run-7", a, author="a")
+    assert s.branches() == {"main": b, "run-7": a}
+
+
+def test_reflog_reads_a_bounded_tail(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    log = s.root / "logs" / "refs" / "heads" / "main"
+    # One absurdly long (corrupt) line before the last line: a large limit must not read
+    # past its byte budget looking for newlines.
+    good = log.read_bytes()
+    log.write_bytes(b"x" * (10 * repo_mod._LINE_MAX) + b"\n" + good)
+    assert len(s.reflog("main", limit=1)) == 1
+    with pytest.raises(StoreCorruptError, match="longer"):
+        s.reflog("main", limit=2)
+    with pytest.raises(StoreError):
+        s.reflog("main", limit=repo_mod.REFLOG_MAX_LIMIT + 1)
+    with pytest.raises(StoreError):
+        s.update_ref("main", a, expected=a, author="a", message="m" * (repo_mod.MESSAGE_MAX + 1))
