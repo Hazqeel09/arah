@@ -1,0 +1,691 @@
+"""Tracking a model against a store branch, and the measured three-valued gradient label."""
+
+from __future__ import annotations
+
+import copy
+import gc
+import pickle
+import subprocess
+import sys
+import threading
+import weakref
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+from torch.func import functional_call
+from torch.func import grad as func_grad
+
+import arah
+from arah import _io, author, weight
+from arah.claims import exact
+from arah.edit import tracking
+from arah.edit.tracking import (
+    Tracker,
+    assert_matches_committed,
+    gradient_info,
+    live_state,
+    live_tree_entries,
+    record_oid,
+    track,
+    tracker_of,
+    untrack,
+)
+from arah.errors import TransactionError
+from arah.recipe import eye, full, zeros
+from arah.store import (
+    Changes,
+    CheckResults,
+    Commit,
+    GradientInfo,
+    Harness,
+    RecordObject,
+    Store,
+    build_trees,
+)
+from arah.store.objects import GRAD_PRESENT_MAX
+
+# --------------------------------------------------------------------------- helpers
+
+
+class Net(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(eye(3), why="identity", author="a", claims=[exact("is I")])
+        self.b = weight(zeros([3]), why="no offset", author="a")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.w + self.b
+
+
+class Frozen(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(eye(3), why="identity", author="a", requires_grad=False)
+
+
+def new_store(tmp_path: Path, **kw: object) -> Store:
+    project = tmp_path / "proj"
+    project.mkdir()
+    return Store.init(project, **kw)  # type: ignore[arg-type]
+
+
+def commit_model(store: Store, model: nn.Module, branch: str = "main") -> str:
+    """Write the model's live state as a commit on ``branch`` (what Task 7's edit will do)."""
+    entries = live_tree_entries(store, model)
+    for name, rec in live_state(model).items():
+        pin = rec.value_digest if (rec.origin != "authored" or store.pin == "all") else None
+        oid = store.put_json(RecordObject(rec.to_json(), pin))
+        assert oid == entries[name].record
+    root, trees = build_trees(entries)
+    for t in trees:
+        store.put_json(t)
+    c = Commit(
+        (),
+        root,
+        "tests:Net",
+        "root",
+        None,
+        "a",
+        1_700_000_000_000_000_000,
+        _io.environment(),
+        store.genesis,
+        GradientInfo("unknown", 0, (), 0, None, True),
+        Harness(),
+        CheckResults(True, "full", (), (), "record"),
+        store.put_json(Changes({})),
+        (),
+        {},
+    )
+    oid = store.put_json(c)
+    store.update_ref(branch, oid, expected=None, author="a", message="root")
+    return oid
+
+
+def hook_counts(p: torch.Tensor) -> tuple[int, int]:
+    """(post-accumulate hooks, tensor hooks) currently registered on ``p``."""
+    acc = p._post_accumulate_grad_hooks
+    tensor = p._backward_hooks
+    return (len(acc) if acc else 0, len(tensor) if tensor else 0)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Store:
+    return new_store(tmp_path)
+
+
+X = torch.ones(2, 3)
+
+
+# --------------------------------------------------------------------------- the label
+
+
+def test_backward_marks_detected(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m(X).sum().backward()
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 4  # w and b: one post-accumulate and one tensor hook each
+    assert g.grad_present == ("b", "w")
+    assert g.grad_present_total == 2
+    assert g.tracked is True
+    assert t.accumulate_events == 2
+    assert t.tensor_hook_events == 2
+    # A declared note never hides evidence.
+    g2 = gradient_info(t, m, declared_note="fine-tuned on purpose")
+    assert g2.label == "detected"
+    assert g2.declared_note == "fine-tuned on purpose"
+
+
+def test_no_backward_is_unknown_never_clean(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m(X)  # a forward pass alone is no gradient activity
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "unknown"
+    assert g.label not in ("none", "clean")
+    assert (g.hook_events, g.grad_present, g.grad_present_total) == (0, (), 0)
+    assert g.tracked is True
+
+
+def test_declared_needs_note(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    assert gradient_info(t, m, declared_note=None).label == "unknown"
+    g = gradient_info(t, m, declared_note="LoRA warm start, then hand-edited")
+    assert g.label == "declared"
+    assert g.declared_note == "LoRA warm start, then hand-edited"
+    with pytest.raises(TransactionError) as ei:
+        gradient_info(t, m, declared_note="")
+    assert ei.value.code == "edit.invalid"
+    with pytest.raises(TransactionError):
+        gradient_info(t, m, declared_note=3)  # type: ignore[arg-type]
+
+
+def test_autograd_grad_detected_by_tensor_hook_only(store: Store) -> None:
+    """``torch.autograd.grad`` accumulates nothing, so post-accumulate hooks stay silent and
+    no ``.grad`` appears: only the tensor hook (``register_hook``) sees it."""
+    m = Net()
+    t = track(m, store)
+    torch.autograd.grad(m(X).sum(), [m.w])
+    assert t.accumulate_events == 0
+    assert t.tensor_hook_events == 1
+    assert m.w.grad is None
+    assert m.b.grad is None
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 1
+    assert g.grad_present_total == 0
+
+
+def test_backward_with_inputs_detected(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m(X).sum().backward(inputs=[m.b])
+    assert (t.accumulate_events, t.tensor_hook_events) == (1, 1)
+    assert gradient_info(t, m, declared_note=None).grad_present == ("b",)
+
+
+def test_manual_grad_assignment_detected(store: Store) -> None:
+    """No hook fires for ``p.grad = ...``; the ``.grad``-presence check catches it."""
+    m = Net()
+    t = track(m, store)
+    m.w.grad = torch.zeros(3, 3)
+    assert t.hook_events == 0
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 0
+    assert g.grad_present == ("w",)
+
+
+def test_grad_on_frozen_parameter_detected(store: Store) -> None:
+    """A parameter without requires_grad gets no hooks, but a ``.grad`` on it still counts."""
+    m = Frozen()
+    t = track(m, store)
+    assert hook_counts(m.w) == (0, 0)
+    g0 = gradient_info(t, m, declared_note=None)
+    assert g0.label == "unknown"
+    assert g0.tracked is False
+    m.w.grad = torch.zeros(3, 3)
+    assert gradient_info(t, m, declared_note=None).label == "detected"
+
+
+def test_functional_call_yields_unknown(store: Store) -> None:
+    """Documented limit: ``torch.func.functional_call`` on copies of the parameters, and
+    ``torch.func.grad`` even on the model's own parameters, bypass the module's parameters.
+    No hook fires and no ``.grad`` appears, so the label is ``unknown`` (never clean) unless
+    the editor declares it."""
+    m = Net()
+    t = track(m, store)
+    copies = {k: v.detach().clone().requires_grad_() for k, v in m.named_parameters()}
+    functional_call(m, copies, (X,)).sum().backward()
+    assert copies["w"].grad is not None  # gradients did happen, outside the model
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "unknown"
+    assert (g.hook_events, g.grad_present_total) == (0, 0)
+
+    grads = func_grad(lambda ps: functional_call(m, ps, (X,)).sum())(dict(m.named_parameters()))
+    assert set(grads) == {"w", "b"}
+    assert gradient_info(t, m, declared_note=None).label == "unknown"
+    assert gradient_info(t, m, declared_note="used torch.func.grad").label == "declared"
+
+
+def test_functional_call_on_own_parameters_detected(store: Store) -> None:
+    """``functional_call`` with the model's own parameter objects runs ordinary autograd on
+    them, so it is detected."""
+    m = Net()
+    t = track(m, store)
+    functional_call(m, dict(m.named_parameters()), (X,)).sum().backward()
+    assert gradient_info(t, m, declared_note=None).label == "detected"
+
+
+def test_stale_grad_marks_detected_until_cleared(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m(X).sum().backward()
+    t.reset_gradient_counters()  # what a successful commit does
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 0
+    assert g.grad_present == ("b", "w")
+    # arah never clears .grad; the user does.
+    assert m.w.grad is not None
+    assert "zero_grad(set_to_none=True)" in tracking.STALE_GRAD_HINT
+    m.zero_grad()  # set_to_none=True is torch's default
+    assert gradient_info(t, m, declared_note=None).label == "unknown"
+
+
+def test_counters_reset_only_by_commit(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m(X).sum().backward()
+    m.zero_grad()
+    gradient_info(t, m, declared_note=None)
+    gradient_info(t, m, declared_note=None)
+    assert t.hook_events == 4  # reading the label resets nothing
+    t.mark_committed(m, "a" * 64, t.committed)
+    assert t.hook_events == 0
+    assert t.head == "a" * 64
+    assert t.dirty is False
+
+
+def test_grad_present_capped(store: Store) -> None:
+    class Many(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for i in range(GRAD_PRESENT_MAX + 8):
+                setattr(self, f"p{i:02d}", weight(zeros([1]), why="slot", author="a"))
+
+    m = Many()
+    t = track(m, store)
+    for p in m.parameters():
+        p.grad = torch.zeros(1)
+    g = gradient_info(t, m, declared_note=None)
+    assert g.grad_present_total == GRAD_PRESENT_MAX + 8
+    assert len(g.grad_present) == GRAD_PRESENT_MAX
+    assert list(g.grad_present) == sorted(g.grad_present)
+    assert GradientInfo.from_json(g.to_json()) == g
+
+
+def test_tied_parameter_counted_once(store: Store) -> None:
+    class Tied(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Module()
+            self.c = nn.Module()
+            self.a.w = nn.Parameter(torch.ones(2))
+            self.c.w = self.a.w
+
+    m = Tied()
+    author(m, "a.w", weight(full(1.0, [2]), why="ones", author="a"))
+    t = track(m, store)
+    assert hook_counts(m.a.w) == (1, 1)
+    (m.a.w * 2).sum().backward()
+    g = gradient_info(t, m, declared_note=None)
+    assert g.grad_present == ("a.w",)
+    assert g.hook_events == 2
+
+
+# --------------------------------------------------------------------------- hooks
+
+
+def test_untrack_removes_hooks(store: Store) -> None:
+    m = Net()
+    track(m, store)
+    for p in m.parameters():
+        assert hook_counts(p) == (1, 1)
+    untrack(m)
+    for p in m.parameters():
+        assert not p._post_accumulate_grad_hooks
+        assert not p._backward_hooks
+    assert "_arah_tracker" not in m.__dict__
+    with pytest.raises(TransactionError) as ei:
+        tracker_of(m)
+    assert ei.value.code == "edit.untracked"
+    with pytest.raises(TransactionError):
+        untrack(m)  # nothing to untrack
+
+
+def test_hooks_survive_author_in_place(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    w = m.w
+    author(m, "w", weight(full(2.0, [3, 3]), why="twos", author="a"))
+    assert m.w is w
+    assert hook_counts(w) == (1, 1)
+    m(X).sum().backward()
+    assert t.accumulate_events == 2
+
+
+def test_hooks_resynced_for_new_parameters(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    old = m.w
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")  # a new Parameter object
+    assert hook_counts(m.w) == (0, 0)
+    t.sync_hooks(m)
+    assert hook_counts(m.w) == (1, 1)
+    assert hook_counts(old) == (0, 0)  # the dropped parameter keeps nothing
+    m(X).sum().backward()
+    assert t.accumulate_events == 2
+    # mark_committed re-syncs too.
+    m.extra = weight(zeros([1]), why="slot", author="a")
+    t.mark_committed(m, None, {})
+    assert hook_counts(m.extra) == (1, 1)
+    # Syncing is idempotent: never a second hook on one parameter.
+    t.sync_hooks(m)
+    assert all(hook_counts(p) == (1, 1) for p in m.parameters())
+
+
+def test_hooks_hold_tracker_weakly_and_gc_leaves_nothing(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    params = list(m.parameters())  # outlive the model, as an optimizer would keep them
+    t_ref = weakref.ref(t)
+    m_ref = weakref.ref(m)
+    del m, t
+    gc.collect()
+    assert m_ref() is None
+    assert t_ref() is None
+    for p in params:
+        assert not p._post_accumulate_grad_hooks
+        assert not p._backward_hooks
+
+
+def test_hooks_do_not_keep_model_alive(store: Store) -> None:
+    m = Net()
+    track(m, store)
+    m_ref = weakref.ref(m)
+    del m
+    gc.collect()
+    assert m_ref() is None
+
+
+def test_no_global_side_effects(store: Store) -> None:
+    import torch.nn.modules.module as M
+
+    names = [n for n in dir(M) if n.startswith("_global_") and n.endswith("_hooks")]
+    assert names
+    before = {n: dict(getattr(M, n)) for n in names}
+    m = Net()
+    t = track(m, store)
+    m(X).sum().backward()
+    gradient_info(t, m, declared_note=None)
+    untrack(m)
+    assert {n: dict(getattr(M, n)) for n in names} == before
+
+
+def test_import_has_no_global_side_effects() -> None:
+    code = (
+        "import torch.nn.modules.module as M\n"
+        "names = [n for n in dir(M) if n.startswith('_global_') and n.endswith('_hooks')]\n"
+        "before = {n: len(getattr(M, n)) for n in names}\n"
+        "import arah.edit.tracking\n"
+        "after = {n: len(getattr(M, n)) for n in names}\n"
+        "assert names and before == after, (before, after)\n"
+        "print('ok')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.startswith("ok")
+
+
+# --------------------------------------------------------------------------- copies
+
+
+def test_deepcopy_untracked(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m2 = copy.deepcopy(m)
+    t2 = m2.__dict__["_arah_tracker"]
+    assert isinstance(t2, Tracker)
+    assert t2 is not t
+    assert t2.model() is not m2
+    for p in m2.parameters():
+        assert hook_counts(p) == (0, 0)  # torch does not copy tensor hooks
+    with pytest.raises(TransactionError) as ei:
+        tracker_of(m2)
+    assert ei.value.code == "edit.untracked"
+    assert ei.value.hint == "call arah.track on the copy"
+    with pytest.raises(TransactionError) as ei:
+        gradient_info(t2, m2, declared_note=None)
+    assert ei.value.code == "edit.untracked"
+    with pytest.raises(TransactionError) as ei:
+        _ = t2.store
+    assert ei.value.code == "edit.untracked"
+    # Gradients on the copy never count on the original.
+    m2(X).sum().backward()
+    assert t.hook_events == 0
+    # The original is untouched, and the copy can be tracked anew.
+    assert tracker_of(m) is t
+    t3 = track(m2, store)
+    assert tracker_of(m2) is t3
+    assert t3.model() is m2
+    m2.zero_grad()
+    m2(X).sum().backward()
+    assert t3.hook_events == 4
+    assert t.hook_events == 0
+
+
+def test_shallow_copy_untracked(store: Store) -> None:
+    m = Net()
+    track(m, store)
+    m2 = copy.copy(m)
+    with pytest.raises(TransactionError) as ei:
+        tracker_of(m2)
+    assert ei.value.code == "edit.untracked"
+
+
+def test_pickle_untracked(store: Store) -> None:
+    m = Net()
+    track(m, store)
+    m2 = pickle.loads(pickle.dumps(m))
+    t2 = m2.__dict__["_arah_tracker"]
+    assert t2.model() is None
+    with pytest.raises(TransactionError) as ei:
+        tracker_of(m2)
+    assert ei.value.code == "edit.untracked"
+
+
+def test_wrong_model_untracked(store: Store) -> None:
+    m, other = Net(), Net()
+    t = track(m, store)
+    with pytest.raises(TransactionError) as ei:
+        gradient_info(t, other, declared_note=None)
+    assert ei.value.code == "edit.untracked"
+
+
+# --------------------------------------------------------------------------- track
+
+
+def test_track_unborn_branch(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    assert t.branch == "main"
+    assert t.head is None
+    assert t.committed == {}
+    assert t.dirty is False
+    assert t.store is store
+    assert tracker_of(m) is t
+    assert "_arah_tracker" not in m.state_dict()
+    assert all("_arah_tracker" not in k for k in m.state_dict())
+
+
+def test_track_existing_branch(store: Store) -> None:
+    m = Net()
+    head = commit_model(store, m)
+    m2 = Net()
+    t = track(m2, store)
+    assert t.head == head
+    assert set(t.committed) == {"w", "b"}
+    rec, oid = t.committed["w"]
+    assert rec == m2._arah_records["w"]
+    assert oid == record_oid(store, rec)
+    assert_matches_committed(t, m2)
+
+
+def test_track_refuses_divergent_model(store: Store) -> None:
+    commit_model(store, Net())
+    m = Net()
+    author(m, "w", weight(full(2.0, [3, 3]), why="twos", author="a"))
+    with pytest.raises(TransactionError) as ei:
+        track(m, store)
+    e = ei.value
+    assert e.code == "edit.out_of_band"
+    assert e.hint == "arah.checkout(model, branch) to load it, or track a new branch"
+    assert "'w'" in str(e)
+    assert "_arah_tracker" not in m.__dict__
+    assert all(not p._post_accumulate_grad_hooks for p in m.parameters())
+    # A new branch is fine.
+    assert track(m, store, branch="other").head is None
+
+
+def test_track_refuses_value_drift(store: Store) -> None:
+    commit_model(store, Net())
+    m = Net()
+    with torch.no_grad():
+        m.b.data += 1  # the record is unchanged; the value is not
+    with pytest.raises(TransactionError) as ei:
+        track(m, store)
+    assert ei.value.code == "edit.out_of_band"
+    assert "'b'" in str(ei.value)
+
+
+def test_track_refuses_missing_and_extra_names(store: Store) -> None:
+    commit_model(store, Net())
+    m = Net()
+    del m.b
+    with pytest.raises(TransactionError) as ei:
+        track(m, store)
+    assert "'b'" in str(ei.value)
+    m2 = Net()
+    m2.extra = weight(zeros([1]), why="slot", author="a")
+    with pytest.raises(TransactionError) as ei:
+        track(m2, store)
+    assert "'extra'" in str(ei.value)
+
+
+def test_track_refuses_requires_grad_change(store: Store) -> None:
+    commit_model(store, Net())
+    m = Net()
+    m.w.requires_grad_(False)
+    with pytest.raises(TransactionError) as ei:
+        track(m, store)
+    assert ei.value.code == "edit.out_of_band"
+    assert "'w'" in str(ei.value)
+
+
+def test_track_twice(store: Store, tmp_path: Path) -> None:
+    m = Net()
+    t = track(m, store)
+    assert track(m, store) is t  # same store and branch: the same tracker
+    assert all(hook_counts(p) == (1, 1) for p in m.parameters())
+    with pytest.raises(TransactionError) as ei:
+        track(m, store, branch="other")
+    assert ei.value.code == "edit.tracked"
+    other_project = tmp_path / "other"
+    other_project.mkdir()
+    with pytest.raises(TransactionError) as ei:
+        track(m, Store.init(other_project))
+    assert ei.value.code == "edit.tracked"
+    assert tracker_of(m) is t
+
+
+def test_track_validates_arguments(store: Store) -> None:
+    with pytest.raises(TransactionError):
+        track(Net(), "not a store")  # type: ignore[arg-type]
+    with pytest.raises(arah.errors.StoreError) as ei:
+        track(Net(), store, branch="bad..name")
+    assert ei.value.code == "store.invalid_name"
+    with pytest.raises(arah.errors.AuthoringError):
+        track("not a model", store)  # type: ignore[arg-type]
+
+
+def test_track_unwraps_compiled(store: Store) -> None:
+    m = Net()
+    cm = torch.compile(m)
+    t = track(cm, store)
+    assert t.model() is m
+    assert tracker_of(cm) is t
+    assert tracker_of(m) is t
+
+
+# --------------------------------------------------------------------------- committed state
+
+
+def test_live_state_equals_records(store: Store) -> None:
+    m = Net()
+    assert live_state(m) == arah.records(m)
+
+
+def test_assert_matches_committed(store: Store) -> None:
+    commit_model(store, Net())
+    m = Net()
+    t = track(m, store)
+    assert_matches_committed(t, m)
+    author(m, "b", weight(full(1.0, [3]), why="ones", author="a"))
+    with pytest.raises(TransactionError) as ei:
+        assert_matches_committed(t, m)
+    assert ei.value.code == "edit.out_of_band"
+    assert "'b'" in str(ei.value)
+    assert "'w'" not in str(ei.value)
+
+
+def test_record_oid_pins(tmp_path: Path) -> None:
+    s = new_store(tmp_path, pin="all")
+    m = Net()
+    rec = m._arah_records["w"]
+    assert record_oid(s, rec) == RecordObject(rec.to_json(), rec.value_digest).oid
+    s.close()
+
+
+# --------------------------------------------------------------------------- threads
+
+
+def _concurrent_backward(model: Net, device: str, threads: int, steps: int) -> None:
+    x = X.to(device)
+    barrier = threading.Barrier(threads)
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            if device == "cuda":
+                torch.cuda.set_device(0)  # a CUDA context for this thread's forward
+            barrier.wait()
+            for _ in range(steps):
+                model(x).sum().backward()
+                torch.autograd.grad(model(x).sum(), [model.w])
+        except BaseException as e:  # reported below
+            errors.append(e)
+
+    ts = [threading.Thread(target=work) for _ in range(threads)]
+    for th in ts:
+        th.start()
+    for th in ts:
+        th.join()
+    assert not errors, errors
+
+
+def test_counters_thread_safe_cpu(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    _concurrent_backward(m, "cpu", threads=8, steps=50)
+    n = 8 * 50
+    assert t.accumulate_events == 2 * n
+    assert t.tensor_hook_events == 2 * n + n
+    assert gradient_info(t, m, declared_note=None).hook_events == 4 * n + n
+
+
+@pytest.mark.cuda
+def test_counters_thread_safe_cuda(store: Store) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    m = Net().cuda()
+    t = track(m, store)
+    _concurrent_backward(m, "cuda", threads=8, steps=50)
+    torch.cuda.synchronize()
+    n = 8 * 50
+    assert t.accumulate_events == 2 * n
+    assert t.tensor_hook_events == 3 * n
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 5 * n
+    assert g.grad_present == ("b", "w")
+
+
+@pytest.mark.cuda
+def test_hooks_fire_on_cuda_autograd_thread(store: Store) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    m = Net().cuda()
+    t = track(m, store)
+    seen: list[int] = []
+    m.w.register_post_accumulate_grad_hook(lambda _p: seen.append(threading.get_ident()))
+    m(X.cuda()).sum().backward()
+    assert seen
+    assert seen[0] != threading.get_ident()
+    assert t.accumulate_events == 2
+    m.w.grad = None
+    m.b.grad = None
