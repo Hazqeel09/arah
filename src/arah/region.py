@@ -12,6 +12,7 @@ product, like ``numpy.ix_``), not numpy's zipped fancy indexing.
 
 from __future__ import annotations
 
+import bisect
 import math
 import operator
 from collections.abc import Mapping, Sequence
@@ -35,7 +36,7 @@ def _as_int(value: object, what: str) -> int:
 
 
 def _slice_len(start: int, stop: int, step: int) -> int:
-    return len(range(start, stop, step))
+    return max(0, (stop - start + step - 1) // step)
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ class Slice:
 
     def __post_init__(self) -> None:
         for name in ("start", "stop", "step"):
-            _as_int(getattr(self, name), f"slice {name}")
+            object.__setattr__(self, name, _as_int(getattr(self, name), f"slice {name}"))
         if self.start < 0 or self.stop < 0 or self.step < 1:
             raise RegionError(
                 f"slice ({self.start}, {self.stop}, {self.step}) must have start >= 0, "
@@ -108,8 +109,11 @@ class Index:
     values: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        for v in self.values:
-            _as_int(v, "index")
+        if not isinstance(self.values, (tuple, list)):
+            raise RegionError(
+                f"index values must be a tuple of ints, got {type(self.values).__name__}"
+            )
+        object.__setattr__(self, "values", tuple(_as_int(v, "index") for v in self.values))
         if any(v < 0 for v in self.values):
             raise RegionError(f"index values must be nonnegative, got {self.values}")
         if any(a >= b for a, b in zip(self.values, self.values[1:], strict=False)):
@@ -131,7 +135,8 @@ def _axis_count(ax: Axis) -> int:
 def _axis_contains(ax: Axis, i: int) -> bool:
     if isinstance(ax, Slice):
         return ax.start <= i < ax.stop and (i - ax.start) % ax.step == 0
-    return i in ax.values
+    pos = bisect.bisect_left(ax.values, i)
+    return pos < len(ax.values) and ax.values[pos] == i
 
 
 def _slices_intersect(a: Slice, b: Slice) -> bool:
@@ -190,6 +195,12 @@ class Region:
     """A rank-preserving block selection over a tensor's axes."""
 
     axes: tuple[Axis, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.axes, tuple) or not all(
+            isinstance(a, (Slice, Index)) for a in self.axes
+        ):
+            raise RegionError("Region.axes must be a tuple of Slice | Index selectors")
 
     @classmethod
     def parse(cls, key: object, shape: Sequence[int]) -> Region:
@@ -267,6 +278,8 @@ class Region:
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> Region:
         """Inverse of :meth:`to_json`; rejects malformed or non-canonical input."""
+        if not isinstance(d, Mapping) or set(d) != {"axes"}:
+            raise RegionError("region JSON must be an object with exactly the key 'axes'")
         axes_json = d.get("axes") if isinstance(d, Mapping) else None
         if not isinstance(axes_json, list):
             raise RegionError("region JSON must be an object with an 'axes' list")

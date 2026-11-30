@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -191,7 +193,7 @@ def test_contains_rank_mismatch_raises() -> None:
 
 @st.composite
 def _axis_key(draw: st.DrawFn, dim: int) -> object:
-    kind = draw(st.sampled_from(["int", "slice", "list"]))
+    kind = draw(st.sampled_from(["int", "slice", "list"] if dim else ["slice"]))
     if kind == "int":
         return draw(st.integers(-dim, dim - 1))
     if kind == "list":
@@ -202,7 +204,7 @@ def _axis_key(draw: st.DrawFn, dim: int) -> object:
 
 @st.composite
 def _shape_key(draw: st.DrawFn) -> tuple[tuple[int, ...], tuple[object, ...]]:
-    shape = tuple(draw(st.lists(st.integers(1, 6), min_size=1, max_size=3)))
+    shape = tuple(draw(st.lists(st.integers(0, 6), min_size=0, max_size=3)))
     return shape, tuple(draw(_axis_key(d)) for d in shape)
 
 
@@ -265,7 +267,8 @@ def test_contains_and_shape_match_bruteforce(
     )
     for idx in np.ndindex(*shape):
         assert r.contains(idx) == bool(m[idx])
-    assert not r.contains(tuple(d for d in shape))
+    if shape:
+        assert not r.contains(tuple(shape))
 
 
 def _axis_vec(k: object, d: int) -> np.ndarray:
@@ -303,3 +306,54 @@ def test_apply_assign_matches_numpy(
     expect = base.copy()
     expect[np.ix_(*vecs)] = val
     assert np.array_equal(t.numpy(), expect)
+
+
+def test_huge_counts_do_not_overflow() -> None:
+    with pytest.raises(RegionError):
+        Region.from_json({"axes": [{"slice": [0, 2**70, 1]}]}).shape((10,))
+    r = Region.from_json({"axes": [{"slice": [0, 2**70, 1]}]})
+    assert r.shape((2**70,)) == (2**70,)
+    assert Region.parse(slice(None), (2**70,)).axes == (Slice(0, 2**70, 1),)
+
+
+def test_numpy_ints_coerced_to_plain() -> None:
+    r = Region((Slice(np.int64(1), np.int64(4), np.int64(1)), Index((np.int64(1), np.int32(3)))))  # type: ignore[arg-type]
+    s = json.dumps(r.to_json())
+    assert Region.from_json(json.loads(s)) == r
+    assert all(type(v) is int for v in r.axes[1].values)  # type: ignore[union-attr]
+
+
+def test_from_json_rejects_extra_keys() -> None:
+    with pytest.raises(RegionError):
+        Region.from_json({"axes": [], "x": 1})
+    with pytest.raises(RegionError):
+        Region.from_json({"axes": [{"index": [0], "extra": 1}]})
+
+
+def test_region_axes_must_be_tuple_of_selectors() -> None:
+    with pytest.raises(RegionError):
+        Region([Index((0,))])  # type: ignore[arg-type]
+    with pytest.raises(RegionError):
+        Region((1,))  # type: ignore[arg-type]
+
+
+def test_rank0_region() -> None:
+    r = Region.parse((), ())
+    t = torch.tensor(3.0)
+    assert r.shape(()) == ()
+    assert r.contains(())
+    assert r.overlaps(r)
+    t[r.apply(t)] = 5.0
+    assert t.item() == 5.0
+
+
+@pytest.mark.parametrize("steps", [(6, 10), (10, 15), (6, 15), (15, 6), (10, 6)])
+def test_crt_non_coprime_steps_bruteforce(steps: tuple[int, int]) -> None:
+    dim = 200
+    ka, kb = steps
+    for sa in range(0, 16):
+        for sb in range(0, 16):
+            a = Region.parse(slice(sa, None, ka), (dim,))
+            b = Region.parse(slice(sb, None, kb), (dim,))
+            expected = bool(set(range(sa, dim, ka)) & set(range(sb, dim, kb)))
+            assert a.overlaps(b) == expected, (sa, sb, steps)
