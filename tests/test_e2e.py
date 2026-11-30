@@ -93,7 +93,7 @@ def test_small_authored_mlp_end_to_end(tmp_path: Path) -> None:
     loss = ((model(INPUTS) - torch.tensor([[1.0], [1.0], [1.0], [1.0]])) ** 2).sum()
     loss.backward()
     opt.step()
-    assert drift(model) != []
+    assert sorted(drift(model)) == ["hidden.bias", "hidden.weight", "out.bias", "out.weight"]
     assert not verify(model).ok
     with pytest.raises(ArahError):
         save(model, tmp_path / "drifted")
@@ -151,12 +151,17 @@ def test_public_api_surface() -> None:
         [
             "AuditReport",
             "Basis",
+            "BufferDecl",
             "Claim",
             "Exactness",
             "Manifest",
             "Module",
+            "Overlay",
+            "Recipe",
+            "Region",
             "Status",
             "VerifyReport",
+            "WeightDecl",
             "WeightRecord",
             "__version__",
             "aliases",
@@ -165,6 +170,7 @@ def test_public_api_surface() -> None:
             "author",
             "buffer",
             "cast",
+            "digest",
             "drift",
             "empirical",
             "errors",

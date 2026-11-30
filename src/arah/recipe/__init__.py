@@ -54,6 +54,7 @@ from arah.recipe.external import (
     weight_function,
 )
 from arah.recipe.recipe import FORMAT, Overlay, Recipe
+from arah.region import Region
 
 __all__ = [
     "FORMAT",
@@ -79,6 +80,7 @@ __all__ = [
     "Overlay",
     "Permutation",
     "Recipe",
+    "Region",
     "Scale",
     "Transpose",
     "Zeros",

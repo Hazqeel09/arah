@@ -30,7 +30,9 @@ from arah.drift import cast, drift
 from arah.module import (
     AuditReport,
     Basis,
+    BufferDecl,
     Module,
+    WeightDecl,
     WeightRecord,
     aliases,
     audit,
@@ -39,16 +41,23 @@ from arah.module import (
     records,
     weight,
 )
+from arah.recipe import Overlay, Recipe, Region
+from arah.tensor_id import digest
 
 __all__ = [
     "AuditReport",
     "Basis",
+    "BufferDecl",
     "Claim",
     "Exactness",
     "Manifest",
     "Module",
+    "Overlay",
+    "Recipe",
+    "Region",
     "Status",
     "VerifyReport",
+    "WeightDecl",
     "WeightRecord",
     "__version__",
     "aliases",
@@ -57,6 +66,7 @@ __all__ = [
     "author",
     "buffer",
     "cast",
+    "digest",
     "drift",
     "empirical",
     "errors",

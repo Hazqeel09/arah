@@ -30,8 +30,28 @@ Arah makes the correct path the easy one.
 
 ## What works today
 
-Phase 1, the core, is done: recipe-bound modules, audit, drift detection and self-verifying
-checkpoints. A two-layer network that computes XOR, written by hand and carrying its reasons:
+A weight is a recipe with a reason. Write it, materialize it, ask who set an element, audit it:
+
+```python
+import torch
+import arah
+from arah.recipe import eye, full
+
+edit = arah.Overlay(
+    arah.Region.parse((0, slice(1, 2)), (3, 3)), full(0.5, (1, 1)), "read feature 1", "you"
+)
+r = arah.Recipe.of(
+    eye(3), why="pass features through", author="you", dtype=torch.float32
+).with_overlay(edit)
+net = arah.Module()
+net.w = arah.weight(r, why=r.why, author=r.author)  # declared on the module: now a tracked weight
+assert arah.records(net)["w"].recipe.blame((0, 1)).why == "read feature 1"  # who set it, and why
+assert net.w[0, 1] == 0.5 and arah.audit(net).ok
+```
+
+
+The full workflow, with a two-layer network that computes XOR, written by hand and carrying its reasons.
+A checkpoint is a directory (a manifest plus a weights file), so `save` writes `xor.arah/`:
 
 ```python
 import torch
@@ -86,7 +106,7 @@ x = torch.tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
 assert model(x).flatten().tolist() == [0.0, 1.0, 1.0, 0.0]  # exact, no training
 assert audit(model).ok
 
-save(model, "xor.arah")  # refuses if any weight drifted from its recipe
+save(model, "xor.arah", overwrite=True)  # a directory; refuses if any weight drifted
 fresh = Xor()
 load(fresh, "xor.arah")  # strict: schema, recipes and digests must all match
 assert verify(fresh).ok  # rebuilds every recipe and compares with the live tensors
@@ -100,9 +120,8 @@ Edits to one region carry their own reason, and `blame` says who set any element
 ```python
 import torch
 
-from arah.recipe import Overlay, Recipe, eye, full
-from arah.region import Region
-from arah.tensor_id import digest
+from arah import Overlay, Recipe, Region, digest
+from arah.recipe import eye, full
 
 w = Recipe.of(eye(4), why="start from identity", author="you", dtype=torch.float32)
 w = w.with_overlay(
@@ -153,7 +172,7 @@ The full plan, with the research behind each item, is in [`docs/roadmap.md`](doc
 
 ```sh
 uv sync
-uv run pytest            # 712 tests: property-based, shuffled order, CUDA tests when available
+uv run pytest            # property-based, shuffled order, CUDA tests when available
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
 uv run pytest tests/test_e2e.py tests/test_readme.py   # the end-to-end and README checks alone
 ```
