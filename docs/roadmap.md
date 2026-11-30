@@ -278,6 +278,41 @@ Each component consumes what earlier components produce. Read top to bottom, thi
     - An **exposure ledger** counts every use of every item and blocks the label "sealed holdout" on reused items.
 16. **Evaluator hardening** (was Phase 8.11). Winners are re-executed. Scoring is exact or interval-based. Degenerate solutions are checked for, because of the verifier exploits cited above.
 
+#### Generalization by design, from a second case study
+
+**The case study (2026-11-30).** A downstream project reported results that held on development data but failed on fresh data. A standalone model scored 0.641 on development data and 0.164 on fresh data, *below* its own untrained baseline. A compiled model's whole gain sat on development items: 82% of it came from one item, the same item that a design decision had been taken on. A selector's advantage changed sign across generator settings; it was negative in 8 of 18 cells, yet the best 2 cells were the ones reported.
+
+The dominant cause was **adaptive reuse**. A 5-item tuning panel was queried 39 times, and 4 of those 5 items reappeared inside the "generalization" panel. Around 20–25 author-chosen constants were set against an effective sample size of about 4. A split check reported "0 violations" on a similarity metric, while the covariate that actually drove prediction had *zero* overlap between splits.
+
+The items below make each of those failures detectable, or impossible.
+
+17. **Exposure is counted per decision, follows items through rebundling, and deflates the result.**
+    - Every query of an item by a selection, tuning or design decision is recorded.
+    - When items are regrouped into a new panel, that panel inherits their exposure.
+    - Reported effects are deflated by the selection that happened, using the selection-deflated estimate.
+    - A panel whose items fed earlier decisions cannot be labelled *generalization*, *fresh* or *held out*.
+18. **The degrees-of-freedom ledger counts author choices, not just fits.** Every free constant counts toward model complexity: fitted constants, and typed `author_choice` constants alike. The ledger is compared with the *effective* sample size, where saturated items (every arm near the ceiling) are discounted. When complexity outruns evidence, the runner says so and *freezes* the undetermined constants instead of re-tuning them.
+19. **Leave-one-family-out and leave-one-generator-out are first-class designs.**
+    - Clustered resampling by family, generator, donor, sequence-length bin or any declared grouping is the default.
+    - Reporting one mean over a panel that mixes splits is refused.
+    - A written component validated on one generator's outputs gets a **claimable scope** limited to that generator until it is validated across generators.
+20. **Shift is checked before evaluation.** arah checks covariate shift between tiers on several declared covariates (sequence length, recency, family and similarity metrics), not one.
+    - With disjoint support on any covariate, the TV-shift envelope makes development numbers vacuous for the evaluation tier, and arah reports exactly that.
+    - Weighted-conformal intervals are refused below an effective sample size of about 10, following the ESS barrier.
+    - Shift found becomes a finding, not a footnote.
+21. **The certified configuration must equal the shipped configuration.** Every claim binds the digest of the exact configuration it measured: recipes, constants and selector settings. If the shipped model's digest differs, the claim does not carry over. Re-tuned constants make a new configuration that needs its own evidence.
+22. **Stability gates run before any claim.**
+    - Margins are reported in units of their own noise (seed and resample spread).
+    - Pass/fail thresholds finer than the noise floor are refused.
+    - A pre-registered threshold must come with a power statement.
+    - A "pass by 0.008 standard errors" is reported as *inconclusive*, never *pass*.
+23. **Calibration is its own claim.** Confidence or out-of-distribution claims must report:
+    - discrimination (rank correlation and AUROC) next to calibration error (MAE/ECE);
+    - correlation with nuisance covariates such as length;
+    - every panel, not the best one.
+
+    A single offset fitted on two items cannot be called *conformal*.
+
 **Status.** ⬜ Planned.
 
 ---
@@ -841,6 +876,7 @@ Items not named in the decided order (CLAIM 1–5, INH 7b, CAP, the rest of CORE
 
 ## 5. What arah does not claim
 
+- Generalization beyond the measured shift envelope. arah measures and reports shift between data tiers; it does not certify performance under shift it has not measured.
 - Rebuild reproducibility covers **weights**, not forward-pass kernels.
 - The holdout guard is honest bookkeeping, not security. Deleting the store resets it locally, but the reset is visible.
 - A theorem link certifies the **mathematical statement**. It does not certify that a model built with it is accurate.
