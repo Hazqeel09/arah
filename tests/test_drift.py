@@ -262,3 +262,24 @@ def test_deepcopy_invalidates_fast_baseline() -> None:
     assert drift(clean, full=False) == []
     assert clean._arah_records["w"].ref is not None  # rebaselined after the digest check
     assert clean._arah_records["w"].ref() is clean.w
+
+
+def test_cast_after_half_overflow_is_refused() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.big = weight(full(1e5), why="large", author="alice", shape=(2,))
+
+    m = M()
+    m.half()
+    assert torch.isinf(m.big).all()  # half() overflowed silently
+    assert drift(m) == ["big"]
+    # the overflow is exactly what half() produces, so the conversion check passes, and the
+    # exact re-materialization then refuses to store it
+    with pytest.raises(RecipeError, match="overflow"):
+        cast(m, torch.float16)
+    assert m.big.dtype == torch.float16
+    assert records(m)["big"].recipe.spec.dtype == torch.float32  # nothing changed
+    cast(m, torch.float32)  # a dtype that holds the value restores it
+    assert drift(m) == []
+    assert m.big[0].item() == 1e5

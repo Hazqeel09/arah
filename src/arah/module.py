@@ -21,7 +21,7 @@ from __future__ import annotations
 import enum
 import sys
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
@@ -405,115 +405,112 @@ def _make_record(
     )
 
 
-# ---- alias index
+# ---- aliases
 #
-# Finding every slot that holds one tensor object needs a walk of the whole model. Doing
-# that on every author() call made authoring N tensors one at a time O(N^2), so each root
-# keeps a lazily built index ``id(tensor) -> slots``. It is rebuilt when
-#
-# * any parameter, buffer or submodule was registered anywhere since it was built (torch's
-#   global registration hooks bump ``_STRUCTURE[0]``; ``setattr``, ``register_*``,
-#   ``add_module`` and ``load_state_dict(assign=True)`` all fire them), or
-# * the tensor being written is not indexed at the slot being written (it was put there
-#   without a hook, for example by ``module.to()`` replacing a buffer), or
-# * an indexed alias slot no longer resolves: each entry keeps its module path, which is
-#   re-walked from the root (O(depth)), so removed or moved submodules are noticed.
-#
-# Entries hold only weak references (to tensors and modules), and the index lives in a
-# module-level WeakKeyDictionary keyed by the root, so nothing is added to the model
-# (deepcopy and pickle are unaffected). A new alias slot written straight into a module's
-# private ``_parameters``/``_buffers`` dict, bypassing every hook, is not seen until the next
-# rebuild; such a stale record is still loud (drift reports it).
+# A tensor object can sit in several slots (ties). Finding them all needs a walk of the
+# whole model, and arah keeps no global or cached index (a cache would need invalidation
+# hooks on torch itself and could still miss a tie written straight into ``_parameters``).
+# So every author()/install_record() call walks the model once: one tensor per call costs
+# O(model), and the batch form of :func:`author` authors any number of tensors in one walk.
 
-_STRUCTURE = [0]
+_SlotIndex = dict[int, list[tuple[nn.Module, str]]]
 
 
-def _structure_changed(*_: object) -> None:
-    """Global registration hook: invalidate every alias index."""
-    _STRUCTURE[0] += 1
+def _slot_index(root: nn.Module) -> _SlotIndex:
+    """``id(tensor) -> [(module, local name), ...]`` for every slot under ``root`` (one walk).
 
-
-_HOOKS = (
-    torch.nn.modules.module.register_module_parameter_registration_hook(_structure_changed),
-    torch.nn.modules.module.register_module_buffer_registration_hook(_structure_changed),
-    torch.nn.modules.module.register_module_module_registration_hook(_structure_changed),
-)
-
-_Slots = list[tuple[str, "weakref.ref[nn.Module]", str]]
-
-
-@dataclass
-class _AliasIndex:
-    generation: int
-    by_id: dict[int, tuple[weakref.ref[torch.Tensor], _Slots]]
-
-    def slots(self, t: torch.Tensor) -> _Slots | None:
-        entry = self.by_id.get(id(t))
-        if entry is None or entry[0]() is not t:
-            return None
-        return entry[1]
-
-
-_ALIAS_INDEX: weakref.WeakKeyDictionary[nn.Module, _AliasIndex] = weakref.WeakKeyDictionary()
-
-
-def _build_alias_index(root: nn.Module) -> _AliasIndex:
-    by_id: dict[int, tuple[weakref.ref[torch.Tensor], _Slots]] = {}
-    for path, mod in root.named_modules():
-        mref = weakref.ref(mod)
+    Built and dropped within one call; the model holds every indexed tensor meanwhile, so
+    ids cannot be reused.
+    """
+    index: _SlotIndex = {}
+    for mod in root.modules():
         for name, v in [*mod._parameters.items(), *mod._buffers.items()]:
-            if v is None:
-                continue
-            entry = by_id.get(id(v))
-            if entry is None:
-                entry = (weakref.ref(v), [])
-                by_id[id(v)] = entry
-            entry[1].append((path, mref, name))
-    index = _AliasIndex(_STRUCTURE[0], by_id)
-    _ALIAS_INDEX[root] = index
+            if v is not None:
+                index.setdefault(id(v), []).append((mod, name))
     return index
 
 
-def _at_path(root: nn.Module, path: str) -> nn.Module | None:
-    mod: nn.Module | None = root
-    for part in path.split(".") if path else ():
-        mod = mod._modules.get(part) if mod is not None else None
-    return mod
+@dataclass
+class _Plan:
+    """One validated write, ready to commit."""
+
+    owner: nn.Module
+    local: str
+    t: torch.Tensor
+    kind: Kind
+    recipe: Recipe
+    claims: tuple[Claim, ...]
+    basis: Basis
+    citation: str | None
+    derivation: str | None
+    aliases: list[tuple[nn.Module, str]]
+    requires_grad: bool | None = None
+    values: torch.Tensor | None = None
 
 
-def _alias_slots(
-    root: nn.Module, t: torch.Tensor, owner: nn.Module, local: str
-) -> list[tuple[nn.Module, str]]:
-    """Every slot under ``root`` holding the object ``t``, other than ``owner.local``.
+def _plan(
+    index: _SlotIndex,
+    root: nn.Module,
+    owner: nn.Module,
+    local_name: str,
+    recipe: Recipe,
+    claims: Sequence[Claim],
+    kind: Kind,
+    basis: Basis,
+    citation: str | None,
+    derivation: str | None,
+) -> _Plan:
+    """Validate one write against the live tensor (nothing is mutated)."""
+    slot = _slot(owner, local_name)
+    if slot is None:
+        raise AuthoringError(
+            f"{type(owner).__name__} has no parameter or buffer {local_name!r} to write; "
+            "register it first"
+        )
+    have_kind, t = slot
+    if kind != have_kind:
+        raise AuthoringError(
+            f"{local_name!r} is a {have_kind} but the record kind is {kind!r}; declare it with "
+            f"{'weight' if have_kind == 'parameter' else 'buffer'}()"
+        )
+    if not isinstance(recipe, Recipe):
+        raise AuthoringError(f"recipe must be a Recipe, got {type(recipe).__name__}")
+    spec = recipe.spec
+    if tuple(t.shape) != spec.shape:
+        raise AuthoringError(
+            f"{local_name!r} has shape {tuple(t.shape)} but the recipe writes shape {spec.shape}"
+        )
+    if t.dtype != spec.dtype:
+        raise AuthoringError(
+            f"{local_name!r} has dtype {t.dtype} but the recipe writes dtype {spec.dtype}"
+        )
+    b, c, d = _check_basis(basis, citation, derivation)
+    slots = index.get(id(t), [])
+    if not any(m is owner and n == local_name for m, n in slots):
+        raise AuthoringError(
+            f"{type(owner).__name__}.{local_name} is not a parameter or buffer under the given "
+            f"root {type(root).__name__}; pass the model that contains it as root="
+        )
+    aliases = [(m, n) for m, n in slots if not (m is owner and n == local_name)]
+    return _Plan(owner, local_name, t, kind, recipe, _check_claims(claims), b, c, d, aliases)
 
-    Cost is proportional to the number of aliases (and the module depth), except when the
-    index has to be rebuilt.
-    """
-    for attempt in range(2):
-        index = _ALIAS_INDEX.get(root)
-        if attempt or index is None or index.generation != _STRUCTURE[0]:
-            index = _build_alias_index(root)
-        slots = index.slots(t) or []
-        found = False
-        out: list[tuple[nn.Module, str]] = []
-        stale = False
-        for path, mref, name in slots:
-            mod = mref()
-            if mod is None or _at_path(root, path) is not mod:
-                stale = True
-                break
-            if mod is owner and name == local:
-                found = True
-                continue
-            slot = _slot(mod, name)
-            if slot is not None and slot[1] is t:
-                out.append((mod, name))
-        if found and not stale:
-            return out
-    raise AuthoringError(
-        f"{type(owner).__name__}.{local} is not a parameter or buffer under the given root "
-        f"{type(root).__name__}; pass the model that contains it as root="
+
+def _commit(p: _Plan) -> WeightRecord:
+    """Write a planned (and materialized) value in place, record it, drop alias records."""
+    values = p.values if p.values is not None else p.recipe.materialize()
+    with torch.no_grad():
+        p.t.copy_(values)
+    rec = _make_record(
+        p.recipe, p.claims, p.kind, p.basis, p.citation, p.derivation, p.t, digest(values)
     )
+    for mod, name in p.aliases:
+        recs = mod.__dict__.get(_RECORDS)
+        if recs:
+            recs.pop(name, None)
+    _records_of(p.owner)[p.local] = rec
+    if p.requires_grad is not None:
+        p.t.requires_grad_(p.requires_grad)
+    return rec
 
 
 def install_record(
@@ -538,44 +535,23 @@ def install_record(
     ``root`` (required) is the model that contains ``owner``. A tied tensor gets exactly one
     record: the records of every other slot under ``root`` holding the same object are
     dropped. ``owner`` must be ``root`` or one of its submodules, else
-    :class:`~arah.errors.AuthoringError`. Per call the alias lookup costs about the number
-    of aliases, so authoring a model tensor by tensor is linear.
+    :class:`~arah.errors.AuthoringError`. Each call walks ``root`` once (O(model)); to
+    write many tensors use the batch form of :func:`author`.
     """
-    slot = _slot(owner, local_name)
-    if slot is None:
-        raise AuthoringError(
-            f"{type(owner).__name__} has no parameter or buffer {local_name!r} to write; "
-            "register it first"
-        )
-    have_kind, t = slot
-    if kind != have_kind:
-        raise AuthoringError(
-            f"{local_name!r} is a {have_kind} but the record kind is {kind!r}; declare it with "
-            f"{'weight' if have_kind == 'parameter' else 'buffer'}()"
-        )
-    spec = recipe.spec
-    if tuple(t.shape) != spec.shape:
-        raise AuthoringError(
-            f"{local_name!r} has shape {tuple(t.shape)} but the recipe writes shape {spec.shape}"
-        )
-    if t.dtype != spec.dtype:
-        raise AuthoringError(
-            f"{local_name!r} has dtype {t.dtype} but the recipe writes dtype {spec.dtype}"
-        )
-    b, c, d = _check_basis(basis, citation, derivation)
-    claims_t = _check_claims(claims)
     root = _unwrap(root)
-    aliases = _alias_slots(root, t, owner, local_name)  # validates owner is under root
-    values = recipe.materialize()
-    with torch.no_grad():
-        t.copy_(values)
-    rec = _make_record(recipe, claims_t, kind, b, c, d, t, digest(values))
-    for mod, name in aliases:
-        recs = mod.__dict__.get(_RECORDS)
-        if recs:
-            recs.pop(name, None)
-    _records_of(owner)[local_name] = rec
-    return rec
+    p = _plan(
+        _slot_index(root),
+        root,
+        owner,
+        local_name,
+        recipe,
+        claims,
+        kind,
+        basis,
+        citation,
+        derivation,
+    )
+    return _commit(p)
 
 
 def _unwrap(model: nn.Module) -> nn.Module:
@@ -609,21 +585,14 @@ def _resolve(module: nn.Module, name: str) -> tuple[nn.Module, str]:
     return owner, local
 
 
-def author(module: nn.Module, name: str, decl: WeightDecl | BufferDecl) -> None:
-    """Bind ``decl`` to the existing parameter or buffer ``name`` of ``module``.
-
-    ``name`` may be qualified (``"lin.weight"``); the record lives on the owning submodule.
-    The shape must match. The dtype is the existing tensor's, unless ``decl`` was given an
-    explicit, different dtype (or is a Recipe of another dtype), which raises. Values are
-    overwritten in place under ``no_grad``; a :class:`WeightDecl` also sets
-    ``requires_grad``. This is also the way to re-write an already authored name.
-    """
+def _plan_decl(
+    index: _SlotIndex, module: nn.Module, name: str, decl: WeightDecl | BufferDecl
+) -> _Plan:
     if not isinstance(decl, WeightDecl | BufferDecl):
         raise AuthoringError(
-            f"author() takes a WeightDecl or BufferDecl (from weight() or buffer()), got "
-            f"{type(decl).__name__}"
+            f"author() takes a WeightDecl or BufferDecl (from weight() or buffer()) for "
+            f"{name!r}, got {type(decl).__name__}"
         )
-    module = _unwrap(module)
     owner, local = _resolve(module, name)
     slot = _slot(owner, local)
     if slot is None:
@@ -660,7 +629,9 @@ def author(module: nn.Module, name: str, decl: WeightDecl | BufferDecl) -> None:
         recipe = replace(recipe, spec=TensorSpec(recipe.spec.shape, t.dtype))
     if isinstance(decl, WeightDecl) and decl.requires_grad and not t.dtype.is_floating_point:
         raise AuthoringError(f"{name!r} is {t.dtype}; pass requires_grad=False")
-    install_record(
+    p = _plan(
+        index,
+        module,
         owner,
         local,
         recipe,
@@ -669,10 +640,74 @@ def author(module: nn.Module, name: str, decl: WeightDecl | BufferDecl) -> None:
         decl.basis,
         decl.citation,
         decl.derivation,
-        root=module,
     )
     if isinstance(decl, WeightDecl):
-        t.requires_grad_(decl.requires_grad)
+        p.requires_grad = decl.requires_grad
+    return p
+
+
+def author(
+    module: nn.Module,
+    name: str | Mapping[str, WeightDecl | BufferDecl],
+    decl: WeightDecl | BufferDecl | None = None,
+) -> None:
+    """Bind declarations to existing parameters or buffers of ``module``.
+
+    Two forms:
+
+    * ``author(module, "lin.weight", weight(...))``: one tensor;
+    * ``author(module, {"lin.weight": weight(...), "lin.bias": weight(...)})``: a batch.
+
+    Names may be qualified; each record lives on the owning submodule. The shape must
+    match. The dtype is the existing tensor's, unless a declaration was given an explicit,
+    different dtype (or is a Recipe of another dtype), which raises. Values are overwritten
+    in place under ``no_grad``; a :class:`WeightDecl` also sets ``requires_grad``. This is
+    also the way to re-write an already authored name. A tied tensor ends with exactly one
+    record (other aliases' records are dropped).
+
+    Every call walks the model once to find ties, so authoring tensor by tensor costs
+    O(model) per call. **Use the batch form to author a large model**: it walks once,
+    validates and materializes every entry before writing anything, then writes them all
+    (linear overall, and atomic: any error leaves the model untouched). Atomicity holds all
+    the batch's new values in memory at once; split a batch to bound that. Two entries of
+    one batch that reach the same tensor (one name twice, or two tied names) raise.
+    """
+    module = _unwrap(module)
+    if isinstance(name, Mapping):
+        if decl is not None:
+            raise AuthoringError(
+                "the batch form author(module, {name: decl}) takes no third argument"
+            )
+        entries = list(name.items())
+    elif isinstance(name, str):
+        if decl is None:
+            raise AuthoringError(f"author(module, {name!r}, decl) needs a declaration")
+        entries = [(name, decl)]
+    else:
+        raise AuthoringError(
+            f"author() takes a name and a declaration, or a mapping of names to declarations; "
+            f"got {type(name).__name__}"
+        )
+    index = _slot_index(module)
+    plans: list[_Plan] = []
+    seen: dict[int, str] = {}
+    for n, d in entries:
+        if not isinstance(n, str):
+            raise AuthoringError(f"author() names must be strings, got {n!r}")
+        p = _plan_decl(index, module, n, d)
+        other = seen.get(id(p.t))
+        if other is not None:
+            raise AuthoringError(
+                f"{n!r} and {other!r} reach the same tensor (the same name or a tie); author it "
+                "once"
+            )
+        seen[id(p.t)] = n
+        plans.append(p)
+    for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
+        p.values = p.recipe.materialize()
+    for p in plans:
+        _commit(p)
+        p.values = None
 
 
 # --------------------------------------------------------------------------- Module

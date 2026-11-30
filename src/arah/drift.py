@@ -32,7 +32,6 @@ from arah.module import (
     _groups,
     _qual,
     _slot,
-    _structure_changed,
     _unwrap,
 )
 from arah.recipe import Recipe
@@ -175,4 +174,3 @@ def _replace_buffer(model: nn.Module, old: torch.Tensor, new: torch.Tensor) -> N
         for k, b in mod._buffers.items():
             if b is old:
                 mod._buffers[k] = new
-    _structure_changed()  # a direct slot write fires no registration hook
