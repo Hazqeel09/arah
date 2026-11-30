@@ -125,3 +125,10 @@ class RollbackError(TransactionError):
     """A failed transaction could not be rolled back (default code ``edit.rollback``)."""
 
     default_code = "edit.rollback"
+
+
+class CertificationError(ArahError):
+    """:func:`arah.training_free.certify_training_free` was called wrongly (default code
+    ``training_free.invalid``)."""
+
+    default_code = "training_free.invalid"
