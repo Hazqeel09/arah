@@ -274,8 +274,15 @@ def test_cli_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
             ["--store", str(proj), "log", "-n", "-3"],
             ["--store", str(proj), "log", "--max-chars", "0"],
             ["--store", str(proj), "log", "--store", str(proj)],
+            ["--store", str(proj), "--store", str(proj), "log"],
+            ["log", "--store", str(proj), "--store", str(proj)],
+            [f"--store={proj}", f"--store={proj}", "log"],
+            ["blame", "--store", str(proj), "--store", str(proj), "w", "0,0"],
             ["--store", str(proj), "diff", "HEAD"],
             ["--store", str(proj), "blame", "w", ""],
+            ["--store", str(proj), "blame", "w", ","],
+            ["--store", str(proj), "blame", "w", "( )"],
+            ["--store", str(proj), "blame", "w", "(0,1)"],
             ["--store", str(proj), "blame", "w", "0,"],
             ["--store", str(proj), "blame", "w", ",1"],
             ["--store", str(proj), "blame", "w", "0,1.5"],
@@ -432,6 +439,150 @@ def test_cli_verify_import_flag(tmp_path: Path) -> None:
     assert res_bad.stdout == ""
     assert "Traceback" not in res_bad.stderr
     assert res_bad.stderr == f"error[cli.import] {broken_name}: RuntimeError: import boom line2\n"
+
+    # Subprocess 5 & 6: --import calling sys.exit(0) or sys.exit(1) -> MUST fail with exit 2,
+    # never false-positive exit 0!
+    for exit_code in (0, 1):
+        exit_mod = f"arah_cli_exit_{exit_code}_mod"
+        (mod_dir / f"{exit_mod}.py").write_text(
+            f"import sys\nsys.exit({exit_code})\n",
+            encoding="utf-8",
+        )
+        run_exit = (
+            f"import sys; sys.path.insert(0, {str(mod_dir)!r})\n"
+            "from arah.cli import main\n"
+            f"argv = ['--store', {str(proj)!r}, 'verify', '--import', {exit_mod!r}]\n"
+            "raise SystemExit(main(argv))\n"
+        )
+        res_exit = subprocess.run(
+            [sys.executable, "-c", run_exit], capture_output=True, text=True, check=False
+        )
+        assert res_exit.returncode == 2, (exit_code, res_exit.stdout, res_exit.stderr)
+        assert res_exit.stdout == ""
+        assert "Traceback" not in res_exit.stderr
+        assert res_exit.stderr == f"error[cli.import] {exit_mod}: SystemExit: {exit_code}\n"
+
+    # Subprocess 7: --import module that prints ANSI/noise to stdout -> stdout is suppressed.
+    noisy_mod = "arah_cli_noisy_mod"
+    (mod_dir / f"{noisy_mod}.py").write_text(
+        "print('\\x1b[31mSTRAY ANSI OUTPUT\\x1b[0m')\n"
+        "print('more stdout noise')\n"
+        f"import {mod_name}\n",
+        encoding="utf-8",
+    )
+    run_noisy = (
+        f"import sys; sys.path.insert(0, {str(mod_dir)!r})\n"
+        "from arah.cli import main\n"
+        f"argv = ['--store', {str(proj)!r}, 'verify', '--import', {noisy_mod!r}]\n"
+        "raise SystemExit(main(argv))\n"
+    )
+    res_noisy = subprocess.run(
+        [sys.executable, "-c", run_noisy], capture_output=True, text=True, check=False
+    )
+    assert res_noisy.returncode == 0, (res_noisy.stdout, res_noisy.stderr)
+    assert "STRAY" not in res_noisy.stdout
+    assert "noise" not in res_noisy.stdout
+    assert "\x1b" not in res_noisy.stdout
+    assert ": OK\n" in res_noisy.stdout
+    assert "not_portable (1): w" in res_noisy.stdout
+    assert res_noisy.stderr == ""
+
+
+def test_cli_system_exit_narrowed_to_arg_parsing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # --help exits cleanly via parser SystemExit(0) -> returns 0.
+    assert main(["log", "--help"]) == 0
+    capsys.readouterr()
+
+    # A SystemExit raised during command execution must NOT be caught by main().
+    def _exit_zero(_: str | None) -> Store:
+        raise SystemExit(0)
+
+    monkeypatch.setattr("arah.cli._open_store", _exit_zero)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["log"])
+    assert exc_info.value.code == 0
+
+
+def test_cli_verify_resolves_ref_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    proj, store, _, _, c2, c3 = _build_fixture_store(tmp_path)
+    try:
+        seen_revs: list[str] = []
+        orig_verify_commit = __import__(
+            "arah.history.checkout", fromlist=["verify_commit"]
+        ).verify_commit
+
+        def _spy_verify_commit(s: Store, rev: str = "HEAD"):  # type: ignore[no-untyped-def]
+            seen_revs.append(rev)
+            return orig_verify_commit(s, rev)
+
+        def _mutating_import(mod: str) -> object:
+            # Simulate a ref move (HEAD switched from main=c3 to exp=c2) during module import.
+            store.set_head("exp")
+            return object()
+
+        monkeypatch.setattr("arah.cli.verify_commit", _spy_verify_commit)
+        monkeypatch.setattr("arah.cli.importlib.import_module", _mutating_import)
+
+        rc = main(["--store", str(proj), "verify", "HEAD", "--import", "fake_user_mod"])
+        cap = capsys.readouterr()
+        assert rc == 0
+        # verify_commit must have received the pre-import resolved oid c3, not "HEAD" or c2.
+        assert seen_revs == [c3]
+        assert cap.out == f"verify {c3[:12]}: OK\n"
+        assert store.resolve("HEAD") == c2
+    finally:
+        store.close()
+
+
+def test_cli_blame_scalar_zero_dim(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    t1 = 1_700_000_000_000_000_000
+    t2 = 1_700_000_060_000_000_000
+
+    class ScalarNet(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.s = arah.weight(full(1.0, ()), why="unit scalar", author="alice")
+
+    with Store.init(tmp_path) as store:
+        model = ScalarNet()
+        arah.track(model, store)
+        with arah.edit(model, "root scalar", author="alice", clock=lambda: t1) as tx1:
+            pass
+        c1 = tx1.commit_id
+
+        rc = main(["--store", str(tmp_path), "blame", "s", "()"])
+        cap = capsys.readouterr()
+        assert rc == 0, cap.err
+        assert cap.err == ""
+        assert cap.out == (
+            "tensor: s\n"
+            "index: ()\n"
+            "source: base\n"
+            f"introduced_by: {c1} (2023-11-14T22:13:20Z alice: root scalar)\n"
+            "chain: base\n"
+        )
+
+        # Also verify scalar overlay blame works via "()".
+        with arah.edit(model, "bump scalar", author="bob", clock=lambda: t2) as tx2:
+            tx2.overlay("s", (), full(0.5, ()), op="add", why="nudge scalar")
+        c2 = tx2.commit_id
+
+        rc = main(["--store", str(tmp_path), "blame", "s", "()"])
+        cap = capsys.readouterr()
+        assert rc == 0, cap.err
+        assert cap.err == ""
+        assert cap.out == (
+            "tensor: s\n"
+            "index: ()\n"
+            "source: overlay 0 (op=add, author=bob, basis=author_choice)\n"
+            "why: nudge scalar\n"
+            f"introduced_by: {c2} (2023-11-14T22:14:20Z bob: bump scalar)\n"
+            f"chain: 0@{c2[:12]}\n"
+        )
 
 
 def test_cli_checkout_moves_head_only(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

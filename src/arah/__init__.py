@@ -26,8 +26,6 @@ POSIX-only store modules at import time.
 from __future__ import annotations
 
 import importlib
-import sys
-import types
 from typing import TYPE_CHECKING, Any
 
 __version__ = "0.1.0"
@@ -70,14 +68,14 @@ if TYPE_CHECKING:
     from arah.store.objects import Harness
     from arah.store.repo import Store
 
-_LAZY: dict[str, tuple[str, str]] = {
+_LAZY: dict[str, tuple[str, str | None]] = {
     "AlarmPolicy": ("arah.edit.stats", "AlarmPolicy"),
     "CommitLimits": ("arah.edit.checks", "CommitLimits"),
     "Harness": ("arah.store.objects", "Harness"),
     "Store": ("arah.store.repo", "Store"),
     "Transaction": ("arah.edit.transaction", "Transaction"),
     "checkout": ("arah.history.checkout", "checkout"),
-    "edit": ("arah.edit.transaction", "edit"),
+    "edit": ("arah.edit", None),
     "revert": ("arah.history.checkout", "revert"),
     "switch": ("arah.history.checkout", "switch"),
     "track": ("arah.edit.tracking", "track"),
@@ -135,28 +133,16 @@ __all__ = [
 ]
 
 
-class _ArahModule(types.ModuleType):
-    """Module subclass that keeps ``arah.edit`` bound to the public function rather than
-    letting ``import arah.edit.*`` overwrite it with the ``arah.edit`` subpackage."""
-
-    def __setattr__(self, name: str, value: object) -> None:
-        if name == "edit" and isinstance(value, types.ModuleType) and value.__name__ == "arah.edit":
-            return
-        super().__setattr__(name, value)
-
-
 def __getattr__(name: str) -> Any:
     target = _LAZY.get(name)
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
-    value = getattr(importlib.import_module(mod_name), attr_name)
+    mod = importlib.import_module(mod_name)
+    value: Any = mod if attr_name is None else getattr(mod, attr_name)
     globals()[name] = value
     return value
 
 
 def __dir__() -> list[str]:
     return list(__all__)
-
-
-sys.modules[__name__].__class__ = _ArahModule

@@ -15,7 +15,9 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
+import io
 import os
 import re
 import sys
@@ -173,10 +175,14 @@ def _positive_int(raw: str) -> int:
 
 
 def _parse_index(raw: str) -> tuple[int, ...]:
-    """Strictly parse a comma-separated tuple of integers such as ``0,1`` or ``-1,2``."""
+    """Strictly parse a comma-separated tuple of integers such as ``0,1``, ``-1,2``,
+    or ``()`` for a 0-d scalar tensor."""
+    if raw == "()":
+        return ()
     if not raw:
         raise _CliUsageError(
-            "INDEX must be comma-separated integers (e.g. '0,1'), got empty string",
+            "INDEX must be comma-separated integers (e.g. '0,1') or '()' for scalars, "
+            "got empty string",
             path="index",
         )
     parts = raw.split(",")
@@ -212,6 +218,7 @@ def _build_parser() -> _Parser:
     store_parent.add_argument(
         "--store",
         dest="sub_store",
+        action="append",
         default=None,
         metavar="PATH",
         help="path to the project directory (or .arah store); defaults to Store.discover()",
@@ -224,6 +231,7 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--store",
         dest="store",
+        action="append",
         default=None,
         metavar="PATH",
         help="path to the project directory (or .arah store); defaults to Store.discover()",
@@ -424,20 +432,27 @@ def _run_verify(
     store: Store, rev: str, imports: Sequence[str], *, max_chars: int
 ) -> tuple[int, str]:
     # Validate store revision and every module name before executing any user import.
-    store.resolve(rev)
+    oid = store.resolve(rev)
     validated = [_validate_module_name(m) for m in imports]
     for mod in validated:
         try:
-            importlib.import_module(mod)
+            with contextlib.redirect_stdout(io.StringIO()):
+                importlib.import_module(mod)
         except ArahError:
             raise
+        except SystemExit as exc:
+            raise _CliUsageError(
+                f"SystemExit: {exc.code}",
+                code="cli.import",
+                path=mod,
+            ) from None
         except Exception as exc:
             raise _CliUsageError(
                 f"{type(exc).__name__}: {exc}",
                 code="cli.import",
                 path=mod,
             ) from None
-    report = verify_commit(store, rev)
+    report = verify_commit(store, oid)
     return (0 if report.ok else 1), _format_verify(report, max_chars=max_chars)
 
 
@@ -449,10 +464,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     try:
         raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
-        args = parser.parse_args(_normalize_blame_args(raw_argv))
-        if args.store is not None and args.sub_store is not None:
-            raise _CliUsageError("--store may only be specified once", path="store")
-        store_path: str | None = args.store if args.store is not None else args.sub_store
+        try:
+            args = parser.parse_args(_normalize_blame_args(raw_argv))
+        except SystemExit as exc:
+            if exc.code in (0, None):
+                return 0
+            sys.stderr.write(_format_error("cli.usage", None, str(exc.code)) + "\n")
+            return 2
+
+        stores: list[str] = (args.store or []) + (args.sub_store or [])
+        if len(stores) > 1:
+            raise _CliUsageError("duplicate --store option", code="cli.usage", path="store")
+        store_path: str | None = stores[0] if stores else None
 
         # Validate CLI-level arguments before touching the store.
         index_coords: tuple[int, ...] | None = None
@@ -489,11 +512,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         sys.stdout.write(_sanitize_output(out) + "\n")
         return code
-    except SystemExit as exc:
-        if exc.code in (0, None):
-            return 0
-        sys.stderr.write(_format_error("cli.usage", None, str(exc.code)) + "\n")
-        return 2
     except _CliUsageError as exc:
         sys.stderr.write(_format_error(exc.code, exc.path, str(exc)) + "\n")
         return 2

@@ -58,7 +58,6 @@ class LoopNet(arah.Module):
 def _race_worker(
     proj_dir: str,
     worker_id: int,
-    base_id: str,
     barrier: Barrier,
     result_queue: Any,
 ) -> None:
@@ -144,14 +143,21 @@ def test_two_processes_one_wins(tmp_path: Path) -> None:
     barrier = ctx.Barrier(2)
     queue = ctx.Queue()
     procs = [
-        ctx.Process(target=_race_worker, args=(str(tmp_path), i, base_id, barrier, queue))
-        for i in range(2)
+        ctx.Process(target=_race_worker, args=(str(tmp_path), i, barrier, queue)) for i in range(2)
     ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=60.0)
-        assert p.exitcode == 0, f"worker exited with {p.exitcode}"
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=60.0)
+            assert p.exitcode == 0, f"worker exited with {p.exitcode}"
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.pid is not None:
+                p.join(timeout=5.0)
 
     results = [queue.get(timeout=5.0) for _ in range(2)]
     winners = [r for r in results if r[0] == "ok"]
@@ -190,11 +196,19 @@ def test_many_processes_serialised_commits(tmp_path: Path) -> None:
         ctx.Process(target=_serialised_worker, args=(str(tmp_path), i, barrier, queue))
         for i in range(n_workers)
     ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=120.0)
-        assert p.exitcode == 0, f"worker {p.name} exited with {p.exitcode}"
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=120.0)
+            assert p.exitcode == 0, f"worker {p.name} exited with {p.exitcode}"
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            if p.pid is not None:
+                p.join(timeout=5.0)
 
     results = [queue.get(timeout=5.0) for _ in range(n_workers)]
     assert all(r[0] == "ok" for r in results), results
