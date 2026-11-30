@@ -1,0 +1,824 @@
+"""Recipe-bound modules: every parameter and persistent buffer is written by a recipe.
+
+The user-facing pieces:
+
+* :func:`weight` / :func:`buffer` declare a tensor from a construction (or a full
+  :class:`~arah.recipe.Recipe`), with a rationale, an author, claims and a :class:`Basis`;
+* :class:`Module` is an ``nn.Module`` whose ``__setattr__`` turns a declaration into a
+  registered ``nn.Parameter`` or buffer and keeps its :class:`WeightRecord`;
+* :func:`author` binds a recipe to an existing parameter or buffer of any ``nn.Module``
+  (for example ``nn.Linear.weight``), overwriting its values in place;
+* :func:`records`, :func:`aliases` and :func:`audit` read the bindings back.
+
+Each record lives on the module that owns the tensor, in ``owner._arah_records`` (keyed by
+the local name), so ``copy.deepcopy``, ``state_dict`` and ``module.to`` work unchanged.
+Values are materialized on the CPU; move the module afterwards. Drift detection and dtype
+casting live in :mod:`arah.drift`.
+"""
+
+from __future__ import annotations
+
+import enum
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, cast
+
+import torch
+from torch import nn
+
+from arah.claims import Claim
+from arah.errors import AuthoringError
+from arah.recipe import Construction, Imported, Recipe
+from arah.tensor_id import TensorSpec, digest, dtype_name
+
+__all__ = [
+    "UNSPECIFIED_AUTHOR",
+    "AuditReport",
+    "Basis",
+    "BufferDecl",
+    "Kind",
+    "Module",
+    "Origin",
+    "TensorSpec",
+    "WeightDecl",
+    "WeightRecord",
+    "aliases",
+    "audit",
+    "author",
+    "buffer",
+    "install_record",
+    "records",
+    "weight",
+]
+
+UNSPECIFIED_AUTHOR = "unspecified"
+"""Default ``author``: a quick sketch stays one call, and :func:`audit` lists it."""
+
+Kind = Literal["parameter", "buffer"]
+Origin = Literal["authored", "imported"]
+
+_RECORDS = "_arah_records"
+_KINDS = ("parameter", "buffer")
+_ORIGINS = ("authored", "imported")
+
+
+class Basis(enum.StrEnum):
+    """Why a written weight has the values it has.
+
+    * ``published_constant``: a value taken from a source; needs ``citation=``;
+    * ``derived``: follows from other weights, claims or math; needs ``derivation=``;
+    * ``author_choice``: the author picked it (the honest default); takes neither.
+    """
+
+    published_constant = "published_constant"
+    derived = "derived"
+    author_choice = "author_choice"
+
+
+def _nonempty(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AuthoringError(f"{what} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _check_basis(
+    basis: object, citation: object, derivation: object
+) -> tuple[Basis, str | None, str | None]:
+    """Validate and coerce a basis with its citation/derivation; raise ``AuthoringError``."""
+    if isinstance(basis, Basis):
+        b = basis
+    elif type(basis) is str and basis in Basis.__members__:
+        b = Basis(basis)
+    else:
+        raise AuthoringError(
+            f"basis must be one of {[m.value for m in Basis]}, got {basis!r}; weights that "
+            "were fitted to data are not written weights"
+        )
+    if b is Basis.published_constant:
+        if derivation is not None:
+            raise AuthoringError(
+                "basis published_constant takes citation= only; drop derivation= or use "
+                "basis=Basis.derived"
+            )
+        return b, _nonempty(citation, "citation (required for basis published_constant)"), None
+    if b is Basis.derived:
+        if citation is not None:
+            raise AuthoringError(
+                "basis derived takes derivation= only; drop citation= or use "
+                "basis=Basis.published_constant"
+            )
+        return b, None, _nonempty(derivation, "derivation (required for basis derived)")
+    if citation is not None or derivation is not None:
+        raise AuthoringError(
+            "basis author_choice takes neither citation= nor derivation=; pass "
+            "basis=Basis.published_constant with a citation, or basis=Basis.derived with a "
+            "derivation"
+        )
+    return b, None, None
+
+
+def _check_claims(claims: object) -> tuple[Claim, ...]:
+    if isinstance(claims, str | bytes) or not isinstance(claims, Sequence):
+        raise AuthoringError(f"claims must be a sequence of Claim, got {type(claims).__name__}")
+    out = tuple(claims)
+    for i, c in enumerate(out):
+        if not isinstance(c, Claim):
+            raise AuthoringError(
+                f"claims[{i}] must be a Claim (use arah.claims.exact/approximate/...), got "
+                f"{type(c).__name__}"
+            )
+    return out
+
+
+def _is_imported(recipe: Recipe) -> bool:
+    todo: list[Construction] = [recipe.base, *(o.construction for o in recipe.overlays)]
+    while todo:  # iterative: trees are bounded by MAX_NODES
+        node = todo.pop()
+        if isinstance(node, Imported):
+            return True
+        todo.extend(node.children())
+    return False
+
+
+# --------------------------------------------------------------------------- declarations
+
+
+@dataclass(frozen=True)
+class _Decl:
+    recipe: Recipe
+    claims: tuple[Claim, ...]
+    basis: Basis
+    citation: str | None
+    derivation: str | None
+    dtype: torch.dtype | None
+    """The dtype as passed (None: not given; a Recipe source fixes it). :func:`author` takes
+    the existing tensor's dtype only when this is None."""
+
+
+@dataclass(frozen=True)
+class WeightDecl(_Decl):
+    """A declared parameter: assign it to a :class:`Module` attribute or pass it to
+    :func:`author`. Build it with :func:`weight`."""
+
+    requires_grad: bool = True
+
+
+@dataclass(frozen=True)
+class BufferDecl(_Decl):
+    """A declared buffer: assign it to a :class:`Module` attribute or pass it to
+    :func:`author`. Build it with :func:`buffer`."""
+
+    persistent: bool = True
+
+
+def _build(
+    source: Construction | Recipe,
+    why: str,
+    author: str,
+    dtype: torch.dtype | None,
+    shape: Sequence[int] | None,
+    claims: Sequence[Claim],
+    basis: Basis,
+    citation: str | None,
+    derivation: str | None,
+) -> dict[str, Any]:
+    if dtype is not None and not isinstance(dtype, torch.dtype):
+        raise AuthoringError(f"dtype must be a torch.dtype or None, got {dtype!r}")
+    if isinstance(source, Recipe):
+        if why != source.why:
+            raise AuthoringError(
+                f"the Recipe already records why={source.why!r}; pass why=recipe.why (got "
+                f"{why!r}) or build a new Recipe"
+            )
+        if author not in (UNSPECIFIED_AUTHOR, source.author):
+            raise AuthoringError(
+                f"the Recipe already records author={source.author!r}; got author={author!r}"
+            )
+        if dtype is not None and dtype != source.spec.dtype:
+            raise AuthoringError(
+                f"the Recipe has dtype {source.spec.dtype}; got dtype={dtype}. Change it with "
+                "dataclasses.replace(recipe, spec=TensorSpec(shape, dtype))"
+            )
+        if shape is not None and tuple(shape) != source.spec.shape:
+            raise AuthoringError(
+                f"the Recipe has shape {source.spec.shape}; got shape={tuple(shape)}"
+            )
+        recipe = source
+    elif isinstance(source, Construction):
+        dtype_: torch.dtype | None = (
+            torch.float32 if dtype is None and not isinstance(source, Imported) else dtype
+        )
+        recipe = Recipe.of(source, why=why, author=author, dtype=dtype_, shape=shape)
+    else:
+        raise AuthoringError(
+            f"source must be a Construction or a Recipe, got {type(source).__name__}"
+        )
+    b, c, d = _check_basis(basis, citation, derivation)
+    return {
+        "recipe": recipe,
+        "claims": _check_claims(claims),
+        "basis": b,
+        "citation": c,
+        "derivation": d,
+        "dtype": recipe.spec.dtype if isinstance(source, Recipe) else dtype,
+    }
+
+
+def weight(
+    source: Construction | Recipe,
+    *,
+    why: str,
+    author: str = UNSPECIFIED_AUTHOR,
+    dtype: torch.dtype | None = None,
+    shape: Sequence[int] | None = None,
+    claims: Sequence[Claim] = (),
+    basis: Basis = Basis.author_choice,
+    citation: str | None = None,
+    derivation: str | None = None,
+    requires_grad: bool = True,
+) -> WeightDecl:
+    """Declare a parameter written by ``source``.
+
+    ``dtype`` defaults to the original dtype of an ``imported`` base, else float32;
+    ``shape`` is needed only for shape-free constructions such as ``zeros()``. A
+    :class:`~arah.recipe.Recipe` source keeps its own spec, ``why`` and ``author``:
+    conflicting arguments raise. ``basis`` says where the values come from (see
+    :class:`Basis`). Raises :class:`~arah.errors.AuthoringError` on any invalid input.
+    """
+    fields = _build(source, why, author, dtype, shape, claims, basis, citation, derivation)
+    if type(requires_grad) is not bool:
+        raise AuthoringError(f"requires_grad must be a bool, got {requires_grad!r}")
+    spec_dtype = fields["recipe"].spec.dtype
+    if requires_grad and not spec_dtype.is_floating_point:
+        raise AuthoringError(
+            f"a {dtype_name(spec_dtype)} parameter cannot have requires_grad=True; pass "
+            "requires_grad=False or declare it with buffer()"
+        )
+    return WeightDecl(**fields, requires_grad=requires_grad)
+
+
+def buffer(
+    source: Construction | Recipe,
+    *,
+    why: str,
+    author: str = UNSPECIFIED_AUTHOR,
+    dtype: torch.dtype | None = None,
+    shape: Sequence[int] | None = None,
+    claims: Sequence[Claim] = (),
+    basis: Basis = Basis.author_choice,
+    citation: str | None = None,
+    derivation: str | None = None,
+    persistent: bool = True,
+) -> BufferDecl:
+    """Declare a buffer written by ``source``; arguments as :func:`weight`.
+
+    ``persistent=False`` keeps it out of ``state_dict`` (it is still recorded and rebuilt
+    from its recipe).
+    """
+    fields = _build(source, why, author, dtype, shape, claims, basis, citation, derivation)
+    if type(persistent) is not bool:
+        raise AuthoringError(f"persistent must be a bool, got {persistent!r}")
+    return BufferDecl(**fields, persistent=persistent)
+
+
+# --------------------------------------------------------------------------- records
+
+
+@dataclass(frozen=True)
+class WeightRecord:
+    """The binding of one parameter or buffer to its recipe, plus the drift baseline.
+
+    ``origin`` is ``imported`` if any node of the recipe is ``imported``. ``digest``,
+    ``version`` (the tensor's ``_version``), ``data_ptr`` and ``device`` describe the tensor
+    as last verified; :func:`arah.drift.drift` compares the live tensor with them.
+    """
+
+    recipe: Recipe
+    claims: tuple[Claim, ...]
+    kind: Kind
+    basis: Basis
+    citation: str | None
+    derivation: str | None
+    origin: Origin
+    digest: str
+    version: int
+    data_ptr: int
+    device: torch.device = field(compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.recipe, Recipe):
+            raise AuthoringError(
+                f"WeightRecord.recipe must be a Recipe, got {type(self.recipe).__name__}"
+            )
+        object.__setattr__(self, "claims", _check_claims(self.claims))
+        if self.kind not in _KINDS:
+            raise AuthoringError(f"WeightRecord.kind must be one of {_KINDS}, got {self.kind!r}")
+        if self.origin not in _ORIGINS:
+            raise AuthoringError(
+                f"WeightRecord.origin must be one of {_ORIGINS}, got {self.origin!r}"
+            )
+        b, c, d = _check_basis(self.basis, self.citation, self.derivation)
+        object.__setattr__(self, "basis", b)
+        object.__setattr__(self, "citation", c)
+        object.__setattr__(self, "derivation", d)
+        for name in ("version", "data_ptr"):
+            v = getattr(self, name)
+            if type(v) is not int:
+                raise AuthoringError(f"WeightRecord.{name} must be an int, got {v!r}")
+        if type(self.digest) is not str or len(self.digest) != 64:
+            raise AuthoringError(f"WeightRecord.digest must be a sha256 hex, got {self.digest!r}")
+        if not isinstance(self.device, torch.device):
+            raise AuthoringError(f"WeightRecord.device must be a torch.device, got {self.device!r}")
+
+    def rebaselined(self, t: torch.Tensor, value_digest: str) -> WeightRecord:
+        """This record with the drift baseline taken from ``t`` (whose digest is given)."""
+        return replace(
+            self,
+            digest=value_digest,
+            version=t._version,
+            data_ptr=t.data_ptr(),
+            device=t.device,
+        )
+
+
+def _records_of(owner: nn.Module) -> dict[str, WeightRecord]:
+    recs = owner.__dict__.get(_RECORDS)
+    if recs is None:
+        recs = {}
+        object.__setattr__(owner, _RECORDS, recs)  # plain attribute, never a state_dict key
+    return cast(dict[str, WeightRecord], recs)
+
+
+def _slot(owner: nn.Module, local: str) -> tuple[Kind, torch.Tensor] | None:
+    p = owner._parameters.get(local)
+    if p is not None:
+        return "parameter", p
+    b = owner._buffers.get(local)
+    if b is not None:
+        return "buffer", b
+    return None
+
+
+def _make_record(
+    recipe: Recipe,
+    claims: Sequence[Claim],
+    kind: Kind,
+    basis: Basis,
+    citation: str | None,
+    derivation: str | None,
+    t: torch.Tensor,
+    value_digest: str,
+) -> WeightRecord:
+    return WeightRecord(
+        recipe=recipe,
+        claims=tuple(claims),
+        kind=kind,
+        basis=basis,
+        citation=citation,
+        derivation=derivation,
+        origin="imported" if _is_imported(recipe) else "authored",
+        digest=value_digest,
+        version=t._version,
+        data_ptr=t.data_ptr(),
+        device=t.device,
+    )
+
+
+def install_record(
+    owner: nn.Module,
+    local_name: str,
+    recipe: Recipe,
+    claims: Sequence[Claim],
+    kind: Kind,
+    basis: Basis = Basis.author_choice,
+    citation: str | None = None,
+    derivation: str | None = None,
+) -> WeightRecord:
+    """Write ``recipe`` into ``owner``'s existing ``local_name`` in place and record it.
+
+    The tensor object, its device and its ``requires_grad`` are kept (values are copied
+    under ``no_grad``), so optimizers and compiled graphs holding it stay valid. Its kind,
+    shape and dtype must equal ``kind`` and ``recipe.spec``. Sets the drift baseline and
+    returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch.
+    """
+    slot = _slot(owner, local_name)
+    if slot is None:
+        raise AuthoringError(
+            f"{type(owner).__name__} has no parameter or buffer {local_name!r} to write; "
+            "register it first"
+        )
+    have_kind, t = slot
+    if kind != have_kind:
+        raise AuthoringError(
+            f"{local_name!r} is a {have_kind} but the record kind is {kind!r}; declare it with "
+            f"{'weight' if have_kind == 'parameter' else 'buffer'}()"
+        )
+    spec = recipe.spec
+    if tuple(t.shape) != spec.shape:
+        raise AuthoringError(
+            f"{local_name!r} has shape {tuple(t.shape)} but the recipe writes shape {spec.shape}"
+        )
+    if t.dtype != spec.dtype:
+        raise AuthoringError(
+            f"{local_name!r} has dtype {t.dtype} but the recipe writes dtype {spec.dtype}"
+        )
+    b, c, d = _check_basis(basis, citation, derivation)
+    claims_t = _check_claims(claims)
+    values = recipe.materialize()
+    with torch.no_grad():
+        t.copy_(values)
+    rec = _make_record(recipe, claims_t, kind, b, c, d, t, digest(values))
+    _records_of(owner)[local_name] = rec
+    return rec
+
+
+def _resolve(module: nn.Module, name: str) -> tuple[nn.Module, str]:
+    if not isinstance(name, str) or not name:
+        raise AuthoringError(f"name must be a non-empty string, got {name!r}")
+    path, _, local = name.rpartition(".")
+    if not path:
+        return module, local
+    owner: nn.Module = module
+    for part in path.split("."):
+        child = owner._modules.get(part)
+        if child is None:
+            raise AuthoringError(
+                f"{type(module).__name__} has no submodule {path!r} (missing {part!r})"
+            )
+        owner = child
+    return owner, local
+
+
+def author(module: nn.Module, name: str, decl: WeightDecl | BufferDecl) -> None:
+    """Bind ``decl`` to the existing parameter or buffer ``name`` of ``module``.
+
+    ``name`` may be qualified (``"lin.weight"``); the record lives on the owning submodule.
+    The shape must match. The dtype is the existing tensor's, unless ``decl`` was given an
+    explicit, different dtype (or is a Recipe of another dtype), which raises. Values are
+    overwritten in place under ``no_grad``; a :class:`WeightDecl` also sets
+    ``requires_grad``. This is also the way to re-write an already authored name.
+    """
+    if not isinstance(decl, WeightDecl | BufferDecl):
+        raise AuthoringError(
+            f"author() takes a WeightDecl or BufferDecl (from weight() or buffer()), got "
+            f"{type(decl).__name__}"
+        )
+    owner, local = _resolve(module, name)
+    slot = _slot(owner, local)
+    if slot is None:
+        raise AuthoringError(
+            f"{type(owner).__name__} has no parameter or buffer {local!r}; assign a "
+            "declaration to an arah.Module attribute to create one"
+        )
+    kind, t = slot
+    want = "parameter" if isinstance(decl, WeightDecl) else "buffer"
+    if kind != want:
+        raise AuthoringError(
+            f"{name!r} is a {kind}, so declare it with "
+            f"{'weight' if kind == 'parameter' else 'buffer'}(), not {want}"
+        )
+    if isinstance(decl, BufferDecl):
+        persistent = local not in owner._non_persistent_buffers_set
+        if decl.persistent != persistent:
+            raise AuthoringError(
+                f"buffer {name!r} has persistent={persistent} but the declaration says "
+                f"persistent={decl.persistent}"
+            )
+    recipe = decl.recipe
+    if tuple(t.shape) != recipe.spec.shape:
+        raise AuthoringError(
+            f"{name!r} has shape {tuple(t.shape)} but the declaration writes shape "
+            f"{recipe.spec.shape}"
+        )
+    if t.dtype != recipe.spec.dtype:
+        if decl.dtype is not None:
+            raise AuthoringError(
+                f"{name!r} has dtype {t.dtype} but the declaration explicitly writes dtype "
+                f"{recipe.spec.dtype}; drop dtype= to take the existing tensor's dtype"
+            )
+        recipe = replace(recipe, spec=TensorSpec(recipe.spec.shape, t.dtype))
+    if isinstance(decl, WeightDecl) and decl.requires_grad and not t.dtype.is_floating_point:
+        raise AuthoringError(f"{name!r} is {t.dtype}; pass requires_grad=False")
+    install_record(
+        owner, local, recipe, decl.claims, kind, decl.basis, decl.citation, decl.derivation
+    )
+    if isinstance(decl, WeightDecl):
+        t.requires_grad_(decl.requires_grad)
+
+
+# --------------------------------------------------------------------------- Module
+
+
+class Module(nn.Module):
+    """An ``nn.Module`` whose weights are written by recipes.
+
+    Assigning a :func:`weight` or :func:`buffer` declaration to an attribute materializes it
+    (on the CPU) and registers an ``nn.Parameter`` or buffer with its :class:`WeightRecord`.
+    Re-declaring a name replaces the record; ``del`` removes it. Assigning anything else to
+    an authored name raises :class:`~arah.errors.AuthoringError`: re-write it with
+    :func:`author` or delete it first.
+    """
+
+    _arah_records: dict[str, WeightRecord]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        object.__setattr__(self, _RECORDS, {})
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if isinstance(value, WeightDecl | BufferDecl):
+            self._arah_declare(name, value)
+            return
+        recs = self.__dict__.get(_RECORDS)
+        if recs is not None and name in recs:
+            raise AuthoringError(
+                f"{name!r} is authored by a recipe; assigning {type(value).__name__} would drop "
+                f"its record. Re-write it with arah.author(module, {name!r}, weight(...)), "
+                f"re-declare it, or `del` it first"
+            )
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        recs = self.__dict__.get(_RECORDS)
+        if recs is not None:
+            recs.pop(name, None)
+
+    def register_parameter(self, name: str, param: nn.Parameter | None) -> None:
+        """As ``nn.Module.register_parameter``, but refuses to overwrite an authored name."""
+        self._arah_refuse_overwrite(name)
+        super().register_parameter(name, param)
+
+    def register_buffer(
+        self, name: str, tensor: torch.Tensor | None, persistent: bool = True
+    ) -> None:
+        """As ``nn.Module.register_buffer``, but refuses to overwrite an authored name."""
+        self._arah_refuse_overwrite(name)
+        super().register_buffer(name, tensor, persistent)
+
+    def _arah_refuse_overwrite(self, name: str) -> None:
+        recs = self.__dict__.get(_RECORDS)
+        if recs is not None and name in recs:
+            raise AuthoringError(
+                f"{name!r} is authored by a recipe; re-write it with arah.author() or `del` it "
+                "first"
+            )
+
+    def _arah_declare(self, name: str, decl: WeightDecl | BufferDecl) -> None:
+        recs = self.__dict__.get(_RECORDS)
+        if recs is None:
+            raise AuthoringError(
+                f"cannot declare {name!r} before Module.__init__ ran; call super().__init__() first"
+            )
+        values = decl.recipe.materialize()
+        value_digest = digest(values)
+        # Free the name the way nn.Module does for a new parameter (drop any old parameter,
+        # buffer, submodule or plain attribute), then register.
+        recs.pop(name, None)
+        for store in (self._parameters, self._buffers, self._modules):
+            store.pop(name, None)
+        self._non_persistent_buffers_set.discard(name)
+        self.__dict__.pop(name, None)
+        tensor: torch.Tensor
+        if isinstance(decl, WeightDecl):
+            kind: Kind = "parameter"
+            tensor = nn.Parameter(values, requires_grad=decl.requires_grad)
+            super().register_parameter(name, tensor)
+        else:
+            kind = "buffer"
+            tensor = values
+            super().register_buffer(name, tensor, persistent=decl.persistent)
+        recs[name] = _make_record(
+            decl.recipe,
+            decl.claims,
+            kind,
+            decl.basis,
+            decl.citation,
+            decl.derivation,
+            tensor,
+            value_digest,
+        )
+
+
+# --------------------------------------------------------------------------- reading back
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """One registered tensor slot of a model (qualified name, owner, local name)."""
+
+    name: str
+    owner: nn.Module
+    local: str
+    kind: Kind
+    tensor: torch.Tensor
+
+
+def _slots(model: nn.Module) -> Iterator[_Entry]:
+    """Every parameter then every buffer slot, duplicates included, in torch's order."""
+    if not isinstance(model, nn.Module):
+        raise AuthoringError(f"expected an nn.Module, got {type(model).__name__}")
+    for prefix, owner in model.named_modules(remove_duplicate=False):
+        for local, p in owner._parameters.items():
+            if p is not None:
+                yield _Entry(_qual(prefix, local), owner, local, "parameter", p)
+    for prefix, owner in model.named_modules(remove_duplicate=False):
+        for local, b in owner._buffers.items():
+            if b is not None:
+                yield _Entry(_qual(prefix, local), owner, local, "buffer", b)
+
+
+def _qual(prefix: str, local: str) -> str:
+    return f"{prefix}.{local}" if prefix else local
+
+
+@dataclass
+class _Group:
+    names: list[str]
+    first: _Entry
+    record: WeightRecord | None
+
+
+def _groups(model: nn.Module) -> list[_Group]:
+    """Registered tensors grouped by identity (ties), in first-seen order."""
+    by_id: dict[int, _Group] = {}
+    order: list[_Group] = []
+    for e in _slots(model):
+        g = by_id.get(id(e.tensor))
+        if g is None:
+            g = _Group([], e, None)
+            by_id[id(e.tensor)] = g
+            order.append(g)
+        if e.name not in g.names:
+            g.names.append(e.name)
+        rec = e.owner.__dict__.get(_RECORDS, {}).get(e.local)
+        if g.record is None and rec is not None and rec.kind == e.kind:
+            g.record = rec
+    return order
+
+
+def records(model: nn.Module) -> dict[str, WeightRecord]:
+    """Every authored tensor's record keyed by qualified name.
+
+    Parameters come first, then buffers, in ``named_parameters(remove_duplicate=False)`` /
+    ``named_buffers`` order. A tied tensor (one object under several names) is listed once,
+    under its first name; :func:`aliases` gives the others.
+    """
+    return {g.names[0]: g.record for g in _groups(model) if g.record is not None}
+
+
+def aliases(model: nn.Module) -> dict[str, tuple[str, ...]]:
+    """For every tied tensor, its first name mapped to the other names it is registered under."""
+    return {g.names[0]: tuple(g.names[1:]) for g in _groups(model) if len(g.names) > 1}
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    """What :func:`audit` found. Name lists are qualified names in model order.
+
+    * ``unauthored``: parameters and persistent buffers with no record;
+    * ``unchecked_state``: unauthored non-persistent buffers and plain tensor attributes:
+      they can change ``forward`` yet escape checkpoints;
+    * ``unspecified_author``: records whose base or any overlay has the default author;
+    * ``free_constants``: every authored float of each record (base then overlays);
+    * ``not_portable``: records whose recipe has flags (``transcendental``, ``user_code``);
+    * ``non_finite``: floating tensors whose live values hold an inf or NaN;
+    * ``origins``: ``authored`` or ``imported`` per record;
+    * ``basis_counts`` and ``author_choice``: records per :class:`Basis`, and the names of
+      the ``author_choice`` ones;
+    * ``dead_overlays``: overlay indices fully shadowed by later overlays, per record.
+
+    ``ok`` is True iff nothing is unauthored.
+    """
+
+    unauthored: list[str]
+    unchecked_state: list[str]
+    unspecified_author: list[str]
+    free_constants: dict[str, tuple[float, ...]]
+    not_portable: list[str]
+    non_finite: list[str]
+    origins: dict[str, Origin]
+    basis_counts: dict[str, int]
+    author_choice: list[str]
+    dead_overlays: dict[str, list[int]]
+
+    @property
+    def ok(self) -> bool:
+        """True iff every parameter and persistent buffer is authored."""
+        return not self.unauthored
+
+    def summary(self) -> str:
+        """A short, stable, line-oriented text summary (for people and LLM authors).
+
+        Every line is always present; ``-`` means none. Name lists show at most
+        :data:`SUMMARY_MAX_NAMES` names and constant lists :data:`SUMMARY_MAX_VALUES` values,
+        followed by ``...(+N)``.
+        """
+        n_auth = len(self.origins)
+        imported = [k for k, v in self.origins.items() if v == "imported"]
+        consts = "; ".join(
+            f"{k}({len(v)})=[{_cap([repr(x) for x in v], SUMMARY_MAX_VALUES)}]"
+            for k, v in self.free_constants.items()
+        )
+        dead = "; ".join(f"{k}{v}" for k, v in self.dead_overlays.items())
+        basis = " ".join(f"{b.value}={self.basis_counts.get(b.value, 0)}" for b in Basis)
+        lines = [
+            f"arah audit: {'ok' if self.ok else 'NOT OK'}",
+            f"tensors: {n_auth} authored, {len(self.unauthored)} unauthored",
+            f"unauthored: {_names(self.unauthored)}",
+            f"unchecked_state: {_names(self.unchecked_state)}",
+            f"unspecified_author: {_names(self.unspecified_author)}",
+            f"basis: {basis}",
+            f"author_choice: {_names(self.author_choice)}",
+            f"origins: authored={n_auth - len(imported)} imported={len(imported)}",
+            f"imported: {_names(imported)}",
+            f"not_portable: {_names(self.not_portable)}",
+            f"non_finite: {_names(self.non_finite)}",
+            f"free_constants: {_cap_entries(consts)}",
+            f"dead_overlays: {dead or '-'}",
+        ]
+        return "\n".join(lines)
+
+
+SUMMARY_MAX_NAMES = 10
+"""Most names :meth:`AuditReport.summary` prints per line."""
+
+SUMMARY_MAX_VALUES = 8
+"""Most constants :meth:`AuditReport.summary` prints per record."""
+
+
+def _cap(items: Sequence[str], n: int) -> str:
+    shown = list(items[:n])
+    if len(items) > n:
+        shown.append(f"...(+{len(items) - n})")
+    return ", ".join(shown)
+
+
+def _names(items: Sequence[str]) -> str:
+    return _cap(items, SUMMARY_MAX_NAMES) if items else "-"
+
+
+def _cap_entries(text: str) -> str:
+    return text or "-"
+
+
+def _overlay_authors(recipe: Recipe) -> Iterator[str]:
+    yield recipe.author
+    for o in recipe.overlays:
+        yield o.author
+
+
+def audit(model: nn.Module) -> AuditReport:
+    """Report how ``model``'s tensors are bound to recipes (see :class:`AuditReport`)."""
+    unauthored: list[str] = []
+    unchecked: list[str] = []
+    unspecified: list[str] = []
+    free: dict[str, tuple[float, ...]] = {}
+    not_portable: list[str] = []
+    non_finite: list[str] = []
+    origins: dict[str, Origin] = {}
+    basis_counts = {b.value: 0 for b in Basis}
+    choice: list[str] = []
+    dead: dict[str, list[int]] = {}
+    for g in _groups(model):
+        name, e, rec = g.names[0], g.first, g.record
+        t = e.tensor
+        if (t.is_floating_point() or t.is_complex()) and not bool(torch.isfinite(t).all()):
+            non_finite.append(name)
+        if rec is None:
+            persistent = e.kind == "parameter" or e.local not in e.owner._non_persistent_buffers_set
+            (unauthored if persistent else unchecked).append(name)
+            continue
+        r = rec.recipe
+        if UNSPECIFIED_AUTHOR in _overlay_authors(r):
+            unspecified.append(name)
+        consts = r.base.free_constants() + tuple(
+            x for o in r.overlays for x in o.construction.free_constants()
+        )
+        if consts:
+            free[name] = consts
+        if r.flags:
+            not_portable.append(name)
+        origins[name] = rec.origin
+        basis_counts[rec.basis.value] += 1
+        if rec.basis is Basis.author_choice:
+            choice.append(name)
+        shadowed = r.shadowed_fully()
+        if shadowed:
+            dead[name] = shadowed
+    for prefix, mod in model.named_modules():
+        for k, v in vars(mod).items():
+            if isinstance(v, torch.Tensor):
+                unchecked.append(_qual(prefix, k))
+    return AuditReport(
+        unauthored=unauthored,
+        unchecked_state=unchecked,
+        unspecified_author=unspecified,
+        free_constants=free,
+        not_portable=not_portable,
+        non_finite=non_finite,
+        origins=origins,
+        basis_counts=basis_counts,
+        author_choice=choice,
+        dead_overlays=dead,
+    )

@@ -1,0 +1,661 @@
+"""arah.Module, weight/buffer declarations, author(), records(), aliases() and audit()."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+
+import pytest
+import torch
+from hypothesis import HealthCheck, given, settings
+from torch import nn
+
+import arah
+from arah.claims import exact
+from arah.errors import AuthoringError, RecipeError
+from arah.module import (
+    AuditReport,
+    Basis,
+    BufferDecl,
+    WeightDecl,
+    WeightRecord,
+    aliases,
+    audit,
+    author,
+    buffer,
+    install_record,
+    records,
+    weight,
+)
+from arah.recipe import (
+    Overlay,
+    Recipe,
+    block,
+    eye,
+    from_function,
+    full,
+    givens,
+    imported,
+    literal,
+    zeros,
+)
+from arah.region import Region
+from arah.tensor_id import digest
+from recipe.strategies import shaped_constructions
+
+
+class Router(arah.Module):
+    """The design doc's Router, with the read-out written as a 2-D block."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = arah.weight(
+            # slot 4 of the output reads input 4 + 2 (token class 2): eye(4, 1, -2) is a 4x1
+            # column with a single 1 in row 2.
+            block([[eye(4), 0], [0, eye(4, 1, -2)]]),
+            why="route features 0-3 straight through; slot 4 reads token class 2",
+            claims=[exact("proj restricted to x[:4] is the identity")],
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.proj
+
+
+def test_spec_example_router() -> None:
+    m = Router()
+    assert isinstance(m.proj, nn.Parameter)
+    assert m.proj.shape == (8, 5)
+    assert m.proj.dtype == torch.float32
+    x = torch.arange(8, dtype=torch.float32)
+    y = m(x)
+    assert y.tolist() == [0.0, 1.0, 2.0, 3.0, 6.0]
+    y.sum().backward()
+    assert m.proj.grad is not None
+    assert m.proj.grad.shape == (8, 5)
+    rec = records(m)["proj"]
+    assert isinstance(rec, WeightRecord)
+    assert rec.recipe.base == block([[eye(4), 0], [0, eye(4, 1, -2)]])
+    assert rec.recipe.why.startswith("route features")
+    assert rec.claims == (exact("proj restricted to x[:4] is the identity"),)
+    assert rec.kind == "parameter"
+    assert rec.origin == "authored"
+    assert rec.basis is Basis.author_choice
+    assert rec.citation is None
+    assert rec.derivation is None
+    assert rec.digest == digest(m.proj)
+    assert rec.device == torch.device("cpu")
+    assert audit(m).ok
+
+
+def test_weight_declaration_defaults() -> None:
+    d = weight(eye(3), why="identity")
+    assert isinstance(d, WeightDecl)
+    assert d.recipe.spec.dtype == torch.float32
+    assert d.recipe.author == "unspecified"
+    assert d.requires_grad is True
+    assert d.dtype is None
+    assert d.basis is Basis.author_choice
+    t = torch.ones(2, 3, dtype=torch.float16)
+    di = weight(imported(t, "hub:demo"), why="pinned")
+    assert di.recipe.spec.dtype == torch.float16
+    b = buffer(zeros(), why="scratch", shape=(2,), dtype=torch.int64)
+    assert isinstance(b, BufferDecl)
+    assert b.persistent is True
+    assert b.recipe.spec == arah.module.TensorSpec((2,), torch.int64)
+
+
+def test_weight_needs_why() -> None:
+    with pytest.raises(AuthoringError):
+        weight(eye(2), why="  ")
+
+
+def test_weight_int_requires_grad_raises() -> None:
+    with pytest.raises(AuthoringError, match="requires_grad"):
+        weight(eye(2), why="x", dtype=torch.int64)
+    d = weight(eye(2), why="x", dtype=torch.int64, requires_grad=False)
+    assert d.recipe.spec.dtype == torch.int64
+
+
+def test_weight_from_recipe() -> None:
+    r = Recipe.of(eye(2), why="identity", author="alice", dtype=torch.float64)
+    d = weight(r, why="identity", author="alice")
+    assert d.recipe == r
+    # a Recipe carries its own rationale and dtype: conflicting arguments are refused
+    with pytest.raises(AuthoringError, match="why"):
+        weight(r, why="something else")
+    with pytest.raises(AuthoringError, match="author"):
+        weight(r, why="identity", author="bob")
+    with pytest.raises(AuthoringError, match="dtype"):
+        weight(r, why="identity", dtype=torch.float32)
+    with pytest.raises(AuthoringError, match="shape"):
+        weight(r, why="identity", shape=(3, 3))
+    # the default author is accepted and keeps the recipe's own
+    assert weight(r, why="identity").recipe.author == "alice"
+
+
+def test_weight_rejects_non_claims() -> None:
+    with pytest.raises(AuthoringError, match="Claim"):
+        weight(eye(2), why="x", claims=["not a claim"])  # type: ignore[list-item]
+
+
+@pytest.mark.parametrize(
+    ("basis", "citation", "derivation", "ok"),
+    [
+        (Basis.author_choice, None, None, True),
+        (Basis.author_choice, "Knuth 1997", None, False),
+        (Basis.author_choice, None, "from a", False),
+        (Basis.author_choice, "Knuth 1997", "from a", False),
+        (Basis.published_constant, "Knuth 1997, p. 12", None, True),
+        (Basis.published_constant, None, None, False),
+        (Basis.published_constant, "   ", None, False),
+        (Basis.published_constant, "Knuth 1997", "from a", False),
+        (Basis.published_constant, None, "from a", False),
+        (Basis.derived, None, "inverse of claim c1", True),
+        (Basis.derived, None, None, False),
+        (Basis.derived, None, "", False),
+        (Basis.derived, "Knuth 1997", "from a", False),
+        (Basis.derived, "Knuth 1997", None, False),
+        ("derived", None, "from a", True),
+        ("fitted", None, None, False),
+        (7, None, None, False),
+    ],
+)
+def test_basis_validation_matrix(
+    basis: object, citation: str | None, derivation: str | None, ok: bool
+) -> None:
+    kwargs = {"basis": basis, "citation": citation, "derivation": derivation}
+    if ok:
+        d = weight(eye(2), why="x", **kwargs)  # type: ignore[arg-type]
+        assert isinstance(d.basis, Basis)
+        assert d.basis == Basis(str(basis))
+        assert buffer(eye(2), why="x", **kwargs).basis == d.basis  # type: ignore[arg-type]
+    else:
+        with pytest.raises(AuthoringError):
+            weight(eye(2), why="x", **kwargs)  # type: ignore[arg-type]
+        with pytest.raises(AuthoringError):
+            buffer(eye(2), why="x", **kwargs)  # type: ignore[arg-type]
+
+
+def test_basis_has_exactly_three_members() -> None:
+    assert [b.value for b in Basis] == ["published_constant", "derived", "author_choice"]
+
+
+class Plain(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(2, 2))
+        self.register_buffer("b", torch.zeros(2))
+
+
+class Twin(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(eye(2), why="identity", author="alice")
+        self.b = buffer(zeros(), why="offset", author="alice", shape=(2,))
+
+
+def test_plain_parameter_is_unauthored_in_audit() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = weight(eye(2), why="identity", author="alice")
+            self.raw = nn.Parameter(torch.ones(2))
+            self.register_buffer("rb", torch.ones(2))
+
+    rep = audit(M())
+    assert isinstance(rep, AuditReport)
+    assert rep.unauthored == ["raw", "rb"]
+    assert not rep.ok
+
+
+def test_state_dict_unchanged_by_arah() -> None:
+    a, p = Twin(), Plain()
+    assert list(a.state_dict()) == list(p.state_dict()) == ["w", "b"]
+    assert [n for n, _ in a.named_parameters()] == ["w"]
+    assert [n for n, _ in a.named_buffers()] == ["b"]
+
+
+def test_non_persistent_buffer_not_in_state_dict() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c = buffer(eye(2), why="cache", author="alice", persistent=False)
+
+    m = M()
+    assert list(m.state_dict()) == []
+    assert records(m)["c"].kind == "buffer"
+    rep = audit(m)
+    assert rep.ok
+    assert rep.unchecked_state == []
+
+
+def test_author_on_nn_linear() -> None:
+    class Net(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(3, 3, dtype=torch.float64)
+            author(self, "lin.weight", weight(eye(3), why="identity map", author="alice"))
+            author(self.lin, "bias", weight(zeros(), why="no offset", author="alice", shape=(3,)))
+
+    net = Net()
+    w = net.lin.weight
+    assert w.dtype == torch.float64  # the dtype comes from the existing tensor
+    assert torch.equal(w, torch.eye(3, dtype=torch.float64))
+    assert torch.equal(net.lin.bias, torch.zeros(3, dtype=torch.float64))
+    recs = records(net)
+    assert set(recs) == {"lin.weight", "lin.bias"}
+    assert recs["lin.weight"].recipe.spec.dtype == torch.float64
+    assert "weight" in net.lin._arah_records  # the record lives on the owning module
+    x = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    assert torch.equal(net.lin(x), x)
+    assert audit(net).ok
+
+
+def test_author_keeps_parameter_object_and_device() -> None:
+    lin = nn.Linear(2, 2)
+    before = lin.weight
+    author(lin, "weight", weight(eye(2), why="identity"))
+    assert lin.weight is before
+    assert records(lin)["weight"].digest == digest(lin.weight)
+
+
+def test_author_shape_mismatch_raises() -> None:
+    lin = nn.Linear(3, 2)
+    with pytest.raises(AuthoringError, match="shape"):
+        author(lin, "weight", weight(eye(3), why="identity"))
+    assert records(lin) == {}
+
+
+def test_author_explicit_dtype_mismatch_raises() -> None:
+    lin = nn.Linear(2, 2)
+    with pytest.raises(AuthoringError, match="dtype"):
+        author(lin, "weight", weight(eye(2), why="identity", dtype=torch.float64))
+    author(lin, "weight", weight(eye(2), why="identity", dtype=torch.float32))
+
+
+def test_author_errors() -> None:
+    lin = nn.Linear(2, 2)
+    with pytest.raises(AuthoringError, match="no parameter or buffer"):
+        author(lin, "nope", weight(eye(2), why="x"))
+    with pytest.raises(AuthoringError, match="no submodule"):
+        author(lin, "x.weight", weight(eye(2), why="x"))
+    with pytest.raises(AuthoringError, match="buffer"):
+        author(lin, "weight", buffer(eye(2), why="x"))
+    m = Plain()
+    with pytest.raises(AuthoringError, match="parameter"):
+        author(m, "b", weight(zeros(), why="x", shape=(2,)))
+    with pytest.raises(AuthoringError, match="persistent"):
+        author(m, "b", buffer(zeros(), why="x", shape=(2,), persistent=False))
+    with pytest.raises(AuthoringError, match="WeightDecl"):
+        author(m, "w", eye(2))  # type: ignore[arg-type]
+
+
+def test_author_requires_grad_applied() -> None:
+    lin = nn.Linear(2, 2)
+    author(lin, "weight", weight(eye(2), why="fixed", requires_grad=False))
+    assert lin.weight.requires_grad is False
+
+
+def test_install_record_in_place() -> None:
+    lin = nn.Linear(2, 2)
+    p = lin.weight
+    r = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float32, shape=(2, 2))
+    rec = install_record(lin, "weight", r, (), "parameter", Basis.author_choice, None, None)
+    assert lin.weight is p
+    assert torch.equal(p, torch.full((2, 2), 0.5))
+    assert lin._arah_records["weight"] is rec
+    assert rec.digest == digest(p)
+    assert rec.version == p._version
+    assert rec.data_ptr == p.data_ptr()
+    with pytest.raises(AuthoringError, match="kind"):
+        install_record(lin, "weight", r, (), "buffer", Basis.author_choice, None, None)
+    r64 = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float64, shape=(2, 2))
+    with pytest.raises(AuthoringError, match="dtype"):
+        install_record(lin, "weight", r64, (), "parameter", Basis.author_choice, None, None)
+
+
+def test_nested_modules_qualified_names() -> None:
+    class Inner(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(eye(2), why="identity", author="alice")
+
+    class Outer(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = Inner()
+            self.seq = nn.Sequential(Inner(), nn.Linear(2, 2))
+            self.top = weight(full(2.0), why="scale", author="alice", shape=(2,))
+
+    m = Outer()
+    assert list(records(m)) == ["top", "a.w", "seq.0.w"]
+    rep = audit(m)
+    assert rep.unauthored == ["seq.1.weight", "seq.1.bias"]
+
+
+def test_tied_parameters_aliases() -> None:
+    class Tied(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.enc = weight(eye(3), why="embed", author="alice")
+            self.dec = self.enc  # a plain Parameter assigned under a new name: a tie
+
+    m = Tied()
+    assert m.dec is m.enc
+    assert list(records(m)) == ["enc"]
+    assert aliases(m) == {"enc": ("dec",)}
+    assert audit(m).ok
+    assert list(m.state_dict()) == ["enc", "dec"]
+
+
+def test_tied_parameters_across_nn_modules() -> None:
+    class LM(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(4, 4)
+            self.head = nn.Linear(4, 4, bias=False)
+            self.head.weight = self.emb.weight
+            author(self, "head.weight", weight(eye(4), why="tied identity", author="alice"))
+
+    m = LM()
+    # the first name in named_parameters(remove_duplicate=False) order wins
+    assert list(records(m)) == ["emb.weight"]
+    assert aliases(m) == {"emb.weight": ("head.weight",)}
+    assert audit(m).ok
+
+
+def test_deepcopy_keeps_records() -> None:
+    m = Router()
+    c = copy.deepcopy(m)
+    assert records(c)["proj"].recipe == records(m)["proj"].recipe
+    assert c._arah_records is not m._arah_records
+    assert torch.equal(c.proj, m.proj)
+    from arah.drift import drift
+
+    assert drift(c) == []
+    with pytest.raises(AuthoringError):
+        c.proj = nn.Parameter(torch.zeros(8, 5))
+
+
+def test_deepcopy_imported_record() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(imported(torch.ones(2, 2), "hub:x"), why="pinned", author="alice")
+
+    c = copy.deepcopy(M())
+    assert records(c)["w"].origin == "imported"
+
+
+def test_imported_origin() -> None:
+    t = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = weight(imported(t, "hub:demo"), why="pretrained", author="alice")
+            self.nested = weight(
+                block([[imported(t, "hub:demo"), eye(2)]]), why="padded", author="alice"
+            )
+            r = Recipe.of(eye(2), why="identity", author="alice", dtype=torch.float32)
+            r = r.with_overlay(
+                Overlay(
+                    Region.parse((0, slice(None)), (2, 2)),
+                    imported(t[0:1], "hub:row"),
+                    "row",
+                    "alice",
+                )
+            )
+            self.over = weight(r, why="identity", author="alice")
+            self.mine = weight(eye(2), why="identity", author="alice")
+
+    m = M()
+    recs = records(m)
+    assert {k: r.origin for k, r in recs.items()} == {
+        "base": "imported",
+        "nested": "imported",
+        "over": "imported",
+        "mine": "authored",
+    }
+    assert audit(m).origins == {
+        "base": "imported",
+        "nested": "imported",
+        "over": "imported",
+        "mine": "authored",
+    }
+
+
+def test_redeclare_replaces_record() -> None:
+    m = Twin()
+    old = m.w
+    m.w = weight(full(3.0), why="scaled", author="bob", shape=(2, 2))
+    assert m.w is not old
+    rec = records(m)["w"]
+    assert rec.recipe.why == "scaled"
+    assert rec.recipe.author == "bob"
+    assert torch.equal(m.w, torch.full((2, 2), 3.0))
+    # redeclaring a parameter as a buffer moves it, as plain nn.Module assignment does
+    m.w = buffer(eye(2), why="now a buffer", author="bob")
+    assert "w" in dict(m.named_buffers())
+    assert "w" not in dict(m.named_parameters())
+    assert records(m)["w"].kind == "buffer"
+
+
+def test_deleting_attribute_removes_record() -> None:
+    m = Twin()
+    del m.w
+    assert "w" not in records(m)
+    assert not hasattr(m, "w")
+    m.w = nn.Parameter(torch.zeros(2))  # the name is free again: a plain parameter
+    assert audit(m).unauthored == ["w"]
+    with pytest.raises(AttributeError):
+        del m.nothing
+    assert "b" in records(m)
+
+
+def test_assign_raw_tensor_over_authored_name_raises() -> None:
+    m = Twin()
+    with pytest.raises(AuthoringError, match="author"):
+        m.w = nn.Parameter(torch.zeros(2, 2))
+    with pytest.raises(AuthoringError):
+        m.b = torch.zeros(2)
+    with pytest.raises(AuthoringError):
+        m.w = None  # type: ignore[assignment]
+    with pytest.raises(AuthoringError):
+        m.register_parameter("w", nn.Parameter(torch.zeros(2, 2)))
+    with pytest.raises(AuthoringError):
+        m.register_buffer("b", torch.zeros(2))
+    assert records(m)["w"].digest == digest(m.w)  # the record was never dropped
+    # author() is the sanctioned path to re-write an authored name
+    author(m, "w", weight(full(2.0), why="doubled", author="alice", shape=(2, 2)))
+    assert records(m)["w"].recipe.why == "doubled"
+
+
+def test_decl_before_init_raises() -> None:
+    class Bad(arah.Module):
+        def __init__(self) -> None:
+            self.w = weight(eye(2), why="x")
+
+    with pytest.raises(AuthoringError, match="super"):
+        Bad()
+
+
+def test_module_to_keeps_records() -> None:
+    m = Twin()
+    rec = records(m)["w"]
+    m.to(torch.float32)
+    assert records(m)["w"] is rec
+
+
+def test_unchecked_state_detection() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(eye(2), why="identity", author="alice")
+            self.register_buffer("cache", torch.zeros(2), persistent=False)
+            self.mask = torch.ones(2)  # plain tensor attribute: unregistered
+            self.note = "not a tensor"
+            self.sub = nn.Module()
+            self.sub.table = torch.arange(3)
+
+    rep = audit(M())
+    assert rep.unchecked_state == ["cache", "mask", "sub.table"]
+    assert rep.unauthored == []
+    assert rep.ok  # unchecked state is reported, not fatal
+
+
+def test_audit_fields() -> None:
+    def theta() -> float:
+        return 0.5
+
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            r = Recipe.of(full(0.25), why="base", author="alice", dtype=torch.float32, shape=(4,))
+            r = r.with_overlay(
+                Overlay(Region.parse((slice(0, 2),), (4,)), full(1.5), "first", "alice")
+            )
+            r = r.with_overlay(
+                Overlay(Region.parse((slice(0, 3),), (4,)), full(-2.0), "second", "bob")
+            )
+            self.a = weight(r, why="base", author="alice")
+            self.rot = weight(
+                givens(2, 0, 1, 0.5),
+                why="rotate",
+                author="alice",
+                basis=Basis.derived,
+                derivation="angle from claim c1",
+            )
+            self.anon = weight(eye(2), why="sketch")
+            self.pi = buffer(
+                full(3.0),
+                why="pi-ish",
+                author="alice",
+                shape=(1,),
+                basis=Basis.published_constant,
+                citation="Archimedes, Measurement of a Circle",
+            )
+            self.bad = weight(full(float("inf")), why="sentinel", author="alice", shape=(1,))
+
+    rep = audit(M())
+    assert rep.ok
+    assert rep.unauthored == []
+    assert rep.unspecified_author == ["anon"]
+    assert rep.free_constants == {
+        "a": (0.25, 1.5, -2.0),
+        "rot": (0.5,),
+        "pi": (3.0,),
+        "bad": (float("inf"),),
+    }
+    assert rep.not_portable == []  # givens is correctly rounded in pure Python: portable
+    assert rep.non_finite == ["bad"]
+    assert rep.basis_counts == {"published_constant": 1, "derived": 1, "author_choice": 3}
+    assert rep.author_choice == ["a", "anon", "bad"]
+    assert rep.dead_overlays == {"a": [0]}
+    assert set(rep.origins.values()) == {"authored"}
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        rep.unauthored = []  # type: ignore[misc]
+
+
+def test_unspecified_author_in_overlay() -> None:
+    r = Recipe.of(zeros(), why="base", author="alice", dtype=torch.float32, shape=(2,))
+    r = r.with_overlay(Overlay(Region.parse((0,), (2,)), full(1.0), "poke", "unspecified"))
+    lin = nn.Module()
+    lin.register_buffer("b", torch.zeros(2))
+    author(lin, "b", buffer(r, why="base", author="alice"))
+    assert audit(lin).unspecified_author == ["b"]
+
+
+def test_user_code_not_portable() -> None:
+    from recipe._funcs import ramp  # registered @weight_function
+
+    lin = nn.Module()
+    lin.w = nn.Parameter(torch.zeros(3))
+    author(lin, "w", weight(from_function(ramp, shape=(3,)), why="ramp", author="alice"))
+    assert audit(lin).not_portable == ["w"]
+
+
+AUDIT_SUMMARY = """\
+arah audit: NOT OK
+tensors: 6 authored, 2 unauthored
+unauthored: raw, lin.bias
+unchecked_state: mask
+unspecified_author: anon
+basis: published_constant=1 derived=0 author_choice=5
+author_choice: anon, lit, imp, z, lin.weight
+origins: authored=5 imported=1
+imported: imp
+not_portable: -
+non_finite: -
+free_constants: lit(10)=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, ...(+2)]; pi(1)=[3.0]
+dead_overlays: -"""
+
+
+def test_audit_summary_is_stable() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.anon = weight(eye(2), why="sketch")
+            self.lit = weight(
+                literal([float(i) for i in range(1, 11)]), why="table", author="alice"
+            )
+            self.imp = weight(imported(torch.ones(2), "hub:x"), why="pinned", author="alice")
+            self.pi = buffer(
+                full(3.0),
+                why="pi-ish",
+                author="alice",
+                shape=(1,),
+                basis=Basis.published_constant,
+                citation="Archimedes",
+            )
+            self.raw = nn.Parameter(torch.ones(1))
+            self.mask = torch.ones(1)
+            self.lin = nn.Linear(2, 2)
+            author(self, "lin.weight", weight(eye(2), why="identity", author="alice"))
+            self.z = weight(zeros(), why="zero", author="alice", shape=(2,))
+
+    rep = audit(M())
+    s = rep.summary()
+    assert s == AUDIT_SUMMARY
+    assert audit(M()).summary() == s  # deterministic across builds
+
+
+def test_audit_summary_ok_and_long_lists() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for i in range(30):
+                setattr(self, f"w{i:02d}", nn.Parameter(torch.zeros(1)))
+
+    s = audit(M()).summary()
+    assert s.splitlines()[0] == "arah audit: NOT OK"
+    line = next(x for x in s.splitlines() if x.startswith("unauthored:"))
+    assert line.endswith("...(+20)")
+    assert "w09" in line
+    assert "w10" not in line
+    assert audit(Router()).summary().splitlines()[0] == "arah audit: ok"
+
+
+@settings(
+    max_examples=40,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
+)
+@given(shaped_constructions(max_depth=2))
+def test_any_construction_binds_and_round_trips(pair: tuple[object, tuple[int, ...]]) -> None:
+    c, shape = pair
+    try:
+        r = Recipe.of(c, why="drawn", author="hypothesis", dtype=torch.float64, shape=shape)  # type: ignore[arg-type]
+    except RecipeError:
+        return  # the drawn tree may be refused by Recipe (for example complex); not our concern
+    m = arah.Module()
+    m.w = buffer(r, why="drawn", author="hypothesis")
+    rec = records(m)["w"]
+    assert rec.digest == digest(r.materialize()) == digest(m.w)
+    from arah.drift import drift
+
+    assert drift(m) == []
+    assert list(m.state_dict()) == ["w"]
+    c2 = copy.deepcopy(m)
+    assert drift(c2) == []
+    assert records(c2)["w"].recipe == r

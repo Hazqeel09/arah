@@ -1,0 +1,133 @@
+"""Drift detection and recipe-level dtype casting.
+
+A tensor has *drifted* when its live value no longer is what its recipe wrote: an
+optimizer step, a ``.data`` write, ``load_state_dict``, ``module.half()``, a replaced
+parameter object, or a removed tensor. Drift is how "zero training" is measured rather than
+asserted.
+
+:func:`drift` has a fast path and an authoritative one:
+
+* fast (``full=False``): an unchanged ``_version`` and ``data_ptr`` means clean. This
+  catches in-place updates through autograd-visible ops (optimizer steps, ``copy_``), but
+  not writes through ``.data``, which has its own version counter;
+* full (``full=True``, the default): the content digest is always compared.
+
+Whenever the digest is computed and matches, the baseline (version, ``data_ptr``, device)
+is refreshed, so moving a module between devices or a same-value rewrite is not drift. A
+dtype that differs from the recipe's is always drift.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import replace
+
+import torch
+from torch import nn
+
+from arah.errors import AuthoringError, DriftError
+from arah.module import _RECORDS, WeightRecord, _qual, _slot
+from arah.recipe import Recipe
+from arah.tensor_id import TensorSpec, digest
+
+__all__ = ["cast", "drift"]
+
+
+def _record_sites(model: nn.Module) -> Iterator[tuple[str, nn.Module, str, WeightRecord]]:
+    """Every record of every (deduplicated) submodule: (qualified name, owner, local, rec)."""
+    if not isinstance(model, nn.Module):
+        raise AuthoringError(f"expected an nn.Module, got {type(model).__name__}")
+    for prefix, owner in model.named_modules():
+        recs: dict[str, WeightRecord] = owner.__dict__.get(_RECORDS, {})
+        for local, rec in list(recs.items()):
+            yield _qual(prefix, local), owner, local, rec
+
+
+def _live(owner: nn.Module, local: str, rec: WeightRecord) -> torch.Tensor | None:
+    slot = _slot(owner, local)
+    if slot is None or slot[0] != rec.kind:
+        return None
+    return slot[1]
+
+
+def drift(model: nn.Module, *, full: bool = True) -> list[str]:
+    """Qualified names of every recorded tensor whose value is not what its recipe wrote.
+
+    Records are checked per owning module in ``named_modules()`` order. A missing tensor
+    or a changed kind or dtype is always drift. Otherwise the fast path (``full=False``)
+    trusts an unchanged ``_version`` and ``data_ptr``; any other case, and every case with
+    ``full=True``, compares the content digest, refreshing the baseline when it matches.
+    """
+    out: list[str] = []
+    for name, owner, local, rec in _record_sites(model):
+        t = _live(owner, local, rec)
+        if t is None or t.dtype != rec.recipe.spec.dtype:
+            out.append(name)
+            continue
+        if not full and t._version == rec.version and t.data_ptr() == rec.data_ptr:
+            continue
+        d = digest(t)
+        if d != rec.digest:
+            out.append(name)
+            continue
+        owner.__dict__[_RECORDS][local] = rec.rebaselined(t, d)
+    return out
+
+
+def cast(model: nn.Module, dtype: torch.dtype) -> None:
+    """Re-write every floating record at ``dtype``, from its recipe, keeping devices.
+
+    Each floating record's recipe gets ``spec=TensorSpec(shape, dtype)`` and is
+    re-materialized with a single correct rounding from float64 (never by casting the live
+    value), then installed on the tensor's device: a parameter keeps its object (its
+    ``.data`` is replaced, like ``module.half()``), a buffer is replaced in every slot that
+    held it. Integer and bool records are untouched. A tensor that only changed dtype (for
+    example after ``module.half()``) is restored; one whose values drifted at the recipe's
+    own dtype raises :class:`~arah.errors.DriftError` and nothing is changed. All values
+    are computed before any tensor is touched, so a refused cast changes nothing.
+    """
+    if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
+        raise AuthoringError(f"cast needs a floating torch.dtype, got {dtype!r}")
+    TensorSpec((), dtype)  # unsupported dtypes raise RecipeError
+    sites = list(_record_sites(model))
+    drifted: list[str] = []
+    for name, owner, local, rec in sites:
+        t = _live(owner, local, rec)
+        if t is None or (t.dtype == rec.recipe.spec.dtype and digest(t) != rec.digest):
+            drifted.append(name)
+    if drifted:
+        raise DriftError(
+            f"cannot cast: {drifted} drifted from their recipes; cast would discard those "
+            "changes. Re-author them (arah.author) or inspect them with arah.drift first"
+        )
+    plan: list[tuple[nn.Module, str, WeightRecord, Recipe, torch.Tensor, torch.Tensor]] = []
+    for _, owner, local, rec in sites:
+        if not rec.recipe.spec.dtype.is_floating_point:
+            continue
+        t = _live(owner, local, rec)
+        assert t is not None  # checked above
+        recipe = replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype))
+        plan.append((owner, local, rec, recipe, t, recipe.materialize()))
+    replaced: dict[int, torch.Tensor] = {}
+    for owner, local, rec, recipe, t, values in plan:
+        if id(t) in replaced:
+            new = replaced[id(t)]
+        else:
+            new = values.to(t.device)
+            if isinstance(t, nn.Parameter):
+                with torch.no_grad():
+                    t.data = new
+                new = t
+            else:
+                _replace_buffer(model, t, new)
+            replaced[id(t)] = new
+        records: dict[str, WeightRecord] = owner.__dict__[_RECORDS]
+        records[local] = replace(rec, recipe=recipe).rebaselined(new, digest(values))
+
+
+def _replace_buffer(model: nn.Module, old: torch.Tensor, new: torch.Tensor) -> None:
+    """Put ``new`` in every buffer slot of ``model`` that holds ``old`` (keeps ties)."""
+    for mod in model.modules():
+        for k, b in mod._buffers.items():
+            if b is old:
+                mod._buffers[k] = new

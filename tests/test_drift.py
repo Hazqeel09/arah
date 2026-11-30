@@ -1,0 +1,189 @@
+"""Drift detection and cast()."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from torch import nn
+
+import arah
+from arah.drift import cast, drift
+from arah.errors import DriftError, RecipeError
+from arah.module import author, buffer, records, weight
+from arah.recipe import eye, full, literal, zeros
+from arah.tensor_id import digest
+
+
+class Net(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(eye(3), why="identity", author="alice")
+        self.idx = buffer(literal([0.0, 2.0, 1.0]), why="order", author="alice", dtype=torch.int64)
+        self.lin = nn.Linear(3, 3)
+        author(self, "lin.weight", weight(eye(3), why="identity", author="alice"))
+        author(self, "lin.bias", weight(zeros(), why="no offset", author="alice", shape=(3,)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lin(x @ self.w)
+
+
+def test_fresh_module_has_no_drift() -> None:
+    m = Net()
+    assert drift(m) == []
+    assert drift(m, full=False) == []
+
+
+def test_optimizer_step_is_drift() -> None:
+    m = Net()
+    opt = torch.optim.SGD(m.parameters(), lr=0.1)
+    m(torch.ones(3)).sum().backward()
+    opt.step()
+    expected = ["w", "lin.weight", "lin.bias"]
+    assert drift(m, full=False) == expected
+    assert drift(m, full=True) == expected
+
+
+def test_data_inplace_drift_caught_by_full_only() -> None:
+    m = Net()
+    with torch.no_grad():
+        m.w.data.add_(1)
+    # Pinned torch behaviour: ``.data`` has its own version counter, so an in-place write
+    # through it leaves the parameter's ``_version`` and ``data_ptr`` unchanged and the fast
+    # path cannot see it. If torch changes this, this assertion fails and should be revisited.
+    assert drift(m, full=False) == []
+    assert drift(m, full=True) == ["w"]
+    # a reported drift does not refresh the baseline
+    assert drift(m, full=False) == []
+    assert drift(m) == ["w"]
+
+
+def test_copy_under_no_grad_is_drift() -> None:
+    m = Net()
+    with torch.no_grad():
+        m.lin.bias.copy_(torch.ones(3))
+    assert drift(m, full=False) == ["lin.bias"]
+    assert drift(m) == ["lin.bias"]
+
+
+def test_same_value_rewrite_refreshes_baseline() -> None:
+    m = Net()
+    rec = m._arah_records["w"]
+    with torch.no_grad():
+        m.w.copy_(torch.eye(3))  # bumps _version, values unchanged
+    assert m.w._version != rec.version
+    assert drift(m, full=False) == []
+    new = m._arah_records["w"]
+    assert new.version == m.w._version
+    assert new.digest == rec.digest
+
+
+def test_replaced_parameter_object_is_drift() -> None:
+    m = Net()
+    m.lin.weight = nn.Parameter(torch.zeros(3, 3))  # nn.Linear cannot refuse this
+    assert drift(m, full=False) == ["lin.weight"]
+
+
+def test_removed_tensor_is_drift() -> None:
+    m = Net()
+    del m.lin.bias  # plain nn.Module: the record stays and must be reported
+    assert drift(m) == ["lin.bias"]
+
+
+def test_deepcopy_is_not_drift() -> None:
+    import copy
+
+    m = copy.deepcopy(Net())
+    assert drift(m, full=False) == []
+    assert drift(m) == []
+
+
+def test_half_is_drift_until_cast() -> None:
+    m = Net()
+    m.half()
+    # every floating tensor changed dtype; the int64 buffer is untouched by half()
+    assert drift(m, full=False) == ["w", "lin.weight", "lin.bias"]
+    assert drift(m) == ["w", "lin.weight", "lin.bias"]
+    p = m.w
+    cast(m, torch.float16)
+    assert m.w is p
+    assert m.w.dtype == torch.float16
+    assert drift(m) == []
+    assert drift(m, full=False) == []
+    recs = records(m)
+    assert recs["w"].recipe.spec.dtype == torch.float16
+    assert recs["idx"].recipe.spec.dtype == torch.int64  # non-floating records untouched
+    assert m.idx.dtype == torch.int64
+
+
+def test_cast_rematerializes_single_rounding() -> None:
+    # 1 + 2**-11 + 2**-40 is just above a float16 tie. Rounding through float32 first drops
+    # the 2**-40 and lands on the tie, which goes down to 1.0; correct single rounding from
+    # float64 goes up to 1 + 2**-10.
+    v = 1.0 + 2.0**-11 + 2.0**-40
+
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(v), why="near a tie", author="alice", shape=(2,))
+
+    m = M()
+    assert m.w.dtype == torch.float32
+    double_rounded = m.w.detach().to(torch.float16)
+    assert double_rounded[0].item() == 1.0
+    cast(m, torch.float16)
+    assert m.w[0].item() == 1.0 + 2.0**-10
+    assert records(m)["w"].digest == digest(m.w)
+    cast(m, torch.float64)
+    assert m.w[0].item() == v  # rebuilt from the recipe, not up-cast from float16
+
+
+def test_cast_refuses_content_drift() -> None:
+    m = Net()
+    with torch.no_grad():
+        m.w.data.add_(1)
+    with pytest.raises(DriftError, match="w"):
+        cast(m, torch.float64)
+    assert m.w.dtype == torch.float32  # nothing was changed
+
+
+def test_cast_is_atomic_on_overflow() -> None:
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = weight(eye(2), why="identity", author="alice")
+            self.b = weight(full(1e5), why="big", author="alice", shape=(1,))
+
+    m = M()
+    with pytest.raises(RecipeError, match="overflow"):
+        cast(m, torch.float16)
+    assert m.a.dtype == torch.float32
+    assert m.b.dtype == torch.float32
+    assert drift(m) == []
+
+
+def test_cast_keeps_tied_buffers_tied() -> None:
+    m = arah.Module()
+    m.a = buffer(eye(2), why="identity", author="alice")
+    sub = nn.Module()
+    m.sub = sub
+    sub.register_buffer("alias", m.a)
+    cast(m, torch.float64)
+    assert m.sub.alias is m.a
+    assert m.a.dtype == torch.float64
+    assert drift(m) == []
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_device_move_not_drift() -> None:
+    m = Net()
+    m.to("cuda")
+    assert drift(m, full=False) == []
+    assert drift(m) == []
+    assert records(m)["w"].device.type == "cuda"
+    cast(m, torch.bfloat16)
+    assert m.w.device.type == "cuda"
+    assert m.w.dtype == torch.bfloat16
+    assert drift(m) == []
+    m.cpu()
+    assert drift(m) == []
