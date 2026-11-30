@@ -14,6 +14,7 @@ materialising large strings).
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import struct
@@ -208,6 +209,11 @@ def pread_exact(fd: int, n: int, offset: int, what: str) -> bytes:
     return b"".join(parts)
 
 
+_STR_SMALL_FLUSH = 4096
+"""Flush small escaped-string pieces into one chunk at this count so ``small`` cannot
+accumulate millions of tiny Python ``str`` objects (~350 KiB transient cap)."""
+
+
 class _JsonReader:
     """Iterative, strict RFC 8259 UTF-8 JSON object parser with an exact live allocation
     budget and zero recursion."""
@@ -304,7 +310,12 @@ class _JsonReader:
         return s
 
     def _append_piece(
-        self, parts: list[str], piece: str, total_chars: int, max_w: int
+        self,
+        chunks: list[str],
+        small: list[str],
+        piece: str,
+        total_chars: int,
+        max_w: int,
     ) -> tuple[int, int]:
         if not piece:
             return total_chars, max_w
@@ -313,13 +324,24 @@ class _JsonReader:
         if w > max_w:
             max_w = w
         est = 76 + max_w * total_chars + 16
-        if self.alloc_bytes + est > self.max_alloc_bytes:
-            self.charge(est)
-        parts.append(piece)
+        # Account for chunks held live while building and joining the final string.
+        peak = est + (est if chunks else 0)
+        if self.alloc_bytes + peak > self.max_alloc_bytes:
+            self.charge(peak)
+        small.append(piece)
+        if len(small) >= _STR_SMALL_FLUSH:
+            chunks.append("".join(small))
+            small.clear()
         return total_chars, max_w
 
     def _decode_chunked_span(
-        self, start: int, stop: int, parts: list[str], total_chars: int, max_w: int
+        self,
+        start: int,
+        stop: int,
+        chunks: list[str],
+        small: list[str],
+        total_chars: int,
+        max_w: int,
     ) -> tuple[int, int]:
         cur = start
         while cur < stop:
@@ -334,7 +356,7 @@ class _JsonReader:
             except UnicodeDecodeError:
                 raise _invalid(f"{self.what} is not UTF-8") from None
             cur = nxt
-            total_chars, max_w = self._append_piece(parts, piece, total_chars, max_w)
+            total_chars, max_w = self._append_piece(chunks, small, piece, total_chars, max_w)
         return total_chars, max_w
 
     def _read_hex4(self) -> int:
@@ -359,20 +381,26 @@ class _JsonReader:
             raise _invalid(
                 f"{self.what} is not valid JSON: unescaped control character at byte {m.start()}"
             )
-        # Escaped string: accumulate chunks and check widened size before joining.
-        parts: list[str] = []
+        # Escaped string: two-level chunking keeps tiny piece objects bounded while
+        # checking widened size before joining.
+        chunks: list[str] = []
+        small: list[str] = []
         total_chars = 0
         max_w = 1
         cur = start
         while True:
             if m.start() > cur:
                 total_chars, max_w = self._decode_chunked_span(
-                    cur, m.start(), parts, total_chars, max_w
+                    cur, m.start(), chunks, small, total_chars, max_w
                 )
             hit = self.raw[m.start()]
             if hit == ord('"'):
                 self.pos = m.end()
-                s = "".join(parts)
+                if small:
+                    chunks.append("".join(small))
+                    small.clear()
+                s = chunks[0] if len(chunks) == 1 else "".join(chunks)
+                chunks.clear()
                 interned = _INTERN_STRINGS.get(s)
                 if interned is not None:
                     return interned
@@ -390,7 +418,7 @@ class _JsonReader:
             esc = self.raw[esc_pos]
             simple = _ESCAPES.get(esc)
             if simple is not None:
-                total_chars, max_w = self._append_piece(parts, simple, total_chars, max_w)
+                total_chars, max_w = self._append_piece(chunks, small, simple, total_chars, max_w)
                 cur = esc_pos + 1
             elif esc == ord("u"):
                 self.pos = esc_pos + 1
@@ -412,7 +440,7 @@ class _JsonReader:
                     raise _invalid(
                         f"{self.what} is not valid JSON: lone low surrogate at byte {esc_pos}"
                     )
-                total_chars, max_w = self._append_piece(parts, chr(cp), total_chars, max_w)
+                total_chars, max_w = self._append_piece(chunks, small, chr(cp), total_chars, max_w)
                 cur = self.pos
             else:
                 raise _invalid(f"{self.what} is not valid JSON: invalid escape at byte {esc_pos}")
@@ -443,8 +471,11 @@ class _JsonReader:
         if b"." in num or b"e" in num or b"E" in num:
             if len(num) > MAX_FLOAT_CHARS:
                 raise _invalid(f"a JSON number is longer than {MAX_FLOAT_CHARS} characters")
+            val = float(num)
+            if not math.isfinite(val):
+                raise _invalid(f"{self.what} is not valid JSON: non-finite number")
             self.charge(A_NUMBER)
-            return float(num)
+            return val
         digits = len(num) - (1 if num[0] == ord("-") else 0)
         if digits > MAX_INT_DIGITS:
             raise _invalid(f"a JSON integer has more than {MAX_INT_DIGITS} digits")

@@ -1622,6 +1622,8 @@ def test_bounded_json_strict_rfc8259_and_budget(tmp_path: Path, fd_of: Any) -> N
         b'{"a": "bad\x01"}',  # unescaped control char
         b'{"a": "\\uD83D"}',  # lone high surrogate
         b'{"a": "\\uDE00"}',  # lone low surrogate
+        b'{"a": 1e9999}',  # float overflow to inf
+        b'{"a": -1e9999}',  # float overflow to -inf
         b'{"a": 1} trailing',  # trailing garbage
         b'{"a": ' + b"[" * 100 + b"]" * 100 + b"}",  # deep nesting inside object
     ]
@@ -1685,3 +1687,27 @@ def test_round4_minor_fixes_m1_to_m4(
     assert "WalkBudget(max_alloc_units=...)" in ei3.value.hint
     assert "do not raise" in ei3.value.hint
     assert not any(ch.isdigit() for ch in ei3.value.hint)
+
+
+def test_round5_escaped_string_chunking_bounded_rss(tmp_path: Path) -> None:
+    """Two-level chunking in _JsonReader._read_string bounds live memory on millions of
+    short escaped string pieces in both safetensors headers and index JSON files."""
+    # Valid 96 MB safetensors header with 24M short UCS-2 + escape pairs (~2.02 GiB without
+    # two-level chunking; bounded well under 512 MiB with it).
+    p_st = tmp_path / "esc.safetensors"
+    hdr = b'{"__metadata__":{"k":"' + b"\xc4\x80\\n" * 24_000_000 + b'"}}'
+    _st_file(p_st, hdr, b"")
+    out_st = _capped("safetensors", p_st)
+    assert out_st["result"] == "refused", out_st
+    assert out_st["code"] == "donor.budget", out_st
+    assert out_st["extra_mib"] < 384, out_st
+    assert out_st["seconds"] < 30, out_st
+
+    # Valid 64 MB index.json with 16M short ASCII + escape pairs.
+    p_idx = tmp_path / "esc.safetensors.index.json"
+    p_idx.write_bytes(
+        b'{"metadata":{"k":"' + b"ab\\n" * 16_000_000 + b'"},"weight_map":{"w":"s.safetensors"}}'
+    )
+    out_idx = _capped("index", p_idx)
+    assert out_idx["extra_mib"] < 384, out_idx
+    assert out_idx["seconds"] < 30, out_idx
