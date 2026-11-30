@@ -113,7 +113,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
 
 import torch
 
@@ -144,6 +144,9 @@ from arah.store.objects import (
     parse_object,
 )
 from arah.tensor_id import digest
+
+if TYPE_CHECKING:
+    from arah.store.fsck import FsckReport
 
 try:
     import fcntl
@@ -1856,6 +1859,15 @@ class Store:
             if cause is not None:
                 raise cause from None
             raise _corrupt(f"record {oid} does not load: {e}", oid) from None
+
+    def fsck(self, *, full: bool = True) -> FsckReport:
+        """Verify this store's integrity without modifying anything on disk.
+
+        See :func:`arah.store.fsck.fsck`.
+        """
+        from arah.store.fsck import fsck as _fsck
+
+        return _fsck(self, full=full)
 
 
 # --------------------------------------------------------------------------- ref helpers
