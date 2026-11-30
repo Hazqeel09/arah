@@ -35,10 +35,20 @@ still there when the label is read: a manual ``p.grad = ...`` left in place, or 
 **Hook sync.** :func:`track` and every commit hook new parameters and unhook departed
 ones. A forward pre-hook on the tracked root module (per instance, removed by
 :func:`untrack`) re-syncs before a forward whose parameters changed: a re-declared weight
-(a new ``Parameter``) or a ``requires_grad`` toggle. Its unchanged-case cost is one pass
-over the parameters. Inside ``torch.compile`` the pre-hook does nothing. It hooks only
-``nn.Parameter`` objects, so the caller's tensors that ``torch.func.functional_call``
-swaps in are left alone.
+(a new ``Parameter``) or a ``requires_grad`` toggle. When nothing changed, its cost is one
+pass over the parameters, about 0.4 us per parameter on grad-enabled forwards. With grad
+off (``torch.no_grad()``, ``inference_mode``) it returns at once, and inside
+``torch.compile`` it does nothing. It hooks only ``nn.Parameter`` objects, so the caller's
+tensors that ``torch.func.functional_call`` swaps in are left alone.
+
+The pre-hook fires only on ``model(...)`` (``nn.Module.__call__``). A direct
+``model.forward(...)``, a call to another method of the model, or a call on a submodule
+alone is covered only by the commit-time sync.
+
+The pre-hook never unhooks. A parameter that left the model (it was replaced or deleted)
+but is still referenced elsewhere, for example by an optimizer, keeps its hooks until the
+next commit prunes it. Gradients on it until then label the edit ``detected``, which errs
+toward detection. There is at most one stale entry per departed parameter.
 
 **Not detected** (the label then stays ``unknown`` unless declared):
 
@@ -343,7 +353,8 @@ class _SyncHook:
         self._tracker = tracker
 
     def __call__(self, module: nn.Module, _args: object) -> None:
-        if self._tracker is None or torch.compiler.is_compiling():
+        # No autograd graph without grad mode: nothing to hook for, so inference pays nothing.
+        if not torch.is_grad_enabled() or self._tracker is None or torch.compiler.is_compiling():
             return
         t = self._tracker()
         if t is not None and t.model() is module and t._changed(module):

@@ -848,3 +848,53 @@ def test_swap_on_conversion_refuses_tracked_params(store: Store) -> None:
         assert m.weight.dtype == torch.float64
     finally:
         torch.__future__.set_swap_module_params_on_conversion(False)
+
+
+def test_no_grad_forward_skips_sync(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inference under no_grad pays nothing: the pre-hook returns before comparing the
+    parameters. A grad-enabled forward still re-syncs."""
+    m = Net()
+    t = track(m, store)
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    calls: list[int] = []
+    real = Tracker._changed
+
+    def counting(self: Tracker, model: nn.Module) -> bool:
+        calls.append(1)
+        return real(self, model)
+
+    monkeypatch.setattr(Tracker, "_changed", counting)
+    with torch.no_grad():
+        m(X)
+    with torch.inference_mode():
+        m(X)
+    assert calls == []
+    assert hook_counts(m.w) == (0, 0)
+    m(X)
+    assert calls == [1]
+    assert hook_counts(m.w) == (1, 1)
+    assert t.hooked == 2
+
+
+def test_departed_parameter_errs_toward_detected(store: Store) -> None:
+    """A parameter replaced in the model but still referenced elsewhere (an optimizer)
+    keeps its hooks until the next commit prunes it, so gradients on it label the edit
+    detected until then; after the commit its gradients are no longer counted."""
+    m = Net()
+    t = track(m, store)
+    old = m.w
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    m(X)  # the pre-hook hooks the new w and does not prune the old one
+    assert hook_counts(old) == (1, 1)
+    assert t.hooked == 3  # bounded: one stale entry per departed parameter
+    (old * 2).sum().backward()
+    old.grad = None
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 1
+    t.mark_committed(m, None, {})
+    assert hook_counts(old) == (0, 0)
+    assert t.hooked == 2
+    (old * 2).sum().backward()
+    old.grad = None
+    assert gradient_info(t, m, declared_note=None).label == "unknown"
