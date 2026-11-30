@@ -16,9 +16,10 @@ import hashlib
 import inspect
 import math
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import KW_ONLY, InitVar, dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 import torch
@@ -217,6 +218,28 @@ def _lookup(key: str) -> tuple[Callable[..., Any], str] | None:
         return _FUNCTIONS.get(key)
 
 
+# Thread-local depth counter enabling pinned-record deserialization of FromFunction nodes
+# whose function is unregistered or whose source hash changed (used only by checkout of
+# pinned records and verify_commit; public from_json stays strict default-deny).
+_PINNED_LOAD = threading.local()
+
+
+def _is_pinned_load() -> bool:
+    return bool(getattr(_PINNED_LOAD, "depth", 0))
+
+
+@contextmanager
+def _allow_unverified_functions() -> Iterator[None]:
+    """Internal: allow :class:`FromFunction` deserialization to keep metadata when a
+    function is missing or its source hash changed (the resulting node refuses evaluation)."""
+    depth = getattr(_PINNED_LOAD, "depth", 0)
+    _PINNED_LOAD.depth = depth + 1
+    try:
+        yield
+    finally:
+        _PINNED_LOAD.depth = depth
+
+
 @register
 @dataclass(frozen=True, eq=False)
 class FromFunction(Construction):
@@ -247,16 +270,34 @@ class FromFunction(Construction):
 
     kind: ClassVar[str] = "from_function"
     user_code: ClassVar[bool] = True
-    fn: Callable[..., Any]
+    fn: Callable[..., Any] | None
     fixed_shape: Shape
     kwargs: dict[str, Any] = field(default_factory=dict)
+    _: KW_ONLY
+    _pinned: InitVar[tuple[str, str, str, Literal["missing", "changed"], str] | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(
+        self,
+        _pinned: tuple[str, str, str, Literal["missing", "changed"], str] | None,
+    ) -> None:
+        if _pinned is not None:
+            if not _is_pinned_load() or self.fn is not None:
+                raise FieldError("fn", "from_function._pinned is internal; use from_function()")
+            module, qualname, sha, status, reason = _pinned
+            shape = check_shape(self.fixed_shape, "shape")
+            kwargs = _check_kwargs(self.kwargs, strict=True)
+            object.__setattr__(self, "fixed_shape", shape)
+            object.__setattr__(self, "kwargs", kwargs)
+            object.__setattr__(self, "_fn_identity", (module, qualname, sha))
+            object.__setattr__(self, "_pinned_status", status)
+            object.__setattr__(self, "_pinned_reason", reason)
+            return
         fn = self.fn
         try:
             module, qualname = _check_pinnable(fn)
         except RecipeError as e:
             raise FieldError("fn", f"from_function: {e}") from None
+        assert fn is not None
         name = f"{module}:{qualname}"
         entry = _lookup(name)
         if entry is None:
@@ -283,6 +324,7 @@ class FromFunction(Construction):
         object.__setattr__(self, "fixed_shape", shape)
         object.__setattr__(self, "kwargs", kwargs)
         object.__setattr__(self, "_fn_identity", (module, qualname, sha))
+        object.__setattr__(self, "_pinned_status", None)
 
     @property
     def source_sha256(self) -> str:
@@ -298,6 +340,12 @@ class FromFunction(Construction):
         return self.fixed_shape
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
+        if self.fn is None:
+            reason: str = self.__dict__.get(
+                "_pinned_reason",
+                f"from_function {self._name()} is pinned and cannot be rebuilt",
+            )
+            raise RecipeError(reason)
         try:
             out = self.fn(tuple(shape), **copy.deepcopy(self.kwargs))
         except ArahError:
@@ -363,22 +411,47 @@ class FromFunction(Construction):
             except RecipeError as e:
                 raise r.error(key, str(e)) from None
         name = f"{strs['module']}:{strs['qualname']}"
+        expected = strs["source_sha256"]
         entry = _lookup(name)  # registry only: never import what a document names
         if entry is None:
-            raise r.error(
-                "qualname",
+            msg = (
                 f"function {name} is not registered in this process; import the module that "
-                "defines it (decorated with @weight_function) before loading",
+                "defines it (decorated with @weight_function) before loading"
             )
+            if _is_pinned_load():
+                return {
+                    "fn": None,
+                    "fixed_shape": tuple(shape),
+                    "kwargs": kwargs,
+                    "_pinned": (strs["module"], strs["qualname"], expected, "missing", msg),
+                }
+            raise r.error("qualname", msg)
         fn, actual = entry
-        expected = strs["source_sha256"]
         if actual != expected:
-            raise r.error(
-                "source_sha256",
+            msg = (
                 f"source of {name} changed: the recipe pins source_sha256 {expected} but the "
                 f"registered function hashes to {actual}; restore the original function or "
-                "re-author the recipe",
+                "re-author the recipe"
             )
+            if _is_pinned_load():
+                return {
+                    "fn": None,
+                    "fixed_shape": tuple(shape),
+                    "kwargs": kwargs,
+                    "_pinned": (strs["module"], strs["qualname"], expected, "changed", msg),
+                }
+            raise r.error("source_sha256", msg)
+        if _is_pinned_load():
+            try:
+                inspect.signature(fn).bind(tuple(shape), **kwargs)
+            except TypeError as e:
+                msg = f"kwargs do not match the signature of {name}: {e}"
+                return {
+                    "fn": None,
+                    "fixed_shape": tuple(shape),
+                    "kwargs": kwargs,
+                    "_pinned": (strs["module"], strs["qualname"], expected, "changed", msg),
+                }
         return {"fn": fn, "fixed_shape": tuple(shape), "kwargs": kwargs}
 
     def _own_constants(self) -> tuple[float, ...]:

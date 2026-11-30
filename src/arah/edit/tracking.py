@@ -182,7 +182,7 @@ class Tracker:
     Create with :func:`track`; never construct directly.
     """
 
-    branch: str
+    branch: str | None
     dirty: bool
     needs_sync: bool
     model: _ModelRef
@@ -190,7 +190,7 @@ class Tracker:
     def __init__(
         self,
         store: Store | None,
-        branch: str,
+        branch: str | None,
         head: str | None,
         committed: Mapping[str, tuple[WeightRecord, str]],
         model: _ModelRef,
@@ -479,7 +479,7 @@ def _remove_entries(entries: _Entries) -> None:
 
 
 def _unpickle(
-    branch: str,
+    branch: str | None,
     head: str | None,
     committed: dict[str, tuple[WeightRecord, str]],
     dirty: bool,
@@ -637,8 +637,9 @@ def track(model: nn.Module, store: Store, *, branch: str = "main") -> Tracker:
         if old._store is not None and _same_store(old._store, store) and old.branch == branch:
             old.sync_hooks(model)
             return old
+        where = f"detached at commit {old.head}" if old.branch is None else f"branch {old.branch!r}"
         raise TransactionError(
-            f"{type(model).__name__} is already tracked on branch {old.branch!r} of {old._store!r}",
+            f"{type(model).__name__} is already tracked ({where}) of {old._store!r}",
             code="edit.tracked",
             hint="arah.untrack(model) first",
         )
@@ -677,6 +678,40 @@ def _check_head(store: Store, model: nn.Module, head: str) -> dict[str, tuple[We
         )
     recs = live_state(model)
     return {n: (recs[n], e.record) for n, e in live.items()}
+
+
+def _attach_tracker(
+    model: nn.Module,
+    store: Store,
+    *,
+    branch: str | None,
+    head: str | None,
+    committed: Mapping[str, tuple[WeightRecord, str]],
+    index: ModelIndex | None = None,
+) -> Tracker:
+    """Attach or update ``model``'s tracker after :func:`~arah.history.checkout.checkout` or
+    :func:`~arah.history.checkout.switch` (``branch=None`` for detached HEAD)."""
+    model = _unwrap(model)
+    if branch is not None:
+        check_branch(branch)
+    old = model.__dict__.get(_TRACKER)
+    if isinstance(old, Tracker) and old.model() is model:
+        if old._store is None or not _same_store(old._store, store):
+            raise TransactionError(
+                f"{type(model).__name__} is already tracked on another store ({old._store!r})",
+                code="edit.tracked",
+                hint="arah.untrack(model) first",
+            )
+        old.branch = branch
+        old.mark_committed(model, head, committed, index=index, sync=True)
+        return old
+    t = Tracker(store, branch, head, committed, weakref.ref(model))
+    t._finalizer = weakref.finalize(model, _remove_entries, t._entries)
+    t._finalizer.atexit = False
+    t._prehook = model.register_forward_pre_hook(_SyncHook(weakref.ref(t)))
+    object.__setattr__(model, _TRACKER, t)
+    t.mark_committed(model, head, committed, index=index, sync=True)
+    return t
 
 
 def untrack(model: nn.Module) -> None:

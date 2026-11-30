@@ -13,7 +13,7 @@ import platform
 import re
 import struct
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +40,7 @@ __all__ = [
     "Entry",
     "check_name",
     "check_schema_entry",
+    "compare_schema",
     "environment",
     "file_sha256",
     "fsync_dir",
@@ -274,6 +275,62 @@ def model_schema(
         }
         groups[name] = g
     return schema, groups
+
+
+def compare_schema(
+    saved: Mapping[str, Mapping[str, Any]],
+    live: Mapping[str, Mapping[str, Any]],
+    *,
+    source: str = "checkpoint",
+    fail: Callable[..., ArahError] | None = None,
+) -> None:
+    """Compare ``saved`` schema against a live model's ``live`` schema (names, kind, dtype,
+    shape and tied aliases; ``requires_grad`` is restored by the caller, not refused).
+
+    ``source`` names where ``saved`` came from (``"checkpoint"`` or ``"commit"``). ``fail``
+    takes ``(message, *, path=..., hint=...)`` and returns the error to raise (default:
+    :class:`~arah.errors.CheckpointError` with code ``checkpoint.mismatch``).
+    """
+
+    def make_error(message: str, *, path: str, hint: str | None = None) -> ArahError:
+        if fail is not None:
+            return fail(message, path=path, hint=hint)
+        return CheckpointError(message, code="checkpoint.mismatch", path=path, hint=hint)
+
+    if set(saved) != set(live):
+        raise make_error(
+            f"the model's tensors differ from the {source}'s: only in the {source} "
+            f"{sorted(set(saved) - set(live))}, only in the model "
+            f"{sorted(set(live) - set(saved))} (tied tensors are named by their first name)",
+            path="parameter_schema",
+        )
+    for name, m in live.items():  # model order
+        s = saved[name]
+        if s["kind"] != m["kind"]:
+            raise make_error(
+                f"{name!r}: kind differs: {source} {s['kind']!r}, model {m['kind']!r}",
+                path=name,
+            )
+        if s["dtype"] != m["dtype"]:
+            action = "saved" if source == "checkpoint" else "committed"
+            verb = "load" if source == "checkpoint" else "check out"
+            raise make_error(
+                f"{name!r}: dtype differs: {source} {s['dtype']!r}, model {m['dtype']!r}",
+                path=name,
+                hint=f"if the {source} was {action} after arah.cast(model, torch.{s['dtype']}), "
+                f"call arah.cast(model, torch.{s['dtype']}) on this model first, then {verb}",
+            )
+        if s["shape"] != m["shape"]:
+            raise make_error(
+                f"{name!r}: shape differs: {source} {tuple(s['shape'])}, model {tuple(m['shape'])}",
+                path=name,
+            )
+        if set(s["aliases"]) != set(m["aliases"]):
+            raise make_error(
+                f"{name!r}: tied aliases differ: {source} {sorted(s['aliases'])}, model "
+                f"{sorted(m['aliases'])}; tie the model's tensors as the {source} does",
+                path=name,
+            )
 
 
 def environment() -> dict[str, str]:

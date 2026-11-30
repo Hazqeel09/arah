@@ -102,6 +102,7 @@ from arah.errors import (
     ArahError,
     RollbackError,
     StoreConflictError,
+    StoreCorruptError,
     StoreError,
     TransactionError,
 )
@@ -199,6 +200,8 @@ class _Pending:
     derivation: str | None
     requires_grad: bool | None = None
     budget: EvalBudget | None = None
+    values: torch.Tensor | None = None
+    expected_digest: str | None = None
 
 
 @dataclass
@@ -215,6 +218,18 @@ class _Prepared:
     """The model's fingerprint after the commit (the next commit's fast path)."""
     sync: bool
     """Whether the gradient hooks need a re-sync (parameters or requires_grad changed)."""
+
+
+def _check_attached(model: nn.Module, tracker: Tracker) -> str:
+    """Return ``tracker.branch`` if attached, else refuse detached HEAD with ``edit.untracked``."""
+    if tracker.branch is None:
+        raise TransactionError(
+            f"{type(model).__name__} is in detached HEAD state at commit {tracker.head}; "
+            "edits require a branch",
+            code="edit.untracked",
+            hint="switch to a branch with arah.switch(model, branch) before editing",
+        )
+    return tracker.branch
 
 
 def _model_class(model: nn.Module) -> str:
@@ -311,6 +326,7 @@ class Transaction:
     ) -> None:
         self.model = model
         self.tracker = tracker
+        self._branch = _check_attached(model, tracker)
         self.why = why
         self.author_name = author
         self.message = message
@@ -582,6 +598,56 @@ class Transaction:
         pend.basis, pend.citation, pend.derivation = b, c, d
         self._stage(pend, "replace", f"recipe {recipe.spec.shape} {recipe.spec.dtype}")
 
+    def _stage_restore(
+        self,
+        name: str,
+        recipe: Recipe,
+        *,
+        claims: Sequence[Claim],
+        basis: Basis,
+        citation: str | None,
+        derivation: str | None,
+        requires_grad: bool | None = None,
+        values: torch.Tensor | None = None,
+        expected_digest: str | None = None,
+    ) -> None:
+        """Internal: stage restoring ``name`` to a committed parent record (used by
+        :func:`~arah.history.checkout.revert`). Supports restoring ``requires_grad`` on both
+        parameters and floating-point buffers atomically, and supplying verified pinned
+        values without re-evaluating unverified user functions."""
+        pend = self._pending_for(name)
+        if not isinstance(recipe, Recipe):
+            raise _staging(f"restore takes a Recipe, got {type(recipe).__name__}", pend.name)
+        t = self._target(pend.name)[3]
+        if recipe.spec.shape != tuple(t.shape) or recipe.spec.dtype != t.dtype:
+            raise _staging(
+                f"{pend.name!r} is {tuple(t.shape)} {t.dtype} but the recipe writes "
+                f"{recipe.spec.shape} {recipe.spec.dtype}",
+                pend.name,
+            )
+        if requires_grad is not None:
+            if type(requires_grad) is not bool:
+                raise _staging(
+                    f"restore {pend.name!r}: requires_grad must be a bool, got {requires_grad!r}",
+                    pend.name,
+                )
+            if requires_grad and not t.dtype.is_floating_point:
+                raise _staging(
+                    f"restore {pend.name!r}: a {t.dtype} tensor cannot have requires_grad=True",
+                    pend.name,
+                )
+        try:
+            new_claims = check_claims(claims)
+            b, c, d = check_basis(basis, citation, derivation)
+        except ArahError as e:
+            raise _staging(f"restore {pend.name!r}: {e}", pend.name) from None
+        pend.recipe, pend.claims = recipe, new_claims
+        pend.basis, pend.citation, pend.derivation = b, c, d
+        pend.requires_grad = requires_grad
+        pend.values = values
+        pend.expected_digest = expected_digest
+        self._stage(pend, "replace", f"recipe {recipe.spec.shape} {recipe.spec.dtype}")
+
     def author(
         self,
         name: str | Mapping[str, WeightDecl | BufferDecl],
@@ -696,6 +762,14 @@ class Transaction:
         tensors), else None after the full record comparison."""
         t = self.tracker
         t._require(self.model)
+        branch = _check_attached(self.model, t)
+        if branch != self._branch:
+            raise TransactionError(
+                f"the model switched from branch {self._branch!r} to {branch!r} while this "
+                "transaction was open",
+                code="edit.out_of_band",
+                hint="open a new transaction after switching branches",
+            )
         if t.dirty:
             raise TransactionError(
                 "a failed rollback left this model in an unknown state",
@@ -758,6 +832,7 @@ class Transaction:
             p.requires_grad = pend.requires_grad
             p.budget = pend.budget if pend.budget is not None else self.budget
             p.name = pend.name
+            p.values = pend.values
             plans.append(p)
         return plans, [(owner, local) for owner, local, _ in self._deleted.values()]
 
@@ -803,9 +878,11 @@ class Transaction:
                 hint="stage a change, or pass allow_empty=True to record an empty commit",
             )
         # 3. budgets first, then values (one floating-point guard to the end of step 6)
+        pending_list = list(self._pending.values())
         for p in plans:
-            p.recipe.check_budget(p.budget, what=f"records[{p.name!r}].recipe")
-        user = any("user_code" in p.recipe.flags for p in plans) or any(
+            if p.values is None:
+                p.recipe.check_budget(p.budget, what=f"records[{p.name!r}].recipe")
+        user = any("user_code" in p.recipe.flags for p in plans if p.values is None) or any(
             v is not structural_claims for v in self.verifiers
         )
         gradient = self._gradient(fast is not None)
@@ -813,8 +890,19 @@ class Transaction:
         try:
             with ExitStack() as stack:
                 with exact_fp(user_code=user):
-                    for p in plans:
-                        p.values = p.recipe.materialize(budget=p.budget)
+                    for p, pend in zip(plans, pending_list, strict=True):
+                        if p.values is None:
+                            p.values = p.recipe.materialize(budget=p.budget)
+                            if pend.expected_digest is not None:
+                                got_digest = tensor_id.digest(p.values)
+                                if got_digest != pend.expected_digest:
+                                    raise StoreCorruptError(
+                                        f"records[{p.name!r}]: recipe rebuilt to digest "
+                                        f"{got_digest}, expected {pend.expected_digest}",
+                                        path=p.name,
+                                        hint="the store object is damaged or inconsistent; "
+                                        "run fsck",
+                                    )
                     # 4. apply (rolled back by the stack on any failure from here on)
                     at = stack.enter_context(_atomic(plans, deletes, name="edit"))
                     if fast is not None and head is not None:
@@ -839,7 +927,7 @@ class Transaction:
                 stack.push(self._ref_guard(at, commit_oid, prepared, head, ref_moved))
                 # 8. move the branch (a conflict propagates: the stack rolls the model back)
                 store.update_ref(
-                    tracker.branch,
+                    self._branch,
                     commit_oid,
                     expected=head,
                     author=self.author_name,
@@ -918,7 +1006,7 @@ class Transaction:
                 moved = True
             else:
                 try:
-                    moved = self._ref_did_move(store, tracker.branch, head, commit_oid)
+                    moved = self._ref_did_move(store, self._branch, head, commit_oid)
                 except Exception:
                     tracker.dirty = True  # the rollback below may undo a commit that happened
                     return False
@@ -1485,6 +1573,7 @@ def edit(
     """
     model = _unwrap(model)
     tracker = tracker_of(model)
+    _check_attached(model, tracker)
     why = check_text(why, "why")
     author = check_text(author, "author")
     if len(author) > AUTHOR_MAX:
@@ -1507,13 +1596,13 @@ def edit(
         raise _invalid(f"limits must be a CommitLimits or None, got {type(limits).__name__}")
     if budget is not None and not isinstance(budget, EvalBudget):
         raise _invalid(f"budget must be an EvalBudget or None, got {type(budget).__name__}")
-    if drift_check not in ("full", "fast"):
+    if type(drift_check) is not str or drift_check not in ("full", "fast"):
         raise _invalid(f"drift_check must be 'full' or 'fast', got {drift_check!r}")
     if alarm is None:
         alarm = AlarmPolicy()
     elif not isinstance(alarm, AlarmPolicy):
         raise _invalid(f"alarm must be an AlarmPolicy or None, got {type(alarm).__name__}")
-    if on_alarm not in ("record", "block"):
+    if type(on_alarm) is not str or on_alarm not in ("record", "block"):
         raise _invalid(f"on_alarm must be 'record' or 'block', got {on_alarm!r}")
     if type(allow_empty) is not bool:
         raise _invalid(f"allow_empty must be a bool, got {allow_empty!r}")
