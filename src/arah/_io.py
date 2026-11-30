@@ -115,8 +115,8 @@ ST_ERRORS: tuple[type[BaseException], ...] = (
     TypeError,
 )
 
-Entry = tuple[str, Callable[[], torch.Tensor], str]
-"""A tensor to write: (key, getter, expected digest)."""
+Entry = tuple[str, Callable[[], torch.Tensor], str | None]
+"""A tensor to write: (key, getter, expected digest or None to skip digest check)."""
 
 Fail = Callable[[str, str], ArahError]
 """Builds the error to raise for a problem: ``fail(where, message)``."""
@@ -308,10 +308,12 @@ def st_header(entries: list[Entry], fail: Fail = fail_checkpoint) -> tuple[bytes
     typed: list[tuple[tuple[int, int, str], Entry, str, list[int], int]] = []
     for e in entries:
         t = e[1]()
-        st = st_dtype(t.dtype, repr(e[0]), fail)
-        n = t.numel() * t.element_size()
-        typed.append(((-t.element_size(), _ST_RANK[st], e[0]), e, st, list(t.shape), n))
-        del t
+        try:
+            st = st_dtype(t.dtype, repr(e[0]), fail)
+            n = t.numel() * t.element_size()
+            typed.append(((-t.element_size(), _ST_RANK[st], e[0]), e, st, list(t.shape), n))
+        finally:
+            del t
     typed.sort(key=lambda x: x[0])
     parts = [f'"__metadata__":{json.dumps(ST_METADATA, separators=(",", ":"))}']
     offset = 0
@@ -342,7 +344,8 @@ def write_safetensors(
     ``opener`` is passed to :func:`open` (the store opens relative to a directory fd).
 
     Refuses an existing ``path`` (opened ``"xb"``). Problems (an oversize header, a tensor
-    whose digest changed while writing) raise ``fail('', message)``.
+    whose digest changed while writing) raise ``fail('', message)``. When an entry's
+    expected digest is ``None``, the per-tensor digest re-check is skipped.
     """
     hb, entries = st_header(entries, fail)
     h = hashlib.sha256()
@@ -356,14 +359,20 @@ def write_safetensors(
         put(hb)
         for key, get, expected in entries:
             t = get()
-            if digest(t) != expected:
-                raise fail(
-                    "",
-                    f"{key!r} changed while it was being saved (its digest no longer matches "
-                    "its record); save again once nothing writes to the model",
-                )
-            for chunk in tensor_id.byte_chunks(t):
-                put(chunk)
+            try:
+                if expected is not None and digest(t) != expected:
+                    raise fail(
+                        "",
+                        f"{key!r} changed while it was being saved (its digest no longer matches "
+                        "its record); save again once nothing writes to the model",
+                    )
+                for chunk in tensor_id.byte_chunks(t):
+                    try:
+                        put(chunk)
+                    finally:
+                        del chunk
+            finally:
+                del t
         f.flush()
         os.fsync(f.fileno())
     return h.hexdigest()
