@@ -87,3 +87,91 @@ def test_pool_message_says_restart(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_fpenv, "_pool_ok", lambda: False)
     with pytest.raises(UnsupportedPlatformError, match="restart the process"):
         _fpenv.check_gradual_underflow()
+
+
+# --------------------------------------------------------------------------- re-entrancy
+
+
+def _count_probes(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    counts = {"thread": 0, "pool": 0}
+    real_thread, real_pool = _fpenv._thread_ok, _fpenv._pool_ok
+
+    def thread() -> bool:
+        counts["thread"] += 1
+        return real_thread()
+
+    def pool() -> bool:
+        counts["pool"] += 1
+        return real_pool()
+
+    monkeypatch.setattr(_fpenv, "_thread_ok", thread)
+    monkeypatch.setattr(_fpenv, "_pool_ok", pool)
+    return counts
+
+
+def test_nested_exact_fp_probes_only_at_the_outermost(monkeypatch: pytest.MonkeyPatch) -> None:
+    counts = _count_probes(monkeypatch)
+    with _fpenv.exact_fp(user_code=False):
+        assert counts == {"thread": 1, "pool": 1}
+        for _ in range(100):
+            with _fpenv.exact_fp(user_code=False), _fpenv.exact_fp(user_code=False):
+                pass
+        assert counts == {"thread": 1, "pool": 1}
+    assert counts == {"thread": 2, "pool": 1}  # exit: the thread only (no user code)
+
+
+def test_nested_user_code_makes_the_outer_exit_recheck_the_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counts = _count_probes(monkeypatch)
+    with _fpenv.exact_fp(user_code=False):
+        with _fpenv.exact_fp(user_code=True):
+            pass
+        assert counts["pool"] == 1  # the nested exit probes nothing
+    assert counts == {"thread": 2, "pool": 2}
+
+
+def test_exact_fp_refuses_after_nested_user_code_enabled_ftz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flushed = {"pool": False}
+    monkeypatch.setattr(_fpenv, "_pool_ok", lambda: not flushed["pool"])
+    with (
+        pytest.raises(UnsupportedPlatformError) as e,
+        _fpenv.exact_fp(user_code=False),
+        _fpenv.exact_fp(user_code=True),
+    ):
+        flushed["pool"] = True  # a weight function tainted the pool
+    assert e.value.code == "fp.flush_to_zero"
+
+
+def test_exact_fp_guard_is_reset_after_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    counts = _count_probes(monkeypatch)
+    with pytest.raises(KeyError), _fpenv.exact_fp(user_code=False):
+        raise KeyError("x")
+    assert counts == {"thread": 1, "pool": 1}  # no exit probe after a failed body
+    assert _fpenv._ACTIVE.get() is None
+    with _fpenv.exact_fp(user_code=False):
+        pass
+    assert counts == {"thread": 3, "pool": 2}  # a fresh outermost guard probes again
+
+
+def test_exact_fp_in_another_thread_probes_on_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    counts = _count_probes(monkeypatch)
+    errors: list[BaseException] = []
+
+    def other() -> None:
+        try:
+            with _fpenv.exact_fp(user_code=False):
+                pass
+        except BaseException as e:  # reported to the test thread
+            errors.append(e)
+
+    with _fpenv.exact_fp(user_code=False):
+        t = threading.Thread(target=other)
+        t.start()
+        t.join()
+    assert not errors
+    assert counts["pool"] == 2  # the main guard and the other thread's own guard
