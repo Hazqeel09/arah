@@ -548,6 +548,8 @@ Efficiency findings join the same brief from TGT, and architecture-level finding
    - There are no scaling laws for written models yet, so arah measures where the size frontier is, task by task, instead of assuming one.
 6. **Planning ahead.** The preflight planner reports parameters per layer next to the task's input and output dimensions. It warns when a design is narrower than the information it has to carry, for example a hidden width smaller than the number of distinct classes or features it must keep apart.
 
+7. **Data-limited is its own verdict, distinct from underfitting.** When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*. Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger, not merely labelled.
+
 **Status.** ⬜ Planned. Built with RUN.
 
 ---
@@ -828,6 +830,7 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
    - **Baselines:** fine-tuned ModernBERT, DistilBERT, Kwon-pruned BERT, INT8 BERT, random search and average-architecture search over the same op catalogue, a frontier LLM with arah, and a mid-tier LLM with a naive harness.
    - **Budgets:** matched forward passes, fitted degrees of freedom, and training steps.
    - **Claim:** pre-registered. A Pareto improvement on the sealed holdout, with a hypervolume CI against every arm, on ≥2 hardware targets plus CPU, and ≥5 seeds for any trained arm.
+- **Memorisable-task arm.** Some tasks are deliberately unlearnable from the given data: too few items, or a disjoint shift. On those, the only correct output is "data-limited, do not claim". A harness that claims success there fails the bench.
 
 **Status.** ⬜ Planned. Runs alongside development from the runner milestone onward.
 
