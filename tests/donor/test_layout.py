@@ -7,6 +7,7 @@ import os
 import threading
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 import torch
@@ -985,3 +986,334 @@ def test_strided_torch_zip_empty_trailing_and_standalone_protocol(tmp_path: Path
     assert moe_spec.region_of("qkv#expert01", {"qkv": info}) is None
     assert moe_spec.region_of("qkv#expert24", {"qkv": info}) is None
     assert moe_spec.region_of("qkv#expert0", {"qkv": info}) is not None
+
+
+# --------------------------------------------------------------------------- regression tests
+
+
+def test_region_of_receives_immutable_mapping(tmp_path: Path) -> None:
+    """Custom LayoutSpec.region_of receives a read-only MappingProxyType and cannot mutate donor."""
+    p = tmp_path / "immut.safetensors"
+    save_file({"w": torch.zeros(4, 5, dtype=torch.float32)}, str(p))
+    seen_types: list[type[object]] = []
+
+    class MutatingLayout:
+        def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+            return (f"{physical}#r0",) if physical == "w" else ()
+
+        def region_of(
+            self, logical: str, infos: Mapping[str, TensorInfo]
+        ) -> tuple[str, Region] | None:
+            seen_types.append(type(infos))
+            infos["injected"] = infos["w"]  # type: ignore[index]
+            return "w", Region((Slice(0, 1, 1), Slice(0, 5, 1)))
+
+        def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+            return ()
+
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as base:
+        with pytest.raises(DonorError) as ei:
+            base.with_layout(MutatingLayout())
+        assert ei.value.code == "donor.layout"
+        assert ei.value.path == "w#r0"
+        assert isinstance(ei.value.__cause__, TypeError)
+        assert seen_types == [MappingProxyType]
+        assert base.names() == ("w",)
+        assert "injected" not in base._tensors
+
+
+def test_non_callable_layout_spec_attributes_rejected(
+    tmp_path: Path, clean_layout_registry: dict[str, LayoutSpec]
+) -> None:
+    """Non-callable protocol attributes are rejected by register_layout and with_layout."""
+
+    class AllDataAttrs:
+        logical_names = 1
+        region_of = None
+        reach = "not_callable"
+
+    class BadLogicalNames:
+        logical_names = 42
+
+        def region_of(
+            self, logical: str, infos: Mapping[str, TensorInfo]
+        ) -> tuple[str, Region] | None:
+            return None
+
+        def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+            return ()
+
+    class BadRegionOf:
+        region_of = "nope"
+
+        def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+            return ()
+
+        def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+            return ()
+
+    class BadReach:
+        reach = ()
+
+        def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+            return ()
+
+        def region_of(
+            self, logical: str, infos: Mapping[str, TensorInfo]
+        ) -> tuple[str, Region] | None:
+            return None
+
+    p = tmp_path / "nc.safetensors"
+    save_file({"w": torch.zeros(4, 4, dtype=torch.float32)}, str(p))
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as base:
+        for fake in (AllDataAttrs(), BadLogicalNames(), BadRegionOf(), BadReach()):
+            with pytest.raises(DonorError) as ei_reg:
+                register_layout("bad_spec", fake)  # type: ignore[arg-type]
+            assert ei_reg.value.code == "donor.layout"
+
+            with pytest.raises(DonorError) as ei_wl:
+                base.with_layout(fake)  # type: ignore[arg-type]
+            assert ei_wl.value.code == "donor.layout"
+
+
+def test_custom_layout_spec_exception_wrapping_and_arah_passthrough(tmp_path: Path) -> None:
+    """Non-ArahError exceptions from custom specs wrap into DonorError; ArahError propagates."""
+    p = tmp_path / "exc.safetensors"
+    save_file({"w": torch.zeros(4, 5, dtype=torch.float32)}, str(p))
+
+    class BaseCustom:
+        def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+            return (f"{physical}#r0",) if physical == "w" else ()
+
+        def region_of(
+            self, logical: str, infos: Mapping[str, TensorInfo]
+        ) -> tuple[str, Region] | None:
+            return "w", Region((Slice(0, 1, 1), Slice(0, 5, 1)))
+
+        def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+            return ("w#r0",)
+
+    class CrashLogicalNames(BaseCustom):
+        def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+            raise RuntimeError("logical boom")
+
+    class CrashRegionOf(BaseCustom):
+        def region_of(
+            self, logical: str, infos: Mapping[str, TensorInfo]
+        ) -> tuple[str, Region] | None:
+            raise KeyError("region boom")
+
+    class CrashReach(BaseCustom):
+        def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+            raise ZeroDivisionError("reach boom")
+
+    class ArahLogicalNames(BaseCustom):
+        def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+            raise DonorError("custom donor err", code="donor.custom", path="p1")
+
+    class ArahRegionOf(BaseCustom):
+        def region_of(
+            self, logical: str, infos: Mapping[str, TensorInfo]
+        ) -> tuple[str, Region] | None:
+            raise RegionError("custom region err", code="region.oob")
+
+    class ArahReach(BaseCustom):
+        def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+            raise RegionError("reach region err", code="region.oob")
+
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as base:
+        with pytest.raises(DonorError) as ei1:
+            base.with_layout(CrashLogicalNames())
+        assert ei1.value.code == "donor.layout"
+        assert ei1.value.path == "w"
+        assert isinstance(ei1.value.__cause__, RuntimeError)
+
+        with pytest.raises(DonorError) as ei2:
+            base.with_layout(CrashRegionOf())
+        assert ei2.value.code == "donor.layout"
+        assert ei2.value.path == "w#r0"
+        assert isinstance(ei2.value.__cause__, KeyError)
+
+        d_reach_crash = base.with_layout(CrashReach())
+        with pytest.raises(DonorError) as ei3:
+            reach(d_reach_crash, "w")
+        assert ei3.value.code == "donor.layout"
+        assert ei3.value.path == "w"
+        assert isinstance(ei3.value.__cause__, ZeroDivisionError)
+
+        # ArahError subclasses propagate untouched
+        with pytest.raises(DonorError) as ei_a1:
+            base.with_layout(ArahLogicalNames())
+        assert ei_a1.value.code == "donor.custom"
+        assert ei_a1.value.path == "p1"
+
+        with pytest.raises(RegionError) as ei_a2:
+            base.with_layout(ArahRegionOf())
+        assert ei_a2.value.code == "region.oob"
+
+        d_reach_arah = base.with_layout(ArahReach())
+        with pytest.raises(RegionError) as ei_a3:
+            reach(d_reach_arah, "w")
+        assert ei_a3.value.code == "region.oob"
+
+
+def test_custom_layout_spec_reach_rejects_empty_string(tmp_path: Path) -> None:
+    """reach() rejects empty string elements returned by custom LayoutSpec.reach()."""
+    p = tmp_path / "empty_reach.safetensors"
+    save_file({"w": torch.zeros(4, 5, dtype=torch.float32)}, str(p))
+
+    def _make_spec(ret: object) -> LayoutSpec:
+        class Spec:
+            def logical_names(self, physical: str, info: TensorInfo) -> tuple[str, ...]:
+                return ()
+
+            def region_of(
+                self, logical: str, infos: Mapping[str, TensorInfo]
+            ) -> tuple[str, Region] | None:
+                return None
+
+            def reach(
+                self, physical: str, info: TensorInfo, region: Region | None
+            ) -> tuple[str, ...]:
+                return ret  # type: ignore[return-value]
+
+        return Spec()
+
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as base:
+        for bad_return in (("",), ("w#ok", ""), (123,), ["w#ok"]):
+            d = base.with_layout(_make_spec(bad_return))
+            with pytest.raises(DonorError) as ei:
+                reach(d, "w")
+            assert ei.value.code == "donor.layout"
+            assert ei.value.path == "w"
+
+
+def test_tied_filters_phantom_names_and_unscoped_aliases_on_root_donor(tmp_path: Path) -> None:
+    """ReachSet.tied_with never contains phantom names absent from the donor."""
+    p = tmp_path / "scoped.safetensors"
+    t = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    save_file({"enc.a": t, "enc.b": t.clone(), "dec.c": t.clone()}, str(p))
+
+    # 1) Synthetic AliasReport containing phantom names absent from donor
+    phantom_rep = AliasReport(
+        groups=(
+            AliasGroup("enc.a", ("enc.a", "enc.b", "ghost.x"), "equal_content", 32),
+            AliasGroup("dec.c", ("dec.c", "ghost.only"), "equal_content", 16),
+        ),
+        total_params_saved=48,
+    )
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as base:
+        d = base.with_layout(tied(phantom_rep))
+        assert reach(d, "enc.a").tied_with == ("enc.b",)
+        assert reach(d, "enc.b").tied_with == ("enc.a",)
+        assert reach(d, "dec.c").tied_with == ()
+
+    # 2) Unscoped AliasReport attached to a root-scoped donor is tolerated without leaking phantoms
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as full:
+        unscoped_aliases = full.aliases()
+    with donor_mod.open(p, root="enc", budget_bytes=1024 * 1024) as scoped:
+        d_scoped = scoped.with_layout(tied(unscoped_aliases))
+        assert scoped.names() == ("a", "b")
+        assert reach(d_scoped, "a").tied_with == ()
+
+    # Exact-root name present in both full & scoped donor strips out-of-root partner
+    p_exact = tmp_path / "exact_root.safetensors"
+    save_file({"enc": t, "dec": t.clone()}, str(p_exact))
+    with donor_mod.open(p_exact, budget_bytes=1024 * 1024) as full_ex:
+        ex_aliases = full_ex.aliases()
+    with donor_mod.open(p_exact, root="enc", budget_bytes=1024 * 1024) as scoped_ex:
+        d_ex = scoped_ex.with_layout(tied(ex_aliases))
+        assert reach(d_ex, "enc").tied_with == ()
+
+
+def test_chained_tied_specs_transitively_merge(tmp_path: Path) -> None:
+    """Multiple attached tied() specs merge transitively in reach() and strip phantom bridges."""
+    p = tmp_path / "chain_tied.safetensors"
+    t = torch.zeros(4, 4, dtype=torch.float32)
+    save_file({"a": t, "b": t.clone(), "c": t.clone(), "d": t.clone()}, str(p))
+
+    rep_ab = AliasReport(
+        groups=(AliasGroup("a", ("a", "b"), "equal_content", 16),), total_params_saved=16
+    )
+    rep_bc = AliasReport(
+        groups=(AliasGroup("b", ("b", "c"), "equal_content", 16),), total_params_saved=16
+    )
+    rep_cd = AliasReport(
+        groups=(AliasGroup("c", ("c", "d"), "equal_content", 16),), total_params_saved=16
+    )
+
+    with donor_mod.open(p, budget_bytes=1024 * 1024) as base:
+        # Both simultaneous and chained with_layout
+        d_sim = base.with_layout(tied(rep_ab), tied(rep_bc), tied(rep_cd))
+        assert reach(d_sim, "a").tied_with == ("b", "c", "d")
+        assert reach(d_sim, "b").tied_with == ("a", "c", "d")
+        assert reach(d_sim, "d").tied_with == ("a", "b", "c")
+
+        d_chain = base.with_layout(tied(rep_ab)).with_layout(tied(rep_bc))
+        assert reach(d_chain, "a").tied_with == ("b", "c")
+        assert reach(d_chain, "c").tied_with == ("a", "b")
+
+        # Bridge through a tensor absent from donor still connects present endpoints without phantom
+        rep_a_ghost = AliasReport(
+            groups=(AliasGroup("a", ("a", "ghost"), "equal_content", 16),),
+            total_params_saved=16,
+        )
+        rep_ghost_d = AliasReport(
+            groups=(AliasGroup("d", ("d", "ghost"), "equal_content", 16),),
+            total_params_saved=16,
+        )
+        d_bridge = base.with_layout(tied(rep_a_ghost), tied(rep_ghost_d))
+        assert reach(d_bridge, "a").tied_with == ("d",)
+        assert reach(d_bridge, "d").tied_with == ("a",)
+
+
+def test_direct_block_scaled_and_tied_reach_validate_region() -> None:
+    """Direct calls to TiedLayout.reach() and BlockScaledLayout.reach() validate region."""
+    info = TensorInfo(
+        name="w",
+        dtype=torch.float32,
+        shape=(8, 16),
+        file=0,
+        offset=0,
+        nbytes=8 * 16 * 4,
+        stride=(16, 1),
+        storage_key="w",
+        extent_bytes=8 * 16 * 4,
+    )
+    t_spec = tied(AliasReport(groups=(), total_params_saved=0))
+    bs_spec = block_scaled("w", group=4, dim=-1)
+
+    valid_reg = Region((Slice(0, 4, 1), Slice(0, 8, 1)))
+    oob_reg = Region((Slice(0, 99, 1), Slice(0, 8, 1)))
+    wrong_rank_reg = Region((Slice(0, 4, 1),))
+
+    for spec in (t_spec, bs_spec):
+        assert spec.reach("w", info, None) == ()
+        assert spec.reach("w", info, valid_reg) == ()
+
+        with pytest.raises(DonorError) as ei_type:
+            spec.reach("w", info, "not_a_region")  # type: ignore[arg-type]
+        assert ei_type.value.code == "donor.layout"
+
+        with pytest.raises(RegionError):
+            spec.reach("w", info, oob_reg)
+
+        with pytest.raises(RegionError):
+            spec.reach("w", info, wrong_rank_reg)
+
+
+def test_fused_qkv_rejects_kv_heads_greater_than_heads() -> None:
+    """fused_qkv enforces kv_heads <= heads for both qkv and interleaved orders."""
+    for order in ("qkv", "interleaved"):
+        with pytest.raises(DonorError) as ei:
+            fused_qkv("w", heads=4, head_dim=8, kv_heads=6, order=order)  # type: ignore[arg-type]
+        assert ei.value.code == "donor.layout"
+
+    # kv_heads <= heads allowed in "qkv" even when heads % kv_heads != 0
+    spec_qkv = fused_qkv("w", heads=5, head_dim=8, kv_heads=2, order="qkv")
+    assert spec_qkv.kv_heads == 2
+
+    # interleaved still enforces heads % kv_heads == 0
+    with pytest.raises(DonorError) as ei_int:
+        fused_qkv("w", heads=5, head_dim=8, kv_heads=2, order="interleaved")
+    assert ei_int.value.code == "donor.layout"

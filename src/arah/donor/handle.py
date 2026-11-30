@@ -56,6 +56,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import torch
@@ -66,8 +67,9 @@ from arah.donor import _safetensors, _torchzip
 from arah.donor._pickle import DEFAULT_BUDGET, WalkBudget, show
 from arah.donor._safetensors import TensorInfo, pread_exact, read_safetensors_header
 from arah.donor._torchzip import read_torch_zip
-from arah.donor.layout import LayoutSpec, compose_regions, get_layout
+from arah.donor.layout import LayoutSpec, _is_layout_spec, compose_regions, get_layout
 from arah.errors import (
+    ArahError,
     DonorDigestError,
     DonorError,
     RegionError,
@@ -1119,7 +1121,7 @@ class Donor:
         for s in specs:
             if type(s) is str:
                 resolved_specs.append(get_layout(s))
-            elif isinstance(s, LayoutSpec):
+            elif _is_layout_spec(s):
                 resolved_specs.append(s)
             else:
                 raise DonorError(
@@ -1131,11 +1133,22 @@ class Donor:
         combined_specs = self._layouts + tuple(resolved_specs)
         logical_map: dict[str, tuple[str, Region]] = {}
         logical_infos: dict[str, TensorInfo] = {}
+        infos_view: Mapping[str, TensorInfo] = MappingProxyType(self._tensors)
 
         for spec in combined_specs:
             for phys_name in self._physical_names:
                 phys_info = self._tensors[phys_name]
-                exposed = spec.logical_names(phys_name, phys_info)
+                try:
+                    exposed = spec.logical_names(phys_name, phys_info)
+                except ArahError:
+                    raise
+                except Exception as exc:
+                    raise DonorError(
+                        f"LayoutSpec.logical_names({phys_name!r}) raised "
+                        f"{type(exc).__name__}: {exc}",
+                        code="donor.layout",
+                        path=phys_name,
+                    ) from exc
                 if not isinstance(exposed, tuple) or any(
                     type(x) is not str or not x for x in exposed
                 ):
@@ -1158,7 +1171,17 @@ class Donor:
                             code="donor.layout",
                             path=log_name,
                         )
-                    mapped = spec.region_of(log_name, self._tensors)
+                    try:
+                        mapped = spec.region_of(log_name, infos_view)
+                    except ArahError:
+                        raise
+                    except Exception as exc:
+                        raise DonorError(
+                            f"LayoutSpec.region_of({log_name!r}) raised "
+                            f"{type(exc).__name__}: {exc}",
+                            code="donor.layout",
+                            path=log_name,
+                        ) from exc
                     if (
                         mapped is None
                         or not isinstance(mapped, tuple)

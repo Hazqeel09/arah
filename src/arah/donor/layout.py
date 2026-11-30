@@ -18,13 +18,14 @@ import itertools
 import os
 import re
 import threading
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, runtime_checkable
 
 from arah.donor._safetensors import TensorInfo
-from arah.errors import DonorError
+from arah.errors import ArahError, DonorError
 from arah.region import Axis, Index, Region, Slice
 
 if TYPE_CHECKING:
@@ -78,6 +79,16 @@ class LayoutSpec(Protocol):
     def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
         """Return every logical name on ``physical`` overlapping ``region`` (``None`` = whole)."""
         ...
+
+
+_LAYOUT_SPEC_METHODS: tuple[str, ...] = ("logical_names", "region_of", "reach")
+
+
+def _is_layout_spec(obj: object) -> TypeGuard[LayoutSpec]:
+    """Return True iff ``obj`` satisfies :class:`LayoutSpec` with callable protocol methods."""
+    return isinstance(obj, LayoutSpec) and all(
+        callable(getattr(obj, m, None)) for m in _LAYOUT_SPEC_METHODS
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,7 +303,7 @@ def register_layout(name: str, spec: LayoutSpec) -> LayoutSpec:
     :class:`~arah.errors.DonorError` (code ``donor.layout``).
     """
     valid_name = _validate_layout_name(name)
-    if not isinstance(spec, LayoutSpec):
+    if not _is_layout_spec(spec):
         raise DonorError(
             f"register_layout({valid_name!r}) expects a LayoutSpec, got {type(spec).__name__}",
             code="donor.layout",
@@ -371,6 +382,11 @@ class FusedQKVLayout:
         _check_pos_int(self.heads, "fused_qkv heads")
         _check_pos_int(self.head_dim, "fused_qkv head_dim")
         _check_pos_int(self.kv_heads, "fused_qkv kv_heads")
+        if self.kv_heads > self.heads:
+            raise DonorError(
+                f"fused_qkv requires kv_heads ({self.kv_heads}) <= heads ({self.heads})",
+                code="donor.layout",
+            )
         if type(self.order) is not str or self.order not in _QKV_ORDERS:
             raise DonorError(
                 f"fused_qkv order must be one of {sorted(_QKV_ORDERS)}, got {self.order!r}",
@@ -728,6 +744,7 @@ class TiedLayout:
         return None
 
     def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
+        _check_target_region(region, info, physical)
         return ()
 
     def tied_partners(self, physical: str) -> tuple[str, ...]:
@@ -815,6 +832,7 @@ class BlockScaledLayout:
 
     def reach(self, physical: str, info: TensorInfo, region: Region | None) -> tuple[str, ...]:
         self.validate_tensor(physical, info)
+        _check_target_region(region, info, physical)
         return ()
 
     def scale_groups(
@@ -900,10 +918,20 @@ def reach(donor: Donor, logical_or_physical: str, region: object = None) -> Reac
     tied_specs: list[TiedLayout] = []
 
     for spec in donor.layouts:
-        touched = spec.reach(physical, phys_info, phys_region)
-        if not isinstance(touched, tuple) or any(type(x) is not str for x in touched):
+        try:
+            touched = spec.reach(physical, phys_info, phys_region)
+        except ArahError:
+            raise
+        except Exception as exc:
             raise DonorError(
-                f"LayoutSpec.reach returned {type(touched).__name__}; expected tuple[str, ...]",
+                f"LayoutSpec.reach({physical!r}) raised {type(exc).__name__}: {exc}",
+                code="donor.layout",
+                path=physical,
+            ) from exc
+        if not isinstance(touched, tuple) or any(type(x) is not str or not x for x in touched):
+            raise DonorError(
+                f"LayoutSpec.reach({physical!r}) must return a tuple of non-empty strings, "
+                f"got {touched!r}",
                 code="donor.layout",
                 path=physical,
             )
@@ -914,9 +942,16 @@ def reach(donor: Donor, logical_or_physical: str, region: object = None) -> Reac
             scale_set.update(spec.scale_groups(physical, phys_info, phys_region))
 
     if tied_specs:
-        tied_set: set[str] = set()
-        for tspec in tied_specs:
-            tied_set.update(tspec.tied_partners(physical))
+        tied_set: set[str] = {physical}
+        queue: deque[str] = deque([physical])
+        while queue:
+            cur = queue.popleft()
+            for tspec in tied_specs:
+                for partner in tspec.tied_partners(cur):
+                    if partner not in tied_set:
+                        tied_set.add(partner)
+                        queue.append(partner)
+        tied_set.intersection_update(donor._tensors)
         tied_set.discard(physical)
         tied_with = tuple(sorted(tied_set))
     else:
