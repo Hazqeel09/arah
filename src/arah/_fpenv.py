@@ -150,6 +150,11 @@ _DGEMM_HINT = (
     "precision mode)"
 )
 
+DGEMM_PROBE_TILE = (512, 1024, 512)
+"""(rows, inner, columns) of the production-shape probe: the tile shape of
+:func:`arah._exact.matmul_exact`, so an emulation that a library enables only for larger
+shapes is still caught at the shape arah uses."""
+
 _DGEMM_OK: set[tuple[int, str]] = set()  # (pid, device) pairs whose self-check passed
 
 
@@ -197,6 +202,17 @@ def _dgemm_cases() -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     x[1], y[:, 1] = lim, -lim
     out = [(a, b, a @ b) for a, b in cases]
     out.append((x.to(f64), y.to(f64), (x @ y).to(f64)))  # int64 matmul: exact
+    # production tile shape, every entry needing all 53 bits: 2**52 (from 2**26 * 2**26),
+    # plus an odd unit term, plus limb products summing below 2**50 in magnitude; every
+    # partial sum, in any order, stays below 2**52 + 2**50 + 1 < 2**53
+    rows, inner, cols = DGEMM_PROBE_TILE
+    x = torch.randint(-lim, lim + 1, (rows, inner), generator=gen, dtype=torch.int64)
+    y = torch.randint(-lim, lim + 1, (inner, cols), generator=gen, dtype=torch.int64)
+    x[:, 0], y[0, :] = 1 << 26, 1 << 26
+    x[:, 1] = 1
+    y[1, :] = torch.randint(0, 2, (cols,), generator=gen, dtype=torch.int64) * 2 - 1
+    x[:, 2:4], y[2:4, :] = 0, 0  # keep the random part's sum below 2**50
+    out.append((x.to(f64), y.to(f64), (x @ y).to(f64)))
     return out
 
 
@@ -238,8 +254,11 @@ def check_low_precision_matmul(dtype: torch.dtype) -> None:
     products or convolutions in lower precision: TF32 for float32
     (``torch.backends.cuda.matmul.allow_tf32``, ``torch.backends.cudnn.allow_tf32``,
     ``torch.set_float32_matmul_precision`` other than ``"highest"``), or reduced-precision
-    reductions for float16/bfloat16. Call it before a product whose result is recorded.
-    float64 is unaffected by these flags (see :func:`check_dgemm`).
+    reductions for float16/bfloat16. Call it before a product whose result is recorded:
+    the LowRank and other format evaluations of the donor compiler (Task 9) when they do
+    not go through :func:`arah._exact.matmul_exact`, and every recorded float32
+    convolution (``torch.backends.cudnn.allow_tf32`` defaults to True, so such code must
+    turn it off first). float64 is unaffected by these flags (see :func:`check_dgemm`).
     """
     flags: list[str] = []
     if dtype == torch.float32:
@@ -259,6 +278,9 @@ def check_low_precision_matmul(dtype: torch.dtype) -> None:
             f"{dtype} matrix products are set to lower precision ({', '.join(flags)}), so a "
             "recorded product would depend on that setting",
             code="fp.low_precision_matmul",
-            hint="turn those settings off (False, or set_float32_matmul_precision('highest')) "
-            "around the computation",
+            hint="around the computation set torch.backends.cuda.matmul.allow_tf32 = False, "
+            "torch.backends.cudnn.allow_tf32 = False, "
+            "torch.set_float32_matmul_precision('highest'), "
+            "torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False and "
+            "torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False",
         )

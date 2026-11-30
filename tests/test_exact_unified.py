@@ -778,3 +778,29 @@ def test_matmul_memory_is_bounded() -> None:
     extra = float(out.stdout)
     # the inputs are 8 MiB each; int64 limbs of both factors alone would be 128 MiB
     assert extra < 250, f"matmul_exact used {extra} MiB of scratch beyond its outputs"
+
+
+def test_dgemm_probe_uses_the_production_tile() -> None:
+    tile = _exact.MATMUL_TILE
+    inner = min(_exact.MATMUL_INNER_CHUNK, (1 << 19) // tile)
+    assert (tile, inner, tile) == _fpenv.DGEMM_PROBE_TILE
+    a, b, want = _fpenv._dgemm_cases()[-1]
+    assert (a.shape[0], a.shape[1], b.shape[1]) == _fpenv.DGEMM_PROBE_TILE
+    assert want.abs().max() >= 2.0**52  # entries need all 53 bits
+    assert bool((want.remainder(2) != 0).any())
+
+
+def test_size_gated_emulation_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = _fpenv._raw_dgemm
+
+    def gated(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        if a.shape[0] * b.shape[1] >= 512 * 512:  # emulate only at large shapes
+            hi = (a @ b).to(torch.float32).to(torch.float64)
+            return hi
+        return real(a, b)
+
+    monkeypatch.setattr(_fpenv, "_DGEMM_OK", set())
+    monkeypatch.setattr(_fpenv, "_raw_dgemm", gated)
+    with pytest.raises(UnsupportedPlatformError) as e:
+        _fpenv.check_dgemm("cpu")
+    assert e.value.code == "fp.dgemm_not_ieee"
