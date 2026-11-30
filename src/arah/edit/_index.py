@@ -2,29 +2,34 @@
 
 After every commit the tracker keeps a :class:`ModelIndex`: per module (in
 ``named_modules(remove_duplicate=False)`` order) its parameter and buffer names, the tensor
-objects themselves, their ``_version`` counters and ``data_ptr``, ``requires_grad``, the
-non-persistent buffer names, the record objects and the names of loose tensor attributes.
-Checking a model against it (:meth:`ModelIndex.matches`) is one pass of identity and integer
-comparisons, with no hashing and no per-slot Python objects: about 10 ms for 90,000 tensors.
+objects themselves, their ``_version`` counters, ``data_ptr``, ``requires_grad``, ``dtype``,
+``shape``, ``device`` and ``stride``, the non-persistent buffer names, the record objects and
+the names of loose tensor attributes. Checking a model against it (:meth:`ModelIndex.matches`)
+is one pass of identity and tuple comparisons, with no hashing and no per-slot Python objects:
+about 40 ms for 90,000 tensors.
 
 When the model matches, nothing changed since the commit that the index describes, as far
-as torch's version counters can tell (see "What a match proves" below), so a transaction may
-skip re-checking untouched tensors: their records are the very committed objects, their
-values were not written in place, and the audit verdict of the last commit still holds.
+as torch's version counters and tensor metadata can tell (see "What a match proves" below),
+so a transaction may skip re-checking untouched tensors: their records are the very committed
+objects, their values were not written in place, and the audit verdict of the last commit
+still holds.
 
 **What a match proves.** The same modules under the same names hold the same tensor
 objects (identity, held strongly here so an id cannot be reused) and the same record
-objects (held strongly by the tracker), every tensor's ``_version`` and ``data_ptr`` are
-unchanged, so no in-place torch write, ``copy_``, optimizer step, ``.data`` swap, dtype or
-device conversion happened, and no loose tensor attribute was added or removed. It does not
-see writes torch does not count: through ``tensor.data`` (a ``.data`` view has its own
+objects (held strongly by the tracker), every tensor's ``_version``, ``data_ptr``,
+``requires_grad``, ``dtype``, ``shape``, ``device`` and ``stride`` are unchanged, so no
+in-place torch write, ``copy_``, optimizer step, ``.data`` swap (including same-pointer
+view/reshape/transpose swaps), dtype or device conversion (including on 0-element tensors)
+happened, and no loose tensor attribute was added or removed. It does not see value writes
+torch does not count: in-place writes through ``tensor.data`` (a ``.data`` view has its own
 version counter), through a numpy array sharing the memory, or through raw pointers. Those
 are what ``drift_check="full"`` (a digest of every tensor) exists for; the fast path is the
 documented contract of ``drift_check="fast"``.
 
-The index holds the tensor objects strongly (never the modules: a module is held by a weak
-reference, so the tracker still holds the model only weakly). A tensor that left the model
-therefore stays alive until the next commit replaces the index.
+The index holds the tensor objects strongly (never the modules: a module is held only by a
+weak reference, and the slot table stores integer indices into :attr:`ModelIndex.modules`, so
+the tracker still holds the model only weakly). A tensor that left the model therefore stays
+alive until the next commit replaces the index.
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from operator import attrgetter, is_
+from typing import cast
 
 import torch
 from torch import nn
@@ -54,10 +60,19 @@ class _ModuleFP:
     pversions: tuple[int, ...]
     pptrs: tuple[int, ...]
     pgrad: tuple[bool, ...]
+    pdtypes: tuple[torch.dtype, ...]
+    pshapes: tuple[torch.Size, ...]
+    pdevices: tuple[torch.device, ...]
+    pstrides: tuple[tuple[int, ...], ...]
     buffers: tuple[str, ...]
     btensors: tuple[torch.Tensor, ...]
     bversions: tuple[int, ...]
     bptrs: tuple[int, ...]
+    bgrad: tuple[bool, ...]
+    bdtypes: tuple[torch.dtype, ...]
+    bshapes: tuple[torch.Size, ...]
+    bdevices: tuple[torch.device, ...]
+    bstrides: tuple[tuple[int, ...], ...]
     nonpersistent: frozenset[str]
     rec_names: tuple[str, ...]
     recs: tuple[WeightRecord, ...]
@@ -72,7 +87,11 @@ def _same(a: tuple[object, ...], b: tuple[object, ...]) -> bool:
 _is_none = partial(is_, None)
 _version = attrgetter("_version")
 _requires_grad = attrgetter("requires_grad")
+_dtype = attrgetter("dtype")
+_shape = attrgetter("shape")
+_device = attrgetter("device")
 _data_ptr = torch.Tensor.data_ptr
+_stride = torch.Tensor.stride
 
 
 def _tensors(
@@ -97,18 +116,43 @@ def _fp(mod: nn.Module, prefix: str) -> _ModuleFP:
         prefix,
         pnames,
         ps,
-        tuple(map(_version, ps)),
-        tuple(map(_data_ptr, ps)),
-        tuple(map(_requires_grad, ps)),
+        tuple(map(_version, ps)) if ps else (),
+        tuple(map(_data_ptr, ps)) if ps else (),
+        tuple(map(_requires_grad, ps)) if ps else (),
+        tuple(map(_dtype, ps)) if ps else (),
+        tuple(map(_shape, ps)) if ps else (),
+        tuple(map(_device, ps)) if ps else (),
+        cast(tuple[tuple[int, ...], ...], tuple(map(_stride, ps))) if ps else (),
         bnames,
         bs,
-        tuple(map(_version, bs)),
-        tuple(map(_data_ptr, bs)),
+        tuple(map(_version, bs)) if bs else (),
+        tuple(map(_data_ptr, bs)) if bs else (),
+        tuple(map(_requires_grad, bs)) if bs else (),
+        tuple(map(_dtype, bs)) if bs else (),
+        tuple(map(_shape, bs)) if bs else (),
+        tuple(map(_device, bs)) if bs else (),
+        cast(tuple[tuple[int, ...], ...], tuple(map(_stride, bs))) if bs else (),
         frozenset(mod._non_persistent_buffers_set),
         tuple(recs),
         tuple(recs.values()),
         tuple(_loose_tensors(prefix, mod)),
     )
+
+
+def _matches_records(f: _ModuleFP, mod: nn.Module, prefix: str) -> bool:
+    """Whether ``mod`` holds the exact same slots, tensor objects and record objects
+    (proves :func:`~arah.edit.tracking.assert_matches_committed` passes without walking
+    tensor metadata)."""
+    if f.ref() is not mod or f.prefix != prefix:
+        return False
+    pnames, ps = _tensors(mod._parameters)
+    if pnames != f.params or not _same(ps, f.ptensors):
+        return False
+    bnames, bs = _tensors(mod._buffers)
+    if bnames != f.buffers or not _same(bs, f.btensors):
+        return False
+    recs: dict[str, WeightRecord] = mod.__dict__.get(_RECORDS) or {}
+    return tuple(recs) == f.rec_names and _same(tuple(recs.values()), f.recs)
 
 
 def _matches(f: _ModuleFP, mod: nn.Module, prefix: str) -> bool:
@@ -120,11 +164,25 @@ def _matches(f: _ModuleFP, mod: nn.Module, prefix: str) -> bool:
     bnames, bs = _tensors(mod._buffers)
     if bnames != f.buffers or not _same(bs, f.btensors):
         return False
-    if tuple(map(_version, ps)) != f.pversions or tuple(map(_version, bs)) != f.bversions:
+    if ps and (
+        tuple(map(_version, ps)) != f.pversions
+        or tuple(map(_data_ptr, ps)) != f.pptrs
+        or tuple(map(_requires_grad, ps)) != f.pgrad
+        or tuple(map(_dtype, ps)) != f.pdtypes
+        or tuple(map(_shape, ps)) != f.pshapes
+        or tuple(map(_device, ps)) != f.pdevices
+        or tuple(map(_stride, ps)) != f.pstrides
+    ):
         return False
-    if tuple(map(_data_ptr, ps)) != f.pptrs or tuple(map(_data_ptr, bs)) != f.bptrs:
-        return False
-    if tuple(map(_requires_grad, ps)) != f.pgrad:
+    if bs and (
+        tuple(map(_version, bs)) != f.bversions
+        or tuple(map(_data_ptr, bs)) != f.bptrs
+        or tuple(map(_requires_grad, bs)) != f.bgrad
+        or tuple(map(_dtype, bs)) != f.bdtypes
+        or tuple(map(_shape, bs)) != f.bshapes
+        or tuple(map(_device, bs)) != f.bdevices
+        or tuple(map(_stride, bs)) != f.bstrides
+    ):
         return False
     if mod._non_persistent_buffers_set != f.nonpersistent:
         return False
@@ -137,9 +195,11 @@ def _matches(f: _ModuleFP, mod: nn.Module, prefix: str) -> bool:
 @dataclass
 class _Structure:
     """Which slots hold each tensor (for ties), built on first use and shared by every
-    index of the same structure."""
+    index of the same structure. Stores indices into :attr:`ModelIndex.modules` (never strong
+    ``nn.Module`` references, so tracked models are never kept alive)."""
 
-    slots: _SlotIndex
+    slot_refs: dict[int, list[tuple[int, str]]]
+    """``id(tensor) -> [(module_index, local_name), ...]``."""
     names: dict[int, list[str]]
     """``id(tensor) -> qualified names``, parameters first, as :func:`arah.records` orders
     them (the first name is the one records and trees use)."""
@@ -162,11 +222,27 @@ class ModelIndex:
     ) -> ModelIndex:
         """One pass over ``model``'s modules. When the caller already walked the model and
         computed ``slots`` and ``names`` (post-apply, matching :meth:`structure`), passing
-        both avoids an extra walk on the next fast commit."""
-        out = cls(tuple(_fp(m, p) for p, m in model.named_modules(remove_duplicate=False)))
+        both avoids an extra walk on the next fast commit (converted to indices into
+        :attr:`modules` so no strong ``nn.Module`` reference is retained)."""
+        mods = tuple(model.named_modules(remove_duplicate=False))
+        out = cls(tuple(_fp(m, p) for p, m in mods))
         if slots is not None and names is not None:
-            out._structure.append(_Structure(slots, names))
+            mod_idx = {id(m): i for i, (_, m) in enumerate(mods)}
+            slot_refs = {
+                tid: [(mod_idx[id(m)], local) for m, local in lst] for tid, lst in slots.items()
+            }
+            out._structure.append(_Structure(slot_refs, names))
         return out
+
+    def matches_records(self, model: nn.Module) -> bool:
+        """Whether ``model`` has the exact same modules, tensor objects and record objects
+        (cheap check at transaction entry; full metadata is checked by :meth:`matches`)."""
+        it: Iterator[tuple[str, nn.Module]] = iter(model.named_modules(remove_duplicate=False))
+        for f in self.modules:
+            nxt = next(it, None)
+            if nxt is None or not _matches_records(f, nxt[1], nxt[0]):
+                return False
+        return next(it, None) is None
 
     def matches(self, model: nn.Module) -> bool:
         """Whether ``model`` is exactly as fingerprinted (one pass; stops at the first
@@ -178,25 +254,37 @@ class ModelIndex:
                 return False
         return next(it, None) is None
 
-    def structure(self, model: nn.Module) -> _Structure:
+    def structure(self) -> _Structure:
         """The slot table (built once per structure; valid while :meth:`matches`)."""
         if not self._structure:
-            slots: _SlotIndex = {}
+            slot_refs: dict[int, list[tuple[int, str]]] = {}
             names: dict[int, list[str]] = {}
             for attr in ("_parameters", "_buffers"):
-                for f in self.modules:
+                for i, f in enumerate(self.modules):
                     mod = f.ref()
                     assert mod is not None
                     for local, t in getattr(mod, attr).items():
                         if t is None:
                             continue
-                        slots.setdefault(id(t), []).append((mod, local))
+                        slot_refs.setdefault(id(t), []).append((i, local))
                         n = names.setdefault(id(t), [])
                         q = _qual(f.prefix, local)
                         if q not in n:
                             n.append(q)
-            self._structure.append(_Structure(slots, names))
+            self._structure.append(_Structure(slot_refs, names))
         return self._structure[0]
+
+    def slots_for(self, tid: int) -> list[tuple[nn.Module, str]]:
+        """Resolve ``[(module, local_name), ...]`` for one tensor id on demand (O(ties))."""
+        refs = self.structure().slot_refs.get(tid)
+        if not refs:
+            return []
+        out: list[tuple[nn.Module, str]] = []
+        for idx, local in refs:
+            mod = self.modules[idx].ref()
+            if mod is not None:
+                out.append((mod, local))
+        return out
 
     def updated(self, modules: list[nn.Module]) -> ModelIndex:
         """A new index with the fingerprints of ``modules`` re-taken (the same structure:

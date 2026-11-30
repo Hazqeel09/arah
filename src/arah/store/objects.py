@@ -788,30 +788,50 @@ def update_trees(
             continue
         v = entries_of(old[p[:-1]]).get(p[-1])
         if isinstance(v, TreeEntry):
-            raise _bad("changes", f"{'.'.join(p)!r} is a tensor, so it cannot hold other names")
+            # Allowed when p is deleted in the same change set (replaced by a subtree).
+            parent_at = at.get(p[:-1])
+            if parent_at is None or p[-1] not in parent_at or parent_at[p[-1]] is not None:
+                raise _bad("changes", f"{'.'.join(p)!r} is a tensor, so it cannot hold other names")
+            v = None
         old[p] = v
     new: dict[tuple[str, ...], str | None] = {}
     out: list[TreeObject] = []
     known: set[str] = set()
     for p in sorted(paths, key=len, reverse=True):  # bottom-up: children first
         entries = entries_of(old[p])
-        for seg, e in at.get(p, {}).items():
+        local = at.get(p, {})
+        # 1. Remove deleted tensors first (must currently be a tensor, never a subtree or absent).
+        for seg, e in local.items():
+            if e is not None:
+                continue
             cur = entries.get(seg)
             name = ".".join((*p, seg))
-            if isinstance(cur, str) or (*p, seg) in paths:
+            if isinstance(cur, str):
                 raise _bad(f"changes[{name!r}]", f"{name!r} is a prefix of other names")
-            if e is None:
-                if cur is None:
-                    raise _bad(f"changes[{name!r}]", f"{name!r} is not a tensor of the tree")
-                del entries[seg]
-            else:
-                entries[seg] = e
+            if cur is None:
+                raise _bad(f"changes[{name!r}]", f"{name!r} is not a tensor of the tree")
+            del entries[seg]
+        # 2. Apply updated child subtrees (emptied subtrees are removed before tensor writes).
         for child in kids.get(p, ()):
+            seg = child[-1]
             oid = new[child]
             if oid is None:
-                entries.pop(child[-1], None)
+                if isinstance(entries.get(seg), str):
+                    del entries[seg]
             else:
-                entries[child[-1]] = oid
+                if isinstance(entries.get(seg), TreeEntry):
+                    name = ".".join(child)
+                    raise _bad("changes", f"{name!r} is a tensor, so it cannot hold other names")
+                entries[seg] = oid
+        # 3. Apply added/updated tensors (must not collide with a surviving or new subtree).
+        for seg, e in local.items():
+            if e is None:
+                continue
+            cur = entries.get(seg)
+            name = ".".join((*p, seg))
+            if isinstance(cur, str):
+                raise _bad(f"changes[{name!r}]", f"{name!r} is a prefix of other names")
+            entries[seg] = e
         if not entries and p:
             new[p] = None
             continue

@@ -391,8 +391,8 @@ class Tracker:
             else MappingProxyType(dict(committed))
         )
         self._state = CommittedState(head, frozen, index)
-        self.dirty = False
         try:
+            self.dirty = False
             self.reset_gradient_counters()
             if sync:
                 self.sync_hooks(model)

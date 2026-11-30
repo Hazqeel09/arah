@@ -287,14 +287,16 @@ class _Baseline:
     version: int
     data_ptr: int
     device: torch.device
+    shape: torch.Size
+    stride: tuple[int, ...]
     ref: weakref.ref[torch.Tensor] | None
-    """The verified tensor object itself (weakly). The fast drift path trusts ``version``
-    and ``data_ptr`` only for this very object; ``None`` (after ``copy.deepcopy``,
-    pickling or any ``__setstate__``) forces a digest check."""
+    """The verified tensor object itself (weakly). The fast drift path trusts ``version``,
+    ``data_ptr``, ``device``, ``shape`` and ``stride`` only for this very object; ``None``
+    (after ``copy.deepcopy``, pickling or any ``__setstate__``) forces a digest check."""
 
     @classmethod
     def of(cls, t: torch.Tensor) -> _Baseline:
-        return cls(t._version, t.data_ptr(), t.device, weakref.ref(t))
+        return cls(t._version, t.data_ptr(), t.device, t.shape, t.stride(), weakref.ref(t))
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -1003,8 +1005,8 @@ class _Atomic:
             return
         if self._state != "applied":
             raise AuthoringError(f"{self.name}: nothing to keep (the apply is {self._state})")
-        self._snaps = None
         self._state = "closed"
+        self._snaps = None
 
     def rollback(self, reason: str) -> None:
         """Undo the whole applied batch (a failed check, a lost ref update).

@@ -775,6 +775,38 @@ def test_update_trees_refuses_conflicts() -> None:
         update_trees(by_id.__getitem__, root, {"c": "x"})  # type: ignore[dict-item]
 
 
+def test_update_trees_replaces_emptied_subtree_with_tensor_and_vice_versa() -> None:
+    # Emptied subtree replaced by a tensor at the same prefix (single and multi-level).
+    _updated({"a.b": entry(H1), "keep": entry(H2)}, {"a.b": None, "a": entry(H3)})
+    _updated({"a.b.c": entry(H1)}, {"a.b.c": None, "a": entry(H2)})
+    # Deleted tensor replaced by a subtree at the same prefix (single and multi-level).
+    _updated({"a": entry(H1), "keep": entry(H2)}, {"a": None, "a.b": entry(H3)})
+    _updated({"a": entry(H1)}, {"a": None, "a.b.c": entry(H2)})
+
+    # Invalid cases must still be refused:
+    # 1. Subtree not fully emptied (a.c remains) while setting tensor a.
+    r1, t1 = build_trees({"a.b": entry(H1), "a.c": entry(H1)})
+    m1 = {t.oid: t for t in t1}
+    with pytest.raises(StoreError):
+        update_trees(m1.__getitem__, r1, {"a.b": None, "a": entry(H2)})
+    # 2. Deleting a subtree name (a was a subtree, not a tensor) even when emptying it.
+    r2, t2 = build_trees({"a.b": entry(H1)})
+    m2 = {t.oid: t for t in t2}
+    with pytest.raises(StoreError):
+        update_trees(m2.__getitem__, r2, {"a.b": None, "a": None})
+    # 3. Updating tensor a (not deleting it) while also adding a.b.
+    r3, t3 = build_trees({"a": entry(H1)})
+    m3 = {t.oid: t for t in t3}
+    with pytest.raises(StoreError):
+        update_trees(m3.__getitem__, r3, {"a": entry(H2), "a.b": entry(H3)})
+    # 4. Deleting tensor a while deleting non-existent a.b.
+    with pytest.raises(StoreError):
+        update_trees(m3.__getitem__, r3, {"a": None, "a.b": None})
+    # 5. Empty tree adding both a and a.b at once.
+    with pytest.raises(StoreError):
+        update_trees({}.__getitem__, EMPTY_TREE_OID, {"a": entry(H1), "a.b": entry(H2)})
+
+
 # --------------------------------------------------------------------------- parse_object
 
 

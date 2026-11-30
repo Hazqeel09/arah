@@ -48,7 +48,7 @@ number of tensors. The guard closes before anything is written to the store.
 **Cost.** With the default ``drift_check="full"`` a commit walks the whole model (audit,
 records, a digest of every tensor, every tree level). With ``drift_check="fast"`` and a model
 that still matches the fingerprint its last commit left (:mod:`arah.edit._index`: one pass
-of identity and integer comparisons, about 15 ms at 90,000 tensors), the work is
+of identity and tuple comparisons, about 40 ms at 90,000 tensors), the work is
 proportional to the staged tensors: their values and statistics, their records, the trees
 on their paths (rebuilt from the parent's with :func:`~arah.store.objects.update_trees`) and
 two small objects; untouched tensors are never re-digested, re-audited or re-serialised.
@@ -76,6 +76,7 @@ import torch
 from torch import nn
 
 from arah import _io, tensor_id
+from arah._canonical import canonical_loads
 from arah._fpenv import exact_fp
 from arah.basis import Basis, check_basis, check_claims, check_text
 from arah.claims import Claim
@@ -97,7 +98,13 @@ from arah.edit.tracking import (
     record_oid,
     tracker_of,
 )
-from arah.errors import ArahError, RollbackError, StoreError, TransactionError
+from arah.errors import (
+    ArahError,
+    RollbackError,
+    StoreConflictError,
+    StoreError,
+    TransactionError,
+)
 from arah.module import (
     _RECORDS,
     UNSPECIFIED_AUTHOR,
@@ -299,7 +306,7 @@ class Transaction:
         alarm: AlarmPolicy,
         on_alarm: Literal["record", "block"],
         allow_empty: bool,
-        extensions: Mapping[str, Any],
+        extensions_json: str,
         clock: Callable[[], int],
     ) -> None:
         self.model = model
@@ -316,7 +323,7 @@ class Transaction:
         self.alarm = alarm
         self.on_alarm = on_alarm
         self.allow_empty = allow_empty
-        self.extensions = dict(extensions)
+        self._extensions_json = extensions_json
         self._clock = clock
         self._state: Literal["new", "open", "committed", "failed"] = "new"
         self._pending: dict[str, _Pending] = {}
@@ -324,6 +331,7 @@ class Transaction:
         self._withdraw: dict[str, str] = {}
         self._by_tensor: dict[int, str] = {}
         self._staged: list[StagedChange] = []
+        self._fp: ModelIndex | None = None
         self._index: _SlotIndex | None = None
         self._entry: dict[str, WeightRecord] = {}
         self._commit_id: str | None = None
@@ -336,6 +344,11 @@ class Transaction:
             f"Transaction(why={self.why[:40]!r}, branch={self.tracker.branch!r}, "
             f"state={self._state}, staged={len(self._staged)})"
         )
+
+    @property
+    def extensions(self) -> dict[str, Any]:
+        """The validated commit extensions (a fresh copy: mutating it never changes the commit)."""
+        return dict(canonical_loads(self._extensions_json))
 
     # ---- results
 
@@ -376,7 +389,7 @@ class Transaction:
     def __enter__(self) -> Transaction:
         if self._state != "new":
             raise _invalid("a transaction can be entered only once; open a new one with edit()")
-        self._entry_checks(at_enter=True)
+        self._fp = self._entry_checks(at_enter=True)
         if self.tracker.head is None:  # an unborn branch compares with the entry state
             self._entry = records(self.model)
         self._state = "open"
@@ -405,17 +418,20 @@ class Transaction:
                 "`with model.edit(...) as tx:`"
             )
 
-    def _slot_index(self) -> _SlotIndex:
-        """The slot table for staging: the committed fingerprint's when the model still
-        matches it (no model walk), else a fresh walk. Staging only validates; the exit
-        resolves every plan again."""
-        if self._index is None:
+    def _slots_of(self, tid: int) -> list[tuple[nn.Module, str]]:
+        """The ``(module, local_name)`` slots for tensor ``tid`` during staging: O(ties)
+        from the committed fingerprint when matched (no model walk), else one walk. Staging
+        only validates; the exit resolves every plan again."""
+        if self._index is not None:
+            return self._index.get(tid, [])
+        if self._fp is None:
             fp = self.tracker.state.index
             if fp is not None and fp.matches(self.model):
-                self._index = fp.structure(self.model).slots
+                self._fp = fp
             else:
                 self._index = _slot_index(self.model)
-        return self._index
+                return self._index.get(tid, [])
+        return self._fp.slots_for(tid)
 
     def _target(self, name: object) -> tuple[str, nn.Module, str, torch.Tensor, Kind]:
         self._require_open()
@@ -443,7 +459,7 @@ class Transaction:
         rec: WeightRecord | None = owner.__dict__.get(_RECORDS, {}).get(local)
         if rec is not None:
             return rec
-        for mod, n in self._slot_index().get(id(t), []):  # a tie: the record may be elsewhere
+        for mod, n in self._slots_of(id(t)):  # a tie: the record may be elsewhere
             rec = mod.__dict__.get(_RECORDS, {}).get(n)
             if rec is not None:
                 return rec
@@ -591,7 +607,7 @@ class Transaction:
         for n, d in entries:
             n, owner, local, t, kind = self._target(n)
             try:
-                p = _plan_decl(self._slot_index(), self.model, n, d)
+                p = _plan_decl({id(t): self._slots_of(id(t))}, self.model, n, d)
             except ArahError as e:
                 raise _staging(f"author {n!r}: {e}", n) from None
             staged.append(
@@ -674,8 +690,10 @@ class Transaction:
 
     def _entry_checks(self, *, at_enter: bool = False) -> ModelIndex | None:
         """Refuse a dirty or diverged model. Returns the committed fingerprint when the
-        model still matches it exactly (one cheap pass; see :mod:`arah.edit._index`), else
-        None after the full record comparison."""
+        model still matches it (at ``__enter__``, exact modules, tensors and records,
+        proving ``assert_matches_committed``; on exit, the full fingerprint including
+        versions, pointers, dtypes, shapes, devices, strides, ``requires_grad`` and loose
+        tensors), else None after the full record comparison."""
         t = self.tracker
         t._require(self.model)
         if t.dirty:
@@ -690,12 +708,11 @@ class Transaction:
         if t.head is None:
             return None
         index = t.state.index
-        if at_enter and index is not None:
-            # The exit checks again before anything is applied (the body may change the
-            # model anyway), so opening a transaction on a fingerprinted model is free.
-            return None
-        if index is not None and index.matches(self.model):
-            return index  # the very committed tensors and records, unchanged
+        if index is not None:
+            if at_enter and index.matches_records(self.model):
+                return index
+            if not at_enter and index.matches(self.model):
+                return index  # the very committed tensors and records, unchanged
         assert_matches_committed(t, self.model)
         return None
 
@@ -763,16 +780,21 @@ class Transaction:
         matched = self._entry_checks()
         head = tracker.head
         fast = matched if self.drift_check == "fast" else None
-        if fast is not None:
-            slots = fast.structure(model).slots
-            if any(len(slots.get(tid, ())) != 1 for _, _, tid in self._deleted.values()):
-                fast = None  # deleting one name of a tie re-checks the whole model
+        if fast is not None and any(
+            len(fast.slots_for(tid)) != 1 for _, _, tid in self._deleted.values()
+        ):
+            fast = None  # deleting one name of a tie re-checks the whole model
         if head is None:
             self._check_unborn_entry()
         entry = self._entry_records() if fast is None else {}
         parent = entry if head is not None else {}
         # 2. plans
-        slot_index = fast.structure(model).slots if fast is not None else _slot_index(model)
+        if fast is not None:
+            slot_index: _SlotIndex = {
+                pend.tensor_id: fast.slots_for(pend.tensor_id) for pend in self._pending.values()
+            }
+        else:
+            slot_index = _slot_index(model)
         plans, deletes = self._plans(slot_index)
         if not plans and not deletes and head is not None and not self.allow_empty:
             raise TransactionError(
@@ -803,7 +825,7 @@ class Transaction:
                     else:
                         prepared = self._check_and_build(
                             store, plans, at.records, at.old_values(), entry, parent, head,
-                            gradient, rg_before, slot_index,
+                            gradient, slot_index,
                         )  # fmt: skip
                 # 7. write, children first
                 for t in prepared.blobs.values():
@@ -811,9 +833,10 @@ class Transaction:
                 for obj in prepared.objects:
                     store.put_json(obj)
                 commit_oid = store.put_json(prepared.commit)
+                ref_moved = [False]
                 # From here a failure may come after the ref moved: the guard (run first
-                # when the stack unwinds) re-reads the branch and keeps the commit if so.
-                stack.push(self._ref_guard(at, commit_oid, prepared))
+                # when the stack unwinds) checks whether the ref moved and keeps the commit if so.
+                stack.push(self._ref_guard(at, commit_oid, prepared, head, ref_moved))
                 # 8. move the branch (a conflict propagates: the stack rolls the model back)
                 store.update_ref(
                     tracker.branch,
@@ -822,25 +845,60 @@ class Transaction:
                     author=self.author_name,
                     message=_subject(self.why, head is None),
                 )
+                ref_moved[0] = True
                 at.keep()  # THE COMMIT POINT: the model keeps the new state from here on
-                # 9. the transaction's results, then the tracker
+                # 9. the tracker, then the transaction's results
                 self._finish(commit_oid, prepared)
         except BaseException as e:
             if self._commit_id is None and _rollback_failed(e):
                 tracker.dirty = True
             raise
 
+    def _ref_did_move(self, store: Store, branch: str, head: str | None, commit_oid: str) -> bool:
+        """Whether ``store.update_ref(branch, commit_oid, expected=head)`` moved ``branch``
+        before an interruption inside it, even if another writer advanced ``branch`` since."""
+        tip = store.branches().get(branch)
+        if tip == commit_oid:
+            return True
+        # Another writer may have moved branch from commit_oid -> commit_B after our rename:
+        # check the reflog for our transition followed by a newer transition away from commit_oid.
+        entries = store.reflog(branch, limit=50)
+        for i, entry in enumerate(entries):
+            if (
+                entry.new == commit_oid
+                and entry.old == head
+                and i > 0
+                and entries[i - 1].old == commit_oid
+            ):
+                return True
+        # Or >50 commits may have landed since: walk first-parents from tip, stopping at head.
+        if tip is not None and tip != head:
+            cur: str | None = tip
+            for _ in range(1000):
+                if cur is None or cur == head:
+                    break
+                if cur == commit_oid:
+                    return True
+                parents = store.commit(cur).parents
+                cur = parents[0] if parents else None
+        return False
+
     def _ref_guard(
-        self, at: _Atomic, commit_oid: str, prepared: _Prepared
+        self,
+        at: _Atomic,
+        commit_oid: str,
+        prepared: _Prepared,
+        head: str | None,
+        ref_moved: list[bool],
     ) -> Callable[[type[BaseException] | None, BaseException | None, object], bool]:
         """An exit callback for the failure paths after the commit's objects are written.
 
-        If the branch is at ``commit_oid`` (the ref moved before the failure: a
-        ``store.durability`` error after the rename, or an interrupt anywhere after it), the
-        commit happened: keep the model's new state, finish the bookkeeping, and let the
-        error propagate (with a note). Otherwise the stack rolls the model back. If the
-        branch cannot be read, the model's state is unknown and the tracker is marked
-        ``dirty``."""
+        If the ref moved before the failure (already past ``at.keep()``, ``update_ref``
+        returned, ``store.durability`` after rename, or an interrupt after rename — even if
+        another writer advanced the branch since), the commit happened: keep the model's new
+        state, finish the bookkeeping idempotently, and let the error propagate (with a
+        note). Otherwise the stack rolls the model back. If the branch cannot be read before
+        the commit point, the model's state is unknown and the tracker is marked ``dirty``."""
         tracker, store = self.tracker, self.tracker.store
 
         def guard(
@@ -848,11 +906,22 @@ class Transaction:
         ) -> bool:
             if exc is None:
                 return False
-            try:
-                moved = store.branches().get(tracker.branch) == commit_oid
-            except Exception:
-                tracker.dirty = True  # the rollback below may undo a commit that happened
+            if at.state == "closed":
+                # Already past at.keep(): never re-read the store (an I/O failure there must
+                # not mark a committed tracker dirty); just ensure idempotent completion.
+                self._finish(commit_oid, prepared)
+                exc.add_note(f"arah: commit {commit_oid} is recorded; the model keeps it")
                 return False
+            if isinstance(exc, StoreConflictError):
+                return False
+            if ref_moved[0] or (isinstance(exc, StoreError) and exc.code == "store.durability"):
+                moved = True
+            else:
+                try:
+                    moved = self._ref_did_move(store, tracker.branch, head, commit_oid)
+                except Exception:
+                    tracker.dirty = True  # the rollback below may undo a commit that happened
+                    return False
             if not moved:
                 return False
             at.keep()
@@ -870,33 +939,35 @@ class Transaction:
         return guard
 
     def _finish(self, commit_oid: str, prepared: _Prepared) -> None:
-        """After the commit point (idempotent): the transaction's results first, then the
-        tracker's new state in one assignment, then counters and hooks, whose failure is
-        a note (a warning), never a failed commit."""
-        if self._commit_id is not None:
-            return
-        merged: dict[str, TensorChange] = {}
-        for part in prepared.parts:
-            merged.update(part.tensors)
-        self._changes = MappingProxyType(merged)
-        self._parts = prepared.parts
-        self._commit_id = commit_oid
-        try:
-            self.tracker.mark_committed(
-                self.model,
-                commit_oid,
-                prepared.committed,
-                index=prepared.index,
-                sync=prepared.sync,
-            )
-        except Exception as e:
-            note = (
-                f"commit {commit_oid} is recorded, but updating the tracker's gradient "
-                f"counters or hooks failed ({type(e).__name__}: {e}); they are re-synced at "
-                "the next edit"
-            )
-            self._notes.append(note)
-            warnings.warn(note, RuntimeWarning, stacklevel=4)
+        """After the commit point (idempotent per step): first the tracker's new state (and
+        counters/hooks, whose failure after the state update is a note/warning, never a
+        failed commit), then the transaction's results."""
+        if self.tracker.head != commit_oid:
+            try:
+                self.tracker.mark_committed(
+                    self.model,
+                    commit_oid,
+                    prepared.committed,
+                    index=prepared.index,
+                    sync=prepared.sync,
+                )
+            except Exception as e:
+                if self.tracker.head != commit_oid:
+                    raise
+                note = (
+                    f"commit {commit_oid} is recorded, but updating the tracker's gradient "
+                    f"counters or hooks failed ({type(e).__name__}: {e}); they are re-synced at "
+                    "the next edit"
+                )
+                self._notes.append(note)
+                warnings.warn(note, RuntimeWarning, stacklevel=4)
+        if self._commit_id is None:
+            merged: dict[str, TensorChange] = {}
+            for part in prepared.parts:
+                merged.update(part.tensors)
+            self._changes = MappingProxyType(merged)
+            self._parts = prepared.parts
+            self._commit_id = commit_oid
 
     def _check_and_build(
         self,
@@ -908,7 +979,6 @@ class Transaction:
         parent: dict[str, WeightRecord],
         head: str | None,
         gradient: GradientInfo,
-        rg_before: list[bool],
         slot_index: _SlotIndex,
     ) -> _Prepared:
         """Steps 5 and 6 with every check over the whole model (the root commit, a model
@@ -943,8 +1013,13 @@ class Transaction:
         live = {g.names[0]: g.record for g in groups if g.record is not None}
         group_of = {id(g.first.tensor): g for g in groups}
         expected: dict[str, WeightRecord] = dict(entry)
-        for n in self._deleted:
-            expected.pop(n, None)
+        for n, (_, _, tid) in self._deleted.items():
+            prev_rec = expected.pop(n, None)
+            surviving = group_of.get(tid)
+            if prev_rec is not None and surviving is not None:
+                # Deleting the canonical slot of a tie whose record sits on another slot:
+                # the tensor survives under the tie's new canonical name.
+                expected[surviving.names[0]] = prev_rec
         bad_names: list[str] = []
         written: dict[str, tuple[_Plan, torch.Tensor | None]] = {}
         for p, r, old in zip(plans, new_records, old_values, strict=True):
@@ -979,15 +1054,31 @@ class Transaction:
         for name, prev in parent.items():
             if name not in live:
                 changes[name] = _deleted_change(prev)
+        # Fingerprint post-apply state before verifiers to catch verifier mutations.
+        if self._deleted:
+            built_index = ModelIndex.build(model)
+        else:
+            built_index = ModelIndex.build(
+                model,
+                slots=slot_index,
+                names={id(g.first.tensor): list(g.names) for g in groups},
+            )
         # 5d. claims, then verifiers
         changed: dict[str, WeightRecord | None] = {}
         previous: dict[str, WeightRecord | None] = {}
         for g_name, (p, _) in written.items():
             n = str(p.name)
             changed[n], previous[n] = live[g_name], self._previous(n, written, entry)
-        for n in self._deleted:
-            changed[n], previous[n] = None, entry.get(n)
-        outcomes = self._claims_and_verifiers(changed, previous)
+        for n, (_, _, tid) in self._deleted.items():
+            surviving = group_of.get(tid)
+            if surviving is not None:
+                # The tensor survived on another tied slot, keeping its record and claims.
+                g_name = surviving.names[0]
+                prev_rec = entry.get(n) if n in entry else entry.get(g_name)
+                changed[g_name], previous[g_name] = live[g_name], prev_rec
+            else:
+                changed[n], previous[n] = None, entry.get(n)
+        outcomes = self._claims_and_verifiers(changed, previous, built_index)
         # 6. objects
         committed_oids = self.tracker.committed if head is not None else {}
         oid_of: dict[str, str] = {}
@@ -1017,20 +1108,9 @@ class Transaction:
         }
         root, trees = build_trees(flat)
         committed = {n: (rec, oid_of[n]) for n, rec in live.items()}
-        sync = bool(self._deleted) or any(
-            p.t.requires_grad != rg for p, rg in zip(plans, rg_before, strict=True)
-        )
-        if self._deleted:
-            built_index = ModelIndex.build(model)
-        else:
-            built_index = ModelIndex.build(
-                model,
-                slots=slot_index,
-                names={id(g.first.tensor): list(g.names) for g in groups},
-            )
         return self._prepare(
             store, records_out, blobs, trees, root, changes, alarms, outcomes, head, gradient,
-            MappingProxyType(committed), built_index, sync,
+            MappingProxyType(committed), built_index, True,
         )  # fmt: skip
 
     def _check_and_build_fast(
@@ -1049,15 +1129,16 @@ class Transaction:
 
         Why skipping the whole-model checks stays sound: at step 1, after the body ran,
         every module held the very tensors and record objects of the last commit, with the
-        same ``_version``, ``data_ptr`` and ``requires_grad`` and no new loose tensor (see
-        :mod:`arah.edit._index`). That commit passed audit, drift and the out-of-band check,
-        so they still hold for every untouched tensor; the apply then wrote only the staged
-        slots, each from its recipe with a fresh drift baseline, and dropped only the
-        records of their tie aliases. Deletes reach here only for an untied tensor, so no
-        slot is left unauthored. What the fingerprint cannot see (a write through
-        ``.data``, numpy or a raw pointer) is what ``drift_check="full"`` is for."""
+        same ``_version``, ``data_ptr``, ``requires_grad``, ``dtype``, ``shape``, ``device``
+        and ``stride`` and no new loose tensor (see :mod:`arah.edit._index`). That commit
+        passed audit, drift and the out-of-band check, so they still hold for every
+        untouched tensor; the apply then wrote only the staged slots, each from its recipe
+        with a fresh drift baseline, and dropped only the records of their tie aliases.
+        Deletes reach here only for an untied tensor, so no slot is left unauthored. What
+        the fingerprint cannot see (a write through ``.data``, numpy or a raw pointer) is
+        what ``drift_check="full"`` is for."""
         model = self.model
-        structure = index.structure(model)
+        structure = index.structure()
         committed = self.tracker.committed
         alarms: list[str] = []
         changes: dict[str, TensorChange] = {}
@@ -1077,7 +1158,7 @@ class Transaction:
             ch = self._change(g, prev, rec, (p, old), alarms)
             if ch is not None:
                 changes[g] = ch
-            touched.extend(m for m, _ in structure.slots[id(p.t)])
+            touched.extend(m for m, _ in index.slots_for(id(p.t)))
             if known is not None and (rec is known[0] or rec == known[0]):
                 oid = known[1]
             else:
@@ -1100,7 +1181,8 @@ class Transaction:
                 changes[g] = _deleted_change(prev)
             updates[g] = None
             tree_changes[g] = None
-        outcomes = self._claims_and_verifiers(changed, previous)
+        new_index = ModelIndex.build(model) if self._deleted else index.updated(touched)
+        outcomes = self._claims_and_verifiers(changed, previous, new_index)
         root, trees = update_trees(store.tree, store.commit(head).tree, tree_changes)
         new_committed = dict(committed)
         for g, u in updates.items():
@@ -1108,7 +1190,6 @@ class Transaction:
                 new_committed.pop(g, None)
             else:
                 new_committed[g] = u
-        new_index = ModelIndex.build(model) if self._deleted else index.updated(touched)
         sync = bool(self._deleted) or any(
             p.t.requires_grad != rg for p, rg in zip(plans, rg_before, strict=True)
         )
@@ -1152,9 +1233,11 @@ class Transaction:
         self,
         changed: dict[str, WeightRecord | None],
         previous: dict[str, WeightRecord | None],
+        post_index: ModelIndex,
     ) -> list[VerifierOutcome]:
         """No claim disappears unless withdrawn with a reason (whatever the verifiers),
-        then each verifier runs."""
+        then each verifier runs. If any non-default verifier ran, the model must still
+        match its post-apply fingerprint (a verifier must not mutate the model)."""
         dropped = [
             problem
             for n in sorted(changed)
@@ -1175,7 +1258,17 @@ class Transaction:
             MappingProxyType(previous),
             MappingProxyType(dict(self._withdraw)),
         )
-        return self._run_verifiers(ctx)
+        outcomes = self._run_verifiers(ctx)
+        if any(v is not structural_claims for v in self.verifiers) and not post_index.matches(
+            self.model
+        ):
+            raise TransactionError(
+                "a verifier mutated the model during commit checks",
+                code="edit.out_of_band",
+                hint="verifiers must inspect the model without modifying its tensors, "
+                "records or modules",
+            )
+        return outcomes
 
     def _record_object(
         self,
@@ -1429,7 +1522,7 @@ def edit(
     elif not isinstance(extensions, Mapping):
         raise _invalid(f"extensions must be a mapping or None, got {type(extensions).__name__}")
     try:
-        check_extensions(extensions)
+        extensions_json = check_extensions(extensions)
     except StoreError as e:
         raise _invalid(str(e), e.path) from None
     if not callable(clock):
@@ -1449,6 +1542,6 @@ def edit(
         alarm=alarm,
         on_alarm=on_alarm,
         allow_empty=allow_empty,
-        extensions=extensions,
+        extensions_json=extensions_json,
         clock=clock,
     )
