@@ -774,6 +774,9 @@ class GradientInfo:
     * ``label``: ``detected`` exactly when there is evidence (``hook_events > 0`` or some
       parameter had a ``.grad``), else ``declared`` (which needs ``declared_note``) or
       ``unknown``. Never "clean": no evidence is not proof of no training.
+    * ``hook_events``: tensor-hook calls since the parent commit. The unit is one per
+      parameter per gradient computation (each ``backward()`` or ``autograd.grad`` that
+      computes a parameter's gradient counts 1 for that parameter).
     * ``grad_present``: sorted names of parameters with a ``.grad``, at most
       :data:`GRAD_PRESENT_MAX` of them; ``grad_present_total`` is the full count.
     * ``tracked``: whether gradient hooks were installed on the model (hook events need it).
