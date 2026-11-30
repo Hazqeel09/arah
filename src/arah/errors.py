@@ -31,3 +31,11 @@ class CheckpointError(ArahError):
 
 class UnsupportedPlatformError(ArahError):
     """The host platform cannot guarantee arah's exactness (for example, big-endian)."""
+
+
+class CanonicalFormError(ArahError, ValueError):
+    """A value or text is not representable in, or is not, canonical JSON."""
+
+
+class CanonicalTypeError(ArahError, TypeError):
+    """An object of an unsupported type was passed to the canonical JSON codec."""

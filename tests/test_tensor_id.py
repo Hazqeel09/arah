@@ -1,13 +1,17 @@
+import hashlib
 import sys
 
+import numpy as np
 import pytest
 import torch
 
 from arah import tensor_id
+from arah._canonical import canonical_dumps
 from arah.errors import RecipeError, UnsupportedPlatformError
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
 GOLDEN_ARANGE4_F32 = "6f217d88f1c97c37181c52e0694f570c5177f67dfcbb486629646081c418a542"
+GOLDEN_ZEROS_1E8_F32 = "05bb11749c3d3bba31f42f1ebf4064943ffa9b13a01a21c7369b56f22ed5478a"
 GOLDEN_TRUE_FALSE = "1efd99ac957c7ac92cf53bd58e80a0e9e156f1400cf7388075988426631c992c"
 
 ALL_DTYPES = [
@@ -149,3 +153,101 @@ def test_tensorspec_from_json_rejects_bad() -> None:
         TensorSpec.from_json({"shape": "2", "dtype": "float32"})
     with pytest.raises(RecipeError):
         TensorSpec.from_json({"dtype": "float32"})
+
+
+@pytest.mark.parametrize(
+    ("dtype", "chunk_bytes"),
+    [(torch.float32, 40), (torch.float16, 6), (torch.int8, 7), (torch.complex64, 24)],
+)
+def test_chunk_sizes_multi_element_and_partial_tail(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, chunk_bytes: int
+) -> None:
+    t = torch.arange(101).to(dtype)
+    m = torch.arange(7 * 13).reshape(7, 13).to(dtype).T  # non-contiguous
+    expected = (digest(t), digest(m))
+    monkeypatch.setattr(tensor_id, "CHUNK_BYTES", chunk_bytes)
+    assert (digest(t), digest(m)) == expected
+
+
+def test_storage_offset_strided_view_equals_contiguous() -> None:
+    base = torch.arange(5 * 8, dtype=torch.float32).reshape(5, 8)
+    v = base[1:, ::2]
+    assert not v.is_contiguous()
+    assert v.storage_offset() != 0
+    assert digest(v) == digest(v.contiguous())
+
+
+def test_noncontiguous_chunked_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = torch.arange(4 * 6 * 5, dtype=torch.float32).reshape(4, 6, 5)
+    views = [base.permute(2, 0, 1), base[:, ::2, 1:], base.transpose(0, 2)]
+    expected = [digest(v.contiguous()) for v in views]
+    for cb in (4, 12, 40, 4000):
+        monkeypatch.setattr(tensor_id, "CHUNK_BYTES", cb)
+        assert [digest(v) for v in views] == expected
+
+
+def test_huge_expand_digest_is_bounded_and_golden() -> None:
+    n = 10**8
+    hdr = canonical_dumps(["arah-tensor-v1", "float32", [n], "le"]).encode() + b"\n"
+    h = hashlib.sha256(hdr)
+    block = bytes(1 << 20)
+    for _ in range(4 * n // len(block)):
+        h.update(block)
+    h.update(bytes(4 * n % len(block)))
+    assert h.hexdigest() == GOLDEN_ZEROS_1E8_F32
+    assert digest(torch.zeros(1).expand(n)) == GOLDEN_ZEROS_1E8_F32
+
+
+def test_zero_dim_and_expanded_scalar() -> None:
+    assert digest(torch.tensor(3.0)) == digest(torch.tensor([3.0]).reshape(()))
+    assert digest(torch.tensor(3.0).expand(2, 2)) == digest(torch.full((2, 2), 3.0))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"shape": [2]},
+        {"dtype": "float32"},
+        {"shape": [2], "dtype": "float32", "extra": 1},
+        {"shape": [2.0], "dtype": "float32"},
+        {"shape": [True], "dtype": "float32"},
+        {"shape": [-1], "dtype": "float32"},
+        {"shape": [10**30], "dtype": "float32"},
+        {"shape": [None], "dtype": "float32"},
+        {"shape": [[1]], "dtype": "float32"},
+        {"shape": (2,), "dtype": "float32"},
+        {"shape": 5, "dtype": "float32"},
+        {"shape": None, "dtype": "float32"},
+        {"shape": [2], "dtype": 5},
+        {"shape": [2], "dtype": None},
+        {"shape": [2], "dtype": ["float32"]},
+        {"shape": [2], "dtype": {}},
+    ],
+)
+def test_tensorspec_from_json_hostile(bad: dict[str, object]) -> None:
+    with pytest.raises(RecipeError):
+        TensorSpec.from_json(bad)
+
+
+def test_tensorspec_from_json_non_mapping() -> None:
+    for bad in (None, [1], "shape", 3):
+        with pytest.raises(RecipeError):
+            TensorSpec.from_json(bad)  # type: ignore[arg-type]
+
+
+def test_tensorspec_coerces_numpy_ints() -> None:
+    s = TensorSpec((np.int64(2), np.int32(3)), torch.float32)  # type: ignore[arg-type]
+    assert s.shape == (2, 3)
+    assert all(type(d) is int for d in s.shape)
+    assert s.to_json() == {"shape": [2, 3], "dtype": "float32"}
+    assert hash(s) == hash(TensorSpec((2, 3), torch.float32))
+
+
+def test_tensorspec_rejects_huge_and_non_tuple() -> None:
+    with pytest.raises(RecipeError):
+        TensorSpec((2**63,), torch.float32)
+    with pytest.raises(RecipeError):
+        TensorSpec([2], torch.float32)  # type: ignore[arg-type]
+    with pytest.raises(RecipeError):
+        TensorSpec((2,), "float32")  # type: ignore[arg-type]

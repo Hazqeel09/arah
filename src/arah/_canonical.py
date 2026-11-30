@@ -1,19 +1,40 @@
 """Exact canonical JSON.
 
-Every Python ``float`` is encoded as ``{"$f": float.hex(x)}`` so values (including nan and inf)
+Every Python ``float`` is encoded as ``{"$f": float.hex(x)}`` so values (including inf)
 round-trip bit-exactly. Output has sorted keys, no whitespace, and UTF-8 (not ASCII-escaped).
+
+NaN policy: ``float.hex`` collapses every NaN (any sign, any payload) to ``"nan"``, so in
+canonical JSON all NaNs are one value. Round-tripping a NaN yields the default quiet NaN.
+
+Decoding is strict: :func:`canonical_loads` accepts exactly the text :func:`canonical_dumps`
+could have produced and nothing else.
 """
 
 import hashlib
 import json
 from typing import Any
 
+from arah.errors import CanonicalFormError, CanonicalTypeError
+
 _FLOAT_KEY = "$f"
+
+
+def _check_str(s: str) -> None:
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CanonicalFormError(
+            f"string {s!r} contains a lone surrogate and cannot be encoded as UTF-8; "
+            "remove or replace the unpaired surrogate code point"
+        ) from None
 
 
 def _encode(obj: Any) -> Any:
     # bool is an int subclass: handle it before int/float.
-    if obj is None or isinstance(obj, bool | int | str):
+    if obj is None or isinstance(obj, bool | int):
+        return obj
+    if isinstance(obj, str):
+        _check_str(obj)
         return obj
     if isinstance(obj, float):
         return {_FLOAT_KEY: obj.hex()}
@@ -23,25 +44,67 @@ def _encode(obj: Any) -> Any:
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if not isinstance(k, str):
-                raise TypeError(f"canonical JSON keys must be str, got {type(k).__name__}: {k!r}")
+                raise CanonicalTypeError(
+                    f"canonical JSON keys must be str, got {type(k).__name__}: {k!r}"
+                )
             if k == _FLOAT_KEY:
-                raise ValueError(f"dict key {_FLOAT_KEY!r} is reserved for exact float encoding")
+                raise CanonicalFormError(
+                    f"dict key {_FLOAT_KEY!r} is reserved for exact float encoding; rename it"
+                )
+            _check_str(k)
             out[k] = _encode(v)
         return out
-    raise TypeError(f"cannot canonically encode object of type {type(obj).__name__}")
+    raise CanonicalTypeError(f"cannot canonically encode object of type {type(obj).__name__}")
+
+
+def _decode_float(value: object) -> float:
+    if not isinstance(value, str):
+        raise CanonicalFormError(
+            f"{_FLOAT_KEY!r} value must be a float.hex() string, got {value!r}"
+        )
+    try:
+        x = float.fromhex(value)
+    except (ValueError, OverflowError):
+        raise CanonicalFormError(
+            f"{_FLOAT_KEY!r} value {value!r} is not a valid float.hex() string"
+        ) from None
+    if x.hex() != value:
+        raise CanonicalFormError(
+            f"{_FLOAT_KEY!r} value {value!r} is not canonical; float.hex() would give "
+            f"{x.hex()!r} (note: all NaNs canonicalize to 'nan')"
+        )
+    return x
 
 
 def _decode_hook(d: dict[str, Any]) -> Any:
     if _FLOAT_KEY in d:
         if len(d) != 1:
-            raise ValueError(
+            raise CanonicalFormError(
                 f"object with reserved key {_FLOAT_KEY!r} must have no other keys, got {sorted(d)}"
             )
-        value = d[_FLOAT_KEY]
-        if not isinstance(value, str):
-            raise ValueError(f"{_FLOAT_KEY!r} value must be a hex string, got {value!r}")
-        return float.fromhex(value)
+        return _decode_float(d[_FLOAT_KEY])
     return d
+
+
+def _pairs_hook(pairs: list[tuple[str, Any]]) -> Any:
+    d: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in d:
+            raise CanonicalFormError(f"duplicate object key {k!r}")
+        d[k] = v
+    return _decode_hook(d)
+
+
+def _reject_float(text: str) -> Any:
+    raise CanonicalFormError(
+        f"bare JSON float {text} is not canonical; floats must be {{{_FLOAT_KEY!r}: hex}} objects"
+    )
+
+
+def _reject_constant(text: str) -> Any:
+    raise CanonicalFormError(
+        f"JSON constant {text} is not canonical; use {{{_FLOAT_KEY!r}: 'nan'|'inf'|'-inf'}}"
+    )
 
 
 def canonical_dumps(obj: Any) -> str:
@@ -56,8 +119,32 @@ def canonical_dumps(obj: Any) -> str:
 
 
 def canonical_loads(s: str) -> Any:
-    """Inverse of :func:`canonical_dumps`; ``{"$f": hex}`` objects become floats."""
-    return json.loads(s, object_hook=_decode_hook)
+    """Strict inverse of :func:`canonical_dumps`; ``{"$f": hex}`` objects become floats.
+
+    Raises :class:`~arah.errors.CanonicalFormError` for anything that is not exactly canonical
+    output (bare floats, NaN/Infinity constants, non-canonical ``$f`` strings, unsorted keys,
+    whitespace, duplicate keys, escapes, etc.).
+    """
+    if not isinstance(s, str):
+        raise CanonicalTypeError(f"canonical_loads needs str, got {type(s).__name__}")
+    try:
+        obj = json.loads(
+            s,
+            object_pairs_hook=_pairs_hook,
+            parse_float=_reject_float,
+            parse_constant=_reject_constant,
+        )
+        again = canonical_dumps(obj)
+    except CanonicalFormError:
+        raise
+    except (ValueError, RecursionError) as e:
+        raise CanonicalFormError(f"invalid canonical JSON: {e}") from None
+    if again != s:
+        raise CanonicalFormError(
+            "JSON text is valid but not in canonical form (sorted keys, no whitespace, "
+            "unescaped UTF-8); re-serialize with canonical_dumps"
+        )
+    return obj
 
 
 def canonical_digest(obj: Any) -> str:

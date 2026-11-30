@@ -9,6 +9,8 @@ from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
 from arah.errors import (
     ArahError,
     AuthoringError,
+    CanonicalFormError,
+    CanonicalTypeError,
     CheckpointError,
     ClaimError,
     DriftError,
@@ -104,3 +106,79 @@ def test_error_hierarchy() -> None:
     ):
         assert issubclass(cls, ArahError)
     assert issubclass(ArahError, Exception)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"$f":"0X1.0P+0"}',  # non-canonical hex spelling
+        '{"$f":"1.0"}',  # decimal, not float.hex form
+        '{"$f":" 0x1.0000000000000p+0"}',  # whitespace
+        '{"$f":"0x1p+0"}',  # float.hex always emits 13 hex digits
+        '{"$f":"infinity"}',
+        '{"$f":"-nan"}',
+        '{"$f":"NaN"}',
+        '{"$f":"zzz"}',
+        '{"$f":"0x1.fffffffffffffp+1024"}',
+        '{"$f":1}',
+        '{"$f":null}',
+        "1.5",
+        "[1.5]",
+        "1e3",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        '{"b":1,"a":2}',  # unsorted keys
+        '{"a": 1}',  # whitespace
+        '"\\u00e9"',  # escaped non-ascii
+        '{"a":1,"a":1}',  # duplicate keys
+        "01",
+        "",
+        "[",
+        '"\\ud800"',  # lone surrogate
+        "1" * 5000,  # int too large for json
+        "[" * 100000 + "]" * 100000,
+    ],
+)
+def test_loads_rejects_non_canonical(bad: str) -> None:
+    with pytest.raises(CanonicalFormError):
+        canonical_loads(bad)
+
+
+def test_loads_rejects_non_str() -> None:
+    with pytest.raises(CanonicalTypeError):
+        canonical_loads(b"1")  # type: ignore[arg-type]
+
+
+def test_loads_accepts_canonical_forms() -> None:
+    for x in (0.0, -0.0, 1.5, float("inf"), float("-inf"), 5e-324, 1.7976931348623157e308):
+        assert canonical_loads(canonical_dumps(x)) == x
+
+
+def test_negative_nan_is_same_canonical_value() -> None:
+    neg = struct.unpack(">d", bytes.fromhex("fff8000000000000"))[0]
+    assert math.isnan(neg)
+    assert canonical_dumps(neg) == canonical_dumps(float("nan")) == '{"$f":"nan"}'
+    assert math.isnan(canonical_loads(canonical_dumps(neg)))
+
+
+def test_lone_surrogate_rejected_at_encode() -> None:
+    with pytest.raises(CanonicalFormError, match="surrogate"):
+        canonical_dumps("\ud800")
+    with pytest.raises(CanonicalFormError):
+        canonical_dumps({"\ud800": 1})
+    with pytest.raises(CanonicalFormError):
+        canonical_digest(["ok", "\udfff"])
+
+
+def test_error_classes_are_arah_and_builtin() -> None:
+    assert issubclass(CanonicalFormError, ArahError)
+    assert issubclass(CanonicalFormError, ValueError)
+    assert issubclass(CanonicalTypeError, ArahError)
+    assert issubclass(CanonicalTypeError, TypeError)
+    with pytest.raises(CanonicalTypeError):
+        canonical_dumps({1, 2})
+    with pytest.raises(CanonicalTypeError):
+        canonical_dumps({1: "x"})
+    with pytest.raises(CanonicalFormError):
+        canonical_dumps({"$f": "x"})
