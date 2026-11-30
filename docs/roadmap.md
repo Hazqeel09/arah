@@ -96,6 +96,39 @@ This phase replaces the training loop with an inspect → propose → check → 
 - **MCP agent server.** A WeightBench-style harness: sandbox, metered forward passes, hidden evaluation, verdicts (2611.18553).
 - **Optional reproducible-forward mode** (RepDL, batch-invariant kernels), labeled separately from rebuild reproducibility.
 
+## Phase 6: Cross-model transfer, with Plato's Key and UNLOCK made exact (⬜)
+
+**Sources.**
+- [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key) (Hazy Research, 2026-11-25). It moves a factual-recall "key" from one LLM into another with an orthogonal Procrustes rotation plus one global scale, fitted in closed form on paired keys.
+  - Across 20 model pairs, median transfer is 41%, against 0.6–2.2% for controls.
+  - Chained A→B→C transfer keeps 99% of the direct A→C result.
+  - Picking layers by representational similarity (mKNN) gives about a tenth of the transfer that picking by function gives.
+- [UNLOCK / the Master Key Hypothesis](https://arxiv.org/abs/2604.06377) (v3, May 2026). It moves a contrastive "capability direction" through a low-rank least-squares map between models and adds it at inference, for example taking a model from 8.0% to 20.1% on MATH.
+  - It only elicits capabilities the model already has. It cannot add missing ones.
+  - Its hyperparameters have no universal optimum.
+
+**What these methods share.** Both work at inference time in **activation space**, and both rely on quantities fitted from data: means, rotations, least-squares maps and layer choices. Neither changes weights. Both papers are explicit that they are empirical, and the blog's scale formula as published reads inverted relative to its stated goal.
+
+**What arah adds:**
+
+1. **Alignment as a provenance-carrying fitted artifact.**
+   - `arah.align` implements the published closed-form maps: Procrustes with scale, whitened rotation, low-rank least squares, and the unpaired Wasserstein Procrustes.
+   - Each fit is a sealed record: digests of both checkpoints, layer pair, token position, fit-data hash, centering means, and the full hyperparameter search history. Dev-set queries are counted by the holdout guard.
+   - Its origin is **fitted**, so it can never pass as written weights.
+   - The scale is derived from its stated objective and checked by a contract. It is not copied from the blog's rendered formula.
+2. **Built-in controls with every transfer:** a matched random rotation, shuffled pairings and a self-swap ceiling. Verdicts use the anytime-valid gate.
+3. **Baking transfers into weights exactly.** *Beyond current practice.*
+   - The residual stream of an RMSNorm transformer is invariant under orthogonal rotation once the norm scales are folded into the next linear layer. Inserting Q before the norm and Qᵀ after it leaves the function unchanged; this is the computational invariance of [SliceGPT](https://arxiv.org/pdf/2401.15024) and [QuaRot](https://arxiv.org/pdf/2404.00456).
+   - arah will provide `rotate_residual(model, Q)` as a **weight-space** transform, with an exactness contract: the outputs before and after match within a dtype-derived bound, and Q's orthogonality is certified.
+   - Combined with a Procrustes fit, this rewrites model B into model A's coordinate frame. Plato's Key then becomes a written-weight edit with full provenance, rather than a runtime hidden-state swap.
+   - When a steering direction is a constant addition at a point that feeds a linear map, it can likewise be baked into a bias as an exact overlay. Where the intervention is nonlinear, as with UNLOCK's norm-preserving add, arah refuses to bake it and keeps it a declared runtime component.
+4. **Certified alignment quality, using the formal mathematics catalogue.**
+   - Alignment residuals are reported with the sharp dRMSD–Procrustes bounds and Schoenberg/Gram consistency checks (Pareto–Procrustes geometry; distance-geometry entries).
+   - The number of paired facts needed comes from the certification sample-size theorem.
+   - Chained maps (A→B→C) get composed error bounds through the triangle inequality, instead of being measured case by case.
+   - A transfer's reliability under distribution shift uses the weighted-conformal ESS barrier, which refuses to give an interval when the effective sample size is too small.
+5. **Representation-similarity metrics are kept apart from transfer.** Both sources show that geometric similarity (mKNN, CKA) and functional interchangeability come apart. arah will not let a similarity score be reported as evidence of transfer; only a measured transfer with controls counts.
+
 ---
 
 ## What arah does not claim
