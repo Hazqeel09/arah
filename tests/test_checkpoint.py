@@ -797,6 +797,7 @@ from arah.module import weight
 from arah.recipe import full
 
 tensor_id.CHUNK_BYTES = 1 << 20
+NO_PEAK_RESET = "ARAH-SKIP-NO-PEAK-RSS-RESET"
 
 
 class Big(arah.Module):
@@ -818,6 +819,13 @@ def reset_peak():
         f.write("5")
 
 
+try:  # peak-RSS reset needs Linux /proc; tell the parent to skip otherwise
+    reset_peak()
+    kib("VmRSS")
+except (OSError, RuntimeError):
+    print(NO_PEAK_RESET)
+    sys.exit(0)
+
 out = Path(sys.argv[1]) / "c"
 m = Big()
 reset_peak()
@@ -838,9 +846,6 @@ print(save_delta * 1024, load_delta * 1024, rebuild_delta * 1024)
 """
 
 
-@pytest.mark.skipif(
-    not os.access("/proc/self/clear_refs", os.W_OK), reason="needs Linux peak-RSS reset"
-)
 def test_big_model_rss(tmp_path: Path) -> None:
     """Peak RSS growth, measured in a fresh process (torch allocations included)."""
     size = 10_000 * 1_000 * 4
@@ -851,6 +856,8 @@ def test_big_model_rss(tmp_path: Path) -> None:
         text=True,
         timeout=300,
     )
+    if out.stdout.strip() == "ARAH-SKIP-NO-PEAK-RSS-RESET":
+        pytest.skip("cannot reset peak RSS here (needs a writable /proc/self/clear_refs)")
     save_delta, load_delta, rebuild_delta = map(int, out.stdout.split())
     # save streams 1 MiB chunks: far below one copy of the model
     assert save_delta < size // 2, save_delta
@@ -915,13 +922,17 @@ class Mixed(arah.Module):
             setattr(self, f"b{i}", buffer(literal([1.0, 0.0, 1.0]), why="x", dtype=dt))
 
 
-def test_data_section_aligned_and_identical_to_save_file(tmp_path: Path) -> None:
-    from safetensors.torch import save_file
-
+def _mixed_checkpoint(tmp_path: Path) -> Path:
     m = Mixed()
     m.w = weight(imported(torch.arange(5, dtype=torch.float32), "odd"), why="x", author="a")
     save(m, tmp_path / "c")
     ours = tmp_path / "c" / "weights.safetensors"
+    return ours
+
+
+def test_data_section_aligned(tmp_path: Path) -> None:
+    """Every tensor starts at a multiple of its itemsize, whatever the safetensors version."""
+    ours = _mixed_checkpoint(tmp_path)
     header, _ = _read_st(ours)
     by_name = {v: k for k, v in ckpt._ST_DTYPE.items()}
     for key, v in header.items():
@@ -929,6 +940,23 @@ def test_data_section_aligned_and_identical_to_save_file(tmp_path: Path) -> None
             continue
         itemsize = by_name[v["dtype"]].itemsize
         assert v["data_offsets"][0] % itemsize == 0, (key, v)
+
+
+# safetensors versions whose save_file layout (dtype rank order) arah's writer reproduces.
+_TESTED_SAFETENSORS = ((0, 8),)
+
+
+def test_byte_identical_to_save_file_for_tested_versions(tmp_path: Path) -> None:
+    import safetensors
+    from safetensors.torch import save_file
+
+    major, minor = (int(x) for x in safetensors.__version__.split(".")[:2])
+    if (major, minor) not in _TESTED_SAFETENSORS:
+        pytest.skip(
+            f"byte-identity with save_file is tested for safetensors {_TESTED_SAFETENSORS} "
+            f"only; this is {safetensors.__version__} (alignment is still tested)"
+        )
+    ours = _mixed_checkpoint(tmp_path)
     with safe_open(ours, framework="pt") as fh:
         tensors = {k: fh.get_tensor(k) for k in fh.keys()}  # noqa: SIM118
         meta = fh.metadata()
@@ -1060,3 +1088,48 @@ def test_header_limit_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(CheckpointError, match="safetensors header would be"):
         save(Net(), tmp_path / "c")
     assert os.listdir(tmp_path) == []
+
+
+# dtypes safetensors can store that arah deliberately does not map: recipes are real-valued.
+_UNMAPPED_ON_PURPOSE = {torch.complex64}
+
+
+def test_every_safetensors_dtype_is_mapped() -> None:
+    import safetensors.torch as st
+
+    types = getattr(st, "_TYPES", None)
+    assert isinstance(types, dict), (
+        "safetensors.torch._TYPES is gone; update this test to the new dtype table"
+    )
+    for name, dtype in types.items():
+        if dtype is None or dtype in _UNMAPPED_ON_PURPOSE:
+            continue
+        assert ckpt._ST_DTYPE.get(dtype) == name, (
+            f"safetensors stores {dtype} as {name!r} but arah's _ST_DTYPE maps it to "
+            f"{ckpt._ST_DTYPE.get(dtype)!r}; add it to _ST_DTYPE and _ST_ORDER"
+        )
+    assert set(ckpt._ST_ORDER) == set(ckpt._ST_DTYPE.values())
+
+
+def test_rebuild_crash_wrapped_and_model_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from arah.recipe import Recipe
+
+    save(Net(), tmp_path / "c")
+
+    def crash(self: Recipe) -> torch.Tensor:
+        raise RuntimeError("out of memory")
+
+    m = _other_net()
+    before = _state(m)
+    monkeypatch.setattr(Recipe, "materialize", crash)
+    with pytest.raises(
+        CheckpointError,
+        match=r"records\['\w+'\]\.recipe: cannot be rebuilt: "
+        r"RuntimeError: out of memory",
+    ) as info:
+        load(m, tmp_path / "c")
+    assert isinstance(info.value.__cause__, RuntimeError)
+    monkeypatch.undo()
+    _assert_unchanged(m, before)

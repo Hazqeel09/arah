@@ -33,9 +33,10 @@ regular files (not symlinks) and nothing else may be present.
 **Memory.** Saving streams one tensor at a time in chunks of
 :data:`arah.tensor_id.CHUNK_BYTES` (a CUDA tensor is copied to the CPU one chunk at a
 time), so the extra memory is about one chunk, never a copy of the model. The data
-section is laid out exactly as ``safetensors.torch.save_file`` lays it out (itemsize
-descending, then key), so every tensor is aligned to its itemsize and the file is
-byte-identical to what ``save_file`` would write for the same tensors and metadata.
+section is laid out as ``safetensors.torch.save_file`` lays it out (itemsize descending,
+then its dtype rank, then key), so every tensor is aligned to its itemsize and the file is
+byte-identical to what ``save_file`` would write for the same tensors and metadata, for
+tested safetensors versions (alignment holds whatever the version).
 
 Loading checks the file digest in 1 MiB reads and then handles one tensor at a time. Its
 per-tensor peak is dominated by :meth:`arah.recipe.Recipe.materialize` (a float64 buffer of
@@ -582,26 +583,31 @@ def _identity(t: torch.Tensor) -> torch.Tensor:
 
 
 def _st_header(entries: list[_Entry]) -> tuple[bytes, list[_Entry]]:
-    """The safetensors header and the entries in data order, as ``save_file`` lays them out.
+    """The safetensors header and the entries in data order.
 
-    Data order is ``save_file``'s (dtype rank, which is itemsize descending, then key), so
-    every tensor starts at a multiple of its itemsize; the header lists ``__metadata__``
-    then the tensors in data order and is space-padded to a multiple of 8 bytes. The file
-    is byte-identical to ``safetensors.torch.save_file(tensors, path, metadata)``.
+    Data order is itemsize descending (so every tensor starts at a multiple of its itemsize:
+    a hard requirement for zero-copy readers), then ``save_file``'s dtype rank, then key.
+    The header lists ``__metadata__`` then the tensors in data order and is space-padded to
+    a multiple of 8 bytes. For tested safetensors versions the file is byte-identical to
+    ``safetensors.torch.save_file(tensors, path, metadata)``.
+
+    Each getter is called once here (only dtype and shape are read); the writer calls it
+    again when it streams the bytes, so no tensor is held across the whole save.
     """
-    typed: list[tuple[int, str, _Entry, str]] = []
+    typed: list[tuple[tuple[int, int, str], _Entry, str, list[int], int]] = []
     for e in entries:
-        st = _st_dtype(e[1]().dtype, repr(e[0]))
-        typed.append((_ST_RANK[st], e[0], e, st))
-    typed.sort(key=lambda x: (x[0], x[1]))
+        t = e[1]()
+        st = _st_dtype(t.dtype, repr(e[0]))
+        n = t.numel() * t.element_size()
+        typed.append(((-t.element_size(), _ST_RANK[st], e[0]), e, st, list(t.shape), n))
+        del t
+    typed.sort(key=lambda x: x[0])
     parts = [f'"__metadata__":{json.dumps(_ST_METADATA, separators=(",", ":"))}']
     offset = 0
-    for _, key, (_, get, _), st in typed:
-        t = get()
-        n = t.numel() * t.element_size()
-        shape = ",".join(str(d) for d in t.shape)
+    for (_, _, key), _, st, shape, n in typed:
+        dims = ",".join(str(d) for d in shape)
         parts.append(
-            f'{json.dumps(key)}:{{"dtype":"{st}","shape":[{shape}],'
+            f'{json.dumps(key)}:{{"dtype":"{st}","shape":[{dims}],'
             f'"data_offsets":[{offset},{offset + n}]}}'
         )
         offset += n
@@ -613,7 +619,7 @@ def _st_header(entries: list[_Entry]) -> tuple[bytes, list[_Entry]]:
             f"{ST_MAX_HEADER_BYTES} safetensors readers accept; the model has too many tensors "
             "(or too long names) for one file"
         )
-    return hb, [x[2] for x in typed]
+    return hb, [x[1] for x in typed]
 
 
 def _write_weights(path: Path, entries: list[_Entry]) -> str:
@@ -1092,8 +1098,10 @@ def _check_records(
             )
         try:
             rebuilt = digest(recipe.materialize())
-        except ArahError as exc:
-            raise _fail(f"{where}.recipe", f"cannot be rebuilt: {exc}") from exc
+        except Exception as exc:  # ArahError or anything a rebuild leaks; chained
+            raise _fail(
+                f"{where}.recipe", f"cannot be rebuilt: {type(exc).__name__}: {exc}"
+            ) from exc
         if rebuilt != entry["digest"]:
             note = "" if recipe.portable else f" (note: {_note(recipe)})"
             raise _fail(
