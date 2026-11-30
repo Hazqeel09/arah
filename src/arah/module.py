@@ -18,7 +18,6 @@ casting live in :mod:`arah.drift`.
 
 from __future__ import annotations
 
-import re
 import sys
 import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -30,6 +29,7 @@ from torch import nn
 
 from arah import tensor_id
 from arah._fpenv import exact_fp
+from arah._util import HEX64_RE
 from arah.basis import Basis, check_basis, check_claims
 from arah.claims import Claim, Status
 from arah.errors import ArahError, AuthoringError, RecipeError
@@ -71,13 +71,7 @@ _ORIGINS = ("authored", "computed", "imported")
 
 
 def _is_imported(recipe: Recipe) -> bool:
-    todo: list[Construction] = [recipe.base, *(o.construction for o in recipe.overlays)]
-    while todo:  # iterative: trees are bounded by MAX_NODES
-        node = todo.pop()
-        if isinstance(node, Imported):
-            return True
-        todo.extend(node.children())
-    return False
+    return any(isinstance(node, Imported) for node in recipe.nodes())
 
 
 def origin_of(recipe: Recipe) -> Origin:
@@ -309,7 +303,6 @@ class _Baseline:
 _RECORD_KEYS = frozenset(
     {"recipe", "claims", "kind", "basis", "citation", "derivation", "origin", "value_digest"}
 )
-_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -361,7 +354,7 @@ class WeightRecord:
         object.__setattr__(self, "basis", b)
         object.__setattr__(self, "citation", c)
         object.__setattr__(self, "derivation", d)
-        if type(self.value_digest) is not str or not _HEX64.fullmatch(self.value_digest):
+        if type(self.value_digest) is not str or not HEX64_RE.fullmatch(self.value_digest):
             raise AuthoringError(
                 f"WeightRecord.value_digest must be 64 lowercase hex characters, got "
                 f"{self.value_digest!r}"
@@ -458,7 +451,7 @@ def check_record_json(d: object) -> dict[str, Any]:
         check_basis(d["basis"], d["citation"], d["derivation"])
     except ArahError as e:
         raise fail("basis", str(e)) from None
-    if not _HEX64.fullmatch(d["value_digest"]):
+    if not HEX64_RE.fullmatch(d["value_digest"]):
         raise fail(
             "value_digest", f"must be 64 lowercase hex characters, got {d['value_digest']!r}"
         )
@@ -1141,9 +1134,7 @@ def _has_non_finite(t: torch.Tensor) -> bool:
     """True if a floating or complex tensor holds an inf or NaN; checked in chunks."""
     if not (t.is_floating_point() or t.is_complex()) or t.device.type == "meta":
         return False
-    x = t.detach()
-    step = max(1, tensor_id.CHUNK_BYTES // x.element_size())
-    return any(not bool(torch.isfinite(piece).all()) for piece in tensor_id._pieces(x, step))
+    return any(not bool(torch.isfinite(piece).all()) for piece in tensor_id.chunks(t))
 
 
 _MODULE_INTERNALS = frozenset({"_parameters", "_buffers", "_modules", _RECORDS})

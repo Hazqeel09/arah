@@ -668,14 +668,21 @@ def test_evaluate_requires_shape() -> None:
 # --------------------------------------------------------------------------- fix round 2
 
 
-def test_builtin_sum_is_linear() -> None:
-    import time
-
+def test_builtin_sum_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each ``+`` reads the tree stats of its two operands only (no re-walk of the sum so
+    far): an operation count, not a timing."""
     terms = [one_hot(4, i % 4) for i in range(20000)]
-    t0 = time.perf_counter()
+    reads = [0]
+    real = base._tree_stats
+
+    def counted(c: Construction) -> tuple[int, int]:
+        reads[0] += 1
+        return real(c)
+
+    monkeypatch.setattr(base, "_tree_stats", counted)
     s = sum(terms)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 10.0, elapsed  # about 0.1 s here; quadratic took about 50 s for 16000
+    monkeypatch.undo()
+    assert reads[0] <= 2 * len(terms)
     direct = Add(tuple(terms))
     assert s == direct
     assert base.node_count(s) == base.node_count(direct) == 20001

@@ -15,6 +15,7 @@ from typing import Any, ClassVar, Literal
 
 import torch
 
+from arah._util import f64_zeros, safe_repr
 from arah.errors import RecipeError
 from arah.recipe._crtrig import cr_cos_sin, cr_cos_sin_turns
 from arah.recipe.base import (
@@ -56,10 +57,6 @@ def _intrinsic(c: Construction) -> Shape | None:
     return c._shape(None)
 
 
-def _f64(shape: Shape) -> torch.Tensor:
-    return torch.zeros(shape, dtype=torch.float64, device="cpu")
-
-
 # --------------------------------------------------------------------------- block
 
 
@@ -71,7 +68,7 @@ def _block_entry(value: object, field: str) -> Construction | None:
     raise FieldError(
         field,
         f"{field} must be a Construction or the zero block 0 (only the int 0 is accepted), "
-        f"got {type(value).__name__} {value!r}",
+        f"got {type(value).__name__} {safe_repr(value)}",
     )
 
 
@@ -183,7 +180,7 @@ class Block(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         hs, ws = self._sizes()
-        out = _f64(shape)
+        out = f64_zeros(shape)
         r0 = 0
         for r, row in enumerate(self.rows):
             c0 = 0
@@ -233,7 +230,7 @@ class Block(Construction):
                     raise r.error(
                         f"rows[{i}][{j}]",
                         f"must be a construction or null (zero block), got {type(x).__name__} "
-                        f"{x!r}",
+                        f"{safe_repr(x)}",
                     )
             rows.append(tuple(out))
         return {"rows": tuple(rows)}
@@ -354,7 +351,7 @@ class Givens(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         c, s = cr_cos_sin(self.angle)
-        out = _f64(shape)
+        out = f64_zeros(shape)
         idx = torch.arange(self.n, device="cpu")
         out[idx, idx] = 1.0
         out[self.i, self.i] = c
@@ -429,7 +426,7 @@ class Dft(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         n = self.n
-        out = _f64(shape)
+        out = f64_zeros(shape)
         if n == 0:
             return out
         pairs = [cr_cos_sin_turns(r, n) for r in range(n)]  # cached per reduced angle

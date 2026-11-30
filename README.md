@@ -55,10 +55,13 @@ import torch
 from torch import nn
 
 import arah
-from arah import Basis, audit, author, drift, load, save, verify, weight
+from arah import Basis, Recipe, audit, author, drift, load, save, verify, weight
 from arah.recipe import full, literal, zeros
 
 DERIVATION = "XOR(a, b) = (a + b) - 2 * relu(a + b - 1) on {0, 1}"
+BIAS = Recipe.of(zeros(), why="units start at zero", author="you", shape=(2,)).overlay(
+    1, full(-1.0), why="unit 2 fires only when both inputs are 1", author="you"
+)
 
 
 class Xor(arah.Module):
@@ -76,13 +79,7 @@ class Xor(arah.Module):
                     basis=Basis.derived,
                     derivation=DERIVATION,
                 ),
-                "hidden.bias": weight(
-                    literal([0.0, -1.0]),
-                    why="unit 2 fires only when both inputs are 1",
-                    author="you",
-                    basis=Basis.derived,
-                    derivation=DERIVATION,
-                ),
+                "hidden.bias": weight(BIAS, basis=Basis.derived, derivation=DERIVATION),
                 "out.weight": weight(
                     literal([[1.0, -2.0]]),
                     why="sum minus twice the both-on detector",
@@ -112,7 +109,8 @@ model.out.weight.data += 1  # any hidden edit, training included, is detected
 assert drift(model) == ["out.weight"]
 ```
 
-Edits to one region carry their own reason, and `blame` says who set any element:
+Edits to one region carry their own reason and operation (`set`, `add` or `mul`), and `blame`
+says which edit last touched any element:
 
 ```python
 from arah import Recipe, digest
@@ -134,17 +132,19 @@ assert digest(w.materialize()) == digest(type(w).from_json(w.to_json()).material
 ```
 
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
-- **Every weight has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them, lists the author choices, and flags state that affects `forward` but escapes checkpoints.
-- **Edits are recorded.** Each edit is an overlay on an exact region with a reason and an author. `blame` tells you who set any element; dead edits (fully overwritten by later ones) are detected.
+- **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
+- **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
 - **Rebuilds are bit-identical on any machine.**
   - Constructions evaluate in float64 using exact operations.
   - Sine and cosine are **correctly rounded** in pure Python. NumPy and PyTorch results vary by CPU.
   - Casts to fp16, bf16 and fp8 are **correctly rounded**: PyTorch's own cast rounds twice through float32, so Arah uses round-to-odd.
   - NaN bits are pinned for every dtype and device.
-  - Silent overflow, flush-to-zero and inexact integer casts are refused, not hidden.
+  - Silent overflow and inexact integer casts are refused, not hidden.
+  - Flush-to-zero is detected, on the calling thread and on PyTorch's worker threads, and evaluation is refused. A worker pool started with flush-to-zero on keeps it, so the fix is to restart the process with it off.
 - **Checkpoints are self-verifying.** `save` refuses a drifted model, `load` is strict, `verify` rebuilds every recipe. Content digests cover dtype, shape and byte order and are streamed in 16 MiB chunks.
+- **Evaluation is budgeted.** Every recipe's peak memory and work are estimated from its structure, and `load`, `verify` and `materialize` refuse one over budget before evaluating anything, so a hostile manifest cannot exhaust memory. Raise the limit with `budget=EvalBudget(...)`.
 - **Strict canonical JSON** stores every float exactly. Loading never imports or runs code named in a file.
-- **Claims follow a status ladder** taken from mathematical practice: `speculative`, `heuristic`, `checked`, `formal`, `withdrawn`. `checked` and `formal` can only be granted by verifiers, never self-declared, and are re-verified when loaded.
+- **Claims follow a status ladder** taken from mathematical practice: `speculative`, `heuristic`, `checked`, `formal`, `withdrawn`. `checked` and `formal` can only be granted by verifiers, never self-declared. A file cannot grant them either: when loaded, they are downgraded to `heuristic`, with the stored evidence kept as unverified.
 
 ## What arah does not claim
 
@@ -174,7 +174,8 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy src
 uv run pytest tests/test_e2e.py tests/test_readme.py   # the end-to-end and README checks alone
 ```
 
-Python ≥ 3.12, PyTorch ≥ 2.9. Runtime dependencies: `torch`, `numpy`, `safetensors`.
+Python ≥ 3.12, PyTorch ≥ 2.9; tested on Python 3.13 and PyTorch 2.15. Runtime dependencies: `torch`,
+`numpy`, `safetensors`.
 
 ## Prior work
 

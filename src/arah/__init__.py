@@ -5,7 +5,9 @@ registers no global torch hooks and changes no process-wide state.
 
 * authoring: :class:`Module`, :func:`weight`, :func:`buffer`, :func:`author`
 * inspection: :func:`records`, :func:`aliases`, :func:`audit`, :class:`AuditReport`,
-  :class:`WeightRecord`, :class:`Basis`, :func:`drift`, :func:`cast`
+  :class:`WeightRecord`, :class:`Basis`, :func:`drift`, :func:`drift_report`,
+  :class:`DriftEntry`, :func:`cast`
+* evaluation: :class:`EvalBudget` (limits checked before any recipe is evaluated)
 * checkpoints: :func:`save`, :func:`load`, :func:`verify`, :class:`Manifest`,
   :class:`VerifyReport`
 * claims: :class:`Claim`, :class:`Status`, :class:`Exactness`, :func:`exact`,

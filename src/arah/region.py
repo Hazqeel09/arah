@@ -248,9 +248,17 @@ class Region:
 
         Missing trailing axes select everything.  An ``int`` axis becomes a size-1
         ``Index`` axis (rank is preserved).  Negative steps and duplicate indices raise
-        :class:`RegionError`.
+        :class:`RegionError`, and so does a ``shape`` that is not a sequence of
+        non-negative ints.
         """
-        shape = tuple(shape)
+        if isinstance(shape, str | bytes) or not isinstance(shape, Sequence | torch.Size):
+            raise RegionError(
+                f"Region.parse needs the tensor shape as a sequence of ints, got "
+                f"{type(shape).__name__} {shape!r}"
+            )
+        shape = tuple(_as_int(d, "shape entry") for d in shape)
+        if any(d < 0 for d in shape):
+            raise RegionError(f"shape entries must be non-negative, got {shape}")
         items: tuple[object, ...] = key if isinstance(key, tuple) else (key,)
         n_ell = sum(1 for k in items if k is Ellipsis)
         if n_ell > 1:

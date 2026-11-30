@@ -14,6 +14,7 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 
+from arah._util import MAX_DIM, f64_zeros
 from arah.recipe.base import (
     MAX_RANK,
     Construction,
@@ -57,12 +58,6 @@ larger should be a structured construction (``eye``, ``diag``, ``block``, ``kron
 
 LiteralValue = float | tuple["LiteralValue", ...]
 
-_MAX_DIM = 2**63 - 1
-
-
-def _f64(shape: Shape) -> torch.Tensor:
-    return torch.zeros(shape, dtype=torch.float64, device="cpu")
-
 
 def _optional_shape(value: object) -> Shape | None:
     return None if value is None else check_shape(value, "shape")
@@ -83,7 +78,7 @@ class Zeros(Construction):
         return self.fixed_shape if self.fixed_shape is not None else expected
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        return _f64(shape)
+        return f64_zeros(shape)
 
     def _cost(self, shape: Shape) -> EvalCost:
         return EvalCost.leaf(math.prod(shape))
@@ -148,7 +143,7 @@ class Eye(Construction):
         object.__setattr__(self, "n", check_int(self.n, "n", minimum=0))
         object.__setattr__(self, "m", check_int(self.m, "m", minimum=0))
         k = check_int(self.k, "k")
-        if abs(k) > _MAX_DIM:
+        if abs(k) > MAX_DIM:
             raise FieldError("k", f"eye diagonal offset k = {k} must satisfy |k| <= 2**63 - 1")
         object.__setattr__(self, "k", k)
         check_shape((self.n, self.m))
@@ -157,7 +152,7 @@ class Eye(Construction):
         return (self.n, self.m)
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        out = _f64(shape)
+        out = f64_zeros(shape)
         lo, hi = max(0, -self.k), min(self.n, self.m - self.k)
         if hi > lo:
             i = torch.arange(lo, hi, device="cpu")
@@ -193,7 +188,7 @@ class Diag(Construction):
         return (len(self.values), len(self.values))
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        out = _f64(shape)
+        out = f64_zeros(shape)
         i = torch.arange(len(self.values), device="cpu")
         out[i, i] = torch.tensor(self.values, dtype=torch.float64, device="cpu")
         return out
@@ -235,7 +230,7 @@ class OneHot(Construction):
         return (self.length,)
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        out = _f64(shape)
+        out = f64_zeros(shape)
         out[self.index] = 1.0
         return out
 
@@ -268,7 +263,7 @@ class Permutation(Construction):
         return (len(self.perm), len(self.perm))
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        out = _f64(shape)
+        out = f64_zeros(shape)
         out[
             torch.arange(len(self.perm), device="cpu"),
             torch.tensor(self.perm, dtype=torch.int64, device="cpu"),

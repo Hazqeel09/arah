@@ -51,7 +51,7 @@ from __future__ import annotations
 
 import math
 import operator
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -70,7 +70,7 @@ from arah.errors import (
     RegionError,
 )
 from arah.recipe._cast import CAST_SCRATCH_BYTES, cast
-from arah.recipe.base import Construction, ImportResolver, check_shape, node_count
+from arah.recipe.base import Construction, ImportResolver, check_shape, node_count, walk
 from arah.recipe.base import from_json as construction_from_json
 from arah.recipe.base import to_json as construction_to_json
 from arah.recipe.cost import EvalBudget, EvalCost
@@ -349,6 +349,10 @@ class Recipe(_CanonicalEq):
         """
         return not self.flags
 
+    def nodes(self) -> Iterator[Construction]:
+        """Every construction node of the base, then of each overlay, pre-order."""
+        return walk(self.base, *(o.construction for o in self.overlays))
+
     def free_constants(self) -> tuple[float, ...]:
         """Every authored float: the base's, then each overlay's, in order."""
         out = list(self.base.free_constants())
@@ -586,7 +590,7 @@ class Recipe(_CanonicalEq):
         """
         return _guard("<recipe>", lambda: _recipe_from_json(d, resolve_import))
 
-    def digest(self) -> str:
+    def json_digest(self) -> str:
         """sha256 hex digest of the canonical JSON of :meth:`to_json`."""
         return canonical_digest(self.to_json())
 

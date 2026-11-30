@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import random
-import time
 from fractions import Fraction
 
 import mpmath
@@ -117,12 +116,14 @@ def test_dft_matches_numpy_fft_1_to_64(norm: str) -> None:
         np.testing.assert_allclose(re + 1j * im, ref, rtol=0, atol=8 * n * eps)
 
 
-def test_dft_4096_is_fast() -> None:
+def test_dft_trig_is_per_residue_not_per_entry() -> None:
+    """dft computes one correctly rounded cos/sin per reduced residue, never per entry: an
+    operation count (a per-entry regression would make n * n calls and take minutes)."""
     from arah.recipe import _crtrig
 
+    n = 1024
     _crtrig._cos_sin_reduced_turn.cache_clear()
-    t0 = time.perf_counter()
-    dft(4096, "real").evaluate((4096, 4096))
-    # About 0.3 s on a desktop; the bound is generous so slow CI does not flake. It still
-    # catches a regression to per-entry (rather than per-residue) trig, which takes minutes.
-    assert time.perf_counter() - t0 < 10.0
+    dft(n, "real").evaluate((n, n))
+    info = _crtrig._cos_sin_reduced_turn.cache_info()
+    assert info.misses <= n
+    assert info.hits + info.misses <= n

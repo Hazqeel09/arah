@@ -15,7 +15,6 @@ import copy
 import hashlib
 import inspect
 import math
-import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, InitVar, dataclass, field
@@ -27,6 +26,8 @@ import torch
 from arah import tensor_id
 from arah._canonical import canonical_dumps
 from arah._nan import canonicalize_nan
+from arah._util import HEX64_RE, safe_repr
+from arah.basis import text_problem
 from arah.errors import ArahError, CanonicalFormError, CanonicalTypeError, RecipeError
 from arah.recipe.base import (
     Construction,
@@ -46,12 +47,10 @@ __all__ = [
     "Imported",
     "from_function",
     "imported",
-    "register_function",
     "registered_functions",
     "weight_function",
 ]
 
-_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _KWARGS_MAX_DEPTH = 32
 _EXACT_INT_LIMIT = 2**53
 # 64-bit integer dtypes can hold values float64 cannot represent; narrower ones cannot.
@@ -94,7 +93,7 @@ def _kwarg_value(v: object, field: str, strict: bool, depth: int) -> Any:
     raise FieldError(
         field,
         f"{field} must be canonical-JSON data (None, bool, int, float, str, list, dict with "
-        f"str keys), got {type(v).__name__} {v!r}",
+        f"str keys), got {type(v).__name__} {safe_repr(v)}",
     )
 
 
@@ -151,7 +150,7 @@ def _check_pinnable(fn: object) -> tuple[str, str]:
     if not inspect.isfunction(fn):
         raise RecipeError(
             f"weight functions must be plain Python functions defined at module level; "
-            f"{fn!r} is a {type(fn).__name__} with no readable source"
+            f"{safe_repr(fn)} is a {type(fn).__name__} with no readable source"
         )
     module, qualname = fn.__module__, fn.__qualname__
     code = fn.__code__
@@ -205,10 +204,6 @@ def weight_function[F: Callable[..., Any]](fn: F) -> F:
             return fn
         _FUNCTIONS[key] = (fn, _source_sha256(fn, key))
     return fn
-
-
-register_function = weight_function
-"""Alias of :func:`weight_function`."""
 
 
 def registered_functions() -> tuple[str, ...]:
@@ -355,7 +350,7 @@ class FromFunction(Construction):
             if type(v) is not str or not v:
                 raise r.error(key, f"must be a non-empty string, got {type(v).__name__} {v!r}")
             strs[key] = v
-        if not _SHA256_RE.fullmatch(strs["source_sha256"]):
+        if not HEX64_RE.fullmatch(strs["source_sha256"]):
             raise r.error("source_sha256", "must be 64 lowercase hex characters")
         shape = r.get_int_list("shape")
         try:
@@ -396,13 +391,10 @@ class FromFunction(Construction):
 
 
 def _check_source(source: object) -> str:
-    if type(source) is not str or not source:
-        raise FieldError("source", f"imported source must be a non-empty string, got {source!r}")
-    try:
-        source.encode("utf-8")
-    except UnicodeEncodeError:
-        raise FieldError("source", "imported source contains a lone surrogate") from None
-    return source
+    problem = text_problem(source)
+    if problem is not None:
+        raise FieldError("source", f"imported source {problem}")
+    return str(source)
 
 
 def _check_exact(t: torch.Tensor, what: str) -> None:
@@ -601,7 +593,7 @@ class Imported(Construction):
     @classmethod
     def _from_params(cls, r: ParamReader) -> dict[str, Any]:
         dg = r.raw("digest")
-        if type(dg) is not str or not _SHA256_RE.fullmatch(dg):
+        if type(dg) is not str or not HEX64_RE.fullmatch(dg):
             raise r.error("digest", f"must be 64 lowercase hex characters, got {dg!r}")
         raw_spec = r.raw("spec")
         if type(raw_spec) is not dict:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+from typing import Any
 
 import pytest
 import torch
@@ -809,26 +810,40 @@ def test_install_record_requires_root_containing_owner() -> None:
     assert records(lin) == {}
 
 
-def _author_all(n: int) -> float:
-    import time
+def test_batch_authoring_is_linear(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One batch walks the model once and materializes each entry once, whatever its size
+    (operation counts, not wall-clock time)."""
+    from arah import module as module_mod
 
-    m = nn.Module()
-    for i in range(n):
-        m.register_parameter(f"p{i}", nn.Parameter(torch.zeros(1)))
-    decl = weight(zeros(), why="off", author="alice", shape=(1,))
-    start = time.perf_counter()
-    author(m, {f"p{i}": decl for i in range(n)})
-    elapsed = time.perf_counter() - start
-    assert len(records(m)) == n
-    return elapsed
+    walks = [0]
+    real_index = module_mod._slot_index
 
+    def counting_index(root: nn.Module) -> module_mod._SlotIndex:
+        walks[0] += 1
+        return real_index(root)
 
-def test_batch_authoring_is_linear() -> None:
-    _author_all(500)  # warm up
-    small = _author_all(5_000)
-    large = _author_all(20_000)
-    # linear predicts 4x, quadratic 16x; the bound leaves room for timing noise
-    assert large / small <= 9, (small, large)
+    monkeypatch.setattr(module_mod, "_slot_index", counting_index)
+    for n in (500, 5_000):
+        m = nn.Module()
+        for i in range(n):
+            m.register_parameter(f"p{i}", nn.Parameter(torch.zeros(1)))
+        decl = weight(zeros(), why="off", author="alice", shape=(1,))
+        calls = [0]
+        real = Recipe.materialize
+
+        def counting(
+            self: Recipe, *, budget: object = None, _real: Any = real, _calls: list[int] = calls
+        ) -> torch.Tensor:
+            _calls[0] += 1
+            return _real(self, budget=budget)  # type: ignore[no-any-return]
+
+        monkeypatch.setattr(Recipe, "materialize", counting)
+        walks[0] = 0
+        author(m, {f"p{i}": decl for i in range(n)})
+        monkeypatch.setattr(Recipe, "materialize", real)
+        assert walks[0] == 1
+        assert calls[0] == n
+        assert len(records(m)) == n
 
 
 def test_tie_correctness_after_structural_changes() -> None:

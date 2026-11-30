@@ -71,7 +71,7 @@ import shutil
 import stat
 import struct
 import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -86,6 +86,7 @@ import arah
 from arah import tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
 from arah._fpenv import exact_fp
+from arah._util import HEX64_RE
 from arah.drift import _live, _record_sites, drift
 from arah.errors import (
     ArahError,
@@ -107,7 +108,7 @@ from arah.module import (
     check_record_json,
     origin_summary,
 )
-from arah.recipe import Construction, EvalBudget, FromFunction, ImportCache, Imported, Recipe
+from arah.recipe import EvalBudget, FromFunction, ImportCache, Imported, Recipe
 from arah.recipe.base import MAX_RANK
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
@@ -141,7 +142,6 @@ _MAX_NAME = 4096
 _MAX_BYTES = 2**63 - 1
 
 _NAME_RE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*")
-_HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 _FN_KEY_RE = re.compile(rf"{_IDENT}(?:\.{_IDENT})*:{_IDENT}(?:\.{_IDENT})*")
 _CLASS_RE = re.compile(r"[^\s:]+:[^\s:]+")
@@ -263,7 +263,7 @@ def _st_dtype(dtype: torch.dtype, where: str) -> str:
 
 
 def _hex64(v: object, where: str) -> str:
-    if type(v) is not str or not _HEX64_RE.fullmatch(v):
+    if type(v) is not str or not HEX64_RE.fullmatch(v):
         raise _fail(where, f"must be 64 lowercase hex characters, got {v!r}")
     return v
 
@@ -521,14 +521,6 @@ def _model_schema(
     return schema, groups
 
 
-def _nodes(recipe: Recipe) -> Iterator[Construction]:
-    todo: list[Construction] = [recipe.base, *(o.construction for o in recipe.overlays)]
-    while todo:  # iterative: trees are bounded by MAX_NODES
-        node = todo.pop()
-        yield node
-        todo.extend(node.children())
-
-
 def _fn_key(node: FromFunction) -> str:
     p = node.params()
     return f"{p['module']}:{p['qualname']}"
@@ -576,16 +568,7 @@ def _looks_like_checkpoint(p: Path) -> bool:
     return True
 
 
-def _byte_chunks(t: torch.Tensor) -> Iterator[memoryview]:
-    """The tensor's raw little-endian bytes in row-major chunks, copied to the CPU per chunk."""
-    x = t.detach()
-    step = max(1, tensor_id.CHUNK_BYTES // x.element_size())
-    for piece in tensor_id._pieces(x, step):
-        chunk = piece.cpu().contiguous()
-        if chunk.stride(-1) != 1:  # size-1 views can keep a stray stride
-            chunk = chunk.clone(memory_format=torch.contiguous_format)
-        yield memoryview(chunk.view(torch.uint8).numpy())
-
+_byte_chunks = tensor_id.byte_chunks  # the one chunked-bytes walk (digest uses it too)
 
 _Entry = tuple[str, Callable[[], torch.Tensor], str]
 
@@ -658,6 +641,10 @@ def _write_weights(path: Path, entries: list[_Entry]) -> str:
         f.flush()
         os.fsync(f.fileno())
     return h.hexdigest()
+
+
+def _manifest_bytes(manifest: Manifest) -> bytes:
+    return canonical_dumps(manifest.to_json()).encode("utf-8")
 
 
 def _write_bytes(path: Path, data: bytes) -> None:
@@ -781,12 +768,24 @@ def save(
         )
     manifest_fields, entries = _save_plan(model)
     manifest_fields["unchecked_allowed"] = tuple(sorted(allowed))
+    # The weights digest is 64 hex characters whatever it turns out to be, so the manifest's
+    # size is known before anything is written: refuse a checkpoint load() would refuse.
+    size = len(_manifest_bytes(Manifest(**manifest_fields, weights_sha256="0" * 64)))
+    if size > MANIFEST_MAX_BYTES:
+        raise CheckpointError(
+            f"cannot save: {MANIFEST_FILE} would be {size} bytes, more than "
+            f"MANIFEST_MAX_BYTES = {MANIFEST_MAX_BYTES}, so load() would refuse it; nothing was "
+            "written",
+            code="checkpoint.manifest_too_large",
+            hint="move large literals into imported tensors (stored in the weights file) or "
+            "split the model",
+        )
     tmp = parent / f".{target.name}.arah-tmp-{secrets.token_hex(8)}"
     try:
         os.mkdir(tmp)
         sha = _write_weights(tmp / WEIGHTS_FILE, entries)
         manifest = Manifest(**manifest_fields, weights_sha256=sha)
-        _write_bytes(tmp / MANIFEST_FILE, canonical_dumps(manifest.to_json()).encode("utf-8"))
+        _write_bytes(tmp / MANIFEST_FILE, _manifest_bytes(manifest))
         _fsync_dir(tmp)
         aside = _install(tmp, target, overwrite)
     except OSError as exc:
@@ -829,7 +828,7 @@ def _save_plan(model: nn.Module) -> tuple[dict[str, Any], list[_Entry]]:
                 f"cannot save: {name!r} is registered as a {g.first.kind} but recorded as a "
                 f"{rec.kind}; register the tensor in one way only"
             )
-        for node in _nodes(rec.recipe):
+        for node in rec.recipe.nodes():
             if isinstance(node, Imported):
                 blobs.setdefault(node.tensor_digest, node)
             elif isinstance(node, FromFunction):
@@ -958,11 +957,20 @@ def _compare_schema(saved: dict[str, dict[str, Any]], live: dict[str, dict[str, 
         )
     for name, m in live.items():  # model order
         s = saved[name]
-        for key in ("kind", "dtype"):
-            if s[key] != m[key]:
-                raise CheckpointError(
-                    f"{name!r}: {key} differs: checkpoint {s[key]!r}, model {m[key]!r}"
-                )
+        if s["kind"] != m["kind"]:
+            raise CheckpointError(
+                f"{name!r}: kind differs: checkpoint {s['kind']!r}, model {m['kind']!r}",
+                code="checkpoint.mismatch",
+                path=name,
+            )
+        if s["dtype"] != m["dtype"]:
+            raise CheckpointError(
+                f"{name!r}: dtype differs: checkpoint {s['dtype']!r}, model {m['dtype']!r}",
+                code="checkpoint.mismatch",
+                path=name,
+                hint=f"if the checkpoint was saved after arah.cast(model, torch.{s['dtype']}), "
+                f"call arah.cast(model, torch.{s['dtype']}) on this model first, then load",
+            )
         if s["shape"] != m["shape"]:
             raise CheckpointError(
                 f"{name!r}: shape differs: checkpoint {tuple(s['shape'])}, model "
@@ -1159,7 +1167,7 @@ def _check_records(
                 f"{where}.recipe",
                 f"writes {recipe.spec.to_json()} but the tensor is {spec.to_json()}",
             )
-        for node in _nodes(recipe):
+        for node in recipe.nodes():
             if isinstance(node, Imported):
                 used.add(node.tensor_digest)
             elif isinstance(node, FromFunction):

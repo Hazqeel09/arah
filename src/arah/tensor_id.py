@@ -28,13 +28,13 @@ import numpy as np
 import torch
 
 from arah._canonical import canonical_dumps
+from arah._util import MAX_DIM
 from arah.errors import RecipeError, UnsupportedPlatformError
 
 CHUNK_BYTES = 16 * 1024 * 1024
 """Maximum bytes hashed per chunk (tests may monkeypatch this)."""
 
 _VERSION = "arah-tensor-v1"
-_MAX_DIM = 2**63 - 1
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "float16": torch.float16,
@@ -102,7 +102,7 @@ class TensorSpec:
                     f"shape entries must be non-negative ints (not bool), got {self.shape!r}"
                 )
             v = int(d)
-            if v < 0 or v > _MAX_DIM:
+            if v < 0 or v > MAX_DIM:
                 raise RecipeError(f"shape entries must be in [0, 2**63 - 1], got {self.shape!r}")
             dims.append(v)
         object.__setattr__(self, "shape", tuple(dims))
@@ -174,6 +174,32 @@ def _pieces(x: torch.Tensor, step: int) -> Iterator[torch.Tensor]:
             yield from _pieces(x[i], step)
 
 
+def chunks(t: torch.Tensor) -> Iterator[torch.Tensor]:
+    """1-D pieces of ``t`` (detached) in row-major order, each about :data:`CHUNK_BYTES`
+    (at least one element), without materializing the whole tensor."""
+    x = t.detach()
+    yield from _pieces(x, max(1, CHUNK_BYTES // x.element_size()))
+
+
+def byte_chunks(t: torch.Tensor) -> Iterator[memoryview]:
+    """The raw little-endian bytes of ``t``'s values in row-major order, one chunk of about
+    :data:`CHUNK_BYTES` at a time (copied to the CPU per chunk). Lazy conjugate/negation
+    views are resolved and complex values interleaved (real, imag), as the digest layout
+    says; this is what :func:`digest` hashes and what checkpoints write."""
+    x = t.detach()
+    if x.is_conj():
+        x = x.resolve_conj()
+    if x.is_neg():
+        x = x.resolve_neg()
+    for piece in chunks(x):
+        chunk = piece.cpu().contiguous()
+        if chunk.stride(-1) != 1:  # size-1 views can keep a stray stride and still be "contiguous"
+            chunk = chunk.clone(memory_format=torch.contiguous_format)
+        if chunk.is_complex():
+            chunk = torch.view_as_real(chunk)
+        yield memoryview(chunk.view(torch.uint8).numpy())
+
+
 def digest(t: torch.Tensor) -> str:
     """Return the 64-char hex sha256 digest of ``t`` (see module docstring for the layout)."""
     if sys.byteorder != "little":
@@ -181,23 +207,10 @@ def digest(t: torch.Tensor) -> str:
             f"arah tensor digests require a little-endian host; this host is {sys.byteorder}-endian"
         )
     _check_supported(t)
-    name = dtype_name(t.dtype)
-    shape = list(t.shape)
-    x = t.detach()
-    if x.is_conj():
-        x = x.resolve_conj()
-    if x.is_neg():
-        x = x.resolve_neg()
-    header = canonical_dumps([_VERSION, name, shape, "le"]).encode("utf-8")
+    header = canonical_dumps([_VERSION, dtype_name(t.dtype), list(t.shape), "le"])
     h = hashlib.sha256()
-    h.update(header)
+    h.update(header.encode("utf-8"))
     h.update(b"\n")
-    step = max(1, CHUNK_BYTES // x.element_size())
-    for piece in _pieces(x, step):
-        chunk = piece.cpu().contiguous()
-        if chunk.stride(-1) != 1:  # size-1 views can keep a stray stride and still be "contiguous"
-            chunk = chunk.clone(memory_format=torch.contiguous_format)
-        if chunk.is_complex():
-            chunk = torch.view_as_real(chunk)
-        h.update(memoryview(chunk.view(torch.uint8).numpy()))
+    for chunk in byte_chunks(t):
+        h.update(chunk)
     return h.hexdigest()

@@ -271,8 +271,8 @@ def test_transcendental_flags() -> None:
     # Correctly rounded in pure Python: portable, so not transcendental.
     assert Givens.transcendental is False
     assert Dft.transcendental is False
-    assert givens(3, 0, 1, 0.5).rebuild_bit_exact
-    assert dft(4, "imag").rebuild_bit_exact
+    assert givens(3, 0, 1, 0.5).portable
+    assert dft(4, "imag").portable
     assert Block.transcendental is False
     assert Kron.transcendental is False
     assert Imported.transcendental is False

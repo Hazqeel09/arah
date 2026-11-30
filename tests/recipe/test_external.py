@@ -24,7 +24,6 @@ from arah.recipe import (
     from_function,
     from_json,
     imported,
-    register_function,
     registered_functions,
     to_json,
     weight_function,
@@ -159,7 +158,6 @@ def test_from_function_requires_registration() -> None:
         from_function(_funcs.unregistered, (1,))
     assert f"{_funcs.__name__}:ramp" in registered_functions()
     assert f"{_funcs.__name__}:unregistered" not in registered_functions()
-    assert register_function is weight_function
 
 
 def test_weight_function_reregistration_latest_wins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -326,15 +324,15 @@ def test_from_function_user_code_flag() -> None:
     plain = eye(2) + imported(torch.ones(2, 2), "x")
     assert not plain.contains_user_code
     assert not plain.contains_transcendental
-    assert plain.rebuild_bit_exact
+    assert plain.portable
     user = eye(2) + from_function(_funcs.constant, (2, 2), value=1.0)
     assert user.contains_user_code
     assert not user.contains_transcendental
-    assert not user.rebuild_bit_exact
+    assert not user.portable
     trans = 2.0 * (eye(3) + Libm())
     assert trans.contains_transcendental
     assert not trans.contains_user_code
-    assert not trans.rebuild_bit_exact
+    assert not trans.portable
 
 
 # --------------------------------------------------------------------------- imported

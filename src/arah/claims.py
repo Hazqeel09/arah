@@ -278,10 +278,24 @@ class Claim:
 
 
 def speculative(
-    statement: str, exactness: Exactness | str, evidence: Sequence[Mapping[str, Any]] = ()
+    statement: str,
+    exactness: Exactness | str,
+    evidence: Sequence[Mapping[str, Any]] = (),
+    *,
+    error_bound: float | None = None,
 ) -> Claim:
-    """A speculative claim: stated, with no support yet."""
-    return Claim(statement, exactness, Status.speculative, None, _encode_evidence(evidence))  # type: ignore[arg-type]
+    """A speculative claim: stated, with no support yet.
+
+    An ``approximate`` one needs ``error_bound`` (a finite number > 0), like
+    :func:`approximate`; the other exactness kinds take none.
+    """
+    return Claim(
+        statement,
+        exactness,  # type: ignore[arg-type]  # coerced and validated by Claim
+        Status.speculative,
+        error_bound,
+        _encode_evidence(evidence),
+    )
 
 
 def exact(statement: str, evidence: Sequence[Mapping[str, Any]] = ()) -> Claim:

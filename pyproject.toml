@@ -6,12 +6,40 @@ build-backend = "hatchling.build"
 name = "arah"
 version = "0.1.0"
 description = "A layer on PyTorch for models whose weights are written, not trained."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Hazqeel09" }]
 requires-python = ">=3.12"
+keywords = [
+    "pytorch",
+    "neural networks",
+    "weight programming",
+    "provenance",
+    "reproducibility",
+    "interpretability",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
     "torch>=2.9",
     "numpy>=2.1",
     "safetensors>=0.8",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Hazqeel09/arah"
+Repository = "https://github.com/Hazqeel09/arah"
 
 [dependency-groups]
 brand = [
@@ -28,6 +56,15 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/arah"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "docs/superpowers",
+    ".superpowers",
+    "assets/fonts",
+    "scripts",
+    ".claude",
+]
 
 [tool.ruff]
 line-length = 100

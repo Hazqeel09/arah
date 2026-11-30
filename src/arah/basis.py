@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from arah.claims import Claim
 from arah.errors import AuthoringError
 
-__all__ = ["Basis", "check_basis", "check_claims", "check_text"]
+__all__ = ["Basis", "check_basis", "check_claims", "check_text", "text_problem"]
 
 
 class Basis(enum.StrEnum):
@@ -31,21 +31,30 @@ class Basis(enum.StrEnum):
     author_choice = "author_choice"
 
 
-def check_text(value: object, what: str) -> str:
-    """``value`` if it is a string with a non-blank character, valid as UTF-8, else raise
-    :class:`~arah.errors.AuthoringError` naming ``what``. The text is kept verbatim."""
+def text_problem(value: object) -> str | None:
+    """Why ``value`` is not acceptable free text (a string with a non-blank character, valid
+    as UTF-8), as a message fragment, or None if it is."""
     if not isinstance(value, str):
-        raise AuthoringError(f"{what} must be a non-empty string, got {type(value).__name__}")
+        return f"must be a non-empty string, got {type(value).__name__}"
     if not value.strip():
-        raise AuthoringError(
-            f"{what} must not be empty or whitespace: every written weight and edit records "
-            "why it was made and who made it"
+        return (
+            "must not be empty or whitespace: every written weight and edit records why it "
+            "was made and who made it"
         )
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
-        raise AuthoringError(f"{what} contains a lone surrogate; it must be valid UTF-8") from None
-    return value
+        return "contains a lone surrogate; it must be valid UTF-8"
+    return None
+
+
+def check_text(value: object, what: str) -> str:
+    """``value`` if it is acceptable free text (:func:`text_problem`), else raise
+    :class:`~arah.errors.AuthoringError` naming ``what``. The text is kept verbatim."""
+    problem = text_problem(value)
+    if problem is not None:
+        raise AuthoringError(f"{what} {problem}")
+    return str(value)
 
 
 def check_basis(

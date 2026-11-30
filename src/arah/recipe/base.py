@@ -16,7 +16,7 @@ Contracts every construction obeys:
   are flagged per kind: ``transcendental`` kinds would use the platform math library (no
   built-in kind does: ``givens`` and ``dft`` use correctly rounded pure-Python cos/sin)
   and ``user_code`` kinds run user functions; a rebuild is guaranteed bit-exact only for
-  trees with neither flag (:attr:`Construction.rebuild_bit_exact`).
+  trees with neither flag (:attr:`Construction.portable`).
 * **Equality.** Two constructions are equal iff their canonical JSON is identical: equal
   structure and bit-identical floats (``0.0 != -0.0``; every NaN equals every NaN, matching
   the canonical JSON NaN policy). Constructions are hashable.
@@ -43,6 +43,7 @@ import torch
 from arah._canonical import canonical_dumps
 from arah._fpenv import exact_fp
 from arah._nan import canonicalize_nan
+from arah._util import MAX_DIM, safe_repr
 from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
 from arah.recipe.cost import EvalCost
 
@@ -70,6 +71,7 @@ __all__ = [
     "register",
     "registered_kinds",
     "to_json",
+    "walk",
 ]
 
 ImportResolver = Callable[[str], torch.Tensor]
@@ -89,7 +91,6 @@ they occur (so ``c = c + c`` repeated is rejected). Equality, hashing, ``to_json
 ``evaluate`` are linear in this count; 65536 nodes keeps canonical JSON to a few MB and
 small-tensor evaluation to about a second, far beyond any readable authored recipe."""
 
-_MAX_DIM = 2**63 - 1
 _KIND_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 _REGISTRY: dict[str, type[Construction]] = {}
 
@@ -117,12 +118,12 @@ def _is_bool(value: object) -> bool:
 def check_int(value: object, field: str, *, minimum: int | None = None) -> int:
     """Coerce ``value`` to a plain ``int`` (numpy ints allowed, bool rejected)."""
     if _is_bool(value):
-        raise FieldError(field, f"{field} must be an integer, got bool {value!r}")
+        raise FieldError(field, f"{field} must be an integer, got bool {value}")
     try:
         i = operator.index(value)  # type: ignore[arg-type]
     except TypeError:
         raise FieldError(
-            field, f"{field} must be an integer, got {type(value).__name__} {value!r}"
+            field, f"{field} must be an integer, got {type(value).__name__} {safe_repr(value)}"
         ) from None
     if minimum is not None and i < minimum:
         raise FieldError(field, f"{field} must be >= {minimum}, got {i}")
@@ -159,7 +160,7 @@ def _check_float(value: object, field: str) -> float:
         i = operator.index(value)  # type: ignore[arg-type]
     except TypeError:
         raise FieldError(
-            field, f"{field} must be a real number, got {type(value).__name__} {value!r}"
+            field, f"{field} must be a real number, got {type(value).__name__} {safe_repr(value)}"
         ) from None
     try:
         f = float(i)
@@ -182,7 +183,7 @@ def _as_list(value: object, field: str) -> list[object]:
     if isinstance(value, list | tuple | range):
         return list(value)
     raise FieldError(
-        field, f"{field} must be a list or tuple, got {type(value).__name__} {value!r}"
+        field, f"{field} must be a list or tuple, got {type(value).__name__} {safe_repr(value)}"
     )
 
 
@@ -206,7 +207,7 @@ def check_shape(value: object, field: str = "shape") -> Shape:
     n = 1
     for d in dims:
         n *= d
-        if d > _MAX_DIM or n > _MAX_DIM:
+        if d > MAX_DIM or n > MAX_DIM:
             raise FieldError(field, f"{field} {dims} has more elements than int64 can count")
     return dims
 
@@ -219,7 +220,7 @@ def check_child(value: object, field: str) -> Construction:
     """
     if not isinstance(value, Construction):
         raise FieldError(
-            field, f"{field} must be a Construction, got {type(value).__name__} {value!r}"
+            field, f"{field} must be a Construction, got {type(value).__name__} {safe_repr(value)}"
         )
     return value
 
@@ -231,6 +232,16 @@ def _child_items(value: object, field: str) -> Iterator[tuple[str, Construction]
     elif isinstance(value, tuple | list):
         for i, v in enumerate(value):
             yield from _child_items(v, f"{field}[{i}]")
+
+
+def walk(*roots: Construction) -> Iterator[Construction]:
+    """Every node of the trees under ``roots``, pre-order (shared subtrees once per
+    occurrence). Iterative, so any depth is safe; trees are bounded by :data:`MAX_NODES`."""
+    todo: list[Construction] = list(reversed(roots))
+    while todo:
+        node = todo.pop()
+        yield node
+        todo.extend(reversed(node.children()))
 
 
 def _tree_stats(c: Construction) -> tuple[int, int]:
@@ -431,13 +442,9 @@ class Construction(ABC):
     def _tree_flags(self) -> tuple[bool, bool]:
         cached = self.__dict__.get("_arah_flags")
         if cached is None:
-            trans, user = False, False
-            todo: list[Construction] = [self]
-            while todo:  # iterative: bounded by MAX_NODES, no recursion
-                node = todo.pop()
-                trans = trans or node.transcendental
-                user = user or node.user_code
-                todo.extend(node.children())
+            nodes = list(walk(self))
+            trans = any(n.transcendental for n in nodes)
+            user = any(n.user_code for n in nodes)
             cached = (trans, user)
             object.__setattr__(self, "_arah_flags", cached)
         return (bool(cached[0]), bool(cached[1]))
@@ -453,7 +460,7 @@ class Construction(ABC):
         return self._tree_flags()[1]
 
     @property
-    def rebuild_bit_exact(self) -> bool:
+    def portable(self) -> bool:
         """True if re-evaluating this tree anywhere is guaranteed bit-identical.
 
         Only trees with neither flag carry the guarantee: ``transcendental`` values depend on
@@ -608,7 +615,7 @@ def register[C: type[Construction]](cls: C) -> C:
     lowercase snake_case string not already registered.
     """
     if not (isinstance(cls, type) and issubclass(cls, Construction)):
-        raise RecipeError(f"register needs a Construction subclass, got {cls!r}")
+        raise RecipeError(f"register needs a Construction subclass, got {safe_repr(cls)}")
     params = cls.__dict__.get("__dataclass_params__")
     if params is None or not params.frozen:
         raise RecipeError(
