@@ -145,7 +145,56 @@ _Entries = dict[int, list[tuple[_HookDict, int]]]
 """``id(param) -> [(torch's hook dict, hook id), ...]``: what removes a parameter's hooks."""
 
 
-class Tracker:
+class _GradCounts:
+    """Gradient-hook counters, updated from autograd threads under a lock.
+
+    The one counting sink of arah's gradient detection: :class:`Tracker` is one (counts
+    since the last commit), and :func:`arah.training_free.certify_training_free` uses a
+    bare one for the duration of a single call. :func:`_install` hooks a parameter into
+    either kind."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._accumulate = 0
+        self._tensor = 0
+
+    @property
+    def accumulate_events(self) -> int:
+        """Post-accumulate-grad hook calls since the last commit (``backward()`` only;
+        diagnostics, never recorded)."""
+        with self._lock:
+            return self._accumulate
+
+    @property
+    def tensor_hook_events(self) -> int:
+        """Tensor-hook calls since the last commit: one per parameter per gradient
+        computation (``backward()`` and ``autograd.grad``)."""
+        with self._lock:
+            return self._tensor
+
+    def _bump_accumulate(self) -> None:
+        with self._lock:
+            self._accumulate += 1
+
+    def _bump_tensor(self) -> None:
+        with self._lock:
+            self._tensor += 1
+
+    def reset_gradient_counters(self) -> None:
+        """Zero the hook counters (only after a successful commit; ``.grad`` is kept)."""
+        with self._lock:
+            self._accumulate = 0
+            self._tensor = 0
+
+
+def _present_grads(model: nn.Module) -> list[str]:
+    """Sorted names of ``model``'s parameters that have a ``.grad`` now: the second half of
+    the gradient evidence (next to the hooks), shared by :func:`gradient_info` and
+    :func:`arah.training_free.certify_training_free`."""
+    return sorted(n for n, p in model.named_parameters() if p.grad is not None)
+
+
+class Tracker(_GradCounts):
     """A model's link to a store branch (see the module docstring).
 
     * ``store`` and ``branch``: where commits go; ``head``: the branch's commit the model
@@ -175,16 +224,14 @@ class Tracker:
         committed: dict[str, tuple[WeightRecord, str]],
         model: _ModelRef,
     ) -> None:
+        super().__init__()  # the counters and their lock
         self._store = store
         self.branch = branch
         self.head = head
         self.committed = committed
         self.dirty = False
         self.model = model
-        self._lock = threading.Lock()  # the counters
         self._sync_lock = threading.Lock()  # the hook tables (forward may run in threads)
-        self._accumulate = 0
-        self._tensor = 0
         # id(param) -> weak reference to the hooked param
         self._params: dict[int, weakref.ref[torch.Tensor]] = {}
         # id(param) -> where its hooks live; shared with the model's finalizer, which holds
@@ -217,20 +264,6 @@ class Tracker:
         return self._store
 
     @property
-    def accumulate_events(self) -> int:
-        """Post-accumulate-grad hook calls since the last commit (``backward()`` only;
-        diagnostics, never recorded)."""
-        with self._lock:
-            return self._accumulate
-
-    @property
-    def tensor_hook_events(self) -> int:
-        """Tensor-hook calls since the last commit: one per parameter per gradient
-        computation (``backward()`` and ``autograd.grad``)."""
-        with self._lock:
-            return self._tensor
-
-    @property
     def hook_events(self) -> int:
         """What a commit records as ``hook_events``: :attr:`tensor_hook_events`."""
         return self.tensor_hook_events
@@ -241,14 +274,6 @@ class Tracker:
         return len(self._entries)
 
     # ---- hooks
-
-    def _bump_accumulate(self) -> None:
-        with self._lock:
-            self._accumulate += 1
-
-    def _bump_tensor(self) -> None:
-        with self._lock:
-            self._tensor += 1
 
     def sync_hooks(self, model: nn.Module, *, prune: bool = True) -> None:
         """Hook every ``nn.Parameter`` of ``model`` that requires grad and has no hooks
@@ -269,7 +294,7 @@ class Tracker:
                 if live.get(pid) is not self._params[pid]():
                     _remove_entries({pid: self._entries.pop(pid)})
                     del self._params[pid]
-            me = weakref.ref(self)
+            me: weakref.ref[_GradCounts] = weakref.ref(self)
             for pid, p in live.items():
                 if not p.requires_grad:
                     continue
@@ -321,12 +346,6 @@ class Tracker:
             )
         return model
 
-    def reset_gradient_counters(self) -> None:
-        """Zero the hook counters (only after a successful commit; ``.grad`` is kept)."""
-        with self._lock:
-            self._accumulate = 0
-            self._tensor = 0
-
     def mark_committed(
         self,
         model: nn.Module,
@@ -364,10 +383,10 @@ class _SyncHook:
         return (_SyncHook, (None,))
 
 
-def _install(p: nn.Parameter, tracker: weakref.ref[Tracker]) -> list[RemovableHandle]:
+def _install(p: nn.Parameter, tracker: weakref.ref[_GradCounts]) -> list[RemovableHandle]:
     """Hook ``p`` for ``tracker`` (post-accumulate hook, then tensor hook); the hooks hold
-    the tracker weakly (they never keep the model or tracker alive) and never change the
-    gradient."""
+    the counters weakly (they never keep the model or tracker alive) and never change the
+    gradient. ``tracker`` is a :class:`Tracker` or a bare :class:`_GradCounts`."""
 
     def on_accumulate(_p: torch.Tensor) -> None:
         t = tracker()
@@ -510,7 +529,7 @@ def gradient_info(tracker: Tracker, model: nn.Module, *, declared_note: str | No
             path="declared_note",
             hint="describe how gradients were used, or pass None",
         )
-    present = sorted(n for n, p in model.named_parameters() if p.grad is not None)
+    present = _present_grads(model)
     events = tracker.hook_events
     if events > 0 or present:
         label = "detected"

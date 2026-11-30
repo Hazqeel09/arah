@@ -19,7 +19,7 @@ dtype that differs from the recipe's is always drift.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -95,6 +95,15 @@ def drift_report(model: nn.Module, *, full: bool = True) -> list[DriftEntry]:
     Any other case, and every case with ``full=True``, compares the content digest
     (``value``), refreshing the baseline when it matches.
     """
+    return _drift_report(model, full=full, digests=None)
+
+
+def _drift_report(
+    model: nn.Module, *, full: bool, digests: Mapping[int, str] | None
+) -> list[DriftEntry]:
+    """:func:`drift_report`, reusing ``digests`` (``id(tensor) -> digest``) computed by the
+    caller for these very tensor objects, still alive and unchanged since, instead of
+    hashing them again (:func:`arah.training_free.certify_training_free`'s single pass)."""
     out: list[DriftEntry] = []
     seen: set[str] = set()
 
@@ -121,7 +130,8 @@ def drift_report(model: nn.Module, *, full: bool = True) -> list[DriftEntry]:
             and t.data_ptr() == base.data_ptr
         ):
             continue
-        d = digest(t)
+        known = None if digests is None else digests.get(id(t))
+        d = known if known is not None else digest(t)
         if d != rec.value_digest:
             add(name, "value")
             continue
