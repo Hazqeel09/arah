@@ -87,10 +87,10 @@ def test_overlay_last_wins() -> None:
     expect[0:2, 0:2] = 1.0
     expect[1, 1] = 2.0
     assert torch.equal(out, expect)
-    assert r.blame((1, 1)) is r.overlays[1]
-    assert r.blame((0, 1)) is r.overlays[0]
+    assert r.blame((1, 1)) == (1, r.overlays[1])
+    assert r.blame((0, 1)) == (0, r.overlays[0])
     assert r.blame((2, 2)) is None
-    assert r.blame((-2, -2)) is r.overlays[1]
+    assert r.blame((-2, -2)) == (1, r.overlays[1])
 
 
 @pytest.mark.parametrize("bad", ["", "   ", "\n\t"])
@@ -181,8 +181,7 @@ def test_recipe_of_infers_shape_and_imported_dtype() -> None:
     r2 = Recipe.of(eye(3), why="w", author="a", dtype=torch.float32)
     assert r2.spec == TensorSpec((3, 3), torch.float32)
     assert Recipe.of(zeros(), why="w", author="a", dtype=F64, shape=(2,)).spec.shape == (2,)
-    with pytest.raises(RecipeError, match="dtype"):
-        Recipe.of(eye(3), why="w", author="a")
+    assert Recipe.of(eye(3), why="w", author="a").spec == TensorSpec((3, 3), torch.float32)
     with pytest.raises(RecipeError, match="shape"):
         Recipe.of(zeros(), why="w", author="a", dtype=F64)
     with pytest.raises(RecipeError):
@@ -244,13 +243,14 @@ def test_blame_matches_bruteforce(r: Recipe) -> None:
         owners = [k for k, o in enumerate(r.overlays) if o.region.contains(idx)]
         got = r.blame(idx)
         if owners:
-            assert got is r.overlays[owners[-1]]
+            assert got == (owners[-1], r.overlays[owners[-1]])
+            assert got[1] is r.overlays[owners[-1]]
             assert out[idx].item() == float(owners[-1] + 1)
         else:
             assert got is None
             assert out[idx].item() == 0.0
         neg = tuple(i - d for i, d in zip(idx, shape, strict=True))
-        assert r.blame(neg) is got
+        assert r.blame(neg) == got
     sets = [_elements(o.region, shape) for o in r.overlays]
     pairs = [(i, j) for i, j in itertools.combinations(range(len(sets)), 2) if sets[i] & sets[j]]
     assert r.shadowed() == pairs
@@ -374,7 +374,7 @@ def test_zero_size_spec() -> None:
     assert rec(s, dtype=torch.int8).materialize().shape == (0, 3)
     scalar = rec((), base=full(2.5), overlays=[ov((), (), full(4.0))])
     assert scalar.materialize().item() == 4.0
-    assert scalar.blame(()) is scalar.overlays[0]
+    assert scalar.blame(()) == (0, scalar.overlays[0])
 
 
 def _f64_bits(x: float) -> int:
@@ -581,7 +581,17 @@ def test_recipe_json_shape_and_digest() -> None:
     d = r.to_json()
     assert set(d) == {"format", "spec", "base", "why", "author", "overlays"}
     assert d["format"] == "arah-recipe-v1"
-    assert set(d["overlays"][0]) == {"region", "construction", "why", "author"}
+    assert set(d["overlays"][0]) == {
+        "region",
+        "construction",
+        "why",
+        "author",
+        "op",
+        "claims",
+        "basis",
+        "citation",
+        "derivation",
+    }
     assert r.digest() == canonical_digest(d)
     back = Recipe.from_json(d)
     assert back == r

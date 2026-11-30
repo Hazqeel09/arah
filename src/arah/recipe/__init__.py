@@ -55,7 +55,7 @@ from arah.recipe.external import (
     registered_functions,
     weight_function,
 )
-from arah.recipe.recipe import FORMAT, Overlay, Recipe
+from arah.recipe.recipe import FORMAT, OVERLAY_OPS, Overlay, OverlayOp, Recipe
 from arah.region import Region
 
 __all__ = [
@@ -64,6 +64,7 @@ __all__ = [
     "MAX_DEPTH",
     "MAX_NODES",
     "MAX_RANK",
+    "OVERLAY_OPS",
     "Add",
     "Block",
     "Construction",
@@ -83,6 +84,7 @@ __all__ = [
     "Neg",
     "OneHot",
     "Overlay",
+    "OverlayOp",
     "Permutation",
     "Recipe",
     "Region",

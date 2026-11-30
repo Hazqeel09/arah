@@ -82,8 +82,8 @@ def test_spec_example_router() -> None:
     assert rec.basis is Basis.author_choice
     assert rec.citation is None
     assert rec.derivation is None
-    assert rec.digest == digest(m.proj)
-    assert rec.device == torch.device("cpu")
+    assert rec.value_digest == digest(m.proj)
+    assert rec._baseline.device == torch.device("cpu")
     assert audit(m).ok
 
 
@@ -256,7 +256,7 @@ def test_author_keeps_parameter_object_and_device() -> None:
     before = lin.weight
     author(lin, "weight", weight(eye(2), why="identity"))
     assert lin.weight is before
-    assert records(lin)["weight"].digest == digest(lin.weight)
+    assert records(lin)["weight"].value_digest == digest(lin.weight)
 
 
 def test_author_shape_mismatch_raises() -> None:
@@ -306,9 +306,9 @@ def test_install_record_in_place() -> None:
     assert lin.weight is p
     assert torch.equal(p, torch.full((2, 2), 0.5))
     assert lin._arah_records["weight"] is rec
-    assert rec.digest == digest(p)
-    assert rec.version == p._version
-    assert rec.data_ptr == p.data_ptr()
+    assert rec.value_digest == digest(p)
+    assert rec._baseline.version == p._version
+    assert rec._baseline.data_ptr == p.data_ptr()
     with pytest.raises(AuthoringError, match="kind"):
         install_record(lin, "weight", r, (), "buffer", Basis.author_choice, None, None, root=lin)
     r64 = Recipe.of(full(0.5), why="half", author="alice", dtype=torch.float64, shape=(2, 2))
@@ -469,7 +469,7 @@ def test_assign_raw_tensor_over_authored_name_raises() -> None:
         m.register_parameter("w", nn.Parameter(torch.zeros(2, 2)))
     with pytest.raises(AuthoringError):
         m.register_buffer("b", torch.zeros(2))
-    assert records(m)["w"].digest == digest(m.w)  # the record was never dropped
+    assert records(m)["w"].value_digest == digest(m.w)  # the record was never dropped
     # author() is the sanctioned path to re-write an authored name
     author(m, "w", weight(full(2.0), why="doubled", author="alice", shape=(2, 2)))
     assert records(m)["w"].recipe.why == "doubled"
@@ -587,6 +587,8 @@ unauthored: raw, lin.bias
 unchecked_state: mask
 unspecified_author: anon
 basis: published_constant=1 derived=0 author_choice=5
+overlay_basis: published_constant=0 derived=0 author_choice=0
+claims: speculative=0 heuristic=0 checked=0 formal=0 withdrawn=0
 author_choice: anon, lit, imp, z, lin.weight
 origins: authored=5 computed=0 imported=1
 computed: -
@@ -658,7 +660,7 @@ def test_any_construction_binds_and_round_trips(pair: tuple[object, tuple[int, .
     m = arah.Module()
     m.w = buffer(r, why="drawn", author="hypothesis")
     rec = records(m)["w"]
-    assert rec.digest == digest(r.materialize()) == digest(m.w)
+    assert rec.value_digest == digest(r.materialize()) == digest(m.w)
     from arah.drift import drift
 
     assert drift(m) == []
@@ -718,7 +720,7 @@ def test_audit_summary_bounded_for_large_models() -> None:
     assert rep.dead_overlays["w0000"] == list(range(11))
     s = rep.summary()
     lines = s.splitlines()
-    assert len(lines) == 15
+    assert len(lines) == 17
     assert len(s) < 2500
     fc = next(x for x in lines if x.startswith("free_constants:"))
     assert fc.endswith("...(+990)")
@@ -764,7 +766,7 @@ def test_load_state_dict_assign_refused_on_authored_names() -> None:
     sd = {k: v.clone() for k, v in m.state_dict().items()}
     with pytest.raises(RuntimeError, match="authored by a recipe"):
         m.load_state_dict(sd, assign=True)
-    assert records(m)["w"].digest == digest(m.w)
+    assert records(m)["w"].value_digest == digest(m.w)
     m.load_state_dict(sd)  # the in-place default is allowed; drift checks the values
     from arah.drift import drift
 

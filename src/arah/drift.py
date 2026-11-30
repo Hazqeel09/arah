@@ -20,11 +20,13 @@ dtype that differs from the recipe's is always drift.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Literal
 
 import torch
 from torch import nn
 
+from arah._fpenv import exact_fp
 from arah.errors import AuthoringError, DriftError
 from arah.module import (
     _RECORDS,
@@ -37,7 +39,7 @@ from arah.module import (
 from arah.recipe import EvalBudget, Recipe
 from arah.tensor_id import TensorSpec, digest
 
-__all__ = ["cast", "drift"]
+__all__ = ["DriftEntry", "DriftReason", "cast", "drift", "drift_report"]
 
 
 def _record_sites(model: nn.Module) -> Iterator[tuple[str, nn.Module, str, WeightRecord]]:
@@ -64,39 +66,73 @@ def _live(owner: nn.Module, local: str, rec: WeightRecord) -> torch.Tensor | Non
     return slot[1]
 
 
-def drift(model: nn.Module, *, full: bool = True) -> list[str]:
-    """Qualified names of every recorded tensor whose value is not what its recipe wrote.
+DriftReason = Literal["value", "dtype", "missing"]
+
+
+@dataclass(frozen=True)
+class DriftEntry:
+    """One drifted record: its qualified ``name`` and the ``reason``.
+
+    * ``missing``: the tensor is gone (deleted, set to None, or re-registered as the other
+      kind);
+    * ``dtype``: its dtype differs from the recipe's (``module.half()``, ``.to(dtype)``);
+    * ``value``: its content digest differs from what the recipe wrote.
+    """
+
+    name: str
+    reason: DriftReason
+
+
+def drift_report(model: nn.Module, *, full: bool = True) -> list[DriftEntry]:
+    """Every recorded tensor whose value is not what its recipe wrote, with the reason.
 
     Records are checked per owning module in ``named_modules()`` order; tied tensors are
-    named as :func:`arah.module.records` names them. A missing tensor or a changed kind or
-    dtype is always drift. Otherwise the fast path (``full=False``) trusts the baseline
-    only for the very tensor object it was taken from (held weakly, and dropped by
-    ``copy.deepcopy`` and pickling) with unchanged ``_version`` and ``data_ptr``, so a new
-    object at a reused address is still checked. Any other case, and every case with
-    ``full=True``, compares the content digest, refreshing the baseline when it matches.
+    named as :func:`arah.module.records` names them, once. A missing tensor or a changed
+    kind (``missing``) or dtype (``dtype``) is always drift. Otherwise the fast path
+    (``full=False``) trusts the baseline only for the very tensor object it was taken from
+    (held weakly, and dropped by ``copy.deepcopy`` and pickling) with unchanged
+    ``_version`` and ``data_ptr``, so a new object at a reused address is still checked.
+    Any other case, and every case with ``full=True``, compares the content digest
+    (``value``), refreshing the baseline when it matches.
     """
-    out: list[str] = []
+    out: list[DriftEntry] = []
+    seen: set[str] = set()
+
+    def add(name: str, reason: DriftReason) -> None:
+        if name not in seen:
+            seen.add(name)
+            out.append(DriftEntry(name, reason))
+
     for name, owner, local, rec in _record_sites(model):
         t = _live(owner, local, rec)
-        if t is None or t.dtype != rec.recipe.spec.dtype:
-            if name not in out:
-                out.append(name)
+        if t is None:
+            add(name, "missing")
             continue
+        if t.dtype != rec.recipe.spec.dtype:
+            add(name, "dtype")
+            continue
+        base = rec._baseline
         if (
             not full
-            and rec.ref is not None
-            and rec.ref() is t
-            and t._version == rec.version
-            and t.data_ptr() == rec.data_ptr
+            and base is not None
+            and base.ref is not None
+            and base.ref() is t
+            and t._version == base.version
+            and t.data_ptr() == base.data_ptr
         ):
             continue
         d = digest(t)
-        if d != rec.digest:
-            if name not in out:
-                out.append(name)
+        if d != rec.value_digest:
+            add(name, "value")
             continue
         owner.__dict__[_RECORDS][local] = rec.rebaselined(t, d)
     return out
+
+
+def drift(model: nn.Module, *, full: bool = True) -> list[str]:
+    """Qualified names of every recorded tensor whose value is not what its recipe wrote
+    (the names of :func:`drift_report`, in its order)."""
+    return [e.name for e in drift_report(model, full=full)]
 
 
 def cast(model: nn.Module, dtype: torch.dtype, *, budget: EvalBudget | None = None) -> None:
@@ -132,7 +168,7 @@ def cast(model: nn.Module, dtype: torch.dtype, *, budget: EvalBudget | None = No
         if t is None:
             ok = False
         elif t.dtype == rec.recipe.spec.dtype:
-            ok = digest(t) == rec.digest
+            ok = digest(t) == rec.value_digest
         else:  # reproduce the plain conversion (module.half(), .to(dtype)) on its device
             converted = rec.recipe.materialize(budget=budget).to(device=t.device, dtype=t.dtype)
             ok = digest(t) == digest(converted)
@@ -140,18 +176,21 @@ def cast(model: nn.Module, dtype: torch.dtype, *, budget: EvalBudget | None = No
             drifted.append(name)
     if drifted:
         raise DriftError(
-            f"cannot cast: {drifted} drifted from their recipes; cast would discard those "
-            "changes. Re-author them (arah.author) or inspect them with arah.drift first"
+            f"cannot cast: {drifted} drifted from their recipes; cast would discard those changes",
+            code="drift",
+            path=drifted[0],
+            hint="re-author them (arah.author) or inspect them with arah.drift_report first",
         )
     plan: list[tuple[nn.Module, str, WeightRecord, Recipe, torch.Tensor, torch.Tensor]] = []
-    for _, owner, local, rec in sites:
-        if not rec.recipe.spec.dtype.is_floating_point:
-            continue
-        t = _live(owner, local, rec)
-        if t is None:  # unreachable: a missing tensor raised DriftError above
-            raise DriftError(f"{local!r} disappeared during cast")
-        recipe = replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype))
-        plan.append((owner, local, rec, recipe, t, recipe.materialize(budget=budget)))
+    with exact_fp():  # one FTZ probe on entry and one on exit for the whole cast
+        for _, owner, local, rec in sites:
+            if not rec.recipe.spec.dtype.is_floating_point:
+                continue
+            t = _live(owner, local, rec)
+            if t is None:  # unreachable: a missing tensor raised DriftError above
+                raise DriftError(f"{local!r} disappeared during cast")
+            recipe = replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype))
+            plan.append((owner, local, rec, recipe, t, recipe.materialize(budget=budget)))
     replaced: dict[int, torch.Tensor] = {}
     for owner, local, rec, recipe, t, values in plan:
         if id(t) in replaced:

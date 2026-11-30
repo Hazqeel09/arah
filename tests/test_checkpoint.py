@@ -89,7 +89,7 @@ class Fn(arah.Module):
 def _state(m: nn.Module) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     sd = {k: v.detach().clone() for k, v in m.state_dict(keep_vars=True).items()}
     recs = {
-        k: (r.recipe.to_json(), [c.to_json() for c in r.claims], r.digest)
+        k: (r.recipe.to_json(), [c.to_json() for c in r.claims], r.value_digest)
         for k, r in records(m).items()
     }
     return sd, recs
@@ -444,7 +444,8 @@ def test_manifest_is_canonical_json(tmp_path: Path) -> None:
         "citation",
         "derivation",
         "origin",
-        "digest",
+        "value_digest",
+        "kind",
     }
     assert d["origin_summary"] == "authored"
     assert d["user_code"] == []
@@ -557,7 +558,7 @@ def _tamper_cases() -> dict[str, Callable[[Path], None]]:
         return go
 
     def set_digest(d: dict[str, Any]) -> None:
-        d["records"]["w"]["digest"] = "0" * 64
+        d["records"]["w"]["value_digest"] = "0" * 64
 
     def extra_manifest_key(d: dict[str, Any]) -> None:
         d["surprise"] = 1
@@ -1362,3 +1363,49 @@ def test_load_shares_one_copy_of_a_blob(tmp_path: Path, monkeypatch: pytest.Monk
     ptrs = {r.recipe.base._stored().data_ptr() for r in records(fresh).values()}
     assert len(ptrs) == 1
     assert verify(fresh).ok
+
+
+# --------------------------------------------------------------------------- overlay ops
+
+
+class Edited(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        from arah.recipe import Recipe
+
+        r = Recipe.of(eye(4), why="identity", author="a")
+        r = r.overlay((0, slice(None)), full(0.5), why="damp", author="b", op="mul")
+        r = r.overlay(
+            (slice(None), 3),
+            full(0.25),
+            why="bias",
+            author="c",
+            op="add",
+            basis=Basis.derived,
+            derivation="from the claim below",
+            claims=[exact("adds a quarter")],
+        )
+        self.w = weight(r)
+
+
+def test_overlay_ops_and_provenance_round_trip(tmp_path: Path) -> None:
+    m = Edited()
+    man = save(m, tmp_path / "c")
+    ov = man.records["w"]["recipe"]["overlays"]
+    assert [o["op"] for o in ov] == ["mul", "add"]
+    assert ov[1]["basis"] == "derived"
+    fresh = Edited()
+    load(fresh, tmp_path / "c")
+    assert records(fresh)["w"] == records(m)["w"]
+    assert torch.equal(fresh.w, m.w)
+    assert verify(fresh).ok
+
+
+def test_manifest_record_kind_must_match_schema(tmp_path: Path) -> None:
+    man = save(Net(), tmp_path / "c")
+    d = man.to_json()
+    d["records"]["w"]["kind"] = "buffer"
+    with pytest.raises(CheckpointError, match=r"records\['w'\]\.kind") as info:
+        Manifest.from_json(d)
+    assert info.value.code == "checkpoint.invalid"
+    assert info.value.path == "records['w'].kind"

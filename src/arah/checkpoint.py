@@ -85,7 +85,7 @@ from torch import nn
 import arah
 from arah import tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
-from arah.claims import Claim
+from arah._fpenv import exact_fp
 from arah.drift import _live, _record_sites, drift
 from arah.errors import (
     ArahError,
@@ -95,9 +95,7 @@ from arah.errors import (
     DriftError,
 )
 from arah.module import (
-    _ORIGINS,
-    Basis,
-    _check_basis,
+    WeightRecord,
     _commit,
     _Group,
     _groups,
@@ -106,7 +104,7 @@ from arah.module import (
     _slot_index,
     _unwrap,
     audit,
-    origin_of,
+    check_record_json,
     origin_summary,
 )
 from arah.recipe import Construction, EvalBudget, FromFunction, ImportCache, Imported, Recipe
@@ -166,9 +164,6 @@ _MANIFEST_KEYS = frozenset(
 )
 _MAX_UNCHECKED_NAME = 4096
 _SCHEMA_KEYS = frozenset({"kind", "shape", "dtype", "aliases", "requires_grad"})
-_RECORD_KEYS = frozenset(
-    {"recipe", "claims", "basis", "citation", "derivation", "origin", "digest"}
-)
 _ENV_KEYS = frozenset({"python", "torch", "numpy", "safetensors", "arah", "platform", "byteorder"})
 
 _ST_DTYPE: dict[torch.dtype, str] = {
@@ -234,7 +229,7 @@ _TRANSCENDENTAL_NOTE = "platform libm/vector-math may differ; recipe is transcen
 
 
 def _fail(where: str, message: str) -> CheckpointError:
-    return CheckpointError(f"{where}: {message}")
+    return CheckpointError(f"{where}: {message}", code="checkpoint.invalid", path=where)
 
 
 def _check_name(name: object, where: str) -> str:
@@ -273,12 +268,6 @@ def _hex64(v: object, where: str) -> str:
     return v
 
 
-def _optional_text(v: object, where: str) -> str | None:
-    if v is not None and type(v) is not str:
-        raise _fail(where, f"must be a string or null, got {type(v).__name__}")
-    return v
-
-
 def _check_schema_entry(name: str, e: object) -> None:
     where = f"parameter_schema[{name!r}]"
     m = _exact(e, _SCHEMA_KEYS, where)
@@ -313,31 +302,24 @@ def _check_schema_entry(name: str, e: object) -> None:
         raise _fail(f"{where}.requires_grad", f"a {m['dtype']} tensor cannot require grad")
 
 
-def _check_record_entry(name: str, e: object) -> None:
+def _record_error(where: str, exc: ArahError) -> CheckpointError:
+    """A record parse error as a CheckpointError located under ``where``."""
+    path, message = exc.path, str(exc)
+    if path and message.startswith(f"{path}: "):
+        message = message[len(path) + 2 :]
+    return _fail(f"{where}.{path}" if path and path != "<record>" else where, message)
+
+
+def _check_record_entry(name: str, e: object, kind: str) -> None:
     where = f"records[{name!r}]"
-    m = _exact(e, _RECORD_KEYS, where)
-    if type(m["recipe"]) is not dict:
-        raise _fail(f"{where}.recipe", f"must be a JSON object, got {type(m['recipe']).__name__}")
-    claims = m["claims"]
-    if type(claims) is not list:
-        raise _fail(f"{where}.claims", f"must be a list, got {type(claims).__name__}")
-    for i, c in enumerate(claims):
-        try:
-            Claim.from_json(c)
-        except ArahError as exc:
-            raise _fail(f"{where}.claims[{i}]", str(exc)) from None
-    basis = m["basis"]
-    if type(basis) is not str:
-        raise _fail(f"{where}.basis", f"must be a string, got {type(basis).__name__}")
-    citation = _optional_text(m["citation"], f"{where}.citation")
-    derivation = _optional_text(m["derivation"], f"{where}.derivation")
     try:
-        _check_basis(basis, citation, derivation)
+        m = check_record_json(e)
     except ArahError as exc:
-        raise _fail(f"{where}.basis", str(exc)) from None
-    if type(m["origin"]) is not str or m["origin"] not in _ORIGINS:
-        raise _fail(f"{where}.origin", f"must be one of {list(_ORIGINS)}, got {m['origin']!r}")
-    _hex64(m["digest"], f"{where}.digest")
+        raise _record_error(where, exc) from None
+    if m["kind"] != kind:
+        raise _fail(
+            f"{where}.kind", f"is {m['kind']!r} but parameter_schema says {kind!r} for {name!r}"
+        )
 
 
 def _check_str_map(d: object, where: str) -> dict[str, Any]:
@@ -352,8 +334,9 @@ class Manifest:
 
     * ``parameter_schema``: first name of every stored tensor ->
       ``{"kind", "shape", "dtype", "aliases", "requires_grad"}``;
-    * ``records``: the same names -> ``{"recipe", "claims", "basis", "citation",
-      "derivation", "origin", "digest"}`` (recipe and claims as their JSON);
+    * ``records``: the same names -> :meth:`arah.WeightRecord.to_json` (``{"recipe",
+      "claims", "kind", "basis", "citation", "derivation", "origin", "value_digest"}``;
+      the kind must match the schema);
     * ``imports``: blob digest -> ``"__arah_import__/<digest>"``;
     * ``environment``: python, torch, numpy, safetensors and arah versions, platform and
       byte order at save time (informational);
@@ -422,7 +405,7 @@ class Manifest:
                 f"{sorted(set(self.records) - set(self.parameter_schema))}",
             )
         for name, entry in self.records.items():
-            _check_record_entry(name, entry)
+            _check_record_entry(name, entry, self.parameter_schema[name]["kind"])
         for dg, key in self.imports.items():
             _hex64(dg, "imports")
             if type(key) is not str or key != IMPORT_PREFIX + dg:
@@ -851,17 +834,9 @@ def _save_plan(model: nn.Module) -> tuple[dict[str, Any], list[_Entry]]:
                 blobs.setdefault(node.tensor_digest, node)
             elif isinstance(node, FromFunction):
                 user_code.add(_fn_key(node))
-        records[name] = {
-            "recipe": rec.recipe.to_json(),
-            "claims": [c.to_json() for c in rec.claims],
-            "basis": rec.basis.value,
-            "citation": rec.citation,
-            "derivation": rec.derivation,
-            "origin": rec.origin,
-            "digest": rec.digest,
-        }
+        records[name] = rec.to_json()
         t = g.first.tensor
-        entries.append((name, functools.partial(_identity, t), rec.digest))
+        entries.append((name, functools.partial(_identity, t), rec.value_digest))
     for dg in sorted(blobs):
         node = blobs[dg]
         entries.append((IMPORT_PREFIX + dg, node._stored, dg))  # the canonical copy, unshared
@@ -1126,7 +1101,7 @@ def load(
             plans = _check_records(f, model, manifest, groups, budget)
             for name, p in plans:  # every check passed: write
                 p.values = _get(f, name)
-                if digest(p.values) != manifest.records[name]["digest"]:
+                if digest(p.values) != manifest.records[name]["value_digest"]:
                     raise CheckpointError(
                         f"{WEIGHTS_FILE} changed while loading: {name!r} no longer matches the "
                         "digest checked moments ago; the model may be partly loaded, load again"
@@ -1164,18 +1139,19 @@ def _check_records(
         stored = _get(f, name)
         stored_digest = digest(stored)
         del stored
-        if stored_digest != entry["digest"]:
+        if stored_digest != entry["value_digest"]:
             raise _fail(
                 where,
                 f"the stored tensor's digest {stored_digest} differs from the manifest's "
-                f"{entry['digest']}; {WEIGHTS_FILE} or the manifest was modified",
+                f"{entry['value_digest']}; {WEIGHTS_FILE} or the manifest was modified",
             )
         try:
-            recipe = Recipe.from_json(entry["recipe"], resolve_import=blobs)
+            rec = WeightRecord.from_json(entry, resolve_import=blobs)
         except CheckpointError:
             raise
         except ArahError as exc:
-            raise _fail(f"{where}.recipe", str(exc)) from None
+            raise _record_error(where, exc) from None
+        recipe = rec.recipe
         schema = manifest.parameter_schema[name]
         spec = TensorSpec(tuple(schema["shape"]), dtype_from_name(schema["dtype"]))
         if recipe.spec != spec:
@@ -1183,18 +1159,11 @@ def _check_records(
                 f"{where}.recipe",
                 f"writes {recipe.spec.to_json()} but the tensor is {spec.to_json()}",
             )
-        origin = origin_of(recipe)
-        if origin != entry["origin"]:
-            raise _fail(f"{where}.origin", f"is {entry['origin']!r} but the recipe is {origin}")
         for node in _nodes(recipe):
             if isinstance(node, Imported):
                 used.add(node.tensor_digest)
             elif isinstance(node, FromFunction):
                 functions.add(_fn_key(node))
-        claims = tuple(Claim.from_json(c) for c in entry["claims"])  # validated by Manifest
-        basis, citation, derivation = _check_basis(
-            entry["basis"], entry["citation"], entry["derivation"]
-        )
         g = groups[name]
         try:
             p = _plan(
@@ -1203,11 +1172,11 @@ def _check_records(
                 g.first.owner,
                 g.first.local,
                 recipe,
-                claims,
+                rec.claims,
                 schema["kind"],
-                Basis(basis),
-                citation,
-                derivation,
+                rec.basis,
+                rec.citation,
+                rec.derivation,
             )
         except ArahError as exc:
             raise _fail(where, str(exc)) from None
@@ -1223,22 +1192,23 @@ def _check_records(
         )
     for name, p in plans:  # every budget before any rebuild
         p.recipe.check_budget(budget, what=f"records[{name!r}].recipe")
-    for name, p in plans:
-        expected = manifest.records[name]["digest"]
-        try:
-            rebuilt = digest(p.recipe.materialize(budget=budget))
-        except Exception as exc:  # ArahError or anything a rebuild leaks; chained
-            raise _fail(
-                f"records[{name!r}].recipe", f"cannot be rebuilt: {type(exc).__name__}: {exc}"
-            ) from exc
-        if rebuilt != expected:
-            note = "" if p.recipe.portable else f" (note: {_note(p.recipe)})"
-            raise _fail(
-                f"records[{name!r}]",
-                f"the recipe does not reproduce the stored tensor: it rebuilds to digest "
-                f"{rebuilt}, the tensor is {expected}; the manifest recipe or the "
-                f"weights were changed{note}",
-            )
+    with exact_fp():  # one FTZ probe on entry and one on exit for every rebuild
+        for name, p in plans:
+            expected = manifest.records[name]["value_digest"]
+            try:
+                rebuilt = digest(p.recipe.materialize(budget=budget))
+            except Exception as exc:  # ArahError or anything a rebuild leaks; chained
+                raise _fail(
+                    f"records[{name!r}].recipe", f"cannot be rebuilt: {type(exc).__name__}: {exc}"
+                ) from exc
+            if rebuilt != expected:
+                note = "" if p.recipe.portable else f" (note: {_note(p.recipe)})"
+                raise _fail(
+                    f"records[{name!r}]",
+                    f"the recipe does not reproduce the stored tensor: it rebuilds to digest "
+                    f"{rebuilt}, the tensor is {expected}; the manifest recipe or the "
+                    f"weights were changed{note}",
+                )
     return plans
 
 
@@ -1291,14 +1261,15 @@ def verify(model: nn.Module, *, budget: EvalBudget | None = None) -> VerifyRepor
     mismatched: list[str] = []
     not_portable: list[str] = []
     notes: dict[str, str] = {}
-    for name, owner, local, rec in sites:
-        recipe = rec.recipe
-        if not recipe.portable and name not in not_portable:
-            not_portable.append(name)
-        t = _live(owner, local, rec)
-        same = t is not None and digest(recipe.materialize(budget=budget)) == digest(t)
-        if not same and name not in mismatched:
-            mismatched.append(name)
-            if not recipe.portable:
-                notes[name] = _note(recipe)
+    with exact_fp():  # one FTZ probe on entry and one on exit for every rebuild
+        for name, owner, local, rec in sites:
+            recipe = rec.recipe
+            if not recipe.portable and name not in not_portable:
+                not_portable.append(name)
+            t = _live(owner, local, rec)
+            same = t is not None and digest(recipe.materialize(budget=budget)) == digest(t)
+            if not same and name not in mismatched:
+                mismatched.append(name)
+                if not recipe.portable:
+                    notes[name] = _note(recipe)
     return VerifyReport(mismatched=mismatched, not_portable=not_portable, notes=notes)

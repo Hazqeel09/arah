@@ -2,13 +2,20 @@
 
 A :class:`Recipe` is a target :class:`~arah.tensor_id.TensorSpec`, a base
 :class:`~arah.recipe.base.Construction` and an ordered tuple of :class:`Overlay` edits.
-Every overlay writes one :class:`~arah.region.Region` and carries a ``why`` and an
-``author``, so :meth:`Recipe.blame` can say which edit set an element, and why.
+Every overlay edits one :class:`~arah.region.Region` with one operation (``set``, ``add``
+or ``mul``) and carries a ``why``, an ``author`` and its own provenance (basis, citation or
+derivation, claims), so :meth:`Recipe.blame` can say which edit last touched an element,
+and why.
 
 Materialization (:meth:`Recipe.materialize`):
 
 1. evaluate the base at ``spec.shape`` in float64 (one buffer of the full shape);
-2. assign each overlay's float64 value into its region, in order (later overlays win);
+2. apply each overlay to its region, in order, in float64: ``set`` writes the overlay's
+   value (``out[region] = value``), ``add`` adds it (``out[region] = out[region] + value``)
+   and ``mul`` multiplies by it (``out[region] = out[region] * value``). Each ``add`` and
+   ``mul`` is one IEEE 754 float64 rounding per element, applied left to right in overlay
+   order, so the result is deterministic and bit-identical everywhere (NaN and infinities
+   follow IEEE 754: ``inf + -inf`` and ``0 * inf`` are NaN);
 3. cast once to ``spec.dtype``. That cast is the only rounding step after evaluation, and
    it is correctly rounded (round to nearest, ties to even) for every float dtype. torch's
    own float64 to float16/bfloat16/float8 cast rounds twice (through float32), so arah
@@ -31,43 +38,47 @@ first offending element (row-major) and its value is raised when:
 The cast rules live in :func:`arah.recipe._cast.cast_exact`.
 
 Memory: one float64 buffer of the full shape, plus, while it runs, each overlay's own
-evaluation and the cast result. With overlays present the base value is cloned once before
-overlays are written into it, because :meth:`Construction.evaluate` may return storage
-the construction holds; so the peak briefly holds two float64 buffers. Lazy or streamed
-materialization of huge recipes is a later phase.
+evaluation and the cast result (cast in bounded chunks). With overlays present the base
+value is cloned once before overlays are written into it, because
+:meth:`Construction.evaluate` may return storage the construction holds; so the peak
+briefly holds two float64 buffers. :meth:`Recipe.cost` estimates all of it statically and
+:meth:`Recipe.materialize` checks the estimate against an
+:class:`~arah.recipe.cost.EvalBudget` first. Lazy or streamed materialization of huge
+recipes is a later phase.
 """
 
 from __future__ import annotations
 
 import math
 import operator
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import numpy as np
 import torch
 
 from arah._canonical import canonical_digest, canonical_dumps
 from arah._fpenv import exact_fp
+from arah.basis import Basis, check_basis, check_claims, check_text
+from arah.claims import Claim
 from arah.errors import (
     ArahError,
-    AuthoringError,
     CanonicalFormError,
     CanonicalTypeError,
     RecipeError,
     RegionError,
 )
 from arah.recipe._cast import CAST_SCRATCH_BYTES, cast
-from arah.recipe.base import Construction, ImportResolver, check_shape
+from arah.recipe.base import Construction, ImportResolver, check_shape, node_count
 from arah.recipe.base import from_json as construction_from_json
 from arah.recipe.base import to_json as construction_to_json
 from arah.recipe.cost import EvalBudget, EvalCost
 from arah.recipe.external import Imported
-from arah.region import GridTooLargeError, Index, Region, compress
-from arah.tensor_id import TensorSpec
+from arah.region import GridTooLargeError, Index, Region, Slice, compress
+from arah.tensor_id import TensorSpec, dtype_name
 
-__all__ = ["FORMAT", "SHADOW_MAX_CELLS", "Overlay", "Recipe"]
+__all__ = ["FORMAT", "OVERLAY_OPS", "SHADOW_MAX_CELLS", "Overlay", "OverlayOp", "Recipe"]
 
 FORMAT = "arah-recipe-v1"
 """Value of the ``"format"`` key of a serialized recipe."""
@@ -75,23 +86,24 @@ FORMAT = "arah-recipe-v1"
 SHADOW_MAX_CELLS = 2**24
 """Largest atom grid :meth:`Recipe.shadowed_fully` builds (one bool per cell)."""
 
+OverlayOp = Literal["set", "add", "mul"]
+OVERLAY_OPS: tuple[OverlayOp, ...] = ("set", "add", "mul")
+"""The overlay operations: write, add to, or multiply the region's current values."""
+
 _RECIPE_KEYS = frozenset({"format", "spec", "base", "why", "author", "overlays"})
-_OVERLAY_KEYS = frozenset({"region", "construction", "why", "author"})
-
-
-def _check_text(value: object, what: str) -> str:
-    if not isinstance(value, str):
-        raise AuthoringError(f"{what} must be a non-empty string, got {type(value).__name__}")
-    if not value.strip():
-        raise AuthoringError(
-            f"{what} must not be empty or whitespace: every written weight and edit records "
-            "why it was made and who made it"
-        )
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        raise AuthoringError(f"{what} contains a lone surrogate; it must be valid UTF-8") from None
-    return value
+_OVERLAY_KEYS = frozenset(
+    {
+        "region",
+        "construction",
+        "why",
+        "author",
+        "op",
+        "claims",
+        "basis",
+        "citation",
+        "derivation",
+    }
+)
 
 
 class _CanonicalEq:
@@ -118,11 +130,21 @@ class _CanonicalEq:
 
 @dataclass(frozen=True, eq=False)
 class Overlay(_CanonicalEq):
-    """One authored edit: write ``construction`` into ``region``, for ``why``, by ``author``.
+    """One authored edit of ``region`` by ``construction``, for ``why``, by ``author``.
 
-    ``why`` and ``author`` must be non-empty after stripping whitespace and are stored
-    verbatim. The construction's shape must equal the region's block shape; that is checked
-    by the :class:`Recipe` that holds the overlay (the region's shape needs the tensor's).
+    ``op`` says how the value is applied (see the module docstring): ``"set"`` (the
+    default) writes it, ``"add"`` adds it and ``"mul"`` multiplies by it, for value-relative
+    edits such as deltas and scalings. ``why`` and ``author`` must be non-empty after
+    stripping whitespace and are stored verbatim.
+
+    Each overlay has its own provenance, validated like :func:`arah.weight`'s: ``basis``
+    (default ``author_choice``), with ``citation`` for ``published_constant`` or
+    ``derivation`` for ``derived``, and ``claims``. An overlay never inherits the record's
+    basis or citation: an edit to a published constant is the editor's choice unless it
+    says otherwise.
+
+    The construction's shape must equal the region's block shape; that is checked by the
+    :class:`Recipe` that holds the overlay (the region's shape needs the tensor's).
     Equality and hashing follow canonical JSON.
     """
 
@@ -130,6 +152,11 @@ class Overlay(_CanonicalEq):
     construction: Construction
     why: str
     author: str
+    op: OverlayOp = "set"
+    claims: tuple[Claim, ...] = ()
+    basis: Basis = Basis.author_choice
+    citation: str | None = None
+    derivation: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.region, Region):
@@ -139,22 +166,55 @@ class Overlay(_CanonicalEq):
                 f"Overlay.construction must be a Construction, got "
                 f"{type(self.construction).__name__}"
             )
-        _check_text(self.why, "Overlay.why")
-        _check_text(self.author, "Overlay.author")
+        check_text(self.why, "Overlay.why")
+        check_text(self.author, "Overlay.author")
+        if type(self.op) is not str or self.op not in OVERLAY_OPS:
+            raise RecipeError(f"Overlay.op must be one of {list(OVERLAY_OPS)}, got {self.op!r}")
+        object.__setattr__(self, "claims", check_claims(self.claims, where="Overlay."))
+        b, c, d = check_basis(self.basis, self.citation, self.derivation, where="Overlay ")
+        object.__setattr__(self, "basis", b)
+        object.__setattr__(self, "citation", c)
+        object.__setattr__(self, "derivation", d)
 
     def to_json(self) -> dict[str, Any]:
-        """``{"region", "construction", "why", "author"}`` (canonical-JSON-able)."""
+        """``{"region", "construction", "why", "author", "op", "claims", "basis",
+        "citation", "derivation"}`` (canonical-JSON-able)."""
         return {
             "region": self.region.to_json(),
             "construction": construction_to_json(self.construction),
             "why": self.why,
             "author": self.author,
+            "op": self.op,
+            "claims": [c.to_json() for c in self.claims],
+            "basis": self.basis.value,
+            "citation": self.citation,
+            "derivation": self.derivation,
         }
 
     @classmethod
     def from_json(cls, d: object, *, resolve_import: ImportResolver | None = None) -> Overlay:
-        """Strict inverse of :meth:`to_json`; every failure raises ``RecipeError``."""
+        """Strict inverse of :meth:`to_json`; every failure raises ``RecipeError``.
+
+        Claims load through :meth:`arah.claims.Claim.from_json`, so a stored ``checked`` or
+        ``formal`` claim comes back as an unverified ``heuristic`` one.
+        """
         return _guard("<overlay>", lambda: _overlay_from_json(d, resolve_import))
+
+
+def _check_overlay(i: int, o: object, shape: tuple[int, ...]) -> None:
+    """Validate overlay ``i`` against a tensor of ``shape``."""
+    if not isinstance(o, Overlay):
+        raise RecipeError(f"overlay {i}: must be an Overlay, got {type(o).__name__}")
+    try:
+        block = o.region.shape(shape)
+    except RegionError as e:
+        raise RegionError(f"overlay {i}: region does not fit spec shape {shape}: {e}") from None
+    try:
+        o.construction.shape(block)
+    except RecipeError as e:
+        raise RecipeError(
+            f"overlay {i}: construction does not fit its region block {block}: {e}"
+        ) from None
 
 
 @dataclass(frozen=True, eq=False)
@@ -163,10 +223,11 @@ class Recipe(_CanonicalEq):
 
     ``spec`` is the target shape and dtype, ``base`` the construction evaluated at
     ``spec.shape``, ``why``/``author`` the rationale and author of the base, and
-    ``overlays`` the ordered edits (later overlays win where regions overlap). Everything
-    is validated on construction: every region must be in bounds for ``spec.shape`` and
-    every overlay's construction must have that region's block shape. Complex dtypes are
-    rejected (constructions are real). Equality and hashing follow canonical JSON.
+    ``overlays`` the ordered edits (applied in order; a later ``set`` wins where regions
+    overlap). Everything is validated on construction: every region must be in bounds for
+    ``spec.shape`` and every overlay's construction must have that region's block shape.
+    Complex dtypes are rejected (constructions are real). Equality and hashing follow
+    canonical JSON.
     """
 
     spec: TensorSpec
@@ -185,8 +246,8 @@ class Recipe(_CanonicalEq):
             )
         if not isinstance(self.base, Construction):
             raise RecipeError(f"Recipe.base must be a Construction, got {type(self.base).__name__}")
-        _check_text(self.why, "Recipe.why")
-        _check_text(self.author, "Recipe.author")
+        check_text(self.why, "Recipe.why")
+        check_text(self.author, "Recipe.author")
         try:
             self.base.shape(self.spec.shape)
         except RecipeError as e:
@@ -199,20 +260,7 @@ class Recipe(_CanonicalEq):
             )
         overlays = tuple(self.overlays)
         for i, o in enumerate(overlays):
-            if not isinstance(o, Overlay):
-                raise RecipeError(f"overlay {i}: must be an Overlay, got {type(o).__name__}")
-            try:
-                block = o.region.shape(self.spec.shape)
-            except RegionError as e:
-                raise RegionError(
-                    f"overlay {i}: region does not fit spec shape {self.spec.shape}: {e}"
-                ) from None
-            try:
-                o.construction.shape(block)
-            except RecipeError as e:
-                raise RecipeError(
-                    f"overlay {i}: construction does not fit its region block {block}: {e}"
-                ) from None
+            _check_overlay(i, o, self.spec.shape)
         object.__setattr__(self, "overlays", overlays)
 
     # ---- construction helpers
@@ -231,23 +279,54 @@ class Recipe(_CanonicalEq):
 
         ``shape`` defaults to the construction's intrinsic shape (shape-free constructions
         such as ``zeros()`` need it). ``dtype`` defaults to the original dtype of an
-        ``imported`` base and is required for every other base.
+        ``imported`` base, else ``torch.float32`` (as :func:`arah.weight` does).
         """
         if not isinstance(source, Construction):
             raise RecipeError(f"Recipe.of needs a Construction, got {type(source).__name__}")
         s = source.shape(None if shape is None else check_shape(shape, "Recipe.of shape"))
         if dtype is None:
-            if not isinstance(source, Imported):
-                raise RecipeError(
-                    f"Recipe.of needs dtype= for a {source.kind!r} base; only an imported "
-                    "base defaults to its original dtype"
-                )
-            dtype = source.spec.dtype
+            dtype = source.spec.dtype if isinstance(source, Imported) else torch.float32
         return cls(TensorSpec(s, dtype), source, why, author)
 
     def with_overlay(self, overlay: Overlay) -> Recipe:
-        """A new recipe with ``overlay`` appended (validated like any recipe)."""
-        return replace(self, overlays=(*self.overlays, overlay))
+        """A new recipe with ``overlay`` appended. Only the new overlay is validated (the
+        existing ones already were), so appending one at a time stays linear."""
+        return self.with_overlays((overlay,))
+
+    def with_overlays(self, overlays: Iterable[Overlay]) -> Recipe:
+        """A new recipe with ``overlays`` appended in order (only they are validated)."""
+        new = tuple(overlays)
+        shape = self.spec.shape
+        for k, o in enumerate(new, start=len(self.overlays)):
+            _check_overlay(k, o, shape)
+        out = object.__new__(Recipe)
+        for name in ("spec", "base", "why", "author"):
+            object.__setattr__(out, name, getattr(self, name))
+        object.__setattr__(out, "overlays", self.overlays + new)
+        return out
+
+    def overlay(
+        self,
+        key: object,
+        construction: Construction,
+        *,
+        why: str,
+        author: str,
+        op: OverlayOp = "set",
+        claims: Sequence[Claim] = (),
+        basis: Basis = Basis.author_choice,
+        citation: str | None = None,
+        derivation: str | None = None,
+    ) -> Recipe:
+        """A new recipe with one more overlay on the region ``key`` (parsed against
+        ``spec.shape`` with :meth:`arah.region.Region.parse`, so ``(0, slice(1, 3))`` and
+        ``...`` work like indexing). Arguments as :class:`Overlay`."""
+        region = Region.parse(key, self.spec.shape)
+        return self.with_overlay(
+            Overlay(
+                region, construction, why, author, op, tuple(claims), basis, citation, derivation
+            )
+        )
 
     # ---- provenance
 
@@ -270,49 +349,79 @@ class Recipe(_CanonicalEq):
         """
         return not self.flags
 
-    def blame(self, index: tuple[int, ...]) -> Overlay | None:
-        """The overlay that set element ``index``, or None if the base did.
+    def free_constants(self) -> tuple[float, ...]:
+        """Every authored float: the base's, then each overlay's, in order."""
+        out = list(self.base.free_constants())
+        for o in self.overlays:
+            out.extend(o.construction.free_constants())
+        return tuple(out)
+
+    def blame(self, index: tuple[int, ...]) -> tuple[int, Overlay] | None:
+        """``(position, overlay)`` of the last overlay (of any op) that touched element
+        ``index``, or None if no overlay did (the base set it).
 
         ``index`` is a tuple of ints, one per axis; negative entries count from the end like
-        Python indexing. Out-of-range or malformed indices raise ``RegionError``.
+        Python indexing. Out-of-range or malformed indices raise ``RegionError``. For every
+        edit the value depends on, use :meth:`blame_chain`.
         """
         idx = self._normalize_index(index)
-        for o in reversed(self.overlays):
-            if o.region.contains(idx):
-                return o
+        for i in range(len(self.overlays) - 1, -1, -1):
+            if self.overlays[i].region.contains(idx):
+                return i, self.overlays[i]
         return None
 
+    def blame_chain(self, index: tuple[int, ...]) -> list[tuple[int, Overlay]]:
+        """Every overlay element ``index``'s value depends on, in order: the last ``set``
+        that wrote it, then every ``add``/``mul`` after it. Empty if only the base did; if no
+        ``set`` touched it, the base and every ``add``/``mul`` that touched it count."""
+        idx = self._normalize_index(index)
+        chain: list[tuple[int, Overlay]] = []
+        for i in range(len(self.overlays) - 1, -1, -1):
+            o = self.overlays[i]
+            if o.region.contains(idx):
+                chain.append((i, o))
+                if o.op == "set":
+                    break
+        chain.reverse()
+        return chain
+
     def shadowed(self) -> list[tuple[int, int]]:
-        """Every ``(earlier, later)`` pair of overlay indices whose regions share an element."""
-        regs = [o.region for o in self.overlays]
-        return [
-            (i, j)
-            for i in range(len(regs))
-            for j in range(i + 1, len(regs))
-            if regs[i].overlaps(regs[j])
-        ]
+        """Every ``(earlier, later)`` pair of overlay positions where the later one is a
+        ``set`` whose region shares an element with the earlier one (so it overwrites some
+        of its values). A later ``add`` or ``mul`` never shadows: it builds on the earlier
+        value. Sorted; found by a sweep over bounding boxes, so sparse edits stay fast."""
+        regions = [o.region for o in self.overlays]
+        return sorted((i, j) for i, j in _overlap_pairs(regions) if self.overlays[j].op == "set")
 
     def shadowed_fully(self) -> list[int]:
-        """Indices of dead overlays: every element of their region is rewritten later.
+        """Positions of dead overlays: every element their region touches is later
+        overwritten by a ``set`` overlay. A later ``add`` or ``mul`` does not kill an earlier
+        overlay (its value still flows into the result), and an ``add``/``mul`` overlay is
+        itself dead only if later ``set`` overlays cover all of it.
 
         Exact and never per element. Overlays with an empty region write nothing and are
-        dead; an overlay that no later overlay touches is alive. For the rest, the regions
+        dead; an overlay that no later ``set`` touches is alive. For the rest, the regions
         involved are coordinate-compressed into a grid of disjoint atoms, merged by
         membership signature (:func:`arah.region.compress`), and a painter's pass runs from
-        the last overlay to the first, each claiming the atoms nobody later claimed: an
-        overlay is dead iff it claims none. Work is polynomial in the number of selectors.
-        A grid beyond :data:`SHADOW_MAX_CELLS` (for example many coprime slice steps over a
-        huge axis) raises :class:`~arah.errors.RecipeError` naming the axis and overlays.
+        the last overlay to the first, each ``set`` claiming its atoms: an overlay is dead
+        iff all its atoms were already claimed. Pairs are found by a bounding-box sweep, so
+        work is near-linear for sparse edits and polynomial in the number of selectors
+        otherwise. A grid beyond :data:`SHADOW_MAX_CELLS` (for example many coprime slice
+        steps over a huge axis) raises :class:`~arah.errors.RecipeError` naming the axis and
+        overlays.
         """
         regions = [o.region for o in self.overlays]
         dead = [i for i, r in enumerate(regions) if r.size == 0]
         live = [i for i, r in enumerate(regions) if r.size > 0]
-        if len(live) <= 1:
-            return dead
-        candidates, involved = _touch_sets([regions[i] for i in live])
+        candidates: set[int] = set()
+        involved: set[int] = set()
+        for p, q in _overlap_pairs([regions[i] for i in live]):
+            if self.overlays[live[q]].op == "set":
+                candidates.add(live[p])
+                involved.update((live[p], live[q]))
         if not candidates:
             return dead
-        chosen = [live[p] for p in sorted(involved)]
+        chosen = sorted(involved)
         try:
             grid, members = compress(
                 [regions[i] for i in chosen], self.spec.shape, max_cells=SHADOW_MAX_CELLS
@@ -326,15 +435,55 @@ class Recipe(_CanonicalEq):
                 f"{drivers}. Merge those edits into fewer regions with fewer distinct index "
                 "values, or slice steps with a small common multiple"
             ) from None
-        is_candidate = {live[p] for p in candidates}
         claimed = np.zeros(grid, dtype=np.bool_)
         for pos in reversed(range(len(chosen))):
+            i = chosen[pos]
             key = np.ix_(*members[pos]) if members[pos] else ()
-            if chosen[pos] in is_candidate and bool(claimed[key].all()):
-                dead.append(chosen[pos])
-            else:
+            if i in candidates and bool(claimed[key].all()):
+                dead.append(i)
+            elif self.overlays[i].op == "set":
                 claimed[key] = True
         return sorted(dead)
+
+    def summary(self, max_chars: int = 2000) -> str:
+        """A short, deterministic, line-oriented description for people and LLM authors.
+
+        The first line gives the spec, the base and the counts; then one line per overlay
+        (position, op, region, construction kind, author, basis and why) until
+        ``max_chars`` would be exceeded, then ``...(+N more overlays)``. Long texts are cut
+        with ``...``. The result is at most ``max_chars`` characters (``max_chars`` must be
+        at least 200).
+        """
+        if type(max_chars) is not int or max_chars < 200:
+            raise RecipeError(f"summary max_chars must be an int >= 200, got {max_chars!r}")
+        ops = {op: 0 for op in OVERLAY_OPS}
+        for o in self.overlays:
+            ops[o.op] += 1
+        counts = " ".join(f"{k}={v}" for k, v in ops.items())
+        head = [
+            f"recipe {list(self.spec.shape)} {dtype_name(self.spec.dtype)} "
+            f"portable={self.portable}",
+            f"base: {self.base.kind} ({node_count(self.base)} nodes) by "
+            f"{_clip(self.author, 40)}: {_clip(self.why, 120)}",
+            f"overlays: {len(self.overlays)} ({counts})",
+        ]
+        lines = [_clip(line, max_chars // 4) for line in head]
+        used = sum(len(line) + 1 for line in lines)
+        n = len(self.overlays)
+        for i, o in enumerate(self.overlays):
+            line = _clip(
+                f"[{i}] {o.op} {_region_text(o.region)} <- {o.construction.kind} by "
+                f"{_clip(o.author, 40)} ({o.basis.value}): {_clip(o.why, 120)}",
+                max_chars // 4,
+            )
+            after = n - i - 1
+            reserve = len(f"...(+{after} more overlays)") + 1 if after else 0
+            if used + len(line) + 1 + reserve > max_chars:
+                lines.append(f"...(+{n - i} more overlays)")
+                break
+            lines.append(line)
+            used += len(line) + 1
+        return "\n".join(lines)
 
     # ---- values
 
@@ -365,6 +514,17 @@ class Recipe(_CanonicalEq):
             cast_peak = b + self.spec.dtype.itemsize * n + CAST_SCRATCH_BYTES
         return EvalCost(max(peak, cast_peak), ops + 16 * n)
 
+    def check_budget(self, budget: EvalBudget | None = None, *, what: str = "recipe") -> None:
+        """Raise :class:`~arah.errors.BudgetError` if :meth:`cost` exceeds ``budget`` (the
+        default budget when None); ``what`` names the recipe in the error."""
+        if budget is None:
+            budget = EvalBudget()
+        elif not isinstance(budget, EvalBudget):
+            raise RecipeError(
+                f"budget must be an arah.recipe.EvalBudget or None, got {type(budget).__name__}"
+            )
+        budget.check(self.cost(), self.spec.shape, what)
+
     def materialize(self, *, budget: EvalBudget | None = None) -> torch.Tensor:
         """Evaluate the recipe: a new CPU tensor of ``spec`` with ``requires_grad=False``.
 
@@ -381,17 +541,6 @@ class Recipe(_CanonicalEq):
         out.requires_grad_(False)
         return out
 
-    def check_budget(self, budget: EvalBudget | None = None, *, what: str = "recipe") -> None:
-        """Raise :class:`~arah.errors.BudgetError` if :meth:`cost` exceeds ``budget`` (the
-        default budget when None); ``what`` names the recipe in the error."""
-        if budget is None:
-            budget = EvalBudget()
-        elif not isinstance(budget, EvalBudget):
-            raise RecipeError(
-                f"budget must be an arah.recipe.EvalBudget or None, got {type(budget).__name__}"
-            )
-        budget.check(self.cost(), self.spec.shape, what)
-
     def _materialize(self) -> torch.Tensor:
         shape = self.spec.shape
         buf = self.base.evaluate(shape)
@@ -402,8 +551,14 @@ class Recipe(_CanonicalEq):
             buf = buf.clone()
             owned = True
         for o in self.overlays:
-            block = o.region.shape(shape)
-            buf[o.region.apply(buf)] = o.construction.evaluate(block)
+            idx = o.region.apply(buf)
+            value = o.construction.evaluate(o.region.shape(shape))
+            if o.op == "set":
+                buf[idx] = value
+            elif o.op == "add":
+                buf[idx] = buf[idx] + value
+            else:
+                buf[idx] = buf[idx] * value
         return cast(buf, self.spec.dtype, copy=not owned)
 
     # ---- JSON
@@ -425,7 +580,9 @@ class Recipe(_CanonicalEq):
 
         Exact keys and types, a known format, canonical form; ``resolve_import`` is passed to
         every construction (``imported`` ones fetch their tensors with it). Every failure
-        raises :class:`~arah.errors.RecipeError` naming the offending path.
+        raises :class:`~arah.errors.RecipeError` naming the offending path. Overlay claims
+        load as :meth:`arah.claims.Claim.from_json` loads them (``checked``/``formal`` come
+        back as unverified ``heuristic``).
         """
         return _guard("<recipe>", lambda: _recipe_from_json(d, resolve_import))
 
@@ -459,6 +616,24 @@ class Recipe(_CanonicalEq):
                 )
             out.append(i % d)
         return tuple(out)
+
+
+def _clip(text: str, n: int) -> str:
+    text = " ".join(text.split())  # one line
+    return text if len(text) <= n else text[: max(0, n - 3)] + "..."
+
+
+def _region_text(region: Region) -> str:
+    parts = []
+    for ax in region.axes:
+        if isinstance(ax, Slice):
+            step = "" if ax.step == 1 else f":{ax.step}"
+            parts.append(f"{ax.start}:{ax.stop}{step}")
+        else:
+            vals = ",".join(str(v) for v in ax.values[:4])
+            more = f",...(+{len(ax.values) - 4})" if len(ax.values) > 4 else ""
+            parts.append(f"{{{vals}{more}}}")
+    return "[" + ", ".join(parts) + "]"
 
 
 # --------------------------------------------------------------------------- JSON
@@ -497,6 +672,20 @@ def _text(d: Mapping[str, Any], key: str, path: str) -> str:
     return v
 
 
+def _optional_text(d: Mapping[str, Any], key: str, path: str) -> str | None:
+    v = d[key]
+    if v is not None and type(v) is not str:
+        raise RecipeError(f"{path}.{key}: must be a string or null, got {type(v).__name__}")
+    return v
+
+
+def _claim_at(path: str, c: object) -> Claim:
+    try:
+        return Claim.from_json(c)  # type: ignore[arg-type]  # Claim.from_json checks the type
+    except ArahError as e:
+        raise RecipeError(f"{path}: {e}") from None
+
+
 def _overlay_at(d: object, path: str, resolve_import: ImportResolver | None) -> Overlay:
     m = _exact_keys(d, _OVERLAY_KEYS, path, "an overlay")
     region = _at(f"{path}.region", lambda: Region.from_json(m["region"]))
@@ -504,13 +693,33 @@ def _overlay_at(d: object, path: str, resolve_import: ImportResolver | None) -> 
         f"{path}.construction",
         lambda: construction_from_json(m["construction"], resolve_import=resolve_import),
     )
-    why, author = _text(m, "why", path), _text(m, "author", path)
-    return _at(path, lambda: Overlay(region, construction, why, author))
+    why, author, op = _text(m, "why", path), _text(m, "author", path), _text(m, "op", path)
+    raw_claims = m["claims"]
+    if type(raw_claims) is not list:
+        raise RecipeError(f"{path}.claims: must be a list, got {type(raw_claims).__name__}")
+    claims = tuple(_claim_at(f"{path}.claims[{i}]", c) for i, c in enumerate(raw_claims))
+    basis = _text(m, "basis", path)
+    citation = _optional_text(m, "citation", path)
+    derivation = _optional_text(m, "derivation", path)
+    return _at(
+        path,
+        lambda: Overlay(
+            region,
+            construction,
+            why,
+            author,
+            op,  # type: ignore[arg-type]  # validated by Overlay
+            claims,
+            basis,  # type: ignore[arg-type]  # validated and coerced by Overlay
+            citation,
+            derivation,
+        ),
+    )
 
 
 def _overlay_from_json(d: object, resolve_import: ImportResolver | None) -> Overlay:
     o = _overlay_at(d, "<overlay>", resolve_import)
-    _check_canonical(o, d, "<overlay>")
+    _check_canonical(o, _loaded_claims(d), "<overlay>")
     return o
 
 
@@ -527,8 +736,20 @@ def _recipe_from_json(d: object, resolve_import: ImportResolver | None) -> Recip
         raise RecipeError(f"overlays: must be a list, got {type(raw).__name__}")
     overlays = tuple(_overlay_at(o, f"overlays[{i}]", resolve_import) for i, o in enumerate(raw))
     r = _at("<recipe>", lambda: Recipe(spec, base, why, author, overlays))
-    _check_canonical(r, d, "<recipe>")
+    _check_canonical(r, {**m, "overlays": [_loaded_claims(o) for o in raw]}, "<recipe>")
     return r
+
+
+def _loaded_claims(d: object) -> object:
+    """``d`` (overlay JSON) with its claims as :meth:`Claim.from_json` returns them, so the
+    canonical-form check accepts a stored checked/formal claim that loads as heuristic."""
+    if type(d) is not dict or type(d.get("claims")) is not list:
+        return d
+    try:
+        claims = [Claim.from_json(c).to_json() for c in d["claims"]]
+    except ArahError:
+        return d  # reported by the parser
+    return {**d, "claims": claims}
 
 
 def _check_canonical(obj: Overlay | Recipe, d: object, where: str) -> None:
@@ -557,19 +778,47 @@ def _bounds(regions: Sequence[Region]) -> tuple[np.ndarray, np.ndarray]:
     return lo, hi
 
 
-def _touch_sets(regions: Sequence[Region]) -> tuple[list[int], set[int]]:
-    """Positions of nonempty regions some later region overlaps (the only ones that can be
-    dead), and every position needed to decide them: those regions plus each later region
-    whose bounding box meets one of them. Bounding boxes prune pairs first, so sparse
-    recipes cost about one exact overlap test per region."""
-    lo, hi = _bounds(regions)
-    candidates: list[int] = []
-    involved: set[int] = set()
-    for i in range(len(regions) - 1):
-        near = (lo[i + 1 :] <= hi[i]).all(axis=1) & (hi[i + 1 :] >= lo[i]).all(axis=1)
-        later = (np.flatnonzero(near) + i + 1).tolist()
-        if any(regions[i].overlaps(regions[j]) for j in later):
-            candidates.append(i)
-            involved.add(i)
-            involved.update(later)
-    return candidates, involved
+def _sweep(lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Sort boxes along the axis that yields the fewest overlapping intervals.
+
+    Returns ``(order, ends)``: box ``order[p]`` can only meet boxes ``order[q]`` with
+    ``p < q < ends[p]`` (their intervals on that axis overlap), so the scan costs
+    ``sum(ends - arange - 1)`` box tests instead of all pairs.
+    """
+    n = lo.shape[0]
+    best: tuple[int, np.ndarray, np.ndarray] | None = None
+    for k in range(lo.shape[1]):
+        order = np.argsort(lo[:, k], kind="stable")
+        ends = np.searchsorted(lo[order, k], hi[order, k], side="right")
+        work = int((ends - np.arange(n) - 1).sum())
+        if best is None or work < best[0]:
+            best = (work, order, ends)
+    if best is None:  # rank 0: every box is the one element
+        return np.arange(n), np.full(n, n)
+    return best[1], best[2]
+
+
+def _overlap_pairs(regions: Sequence[Region]) -> list[tuple[int, int]]:
+    """Every ``(i, j)``, ``i < j``, of nonempty regions sharing an element (exact).
+
+    Bounding boxes are swept along their least-crowded axis (:func:`_sweep`) and filtered
+    on every axis, so only box-overlapping pairs reach the exact :meth:`Region.overlaps`.
+    """
+    live = [i for i, r in enumerate(regions) if r.size > 0]
+    if len(live) < 2:
+        return []
+    boxes = [regions[i] for i in live]
+    lo, hi = _bounds(boxes)
+    order, ends = _sweep(lo, hi)
+    pairs: list[tuple[int, int]] = []
+    for p in range(len(boxes)):
+        if ends[p] <= p + 1:
+            continue
+        a = int(order[p])
+        others = order[p + 1 : ends[p]]
+        near = others[((lo[others] <= hi[a]) & (hi[others] >= lo[a])).all(axis=1)]
+        for b in near.tolist():
+            i, j = (a, b) if a < b else (b, a)
+            if boxes[i].overlaps(boxes[j]):
+                pairs.append((live[i], live[j]))
+    return pairs

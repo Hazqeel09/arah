@@ -131,7 +131,7 @@ def test_imported_tensor_with_overlay_blame_roundtrip(tmp_path: Path) -> None:
     model = Table(t)
     rec = records(model)["w"]
     assert rec.origin == "imported"
-    assert rec.recipe.blame((1, 1)).why == "silence the first block"
+    assert rec.recipe.blame((1, 1))[1].why == "silence the first block"
     assert rec.recipe.blame((2, 2)) is None  # untouched: it is the imported base
     assert model.w[0, 0] == 0.0
     assert model.w[2, 2] == 9.0
@@ -143,7 +143,7 @@ def test_imported_tensor_with_overlay_blame_roundtrip(tmp_path: Path) -> None:
     assert torch.equal(fresh.w, model.w)
     assert verify(fresh).ok
     assert drift(fresh) == []
-    assert records(fresh)["w"].recipe.blame((1, 1)).author == "bob"
+    assert records(fresh)["w"].recipe.blame((1, 1))[1].author == "bob"
 
 
 def test_public_api_surface() -> None:
@@ -153,6 +153,7 @@ def test_public_api_surface() -> None:
             "Basis",
             "BufferDecl",
             "Claim",
+            "DriftEntry",
             "EvalBudget",
             "Exactness",
             "Manifest",
@@ -173,6 +174,7 @@ def test_public_api_surface() -> None:
             "cast",
             "digest",
             "drift",
+            "drift_report",
             "empirical",
             "errors",
             "exact",

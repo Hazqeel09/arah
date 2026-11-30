@@ -26,7 +26,7 @@ from arah.claims import (
     exact,
     speculative,
 )
-from arah.drift import cast, drift
+from arah.drift import DriftEntry, cast, drift, drift_report
 from arah.module import (
     AuditReport,
     Basis,
@@ -49,6 +49,7 @@ __all__ = [
     "Basis",
     "BufferDecl",
     "Claim",
+    "DriftEntry",
     "EvalBudget",
     "Exactness",
     "Manifest",
@@ -69,6 +70,7 @@ __all__ = [
     "cast",
     "digest",
     "drift",
+    "drift_report",
     "empirical",
     "errors",
     "exact",

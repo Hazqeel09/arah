@@ -18,7 +18,7 @@ casting live in :mod:`arah.drift`.
 
 from __future__ import annotations
 
-import enum
+import re
 import sys
 import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -29,9 +29,11 @@ import torch
 from torch import nn
 
 from arah import tensor_id
-from arah.claims import Claim
-from arah.errors import AuthoringError, RecipeError
-from arah.recipe import Construction, EvalBudget, Imported, Recipe
+from arah._fpenv import exact_fp
+from arah.basis import Basis, check_basis, check_claims
+from arah.claims import Claim, Status
+from arah.errors import ArahError, AuthoringError, RecipeError
+from arah.recipe import Construction, EvalBudget, Imported, ImportResolver, Recipe
 from arah.tensor_id import TensorSpec, digest, dtype_name
 
 __all__ = [
@@ -49,6 +51,7 @@ __all__ = [
     "audit",
     "author",
     "buffer",
+    "check_record_json",
     "install_record",
     "origin_of",
     "origin_summary",
@@ -65,74 +68,6 @@ Origin = Literal["authored", "computed", "imported"]
 _RECORDS = "_arah_records"
 _KINDS = ("parameter", "buffer")
 _ORIGINS = ("authored", "computed", "imported")
-
-
-class Basis(enum.StrEnum):
-    """Why a written weight has the values it has.
-
-    * ``published_constant``: a value taken from a source; needs ``citation=``;
-    * ``derived``: follows from other weights, claims or math; needs ``derivation=``;
-    * ``author_choice``: the author picked it (the honest default); takes neither.
-    """
-
-    published_constant = "published_constant"
-    derived = "derived"
-    author_choice = "author_choice"
-
-
-def _nonempty(value: object, what: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise AuthoringError(f"{what} must be a non-empty string, got {value!r}")
-    return value
-
-
-def _check_basis(
-    basis: object, citation: object, derivation: object
-) -> tuple[Basis, str | None, str | None]:
-    """Validate and coerce a basis with its citation/derivation; raise ``AuthoringError``."""
-    if isinstance(basis, Basis):
-        b = basis
-    elif type(basis) is str and basis in Basis.__members__:
-        b = Basis(basis)
-    else:
-        raise AuthoringError(
-            f"basis must be one of {[m.value for m in Basis]}, got {basis!r}; weights that "
-            "were fitted to data are not written weights"
-        )
-    if b is Basis.published_constant:
-        if derivation is not None:
-            raise AuthoringError(
-                "basis published_constant takes citation= only; drop derivation= or use "
-                "basis=Basis.derived"
-            )
-        return b, _nonempty(citation, "citation (required for basis published_constant)"), None
-    if b is Basis.derived:
-        if citation is not None:
-            raise AuthoringError(
-                "basis derived takes derivation= only; drop citation= or use "
-                "basis=Basis.published_constant"
-            )
-        return b, None, _nonempty(derivation, "derivation (required for basis derived)")
-    if citation is not None or derivation is not None:
-        raise AuthoringError(
-            "basis author_choice takes neither citation= nor derivation=; pass "
-            "basis=Basis.published_constant with a citation, or basis=Basis.derived with a "
-            "derivation"
-        )
-    return b, None, None
-
-
-def _check_claims(claims: object) -> tuple[Claim, ...]:
-    if isinstance(claims, str | bytes) or not isinstance(claims, Sequence):
-        raise AuthoringError(f"claims must be a sequence of Claim, got {type(claims).__name__}")
-    out = tuple(claims)
-    for i, c in enumerate(out):
-        if not isinstance(c, Claim):
-            raise AuthoringError(
-                f"claims[{i}] must be a Claim (use arah.claims.exact/approximate/...), got "
-                f"{type(c).__name__}"
-            )
-    return out
 
 
 def _is_imported(recipe: Recipe) -> bool:
@@ -210,8 +145,8 @@ class BufferDecl(_Decl):
 
 def _build(
     source: Construction | Recipe,
-    why: str,
-    author: str,
+    why: str | None,
+    author: str | None,
     dtype: torch.dtype | None,
     shape: Sequence[int] | None,
     claims: Sequence[Claim],
@@ -222,14 +157,19 @@ def _build(
     if dtype is not None and not isinstance(dtype, torch.dtype):
         raise AuthoringError(f"dtype must be a torch.dtype or None, got {dtype!r}")
     if isinstance(source, Recipe):
-        if why != source.why:
+        if why is not None and why != source.why:
             raise AuthoringError(
-                f"the Recipe already records why={source.why!r}; pass why=recipe.why (got "
-                f"{why!r}) or build a new Recipe"
+                f"the Recipe already records why={source.why!r}; got why={why!r}. Leave why "
+                "out (it is taken from the Recipe) or build a new Recipe",
+                code="authoring.conflict",
+                path="why",
             )
-        if author not in (UNSPECIFIED_AUTHOR, source.author):
+        if author is not None and author != source.author:
             raise AuthoringError(
-                f"the Recipe already records author={source.author!r}; got author={author!r}"
+                f"the Recipe already records author={source.author!r}; got author={author!r}. "
+                "Leave author out (it is taken from the Recipe) or build a new Recipe",
+                code="authoring.conflict",
+                path="author",
             )
         if dtype is not None and dtype != source.spec.dtype:
             raise AuthoringError(
@@ -242,18 +182,28 @@ def _build(
             )
         recipe = source
     elif isinstance(source, Construction):
-        dtype_: torch.dtype | None = (
-            torch.float32 if dtype is None and not isinstance(source, Imported) else dtype
+        if why is None:
+            raise AuthoringError(
+                "why= is required: every written weight records why it has its values "
+                "(only a Recipe source, which already records it, may leave it out)",
+                code="authoring.missing_why",
+                path="why",
+            )
+        recipe = Recipe.of(
+            source,
+            why=why,
+            author=UNSPECIFIED_AUTHOR if author is None else author,
+            dtype=dtype,
+            shape=shape,
         )
-        recipe = Recipe.of(source, why=why, author=author, dtype=dtype_, shape=shape)
     else:
         raise AuthoringError(
             f"source must be a Construction or a Recipe, got {type(source).__name__}"
         )
-    b, c, d = _check_basis(basis, citation, derivation)
+    b, c, d = check_basis(basis, citation, derivation)
     return {
         "recipe": recipe,
-        "claims": _check_claims(claims),
+        "claims": check_claims(claims),
         "basis": b,
         "citation": c,
         "derivation": d,
@@ -264,8 +214,8 @@ def _build(
 def weight(
     source: Construction | Recipe,
     *,
-    why: str,
-    author: str = UNSPECIFIED_AUTHOR,
+    why: str | None = None,
+    author: str | None = None,
     dtype: torch.dtype | None = None,
     shape: Sequence[int] | None = None,
     claims: Sequence[Claim] = (),
@@ -278,9 +228,11 @@ def weight(
     """Declare a parameter written by ``source``.
 
     ``dtype`` defaults to the original dtype of an ``imported`` base, else float32;
-    ``shape`` is needed only for shape-free constructions such as ``zeros()``. A
-    :class:`~arah.recipe.Recipe` source keeps its own spec, ``why`` and ``author``:
-    conflicting arguments raise. ``basis`` says where the values come from (see
+    ``shape`` is needed only for shape-free constructions such as ``zeros()``. ``why`` is
+    required for a construction; ``author`` defaults to ``"unspecified"`` (which
+    :func:`audit` lists). A :class:`~arah.recipe.Recipe` source keeps its own spec, ``why``
+    and ``author``, so ``weight(recipe)`` needs neither; passing different values raises.
+    ``basis`` says where the values come from (see
     :class:`Basis`). ``budget`` bounds materializing it (see :class:`~arah.recipe.EvalBudget`;
     None is the default budget). Raises :class:`~arah.errors.AuthoringError` on any invalid
     input, and :class:`~arah.errors.BudgetError` when the recipe exceeds its budget.
@@ -301,8 +253,8 @@ def weight(
 def buffer(
     source: Construction | Recipe,
     *,
-    why: str,
-    author: str = UNSPECIFIED_AUTHOR,
+    why: str | None = None,
+    author: str | None = None,
     dtype: torch.dtype | None = None,
     shape: Sequence[int] | None = None,
     claims: Sequence[Claim] = (),
@@ -328,56 +280,20 @@ def buffer(
 
 
 @dataclass(frozen=True)
-class WeightRecord:
-    """The binding of one parameter or buffer to its recipe, plus the drift baseline.
+class _Baseline:
+    """Private drift baseline: the tensor as last verified (never part of equality)."""
 
-    ``origin`` is ``imported`` if any node of the recipe is ``imported``. ``digest``,
-    ``version`` (the tensor's ``_version``), ``data_ptr`` and ``device`` describe the tensor
-    as last verified; :func:`arah.drift.drift` compares the live tensor with them.
-    """
-
-    recipe: Recipe
-    claims: tuple[Claim, ...]
-    kind: Kind
-    basis: Basis
-    citation: str | None
-    derivation: str | None
-    origin: Origin
-    digest: str
     version: int
     data_ptr: int
-    device: torch.device = field(compare=False)
-    ref: weakref.ref[torch.Tensor] | None = field(default=None, compare=False, repr=False)
+    device: torch.device
+    ref: weakref.ref[torch.Tensor] | None
     """The verified tensor object itself (weakly). The fast drift path trusts ``version``
     and ``data_ptr`` only for this very object; ``None`` (after ``copy.deepcopy``,
     pickling or any ``__setstate__``) forces a digest check."""
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.recipe, Recipe):
-            raise AuthoringError(
-                f"WeightRecord.recipe must be a Recipe, got {type(self.recipe).__name__}"
-            )
-        object.__setattr__(self, "claims", _check_claims(self.claims))
-        if self.kind not in _KINDS:
-            raise AuthoringError(f"WeightRecord.kind must be one of {_KINDS}, got {self.kind!r}")
-        if self.origin not in _ORIGINS:
-            raise AuthoringError(
-                f"WeightRecord.origin must be one of {_ORIGINS}, got {self.origin!r}"
-            )
-        b, c, d = _check_basis(self.basis, self.citation, self.derivation)
-        object.__setattr__(self, "basis", b)
-        object.__setattr__(self, "citation", c)
-        object.__setattr__(self, "derivation", d)
-        for name in ("version", "data_ptr"):
-            v = getattr(self, name)
-            if type(v) is not int:
-                raise AuthoringError(f"WeightRecord.{name} must be an int, got {v!r}")
-        if type(self.digest) is not str or len(self.digest) != 64:
-            raise AuthoringError(f"WeightRecord.digest must be a sha256 hex, got {self.digest!r}")
-        if not isinstance(self.device, torch.device):
-            raise AuthoringError(f"WeightRecord.device must be a torch.device, got {self.device!r}")
-        if self.ref is not None and not isinstance(self.ref, weakref.ref):
-            raise AuthoringError(f"WeightRecord.ref must be a weakref or None, got {self.ref!r}")
+    @classmethod
+    def of(cls, t: torch.Tensor) -> _Baseline:
+        return cls(t._version, t.data_ptr(), t.device, weakref.ref(t))
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -389,16 +305,164 @@ class WeightRecord:
             object.__setattr__(self, k, v)
         object.__setattr__(self, "ref", None)  # a restored baseline is never trusted fast
 
+
+_RECORD_KEYS = frozenset(
+    {"recipe", "claims", "kind", "basis", "citation", "derivation", "origin", "value_digest"}
+)
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class WeightRecord:
+    """The provenance of one parameter or buffer: what wrote it, why, and its value digest.
+
+    * ``recipe``, ``claims``, ``kind`` (``parameter`` or ``buffer``), ``basis`` with its
+      ``citation`` or ``derivation`` (see :class:`Basis`);
+    * ``origin``: :func:`origin_of` the recipe (``authored``, ``computed`` or
+      ``imported``), checked on construction;
+    * ``value_digest``: :func:`arah.digest` of the value the recipe wrote.
+
+    Equality covers exactly these fields, so a record survives ``copy.deepcopy`` and
+    checkpoints unchanged. :meth:`to_json` / :meth:`from_json` are its strict JSON form (the
+    checkpoint manifest stores records this way). Each live record also carries a private
+    drift baseline (the tensor's ``_version``, ``data_ptr``, device and a weak reference),
+    used by :func:`arah.drift` and excluded from equality and JSON.
+    """
+
+    recipe: Recipe
+    claims: tuple[Claim, ...]
+    kind: Kind
+    basis: Basis
+    citation: str | None
+    derivation: str | None
+    origin: Origin
+    value_digest: str
+    _baseline: _Baseline | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.recipe, Recipe):
+            raise AuthoringError(
+                f"WeightRecord.recipe must be a Recipe, got {type(self.recipe).__name__}"
+            )
+        object.__setattr__(self, "claims", check_claims(self.claims, where="WeightRecord."))
+        if self.kind not in _KINDS:
+            raise AuthoringError(f"WeightRecord.kind must be one of {_KINDS}, got {self.kind!r}")
+        if self.origin not in _ORIGINS:
+            raise AuthoringError(
+                f"WeightRecord.origin must be one of {_ORIGINS}, got {self.origin!r}"
+            )
+        want = origin_of(self.recipe)
+        if self.origin != want:
+            raise AuthoringError(
+                f"WeightRecord.origin is {self.origin!r} but the recipe makes it {want!r} "
+                "(imported if any node is imported, else computed if any node runs user code)"
+            )
+        b, c, d = check_basis(self.basis, self.citation, self.derivation)
+        object.__setattr__(self, "basis", b)
+        object.__setattr__(self, "citation", c)
+        object.__setattr__(self, "derivation", d)
+        if type(self.value_digest) is not str or not _HEX64.fullmatch(self.value_digest):
+            raise AuthoringError(
+                f"WeightRecord.value_digest must be 64 lowercase hex characters, got "
+                f"{self.value_digest!r}"
+            )
+        if self._baseline is not None and not isinstance(self._baseline, _Baseline):
+            raise AuthoringError("WeightRecord._baseline is private; leave it out")
+
     def rebaselined(self, t: torch.Tensor, value_digest: str) -> WeightRecord:
-        """This record with the drift baseline taken from ``t`` (whose digest is given)."""
-        return replace(
-            self,
-            digest=value_digest,
-            version=t._version,
-            data_ptr=t.data_ptr(),
-            device=t.device,
-            ref=weakref.ref(t),
+        """This record with ``value_digest`` and the drift baseline taken from ``t``."""
+        return replace(self, value_digest=value_digest, _baseline=_Baseline.of(t))
+
+    def to_json(self) -> dict[str, Any]:
+        """``{"recipe", "claims", "kind", "basis", "citation", "derivation", "origin",
+        "value_digest"}`` (canonical-JSON-able; the baseline is not included)."""
+        return {
+            "recipe": self.recipe.to_json(),
+            "claims": [c.to_json() for c in self.claims],
+            "kind": self.kind,
+            "basis": self.basis.value,
+            "citation": self.citation,
+            "derivation": self.derivation,
+            "origin": self.origin,
+            "value_digest": self.value_digest,
+        }
+
+    @classmethod
+    def from_json(cls, d: object, *, resolve_import: ImportResolver | None = None) -> WeightRecord:
+        """Strict inverse of :meth:`to_json` (exact keys and types).
+
+        ``resolve_import`` is passed to the recipe. Claims load through
+        :meth:`arah.claims.Claim.from_json` (``checked``/``formal`` come back as unverified
+        ``heuristic``). Every failure raises :class:`~arah.errors.AuthoringError` whose
+        ``path`` names the offending key; the loaded record has no drift baseline.
+        """
+        m = check_record_json(d)
+        try:
+            recipe = Recipe.from_json(m["recipe"], resolve_import=resolve_import)
+        except ArahError as e:
+            raise AuthoringError(f"recipe: {e}", code="record.invalid", path="recipe") from None
+        claims = tuple(Claim.from_json(c) for c in m["claims"])  # checked by check_record_json
+        try:
+            return cls(
+                recipe,
+                claims,
+                m["kind"],
+                m["basis"],
+                m["citation"],
+                m["derivation"],
+                m["origin"],
+                m["value_digest"],
+            )
+        except AuthoringError as e:
+            raise AuthoringError(str(e), code="record.invalid", path="origin") from None
+
+
+def check_record_json(d: object) -> dict[str, Any]:
+    """Check everything of a :meth:`WeightRecord.to_json` dict except parsing its recipe:
+    exact keys, exact types, claims, basis with citation/derivation, kind, origin and the
+    digest form. Raise :class:`~arah.errors.AuthoringError` whose ``path`` names the key."""
+
+    def fail(key: str, message: str) -> AuthoringError:
+        return AuthoringError(f"{key}: {message}", code="record.invalid", path=key)
+
+    if type(d) is not dict:
+        raise fail("<record>", f"must be a JSON object, got {type(d).__name__}")
+    if set(d) != _RECORD_KEYS:
+        missing = sorted(_RECORD_KEYS - set(d))
+        extra = sorted(map(str, set(d) - _RECORD_KEYS))
+        raise fail(
+            "<record>",
+            f"needs exactly the keys {sorted(_RECORD_KEYS)}; missing {missing}, unexpected {extra}",
         )
+    if type(d["recipe"]) is not dict:
+        raise fail("recipe", f"must be a JSON object, got {type(d['recipe']).__name__}")
+    claims = d["claims"]
+    if type(claims) is not list:
+        raise fail("claims", f"must be a list, got {type(claims).__name__}")
+    for i, c in enumerate(claims):
+        try:
+            Claim.from_json(c)
+        except ArahError as e:
+            raise fail(f"claims[{i}]", str(e)) from None
+    for key in ("kind", "basis", "origin", "value_digest"):
+        if type(d[key]) is not str:
+            raise fail(key, f"must be a string, got {type(d[key]).__name__}")
+    for key in ("citation", "derivation"):
+        if d[key] is not None and type(d[key]) is not str:
+            raise fail(key, f"must be a string or null, got {type(d[key]).__name__}")
+    if d["kind"] not in _KINDS:
+        raise fail("kind", f"must be one of {list(_KINDS)}, got {d['kind']!r}")
+    if d["origin"] not in _ORIGINS:
+        raise fail("origin", f"must be one of {list(_ORIGINS)}, got {d['origin']!r}")
+    try:
+        check_basis(d["basis"], d["citation"], d["derivation"])
+    except ArahError as e:
+        raise fail("basis", str(e)) from None
+    if not _HEX64.fullmatch(d["value_digest"]):
+        raise fail(
+            "value_digest", f"must be 64 lowercase hex characters, got {d['value_digest']!r}"
+        )
+    return d
 
 
 def _records_of(owner: nn.Module) -> dict[str, WeightRecord]:
@@ -437,11 +501,8 @@ def _make_record(
         citation=citation,
         derivation=derivation,
         origin=origin_of(recipe),
-        digest=value_digest,
-        version=t._version,
-        data_ptr=t.data_ptr(),
-        device=t.device,
-        ref=weakref.ref(t),
+        value_digest=value_digest,
+        _baseline=_Baseline.of(t),
     )
 
 
@@ -506,26 +567,34 @@ def _plan(
     if slot is None:
         raise AuthoringError(
             f"{type(owner).__name__} has no parameter or buffer {local_name!r} to write; "
-            "register it first"
+            "register it first",
+            code="authoring.no_slot",
+            path=local_name,
         )
     have_kind, t = slot
     if kind != have_kind:
         raise AuthoringError(
             f"{local_name!r} is a {have_kind} but the record kind is {kind!r}; declare it with "
-            f"{'weight' if have_kind == 'parameter' else 'buffer'}()"
+            f"{'weight' if have_kind == 'parameter' else 'buffer'}()",
+            code="authoring.mismatch",
+            path=local_name,
         )
     if not isinstance(recipe, Recipe):
         raise AuthoringError(f"recipe must be a Recipe, got {type(recipe).__name__}")
     spec = recipe.spec
     if tuple(t.shape) != spec.shape:
         raise AuthoringError(
-            f"{local_name!r} has shape {tuple(t.shape)} but the recipe writes shape {spec.shape}"
+            f"{local_name!r} has shape {tuple(t.shape)} but the recipe writes shape {spec.shape}",
+            code="authoring.mismatch",
+            path=local_name,
         )
     if t.dtype != spec.dtype:
         raise AuthoringError(
-            f"{local_name!r} has dtype {t.dtype} but the recipe writes dtype {spec.dtype}"
+            f"{local_name!r} has dtype {t.dtype} but the recipe writes dtype {spec.dtype}",
+            code="authoring.mismatch",
+            path=local_name,
         )
-    b, c, d = _check_basis(basis, citation, derivation)
+    b, c, d = check_basis(basis, citation, derivation)
     slots = index.get(id(t), [])
     if not any(m is owner and n == local_name for m, n in slots):
         raise AuthoringError(
@@ -533,7 +602,7 @@ def _plan(
             f"root {type(root).__name__}; pass the model that contains it as root="
         )
     aliases = [(m, n) for m, n in slots if not (m is owner and n == local_name)]
-    return _Plan(owner, local_name, t, kind, recipe, _check_claims(claims), b, c, d, aliases)
+    return _Plan(owner, local_name, t, kind, recipe, check_claims(claims), b, c, d, aliases)
 
 
 def _commit(p: _Plan) -> WeightRecord:
@@ -748,8 +817,11 @@ def author(
             )
         seen[id(p.t)] = n
         plans.append(p)
-    for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
-        p.values = p.recipe.materialize(budget=p.budget)
+    for p in plans:  # every budget before any evaluation
+        p.recipe.check_budget(p.budget, what=f"{p.local!r}")
+    with exact_fp():  # one FTZ probe on entry and one on exit for the whole batch
+        for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
+            p.values = p.recipe.materialize(budget=p.budget)
     for p in plans:
         _commit(p)
         p.values = None
@@ -796,7 +868,9 @@ class Module(nn.Module):
             raise AuthoringError(
                 f"{name!r} is authored by a recipe; assigning {type(value).__name__} would drop "
                 f"its record. Re-write it with arah.author(module, {name!r}, weight(...)), "
-                f"re-declare it, or `del` it first"
+                f"re-declare it, or `del` it first",
+                code="authoring.overwrite",
+                path=name,
             )
         super().__setattr__(name, value)
 
@@ -952,6 +1026,10 @@ class AuditReport:
       :func:`origin_of`);
     * ``basis_counts`` and ``author_choice``: records per :class:`Basis`, and the names of
       the ``author_choice`` ones;
+    * ``overlay_basis_counts``: overlays per :class:`Basis`, over every record (each
+      overlay has its own provenance; an overlay without one is ``author_choice``);
+    * ``claim_status_counts``: claims per :class:`~arah.claims.Status`, over every record
+      and overlay;
     * ``dead_overlays``: overlay indices fully shadowed by later overlays, per record;
     * ``dead_overlays_unknown``: records whose overlays are too complex to analyse exactly
       (:meth:`~arah.recipe.Recipe.shadowed_fully` refused); their dead overlays are unknown.
@@ -972,6 +1050,8 @@ class AuditReport:
     author_choice: list[str]
     dead_overlays: dict[str, list[int]]
     dead_overlays_unknown: list[str]
+    overlay_basis_counts: dict[str, int] = field(default_factory=dict)
+    claim_status_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -1006,6 +1086,10 @@ class AuditReport:
             "; ",
         )
         basis = " ".join(f"{b.value}={self.basis_counts.get(b.value, 0)}" for b in Basis)
+        overlay_basis = " ".join(
+            f"{b.value}={self.overlay_basis_counts.get(b.value, 0)}" for b in Basis
+        )
+        claims = " ".join(f"{s.value}={self.claim_status_counts.get(s.value, 0)}" for s in Status)
         lines = [
             f"arah audit: {'ok' if self.ok else 'NOT OK'}",
             f"tensors: {n_auth} recorded, {len(self.unauthored)} unauthored",
@@ -1013,6 +1097,8 @@ class AuditReport:
             f"unchecked_state: {_names(self.unchecked_state)}",
             f"unspecified_author: {_names(self.unspecified_author)}",
             f"basis: {basis}",
+            f"overlay_basis: {overlay_basis}",
+            f"claims: {claims}",
             f"author_choice: {_names(self.author_choice)}",
             f"origins: authored={n_auth - len(imported) - len(computed)} "
             f"computed={len(computed)} imported={len(imported)}",
@@ -1093,6 +1179,8 @@ def audit(model: nn.Module) -> AuditReport:
     origins: dict[str, Origin] = {}
     basis_counts = {b.value: 0 for b in Basis}
     choice: list[str] = []
+    overlay_basis = {b.value: 0 for b in Basis}
+    claim_status = {s.value: 0 for s in Status}
     dead: dict[str, list[int]] = {}
     dead_unknown: list[str] = []
     for g in _groups(model):
@@ -1106,15 +1194,19 @@ def audit(model: nn.Module) -> AuditReport:
         r = rec.recipe
         if UNSPECIFIED_AUTHOR in _overlay_authors(r):
             unspecified.append(name)
-        consts = r.base.free_constants() + tuple(
-            x for o in r.overlays for x in o.construction.free_constants()
-        )
+        consts = r.free_constants()
         if consts:
             free[name] = consts
         if r.flags:
             not_portable.append(name)
         origins[name] = rec.origin
         basis_counts[rec.basis.value] += 1
+        for c in rec.claims:
+            claim_status[c.status.value] += 1
+        for o in r.overlays:
+            overlay_basis[o.basis.value] += 1
+            for c in o.claims:
+                claim_status[c.status.value] += 1
         if rec.basis is Basis.author_choice:
             choice.append(name)
         try:
@@ -1138,4 +1230,6 @@ def audit(model: nn.Module) -> AuditReport:
         author_choice=choice,
         dead_overlays=dead,
         dead_overlays_unknown=dead_unknown,
+        overlay_basis_counts=overlay_basis,
+        claim_status_counts=claim_status,
     )

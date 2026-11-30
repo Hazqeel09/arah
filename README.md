@@ -33,19 +33,16 @@ Arah makes the correct path the easy one.
 A weight is a recipe with a reason. Write it, materialize it, ask who set an element, audit it:
 
 ```python
-import torch
 import arah
 from arah.recipe import eye, full
 
-edit = arah.Overlay(
-    arah.Region.parse((0, slice(1, 2)), (3, 3)), full(0.5, (1, 1)), "read feature 1", "you"
+r = arah.Recipe.of(eye(3), why="pass features through", author="you").overlay(
+    (0, slice(1, 2)), full(0.5), why="read feature 1", author="you"
 )
-r = arah.Recipe.of(
-    eye(3), why="pass features through", author="you", dtype=torch.float32
-).with_overlay(edit)
 net = arah.Module()
-net.w = arah.weight(r, why=r.why, author=r.author)  # declared on the module: now a tracked weight
-assert arah.records(net)["w"].recipe.blame((0, 1)).why == "read feature 1"  # who set it, and why
+net.w = arah.weight(r)  # declared on the module: now a tracked weight
+position, edit = arah.records(net)["w"].recipe.blame((0, 1))  # who set it, and why
+assert edit.why == "read feature 1"
 assert net.w[0, 1] == 0.5 and arah.audit(net).ok
 ```
 
@@ -118,21 +115,21 @@ assert drift(model) == ["out.weight"]
 Edits to one region carry their own reason, and `blame` says who set any element:
 
 ```python
-import torch
-
-from arah import Overlay, Recipe, Region, digest
+from arah import Recipe, digest
 from arah.recipe import eye, full
 
-w = Recipe.of(eye(4), why="start from identity", author="you", dtype=torch.float32)
-w = w.with_overlay(
-    Overlay(
-        region=Region.parse((slice(2, 4), slice(0, 2)), (4, 4)),
-        construction=full(0.25, (2, 2)),
-        why="let features 2-3 read a quarter of features 0-1",
-        author="claude",
-    )
+w = Recipe.of(eye(4), why="start from identity", author="you")
+w = w.overlay(
+    (slice(2, 4), slice(0, 2)),
+    full(0.25),
+    why="let features 2-3 read a quarter of features 0-1",
+    author="claude",
 )
-assert w.blame((3, 0)).why == "let features 2-3 read a quarter of features 0-1"
+w = w.overlay((3, 3), full(0.5), op="mul", why="halve feature 3's self-connection", author="claude")
+position, edit = w.blame((3, 0))
+assert (position, edit.author) == (0, "claude")
+assert [p for p, _ in w.blame_chain((3, 3))] == [1]  # base value, then the mul edit
+assert w.materialize()[3, 3] == 0.5
 assert digest(w.materialize()) == digest(type(w).from_json(w.to_json()).materialize())
 ```
 

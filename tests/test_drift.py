@@ -70,11 +70,11 @@ def test_same_value_rewrite_refreshes_baseline() -> None:
     rec = m._arah_records["w"]
     with torch.no_grad():
         m.w.copy_(torch.eye(3))  # bumps _version, values unchanged
-    assert m.w._version != rec.version
+    assert m.w._version != rec._baseline.version
     assert drift(m, full=False) == []
     new = m._arah_records["w"]
-    assert new.version == m.w._version
-    assert new.digest == rec.digest
+    assert new._baseline.version == m.w._version
+    assert new.value_digest == rec.value_digest
 
 
 def test_replaced_parameter_object_is_drift() -> None:
@@ -132,7 +132,7 @@ def test_cast_rematerializes_single_rounding() -> None:
     assert double_rounded[0].item() == 1.0
     cast(m, torch.float16)
     assert m.w[0].item() == 1.0 + 2.0**-10
-    assert records(m)["w"].digest == digest(m.w)
+    assert records(m)["w"].value_digest == digest(m.w)
     cast(m, torch.float64)
     assert m.w[0].item() == v  # rebuilt from the recipe, not up-cast from float16
 
@@ -180,7 +180,7 @@ def test_device_move_not_drift() -> None:
     m.to("cuda")
     assert drift(m, full=False) == []
     assert drift(m) == []
-    assert records(m)["w"].device.type == "cuda"
+    assert records(m)["w"]._baseline.device.type == "cuda"
     cast(m, torch.bfloat16)
     assert m.w.device.type == "cuda"
     assert m.w.dtype == torch.bfloat16
@@ -228,10 +228,11 @@ def test_new_object_at_reused_address_is_checked() -> None:
     lin.weight = new
     # simulate an allocator that handed the new object the old address and version
     lin._arah_records["weight"] = dataclasses.replace(
-        rec, version=new._version, data_ptr=new.data_ptr()
+        rec,
+        _baseline=dataclasses.replace(rec._baseline, version=new._version, data_ptr=new.data_ptr()),
     )
-    assert lin._arah_records["weight"].ref is not None
-    assert lin._arah_records["weight"].ref() is old
+    assert lin._arah_records["weight"]._baseline.ref is not None
+    assert lin._arah_records["weight"]._baseline.ref() is old
     assert drift(lin, full=False) == ["weight"]
 
 
@@ -243,7 +244,7 @@ def test_pickle_round_trip_invalidates_fast_baseline() -> None:
     torch.save(m, buf)
     buf.seek(0)
     loaded = torch.load(buf, weights_only=False)
-    assert all(r.ref is None for r in loaded._arah_records.values())
+    assert all(r._baseline.ref is None for r in loaded._arah_records.values())
     with torch.no_grad():
         loaded.w.data.add_(1)  # invisible to _version
     assert drift(loaded, full=False) == ["w"]
@@ -254,14 +255,14 @@ def test_deepcopy_invalidates_fast_baseline() -> None:
     import copy
 
     c = copy.deepcopy(Net())
-    assert c._arah_records["w"].ref is None
+    assert c._arah_records["w"]._baseline.ref is None
     with torch.no_grad():
         c.w.data.add_(1)
     assert drift(c, full=False) == ["w"]
     clean = copy.deepcopy(Net())
     assert drift(clean, full=False) == []
-    assert clean._arah_records["w"].ref is not None  # rebaselined after the digest check
-    assert clean._arah_records["w"].ref() is clean.w
+    assert clean._arah_records["w"]._baseline.ref is not None  # rebaselined after the digest check
+    assert clean._arah_records["w"]._baseline.ref() is clean.w
 
 
 def test_cast_after_half_overflow_is_refused() -> None:
