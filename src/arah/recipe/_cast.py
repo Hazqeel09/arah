@@ -39,18 +39,16 @@ from arah.tensor_id import dtype_name
 __all__ = ["CAST_CHUNK_ELEMENTS", "CAST_SCRATCH_BYTES", "cast_exact"]
 
 # Float dtypes that have no infinity: an infinite value cannot be stored in them.
-_NO_INF = frozenset(
-    getattr(torch, n)
-    for n in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2fnuz")
-    if hasattr(torch, n)
-)
+_NO_INF = frozenset({torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz})
 # Float dtypes whose float64 cast torch rounds twice (through float32).
 _NARROW = frozenset(
-    {torch.float16, torch.bfloat16}
-    | {
-        getattr(torch, n)
-        for n in ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz")
-        if hasattr(torch, n)
+    {
+        torch.float16,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
     }
 )
 

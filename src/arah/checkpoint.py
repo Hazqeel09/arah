@@ -61,30 +61,22 @@ from __future__ import annotations
 import copy
 import functools
 import glob
-import hashlib
-import json
 import math
 import os
-import platform
 import re
 import secrets
 import shutil
 import stat
-import struct
-import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import safetensors
 import torch
-from safetensors import SafetensorError, safe_open
 from torch import nn
 
 import arah
-from arah import tensor_id
+from arah import _io
 from arah._canonical import canonical_dumps, canonical_loads
 from arah._fpenv import exact_fp
 from arah._util import HEX64_RE
@@ -112,9 +104,8 @@ from arah.module import (
     origin_summary,
 )
 from arah.recipe import EvalBudget, FromFunction, ImportCache, Imported, Recipe
-from arah.recipe.base import MAX_RANK
 from arah.recipe.cost import aggregate_ops_limit
-from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
+from arah.tensor_id import TensorSpec, digest, dtype_from_name
 
 __all__ = [
     "FORMAT",
@@ -140,12 +131,8 @@ IMPORT_PREFIX = "__arah_import__/"
 MANIFEST_MAX_BYTES = 256 * 1024 * 1024
 """Largest ``manifest.json`` :func:`load` reads."""
 
-_HASH_BUFFER = 1024 * 1024
-_ST_METADATA = {"format": "pt"}
-_MAX_NAME = 4096
-_MAX_BYTES = 2**63 - 1
+_ST_METADATA = _io.ST_METADATA
 
-_NAME_RE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*")
 _IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 _FN_KEY_RE = re.compile(rf"{_IDENT}(?:\.{_IDENT})*:{_IDENT}(?:\.{_IDENT})*")
 _CLASS_RE = re.compile(r"[^\s:]+:[^\s:]+")
@@ -167,61 +154,11 @@ _MANIFEST_KEYS = frozenset(
     }
 )
 _MAX_UNCHECKED_NAME = 4096
-_SCHEMA_KEYS = frozenset({"kind", "shape", "dtype", "aliases", "requires_grad"})
 _ENV_KEYS = frozenset({"python", "torch", "numpy", "safetensors", "arah", "platform", "byteorder"})
 
-_ST_DTYPE: dict[torch.dtype, str] = {
-    torch.float64: "F64",
-    torch.float32: "F32",
-    torch.float16: "F16",
-    torch.bfloat16: "BF16",
-    torch.int64: "I64",
-    torch.int32: "I32",
-    torch.int16: "I16",
-    torch.int8: "I8",
-    torch.uint8: "U8",
-    torch.bool: "BOOL",
-}
-for _torch_name, _st_name in (
-    ("float8_e4m3fn", "F8_E4M3"),
-    ("float8_e5m2", "F8_E5M2"),
-    ("float8_e4m3fnuz", "F8_E4M3FNUZ"),
-    ("float8_e5m2fnuz", "F8_E5M2FNUZ"),
-    ("uint16", "U16"),
-    ("uint32", "U32"),
-    ("uint64", "U64"),
-):
-    if hasattr(torch, _torch_name):
-        _ST_DTYPE[getattr(torch, _torch_name)] = _st_name
-
-# Data-section order of safetensors.torch.save_file: its Rust dtype enum, largest first
-# (itemsize descending, so every tensor starts at a multiple of its itemsize), then key.
-_ST_ORDER = (
-    "U64",
-    "I64",
-    "F64",
-    "F32",
-    "U32",
-    "I32",
-    "BF16",
-    "F16",
-    "U16",
-    "I16",
-    "F8_E5M2FNUZ",
-    "F8_E4M3FNUZ",
-    "F8_E4M3",
-    "F8_E5M2",
-    "I8",
-    "U8",
-    "BOOL",
-)
-_ST_RANK = {name: i for i, name in enumerate(_ST_ORDER)}
-
-ST_MAX_HEADER_BYTES = 100_000_000
-"""Largest safetensors header the safetensors reader accepts; :func:`save` refuses beyond."""
-
-# Errors safetensors (Rust and its Python shim) raises for unreadable files.
-_ST_ERRORS = (SafetensorError, OSError, ValueError, RuntimeError, KeyError, TypeError)
+_ST_DTYPE = _io.ST_DTYPE
+_ST_ORDER = _io.ST_ORDER
+_ST_ERRORS = _io.ST_ERRORS
 
 _USER_CODE_NOTE = (
     "recipe contains user_code (from_function); cross-machine bit-identity is not guaranteed"
@@ -232,78 +169,34 @@ _TRANSCENDENTAL_NOTE = "platform libm/vector-math may differ; recipe is transcen
 # --------------------------------------------------------------------------- validation
 
 
-def _fail(where: str, message: str) -> CheckpointError:
-    return CheckpointError(f"{where}: {message}", code="checkpoint.invalid", path=where)
-
-
-def _check_name(name: object, where: str) -> str:
-    if type(name) is not str or len(name) > _MAX_NAME or not _NAME_RE.fullmatch(name):
-        raise _fail(
-            where,
-            f"{name!r} is not a valid tensor name: names are dot-separated segments of ASCII "
-            f"letters, digits and '_' (at most {_MAX_NAME} characters); rename the attribute",
-        )
-    return name
+_fail = _io.fail_checkpoint
+_check_name = _io.check_name
+_st_dtype = _io.st_dtype
+_Entry = _io.Entry
+_write_bytes = _io.write_bytes
+_fsync_dir = _io.fsync_dir
+_file_sha256 = _io.file_sha256
+_environment = _io.environment
 
 
 def _exact(d: object, keys: frozenset[str], where: str) -> dict[str, Any]:
-    if type(d) is not dict:
-        raise _fail(where, f"must be a JSON object, got {type(d).__name__}")
-    if set(d) != keys:
-        missing = sorted(keys - set(d))
-        extra = sorted(map(str, set(d) - keys))
-        raise _fail(
-            where,
-            f"needs exactly the keys {sorted(keys)}; missing {missing}, unexpected {extra}",
-        )
-    return d
+    return _io.exact(d, keys, where, _fail)
 
 
-def _st_dtype(dtype: torch.dtype, where: str) -> str:
-    try:
-        return _ST_DTYPE[dtype]
-    except KeyError:
-        raise _fail(where, f"dtype {dtype} cannot be stored in safetensors") from None
+def _check_schema_entry(name: str, e: object) -> None:
+    _io.check_schema_entry(name, e, _fail)
+
+
+def _model_schema(
+    model: nn.Module, named: frozenset[str] = frozenset()
+) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
+    return _io.model_schema(_groups(model), named, _fail)
 
 
 def _hex64(v: object, where: str) -> str:
     if type(v) is not str or not HEX64_RE.fullmatch(v):
         raise _fail(where, f"must be 64 lowercase hex characters, got {v!r}")
     return v
-
-
-def _check_schema_entry(name: str, e: object) -> None:
-    where = f"parameter_schema[{name!r}]"
-    m = _exact(e, _SCHEMA_KEYS, where)
-    if type(m["kind"]) is not str or m["kind"] not in ("parameter", "buffer"):
-        raise _fail(f"{where}.kind", f"must be 'parameter' or 'buffer', got {m['kind']!r}")
-    shape = m["shape"]
-    if type(shape) is not list or len(shape) > MAX_RANK:
-        raise _fail(f"{where}.shape", f"must be a list of at most {MAX_RANK} ints")
-    numel = 1
-    for d in shape:
-        if type(d) is not int or d < 0:
-            raise _fail(f"{where}.shape", f"entries must be non-negative ints, got {shape!r}")
-        numel *= d
-    if type(m["dtype"]) is not str:
-        raise _fail(f"{where}.dtype", f"must be a string, got {m['dtype']!r}")
-    try:
-        dtype = dtype_from_name(m["dtype"])
-    except ArahError as exc:
-        raise _fail(f"{where}.dtype", str(exc)) from None
-    _st_dtype(dtype, f"{where}.dtype")
-    if numel * dtype.itemsize > _MAX_BYTES:
-        raise _fail(f"{where}.shape", f"declares {numel} elements, more than any file can hold")
-    aliases = m["aliases"]
-    if type(aliases) is not list:
-        raise _fail(f"{where}.aliases", f"must be a list of names, got {type(aliases).__name__}")
-    for i, a in enumerate(aliases):
-        _check_name(a, f"{where}.aliases[{i}]")
-    rg = m["requires_grad"]
-    if type(rg) is not bool:
-        raise _fail(f"{where}.requires_grad", f"must be a bool, got {rg!r}")
-    if rg and not dtype.is_floating_point:
-        raise _fail(f"{where}.requires_grad", f"a {m['dtype']} tensor cannot require grad")
 
 
 def _record_error(where: str, exc: ArahError) -> CheckpointError:
@@ -481,65 +374,9 @@ def _class_name(model: nn.Module) -> str:
     return f"{cls.__module__}:{cls.__qualname__}"
 
 
-def _kept(g: _Group) -> bool:
-    """Groups a checkpoint covers: recorded tensors, parameters, and persistent buffers.
-
-    An unrecorded non-persistent buffer is outside checkpoints (audit lists it under
-    ``unchecked_state``).
-    """
-    e = g.first
-    return (
-        g.record is not None
-        or e.kind == "parameter"
-        or e.local not in e.owner._non_persistent_buffers_set
-    )
-
-
-def _model_schema(
-    model: nn.Module, named: frozenset[str] = frozenset()
-) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
-    """The schema of ``model``: every :func:`_kept` group, plus every group any of whose
-    names is in ``named`` (the names a checkpoint lists, whatever their record state)."""
-    schema: dict[str, dict[str, Any]] = {}
-    groups: dict[str, _Group] = {}
-    for g in _groups(model):
-        if not (_kept(g) or any(n in named for n in g.names)):
-            continue
-        name = g.names[0]
-        for n in g.names:
-            _check_name(n, "model")
-        t = g.first.tensor
-        try:
-            dname = dtype_name(t.dtype)
-        except ArahError:
-            raise _fail(repr(name), f"dtype {t.dtype} is not supported by arah") from None
-        _st_dtype(t.dtype, repr(name))
-        schema[name] = {
-            "kind": g.first.kind,
-            "shape": list(t.shape),
-            "dtype": dname,
-            "aliases": list(g.names[1:]),
-            "requires_grad": bool(t.requires_grad),
-        }
-        groups[name] = g
-    return schema, groups
-
-
 def _fn_key(node: FromFunction) -> str:
     p = node.params()
     return f"{p['module']}:{p['qualname']}"
-
-
-def _environment() -> dict[str, str]:
-    return {
-        "python": platform.python_version(),
-        "torch": str(torch.__version__),
-        "numpy": np.__version__,
-        "safetensors": safetensors.__version__,
-        "arah": arah.__version__,
-        "platform": platform.platform(),
-        "byteorder": sys.byteorder,
-    }
 
 
 # --------------------------------------------------------------------------- file I/O
@@ -572,108 +409,24 @@ def _looks_like_checkpoint(p: Path) -> bool:
     return True
 
 
-_byte_chunks = tensor_id.byte_chunks  # the one chunked-bytes walk (digest uses it too)
+def _write_weights(path: Path, entries: list[_Entry]) -> str:
+    return _io.write_safetensors(path, entries, _fail)
 
-_Entry = tuple[str, Callable[[], torch.Tensor], str]
+
+def _open_weights(path: Path) -> Any:
+    return _io.open_safetensors(path, WEIGHTS_FILE, _fail)
+
+
+def _get(f: Any, key: str) -> torch.Tensor:
+    return _io.get_tensor(f, key, WEIGHTS_FILE, _fail)
 
 
 def _identity(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
-def _st_header(entries: list[_Entry]) -> tuple[bytes, list[_Entry]]:
-    """The safetensors header and the entries in data order.
-
-    Data order is itemsize descending (so every tensor starts at a multiple of its itemsize:
-    a hard requirement for zero-copy readers), then ``save_file``'s dtype rank, then key.
-    The header lists ``__metadata__`` then the tensors in data order and is space-padded to
-    a multiple of 8 bytes. For tested safetensors versions the file is byte-identical to
-    ``safetensors.torch.save_file(tensors, path, metadata)``.
-
-    Each getter is called once here (only dtype and shape are read); the writer calls it
-    again when it streams the bytes, so no tensor is held across the whole save.
-    """
-    typed: list[tuple[tuple[int, int, str], _Entry, str, list[int], int]] = []
-    for e in entries:
-        t = e[1]()
-        st = _st_dtype(t.dtype, repr(e[0]))
-        n = t.numel() * t.element_size()
-        typed.append(((-t.element_size(), _ST_RANK[st], e[0]), e, st, list(t.shape), n))
-        del t
-    typed.sort(key=lambda x: x[0])
-    parts = [f'"__metadata__":{json.dumps(_ST_METADATA, separators=(",", ":"))}']
-    offset = 0
-    for (_, _, key), _, st, shape, n in typed:
-        dims = ",".join(str(d) for d in shape)
-        parts.append(
-            f'{json.dumps(key)}:{{"dtype":"{st}","shape":[{dims}],'
-            f'"data_offsets":[{offset},{offset + n}]}}'
-        )
-        offset += n
-    hb = ("{" + ",".join(parts) + "}").encode("utf-8")
-    hb += b" " * (-len(hb) % 8)  # safetensors aligns the data section to 8 bytes
-    if len(hb) > ST_MAX_HEADER_BYTES:
-        raise CheckpointError(
-            f"the safetensors header would be {len(hb)} bytes, more than the "
-            f"{ST_MAX_HEADER_BYTES} safetensors readers accept; the model has too many tensors "
-            "(or too long names) for one file"
-        )
-    return hb, [x[1] for x in typed]
-
-
-def _write_weights(path: Path, entries: list[_Entry]) -> str:
-    """Write a safetensors file tensor by tensor; return the sha256 of the whole file."""
-    hb, entries = _st_header(entries)
-    h = hashlib.sha256()
-    with open(path, "xb") as f:
-
-        def put(b: bytes | memoryview) -> None:
-            f.write(b)
-            h.update(b)
-
-        put(struct.pack("<Q", len(hb)))
-        put(hb)
-        for key, get, expected in entries:
-            t = get()
-            if digest(t) != expected:
-                raise CheckpointError(
-                    f"{key!r} changed while it was being saved (its digest no longer matches "
-                    "its record); save again once nothing writes to the model"
-                )
-            for chunk in _byte_chunks(t):
-                put(chunk)
-        f.flush()
-        os.fsync(f.fileno())
-    return h.hexdigest()
-
-
 def _manifest_bytes(manifest: Manifest) -> bytes:
     return canonical_dumps(manifest.to_json()).encode("utf-8")
-
-
-def _write_bytes(path: Path, data: bytes) -> None:
-    with open(path, "xb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-
-
-def _fsync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    buf = bytearray(_HASH_BUFFER)
-    view = memoryview(buf)
-    with open(path, "rb") as f:
-        while n := f.readinto(view):
-            h.update(view[:n])
-    return h.hexdigest()
 
 
 def _rmtree_quiet(path: Path) -> None:
@@ -953,44 +706,7 @@ def _check_version(version: str) -> None:
 
 
 def _compare_schema(saved: dict[str, dict[str, Any]], live: dict[str, dict[str, Any]]) -> None:
-    if set(saved) != set(live):
-        raise CheckpointError(
-            "the model's tensors differ from the checkpoint's: only in the checkpoint "
-            f"{sorted(set(saved) - set(live))}, only in the model "
-            f"{sorted(set(live) - set(saved))} (tied tensors are named by their first name)",
-            code="checkpoint.mismatch",
-            path="parameter_schema",
-        )
-    for name, m in live.items():  # model order
-        s = saved[name]
-        if s["kind"] != m["kind"]:
-            raise CheckpointError(
-                f"{name!r}: kind differs: checkpoint {s['kind']!r}, model {m['kind']!r}",
-                code="checkpoint.mismatch",
-                path=name,
-            )
-        if s["dtype"] != m["dtype"]:
-            raise CheckpointError(
-                f"{name!r}: dtype differs: checkpoint {s['dtype']!r}, model {m['dtype']!r}",
-                code="checkpoint.mismatch",
-                path=name,
-                hint=f"if the checkpoint was saved after arah.cast(model, torch.{s['dtype']}), "
-                f"call arah.cast(model, torch.{s['dtype']}) on this model first, then load",
-            )
-        if s["shape"] != m["shape"]:
-            raise CheckpointError(
-                f"{name!r}: shape differs: checkpoint {tuple(s['shape'])}, model "
-                f"{tuple(m['shape'])}",
-                code="checkpoint.mismatch",
-                path=name,
-            )
-        if set(s["aliases"]) != set(m["aliases"]):
-            raise CheckpointError(
-                f"{name!r}: tied aliases differ: checkpoint {sorted(s['aliases'])}, model "
-                f"{sorted(m['aliases'])}; tie the model's tensors as the checkpoint does",
-                code="checkpoint.mismatch",
-                path=name,
-            )
+    _io.compare_schema(saved, live, source="checkpoint")
 
 
 def _check_user_code(keys: tuple[str, ...]) -> None:
@@ -1005,23 +721,6 @@ def _check_user_code(keys: tuple[str, ...]) -> None:
             "modules that define them (decorated with @arah.recipe.weight_function) before "
             "loading. arah never imports code named by a checkpoint",
         )
-
-
-def _open_weights(path: Path) -> Any:
-    try:
-        return safe_open(path, framework="pt", device="cpu")
-    except _ST_ERRORS as exc:
-        raise CheckpointError(f"{WEIGHTS_FILE} is not a readable safetensors file: {exc}") from None
-
-
-def _get(f: Any, key: str) -> torch.Tensor:
-    try:
-        t = f.get_tensor(key)
-    except _ST_ERRORS as exc:
-        raise CheckpointError(f"{WEIGHTS_FILE}: cannot read {key!r}: {exc}") from None
-    if not isinstance(t, torch.Tensor):
-        raise CheckpointError(f"{WEIGHTS_FILE}: {key!r} did not load as a tensor")
-    return t
 
 
 def _check_layout(f: Any, manifest: Manifest) -> None:
@@ -1071,8 +770,11 @@ def load(
     tensor's digest must equal the manifest's; and every recipe is rebuilt (imported blobs
     read from the file) and must reproduce that digest. Only then are the values copied
     into the existing tensors (devices and tensor objects are kept; ``requires_grad`` is
-    restored) and the records replaced. On any failure nothing is mutated and
-    :class:`~arah.errors.CheckpointError` names the offending tensor or key.
+    restored) and the records replaced. On any failure before those writes nothing is mutated
+    and :class:`~arah.errors.CheckpointError` names the offending tensor or key. The writes
+    themselves are not atomic (no old values are held for a whole model): a failure while
+    writing raises :class:`~arah.errors.CheckpointError` (code ``checkpoint.partial``, hint
+    "model partly loaded") naming the tensor, with the model partly loaded.
 
     Every recipe is parsed and its static cost checked against ``budget`` (the default
     :class:`~arah.recipe.EvalBudget` per record when None) before any is rebuilt; an
@@ -1131,7 +833,18 @@ def load(
                         f"{WEIGHTS_FILE} changed while loading: {name!r} no longer matches the "
                         "digest checked moments ago; the model may be partly loaded, load again"
                     )
-                _commit(p)
+                try:
+                    _commit(p)
+                except (OSError, CheckpointError):
+                    raise
+                except Exception as exc:  # not atomic: earlier tensors are already written
+                    raise CheckpointError(
+                        f"writing {name!r} into the model failed: {type(exc).__name__}: {exc}",
+                        code="checkpoint.partial",
+                        path=name,
+                        hint="model partly loaded; load again, or restore the model before "
+                        "using it",
+                    ) from exc
                 p.values = None
     except OSError as exc:
         raise CheckpointError(f"cannot read the checkpoint at {root}: {exc}") from exc

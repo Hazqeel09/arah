@@ -19,10 +19,11 @@ casting live in :mod:`arah.drift`.
 from __future__ import annotations
 
 import sys
+import threading
 import weakref
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import torch
 from torch import nn
@@ -32,9 +33,12 @@ from arah._fpenv import exact_fp
 from arah._util import HEX64_RE
 from arah.basis import Basis, check_basis, check_claims
 from arah.claims import Claim, Status
-from arah.errors import ArahError, AuthoringError, RecipeError
+from arah.errors import ArahError, AuthoringError, RecipeError, RollbackError
 from arah.recipe import Construction, EvalBudget, Imported, ImportResolver, Recipe
 from arah.tensor_id import TensorSpec, digest, dtype_name
+
+if TYPE_CHECKING:
+    from arah.edit.transaction import Transaction
 
 __all__ = [
     "UNSPECIFIED_AUTHOR",
@@ -68,6 +72,7 @@ Origin = Literal["authored", "computed", "imported"]
 _RECORDS = "_arah_records"
 _KINDS = ("parameter", "buffer")
 _ORIGINS = ("authored", "computed", "imported")
+_SWAP_TLS = threading.local()
 
 
 def _is_imported(recipe: Recipe) -> bool:
@@ -284,14 +289,16 @@ class _Baseline:
     version: int
     data_ptr: int
     device: torch.device
+    shape: torch.Size
+    stride: tuple[int, ...]
     ref: weakref.ref[torch.Tensor] | None
-    """The verified tensor object itself (weakly). The fast drift path trusts ``version``
-    and ``data_ptr`` only for this very object; ``None`` (after ``copy.deepcopy``,
-    pickling or any ``__setstate__``) forces a digest check."""
+    """The verified tensor object itself (weakly). The fast drift path trusts ``version``,
+    ``data_ptr``, ``device``, ``shape`` and ``stride`` only for this very object; ``None``
+    (after ``copy.deepcopy``, pickling or any ``__setstate__``) forces a digest check."""
 
     @classmethod
     def of(cls, t: torch.Tensor) -> _Baseline:
-        return cls(t._version, t.data_ptr(), t.device, weakref.ref(t))
+        return cls(t._version, t.data_ptr(), t.device, t.shape, t.stride(), weakref.ref(t))
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -545,6 +552,8 @@ class _Plan:
     requires_grad: bool | None = None
     values: torch.Tensor | None = None
     budget: EvalBudget | None = None
+    name: str | None = None
+    """The qualified name, when the caller knows it (used to name the tensor in errors)."""
 
 
 def _plan(
@@ -602,11 +611,19 @@ def _plan(
     return _Plan(owner, local_name, t, kind, recipe, check_claims(claims), b, c, d, aliases)
 
 
-def _commit(p: _Plan) -> WeightRecord:
-    """Write a planned (and materialized) value in place, record it, drop alias records."""
-    values = p.values if p.values is not None else p.recipe.materialize(budget=p.budget)
+def _write_values(t: torch.Tensor, values: torch.Tensor) -> None:
+    """Copy ``values`` into ``t`` in place under ``no_grad`` (every commit and restore)."""
     with torch.no_grad():
-        p.t.copy_(values)
+        t.copy_(values)
+
+
+def _commit(p: _Plan) -> WeightRecord:
+    """Write a planned (and materialized) value in place, record it, drop alias records.
+
+    Not atomic by itself: :func:`_atomic` undoes a partly done commit.
+    """
+    values = p.values if p.values is not None else p.recipe.materialize(budget=p.budget)
+    _write_values(p.t, values)
     rec = _make_record(
         p.recipe, p.claims, p.kind, p.basis, p.citation, p.derivation, p.t, digest(values)
     )
@@ -618,6 +635,450 @@ def _commit(p: _Plan) -> WeightRecord:
     if p.requires_grad is not None:
         p.t.requires_grad_(p.requires_grad)
     return rec
+
+
+# ---- atomic apply and rollback
+#
+# _apply_batch snapshots exactly the slots a batch touches, applies the batch, and on any
+# failure (including KeyboardInterrupt) puts every touched slot back: values bit-exactly
+# (dtype and device never change: writes are in place), the very record objects (drift
+# baselines included), requires_grad, and for a delete the slot's object, its position in
+# _parameters/_buffers and its non-persistent flag. Only the overwritten tensors' values
+# are copied (to the CPU); untouched tensors, alias slots and deleted slots copy nothing.
+# Nothing global is touched.
+
+
+@dataclass
+class _Snapshot:
+    """The state of one slot before an apply touched it (see :func:`_apply_batch`)."""
+
+    owner: nn.Module
+    local: str
+    name: str
+    """How errors name the slot: the plan's qualified name, else ``Owner.local``."""
+    step: int
+    """The index of the step (plans first, then deletes) that touches the slot."""
+    tensor: torch.Tensor
+    """The object in the slot (the same object, kept so it can be put back)."""
+    old_values: torch.Tensor | None
+    """A CPU copy of the values the step overwrites; None when it writes no values."""
+    old_record: WeightRecord | None
+    had_records: bool
+    """Whether ``owner`` had a records dict (a plain ``nn.Module`` may not)."""
+    requires_grad: bool | None
+    """The flag to restore; None when the step does not change it."""
+    kind: Kind | None = None
+    """For a delete: which of ``_parameters`` / ``_buffers`` held the slot."""
+    order: tuple[str, ...] | None = None
+    """For a delete: that dict's keys before the apply (one tuple shared per owner)."""
+    record_order: tuple[str, ...] | None = None
+    """When the step removes ``old_record``: the owner's record keys before the apply (one
+    tuple shared per owner)."""
+    non_persistent: bool = False
+    """For a delete: whether the name was in ``_non_persistent_buffers_set``."""
+    started: bool = False
+    """Set before the step mutates anything; only started steps are rolled back."""
+
+
+def _step_name(owner: nn.Module, local: str, name: str | None) -> str:
+    return name if name is not None else f"{type(owner).__name__}.{local}"
+
+
+def _cpu_copy(t: torch.Tensor) -> torch.Tensor | None:
+    """A CPU copy of ``t``'s values (None for a meta tensor, which has none)."""
+    if t.device.type == "meta":
+        return None
+    return t.detach().to("cpu", copy=True)
+
+
+def _check_batch(plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]]) -> None:
+    seen: dict[int, str] = {}
+    written: set[tuple[int, str]] = set()
+    for p in plans:
+        name = _step_name(p.owner, p.local, p.name)
+        other = seen.get(id(p.t))
+        if other is not None:
+            raise AuthoringError(
+                f"{name!r} and {other!r} reach the same tensor (the same name or a tie); write "
+                "it once per batch"
+            )
+        seen[id(p.t)] = name
+        written.add((id(p.owner), p.local))
+    gone: set[tuple[int, str]] = set()
+    for owner, local in deletes:
+        if not isinstance(owner, nn.Module) or not isinstance(local, str):
+            raise AuthoringError(
+                f"a delete is a (module, local name) pair, got ({type(owner).__name__}, {local!r})"
+            )
+        key = (id(owner), local)
+        if _slot(owner, local) is None:
+            raise AuthoringError(
+                f"{type(owner).__name__} has no parameter or buffer {local!r} to delete",
+                path=local,
+            )
+        if key in gone:
+            raise AuthoringError(f"{type(owner).__name__}.{local} is deleted twice", path=local)
+        if key in written:
+            raise AuthoringError(
+                f"{type(owner).__name__}.{local} is deleted by a batch that also writes it; "
+                "do one or the other",
+                path=local,
+            )
+        gone.add(key)
+
+
+def _snapshot(
+    plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]] = ()
+) -> list[_Snapshot]:
+    """Validate a batch and snapshot every slot it touches, in step order.
+
+    Raises :class:`~arah.errors.AuthoringError`, before copying anything, if two plans reach
+    one tensor, a delete names no parameter or buffer, names one slot twice, or names a
+    slot a plan writes. Each plan's tensor is copied to the CPU (the snapshot's only copy
+    of values); alias slots and deletes keep references, and a dict's key order is kept
+    once per owner, so a snapshot is linear in the batch.
+    """
+    _check_batch(plans, deletes)
+    record_orders: dict[int, tuple[str, ...]] = {}
+    store_orders: dict[tuple[int, str], tuple[str, ...]] = {}
+
+    def record_state(
+        mod: nn.Module, local: str, removes: bool
+    ) -> tuple[WeightRecord | None, bool, tuple[str, ...] | None]:
+        recs: dict[str, WeightRecord] | None = mod.__dict__.get(_RECORDS)
+        rec = None if recs is None else recs.get(local)
+        order = None
+        if removes and recs is not None and rec is not None:
+            order = record_orders.get(id(mod))
+            if order is None:
+                order = record_orders[id(mod)] = tuple(recs)
+        return rec, recs is not None, order
+
+    snaps: list[_Snapshot] = []
+    for i, p in enumerate(plans):
+        name = _step_name(p.owner, p.local, p.name)
+        rec, had, _ = record_state(p.owner, p.local, removes=False)  # replaced in place
+        old = _cpu_copy(p.t)
+        snaps.append(_Snapshot(p.owner, p.local, name, i, p.t, old, rec, had, p.t.requires_grad))
+        for mod, local in p.aliases:  # _commit drops their records
+            rec, had, rorder = record_state(mod, local, removes=True)
+            snaps.append(
+                _Snapshot(mod, local, name, i, p.t, None, rec, had, None, record_order=rorder)
+            )
+    for i, (owner, local) in enumerate(deletes, len(plans)):
+        kind, t = cast(tuple[Kind, torch.Tensor], _slot(owner, local))
+        store = owner._parameters if kind == "parameter" else owner._buffers
+        order = store_orders.get((id(owner), kind))
+        if order is None:
+            order = store_orders[(id(owner), kind)] = tuple(store)
+        rec, had, rorder = record_state(owner, local, removes=True)
+        snaps.append(
+            _Snapshot(
+                owner,
+                local,
+                _step_name(owner, local, None),
+                i,
+                t,
+                None,
+                rec,
+                had,
+                None,
+                kind=kind,
+                order=order,
+                record_order=rorder,
+                non_persistent=local in owner._non_persistent_buffers_set,
+            )
+        )
+    return snaps
+
+
+def _delete_slot(owner: nn.Module, local: str) -> None:
+    """Remove ``owner``'s parameter or buffer ``local`` and its record (one delete step)."""
+    store = owner._parameters if local in owner._parameters else owner._buffers
+    del store[local]
+    owner._non_persistent_buffers_set.discard(local)
+    recs = owner.__dict__.get(_RECORDS)
+    if recs is not None:
+        recs.pop(local, None)
+
+
+def _reorder(d: dict[str, Any], order: tuple[str, ...]) -> None:
+    """Reorder ``d`` in place to ``order`` (keys added since go last, keys gone are skipped)."""
+    new = {k: d[k] for k in order if k in d}
+    new.update(d)  # known keys keep their place in new; the rest are appended
+    if list(new) == list(d):
+        return
+    try:
+        d.clear()
+        d.update(new)
+    except BaseException:
+        d.update(new)  # never leave the dict emptied
+        raise
+
+
+def _restore_slot(s: _Snapshot) -> None:
+    """Put a deleted slot's tensor back (its position is restored by :func:`_rollback`)."""
+    store: dict[str, Any] = s.owner._parameters if s.kind == "parameter" else s.owner._buffers
+    store[s.local] = s.tensor
+    if s.non_persistent:
+        s.owner._non_persistent_buffers_set.add(s.local)
+
+
+def _restore_record(s: _Snapshot) -> None:
+    recs = s.owner.__dict__.get(_RECORDS)
+    if s.old_record is not None:
+        _records_of(s.owner)[s.local] = s.old_record  # the same object: baseline included
+    elif recs is not None:
+        recs.pop(s.local, None)
+        if not s.had_records and not recs:  # created by the apply: remove it again
+            s.owner.__dict__.pop(_RECORDS, None)
+
+
+def _restore(s: _Snapshot) -> list[BaseException]:
+    """Undo one snapshot's step; every part is attempted. Returns the parts' failures."""
+    errors: list[BaseException] = []
+    parts: list[Callable[[], object]] = []
+    if s.order is not None:
+        parts.append(lambda: _restore_slot(s))
+    if s.old_values is not None:
+        old = s.old_values
+        parts.append(lambda: _write_values(s.tensor, old))
+    parts.append(lambda: _restore_record(s))
+    if s.requires_grad is not None:
+        flag: bool = s.requires_grad
+
+        def set_flag() -> None:
+            if s.tensor.requires_grad != flag:
+                s.tensor.requires_grad_(flag)
+
+        parts.append(set_flag)
+    for part in parts:
+        try:
+            part()
+        except BaseException as e:  # collected; re-raised or reported by _rollback
+            errors.append(e)
+    return errors
+
+
+def _rollback(
+    snaps: Sequence[_Snapshot], cause: BaseException | None, *, reason: str, what: str
+) -> None:
+    """Undo every started step of ``snaps``, last first, then restore dict key orders.
+
+    ``cause`` is the exception that made the rollback necessary (None for an explicit
+    rollback, whose ``reason`` says why). Every slot is attempted even when another fails,
+    even when a part is interrupted (``KeyboardInterrupt``): each slot's bookkeeping and each
+    reorder is guarded, so the only unguarded window is the few statements between them.
+
+    When nothing failed this returns (the caller re-raises ``cause``). When a part failed:
+
+    * if ``cause`` is not an ``Exception`` (``KeyboardInterrupt``, ``SystemExit``), or else
+      a failed part raised one, that interrupt is raised (never converted into an
+      ``Exception`` an ``except Exception`` could swallow), with the
+      :class:`~arah.errors.RollbackError` text added as a note and the RollbackError
+      reachable from it (its ``__context__`` when the interrupt is ``cause``, else its
+      ``__cause__``, itself chained to ``cause``);
+    * otherwise :class:`~arah.errors.RollbackError` is raised, chained to ``cause``.
+
+    The RollbackError's ``path`` lists the names not fully restored.
+    """
+    failed: list[str] = []
+    notes: list[str] = []
+    part_errors: list[BaseException] = []
+
+    def fail(name: str, e: BaseException) -> None:
+        part_errors.append(e)
+        if name not in failed:
+            failed.append(name)
+        notes.append(f"{name}: {type(e).__name__}: {e}")
+
+    orders: dict[tuple[int, str], tuple[str, dict[str, Any], tuple[str, ...]]] = {}
+    for s in reversed(snaps):
+        try:
+            if not s.started:
+                continue
+            for e in _restore(s):
+                fail(s.name, e)
+            if s.order is not None:
+                store = s.owner._parameters if s.kind == "parameter" else s.owner._buffers
+                orders.setdefault((id(s.owner), str(s.kind)), (s.name, store, s.order))
+            recs = s.owner.__dict__.get(_RECORDS)
+            if s.record_order is not None and recs is not None:
+                orders.setdefault((id(s.owner), _RECORDS), (s.name, recs, s.record_order))
+        except BaseException as e:  # an interrupt in the bookkeeping: record it, go on
+            fail(s.name, e)
+    for name, d, order in list(orders.values()):  # once per dict: linear in the batch
+        try:
+            _reorder(d, order)
+        except BaseException as e:  # recorded; rollback continues
+            fail(name, e)
+    if not failed:
+        return
+    why = reason if cause is None else f"{reason}: {type(cause).__name__}: {cause}"
+    err = RollbackError(
+        f"{what}: rolling back ({why}) failed, so {failed} may still hold new or partly "
+        f"written values or records: {'; '.join(notes)}",
+        path=", ".join(failed),
+        hint="the model is partly modified; restore it from a checkpoint (arah.load) or a "
+        "commit before using it",
+    )
+    first_base = cause if cause is not None and not isinstance(cause, Exception) else None
+    if first_base is None:
+        first_base = next((e for e in part_errors if not isinstance(e, Exception)), None)
+    if first_base is None:
+        raise err from cause
+    first_base.add_note(f"{type(err).__name__} (path {err.path!r}): {err}")
+    if first_base is cause:
+        err.__context__ = cause.__context__
+        cause.__context__ = err  # raised while handling cause, so Python keeps this
+        raise cause
+    err.__cause__ = cause
+    raise first_base from err
+
+
+class _Atomic:
+    """One atomic apply of a batch: see :func:`_atomic`."""
+
+    def __init__(
+        self, plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]], name: str
+    ) -> None:
+        self.name = name
+        self._plans = list(plans)
+        self._deletes = list(deletes)
+        self._snaps: list[_Snapshot] | None = None
+        self._state: Literal["new", "applied", "rolled_back", "closed"] = "new"
+        self.records: list[WeightRecord] = []
+        """The new records, one per plan, in order (after entering)."""
+
+    @property
+    def state(self) -> str:
+        """``new``, ``applied``, ``rolled_back`` or ``closed`` (exited after success)."""
+        return self._state
+
+    def __enter__(self) -> _Atomic:
+        if self._state != "new":
+            raise AuthoringError(f"{self.name}: an atomic apply can be entered only once")
+        snaps = _snapshot(self._plans, self._deletes)  # may raise: nothing is mutated yet
+        j = 0
+
+        def start(step: int) -> None:  # mark before the step mutates anything
+            nonlocal j
+            while j < len(snaps) and snaps[j].step == step:
+                snaps[j].started = True
+                j += 1
+
+        try:
+            for i, p in enumerate(self._plans):
+                start(i)
+                self.records.append(_commit(p))
+            for i, (owner, local) in enumerate(self._deletes, len(self._plans)):
+                start(i)
+                _delete_slot(owner, local)
+        except BaseException as exc:
+            self._state = "rolled_back"
+            self.records = []
+            _rollback(snaps, exc, reason="the apply failed", what=self.name)
+            raise
+        self._snaps = snaps
+        self._state = "applied"
+        return self
+
+    def old_values(self) -> list[torch.Tensor | None]:
+        """Per plan, in order: the CPU copy of the values it overwrote (the snapshot's own
+        tensor, not a new copy; None for a meta tensor). Only while applied, inside the
+        with block (a transaction computes its change statistics from them)."""
+        if self._state != "applied" or self._snaps is None:
+            raise AuthoringError(
+                f"{self.name}: the old values exist only while the batch is applied (it is "
+                f"{self._state})"
+            )
+        out: list[torch.Tensor | None] = [None] * len(self._plans)
+        for s in self._snaps:
+            if s.step < len(out) and s.old_values is not None and out[s.step] is None:
+                out[s.step] = s.old_values
+        return out
+
+    def keep(self) -> None:
+        """Make the applied batch final: drop the snapshots and close, so leaving the with
+        block never rolls back, whatever it raises (the commit point of a transaction).
+        Idempotent once kept; :class:`~arah.errors.AuthoringError` if the batch was not
+        applied or was rolled back."""
+        if self._state == "closed":
+            return
+        if self._state != "applied":
+            raise AuthoringError(f"{self.name}: nothing to keep (the apply is {self._state})")
+        self._state = "closed"
+        self._snaps = None
+
+    def rollback(self, reason: str) -> None:
+        """Undo the whole applied batch (a failed check, a lost ref update).
+
+        Raises :class:`~arah.errors.RollbackError` (or the interrupt that stopped it; see
+        :func:`_rollback`) only if the restore fails. A second call is a no-op; after a
+        successful exit the snapshots are gone and this raises
+        :class:`~arah.errors.AuthoringError`.
+        """
+        if self._state == "rolled_back":
+            return
+        if self._state != "applied" or self._snaps is None:
+            raise AuthoringError(
+                f"{self.name}: nothing to roll back (the apply is {self._state}); roll back "
+                "inside the with block"
+            )
+        snaps, self._snaps = self._snaps, None
+        self._state = "rolled_back"
+        self.records = []
+        _rollback(snaps, None, reason=reason, what=self.name)
+
+    def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
+        snaps, self._snaps = self._snaps, None  # dropped on exit, whatever happens
+        if self._state != "applied" or snaps is None:
+            return  # already rolled back, or a repeated exit
+        if exc is None:
+            self._state = "closed"
+            return
+        self._state = "rolled_back"
+        self.records = []
+        _rollback(snaps, exc, reason="the with body raised", what=self.name)
+        # returning None re-raises exc
+
+
+def _atomic(
+    plans: Sequence[_Plan], deletes: Sequence[tuple[nn.Module, str]] = (), *, name: str
+) -> _Atomic:
+    """The atomic apply: ``with _atomic(plans, deletes, name=...) as tx:``.
+
+    On enter, validates the batch and snapshots every slot it touches (:func:`_snapshot`),
+    then commits each validated, materialized plan in order (:func:`_commit`) and removes
+    each deleted ``(module, local name)`` slot with its record; ``tx.records`` holds the
+    new records. A failure while applying, an exception in the body, or
+    ``tx.rollback(reason)`` rolls every started step back, last first: values bit-exactly
+    (in place, so dtype and device never change), the same record objects (drift baselines
+    included), ``requires_grad``, and a deleted slot's object, dict position and
+    non-persistent flag. Parameter objects are never replaced, so optimizers stay valid.
+    Nothing global is touched. A failed apply or body exception is re-raised after the
+    rollback; if the rollback itself fails see :func:`_rollback` (a ``RollbackError``
+    naming every slot not restored, or the interrupt, never masked). ``name`` names the
+    operation in errors. Snapshots are dropped on exit; exiting twice is harmless.
+
+    Peak memory: on top of the plans' materialized values (which the caller holds), one
+    CPU copy of every tensor a plan overwrites, held from enter until exit, so across the
+    whole body (a transaction's checks included). Untouched tensors, tied alias slots and
+    deleted slots are not copied. No model walk: the cost is linear in the batch.
+    """
+    return _Atomic(plans, deletes, name)
+
+
+def _apply_batch(
+    plans: Sequence[_Plan],
+    deletes: Sequence[tuple[nn.Module, str]] = (),
+    *,
+    name: str = "batch write",
+) -> list[WeightRecord]:
+    """Apply a batch atomically and return its records (``with _atomic(...)`` and an empty
+    body; same guarantees and peak memory, held until it returns)."""
+    with _atomic(plans, deletes, name=name) as tx:
+        return tx.records
 
 
 def install_record(
@@ -638,7 +1099,9 @@ def install_record(
     The tensor object, its device and its ``requires_grad`` are kept (values are copied
     under ``no_grad``), so optimizers and compiled graphs holding it stay valid. Its kind,
     shape and dtype must equal ``kind`` and ``recipe.spec``. Sets the drift baseline and
-    returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch.
+    returns the new record. Raises :class:`~arah.errors.AuthoringError` on a mismatch. Atomic:
+    a failure while writing (or an interrupt) leaves the tensor and every record as they
+    were (it holds a CPU copy of the tensor meanwhile).
 
     ``root`` (required) is the model that contains ``owner``. A tied tensor gets exactly one
     record: the records of every other slot under ``root`` holding the same object are
@@ -661,7 +1124,9 @@ def install_record(
         derivation,
     )
     p.budget = _check_budget(budget)
-    return _commit(p)
+    p.name = f"{type(owner).__name__}.{local_name}"
+    p.values = recipe.materialize(budget=p.budget)  # before anything is written
+    return _apply_batch([p], name="install_record")[0]
 
 
 def _unwrap(model: nn.Module) -> nn.Module:
@@ -779,9 +1244,14 @@ def author(
     Every call walks the model once to find ties, so authoring tensor by tensor costs
     O(model) per call. **Use the batch form to author a large model**: it walks once,
     validates and materializes every entry before writing anything, then writes them all
-    (linear overall, and atomic: any error leaves the model untouched). Atomicity holds all
-    the batch's new values in memory at once; split a batch to bound that. Two entries of
-    one batch that reach the same tensor (one name twice, or two tied names) raise.
+    (linear overall). It is atomic, also if a write fails mid-batch; it holds a CPU copy of
+    every overwritten tensor until the batch completes. Any error, including a failed
+    ``copy_`` or a ``KeyboardInterrupt`` during the writes, leaves the model as it was:
+    values bit-exact, the same parameter objects (so optimizers stay valid), records and
+    ``requires_grad``; if that restore itself fails, :class:`~arah.errors.RollbackError`
+    names what could not be restored. Atomicity holds all the batch's new values and the
+    CPU copies in memory at once; split a batch to bound that. Two entries of one batch
+    that reach the same tensor (one name twice, or two tied names) raise.
     """
     module = _unwrap(module)
     if isinstance(name, Mapping):
@@ -814,6 +1284,7 @@ def author(
                 "once"
             )
         seen[id(p.t)] = n
+        p.name = n
         plans.append(p)
         names.append(n)
     for n, p in zip(names, plans, strict=True):  # every budget before any evaluation
@@ -822,9 +1293,7 @@ def author(
     with exact_fp(user_code=user):  # one FTZ probe on entry and one on exit for the batch
         for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
             p.values = p.recipe.materialize(budget=p.budget)
-    for p in plans:
-        _commit(p)
-        p.values = None
+    _apply_batch(plans, name="author")
 
 
 # --------------------------------------------------------------------------- Module
@@ -859,6 +1328,15 @@ class Module(nn.Module):
         super().__init__(*args, **kwargs)
         object.__setattr__(self, _RECORDS, {})
 
+    def edit(self, why: str, **kw: Any) -> Transaction:
+        """Open a transaction on this tracked model: ``with model.edit("why") as tx:``.
+
+        Exactly :func:`arah.edit.transaction.edit` with this model (see it for the keyword
+        arguments, the staging methods and the checks a commit passes)."""
+        from arah.edit.transaction import edit
+
+        return edit(self, why, **kw)
+
     def __setattr__(self, name: str, value: Any) -> None:
         if isinstance(value, WeightDecl | BufferDecl):
             self._arah_declare(name, value)
@@ -891,6 +1369,80 @@ class Module(nn.Module):
         """As ``nn.Module.register_buffer``, but refuses to overwrite an authored name."""
         self._arah_refuse_overwrite(name)
         super().register_buffer(name, tensor, persistent)
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:
+        """As ``nn.Module._apply``, cooperating with PyTorch's
+        ``torch.__future__.set_swap_module_params_on_conversion(True)`` mode.
+
+        ``torch.utils.swap_tensors`` refuses parameters that carry live weak references and
+        swaps in a fresh C++ TensorImpl whose AutogradMeta has no registered hook dicts.
+        When swap mode is active, release drift-baseline weak references across the
+        converted subtree (forcing a digest check and fresh baseline on the next
+        :func:`arah.drift`), detach any live tracker covering this subtree (including on an
+        ancestor or descendant module), preserve any user-registered parameter hook dicts
+        across the swap so both user and arah hooks fire on the swapped TensorImpl, and
+        re-sync the trackers afterwards.
+        """
+        if not torch.__future__.get_swap_module_params_on_conversion():
+            return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
+        active_mods: set[int] | None = getattr(_SWAP_TLS, "active_modules", None)
+        if active_mods is None:
+            active_mods = set()
+            _SWAP_TLS.active_modules = active_mods
+        if id(self) in active_mods:
+            return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
+        mods: list[nn.Module] = list(self.modules()) if recurse else [self]
+        mod_ids = {id(m) for m in mods}
+        added = mod_ids - active_mods
+        active_mods.update(added)
+        active_trackers: list[tuple[Any, nn.Module]] = []
+        saved_hooks: list[tuple[torch.Tensor, Any, Any]] = []
+        try:
+            for mod in mods:
+                recs = mod.__dict__.get(_RECORDS)
+                if recs:
+                    for rec in recs.values():
+                        base = rec._baseline
+                        if base is not None and base.ref is not None:
+                            object.__setattr__(base, "ref", None)
+            params: list[torch.Tensor] = []
+            seen_pids: set[int] = set()
+            for mod in mods:
+                for param in mod._parameters.values():
+                    if param is not None and id(param) not in seen_pids:
+                        seen_pids.add(id(param))
+                        params.append(param)
+            tracking_mod = sys.modules.get("arah.edit.tracking")
+            if tracking_mod is not None:
+                for t in list(tracking_mod._LIVE):
+                    root = t._covers(mod_ids, seen_pids)
+                    if root is not None:
+                        active_trackers.append((t, root))
+            for t, _ in active_trackers:
+                t._detach_for_swap()
+            for tensor in params:
+                bw = getattr(tensor, "_backward_hooks", None)
+                pa = getattr(tensor, "_post_accumulate_grad_hooks", None)
+                saved_bw = bw if bw else None
+                saved_pa = pa if pa else None
+                if bw is not None:
+                    tensor._backward_hooks = None
+                if pa is not None:
+                    tensor._post_accumulate_grad_hooks = None  # type: ignore[assignment]
+                if saved_bw is not None or saved_pa is not None:
+                    saved_hooks.append((tensor, saved_bw, saved_pa))
+            return cast(Self, super()._apply(fn, recurse=recurse))  # type: ignore[no-untyped-call]
+        finally:
+            for tensor, saved_bw, saved_pa in saved_hooks:
+                if saved_bw is not None:
+                    tensor._backward_hooks = saved_bw
+                    if tensor.grad_fn is not None:
+                        tensor.grad_fn._register_hook_dict(tensor)
+                if saved_pa is not None:
+                    tensor._post_accumulate_grad_hooks = saved_pa
+            for t, root in active_trackers:
+                t.sync_hooks(root)
+            active_mods.difference_update(added)
 
     def _arah_refuse_overwrite(self, name: str) -> None:
         recs = self.__dict__.get(_RECORDS)

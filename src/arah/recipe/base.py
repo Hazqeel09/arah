@@ -31,7 +31,9 @@ from __future__ import annotations
 import functools
 import math
 import operator
+import os
 import re
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields
@@ -93,6 +95,28 @@ small-tensor evaluation to about a second, far beyond any readable authored reci
 
 _KIND_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 _REGISTRY: dict[str, type[Construction]] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _before_fork() -> None:
+    _REGISTRY_LOCK.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _REGISTRY_LOCK.release()
+
+
+def _after_fork_in_child() -> None:
+    global _REGISTRY_LOCK
+    _REGISTRY_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_in_parent,
+        after_in_child=_after_fork_in_child,
+    )
 
 Shape = tuple[int, ...]
 
@@ -648,18 +672,20 @@ def register[C: type[Construction]](cls: C) -> C:
         raise RecipeError(
             f"{cls.__name__}.kind must be a lowercase snake_case string, got {kind!r}"
         )
-    if kind in _REGISTRY:
-        raise RecipeError(
-            f"construction kind {kind!r} is already registered by "
-            f"{_REGISTRY[kind].__qualname__}; choose a different kind"
-        )
-    _REGISTRY[kind] = cls
+    with _REGISTRY_LOCK:
+        if kind in _REGISTRY:
+            raise RecipeError(
+                f"construction kind {kind!r} is already registered by "
+                f"{_REGISTRY[kind].__qualname__}; choose a different kind"
+            )
+        _REGISTRY[kind] = cls
     return cls
 
 
 def registered_kinds() -> tuple[str, ...]:
     """All registered construction kinds, sorted."""
-    return tuple(sorted(_REGISTRY))
+    with _REGISTRY_LOCK:
+        return tuple(sorted(_REGISTRY))
 
 
 # --------------------------------------------------------------------------- JSON
@@ -802,7 +828,8 @@ def _from_json(
     kind = d["kind"]
     if type(kind) is not str:
         raise RecipeError(f"{prefix}kind: must be a string, got {type(kind).__name__}")
-    cls = _REGISTRY.get(kind)
+    with _REGISTRY_LOCK:
+        cls = _REGISTRY.get(kind)
     if cls is None:
         raise RecipeError(
             f"{prefix}kind: unknown construction kind {kind!r}; known kinds: "
