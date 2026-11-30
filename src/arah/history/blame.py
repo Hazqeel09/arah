@@ -15,7 +15,6 @@ short-circuits whenever consecutive commits share a tree or record id.
 from __future__ import annotations
 
 import copy
-import operator
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,7 +29,7 @@ from arah.recipe.recipe import OVERLAY_OPS
 from arah.region import Region
 from arah.store.objects import UNSUPPORTED_FORMAT, RecordObject, TreeEntry
 from arah.store.repo import Store
-from arah.tensor_id import TensorSpec
+from arah.tensor_id import TensorSpec, dtype_name
 
 __all__ = ["HistoryBlame", "blame"]
 
@@ -102,19 +101,16 @@ def _check_name(name: object) -> str:
 
 
 def _parse_raw_index(index: object) -> tuple[int, ...]:
-    if isinstance(index, str | bytes | bytearray) or not isinstance(index, Sequence):
+    if isinstance(index, str | bytes | bytearray | memoryview) or not isinstance(index, Sequence):
         raise _invalid(f"index must be a sequence of ints, got {type(index).__name__}", "index")
     coords: list[int] = []
     for axis, v in enumerate(index):
-        if isinstance(v, bool | np.bool_):
-            raise _invalid(f"index axis {axis}: must be an int, got bool", f"index[{axis}]")
-        try:
-            coords.append(operator.index(v))
-        except TypeError:
+        if isinstance(v, bool | np.bool_) or not isinstance(v, int | np.integer):
             raise _invalid(
                 f"index axis {axis}: must be an int, got {type(v).__name__}",
                 f"index[{axis}]",
-            ) from None
+            )
+        coords.append(int(v))
     return tuple(coords)
 
 
@@ -167,14 +163,22 @@ def _find_alias_entry(store: Store, tree_oid: str, alias: str) -> tuple[str, Tre
 
 
 def _lookup_parent_entry(
-    store: Store, tree_oid: str, canonical_name: str, requested_name: str
-) -> TreeEntry | None:
-    """O(depth) lookup in a parent commit (tries ``canonical_name``, then ``requested_name``
-    if different)."""
-    entry = _lookup_entry(store, tree_oid, canonical_name)
-    if entry is None and requested_name != canonical_name:
-        entry = _lookup_entry(store, tree_oid, requested_name)
-    return entry
+    store: Store,
+    tree_oid: str,
+    cur_name: str,
+    cur_aliases: tuple[str, ...],
+) -> tuple[str, TreeEntry] | None:
+    """O(depth * (1 + |aliases|)) lookup in a parent commit: tries ``cur_name`` first, then
+    each tied alias of the current entry in canonical order (independent of which alias the
+    caller originally passed)."""
+    entry = _lookup_entry(store, tree_oid, cur_name)
+    if entry is not None:
+        return cur_name, entry
+    for alias in cur_aliases:
+        entry = _lookup_entry(store, tree_oid, alias)
+        if entry is not None:
+            return alias, entry
+    return None
 
 
 def _extract_recipe_json(record_obj: RecordObject, record_oid: str) -> dict[str, Any]:
@@ -215,7 +219,10 @@ def _extract_recipe_json(record_obj: RecordObject, record_oid: str) -> dict[str,
 
 
 def _parse_spec(
-    recipe: dict[str, Any], expected_shape: tuple[int, ...], record_oid: str
+    recipe: dict[str, Any],
+    expected_shape: tuple[int, ...],
+    expected_dtype: str,
+    record_oid: str,
 ) -> TensorSpec:
     try:
         spec = TensorSpec.from_json(recipe["spec"])
@@ -225,6 +232,12 @@ def _parse_spec(
         raise _corrupt(
             f"record {record_oid}: recipe spec shape {spec.shape} disagrees with tree entry "
             f"shape {expected_shape}",
+            record_oid,
+        )
+    if dtype_name(spec.dtype) != expected_dtype:
+        raise _corrupt(
+            f"record {record_oid}: recipe spec dtype {dtype_name(spec.dtype)!r} disagrees with "
+            f"tree entry dtype {expected_dtype!r}",
             record_oid,
         )
     return spec
@@ -293,7 +306,7 @@ def blame(
 
     head_record_oid = head_entry.record
     target_recipe = _extract_recipe_json(store.record(head_record_oid), head_record_oid)
-    spec = _parse_spec(target_recipe, head_entry.shape, head_record_oid)
+    spec = _parse_spec(target_recipe, head_entry.shape, head_entry.dtype, head_record_oid)
     norm_index = _normalize_index(raw_index, spec.shape)
 
     target_overlays: list[Any] = target_recipe["overlays"]
@@ -310,6 +323,8 @@ def blame(
 
     cur_oid = rev_oid
     cur_commit = head_commit
+    cur_name = canonical_name
+    cur_aliases = head_entry.aliases
     cur_record_oid = head_record_oid
     seen: set[str] = {rev_oid}
 
@@ -326,12 +341,15 @@ def blame(
                 cur_oid = parent_oid
                 cur_commit = parent_commit
                 continue
-            parent_entry = _lookup_parent_entry(store, parent_commit.tree, canonical_name, name)
-            if parent_entry is None:
+            found = _lookup_parent_entry(store, parent_commit.tree, cur_name, cur_aliases)
+            if found is None:
                 break
+            parent_name, parent_entry = found
             if parent_entry.record == cur_record_oid:
                 cur_oid = parent_oid
                 cur_commit = parent_commit
+                cur_name = parent_name
+                cur_aliases = parent_entry.aliases
                 continue
             parent_recipe = _extract_recipe_json(
                 store.record(parent_entry.record), parent_entry.record
@@ -343,6 +361,8 @@ def blame(
                 break
             cur_oid = parent_oid
             cur_commit = parent_commit
+            cur_name = parent_name
+            cur_aliases = parent_entry.aliases
             cur_record_oid = parent_entry.record
 
         return HistoryBlame(
@@ -371,12 +391,15 @@ def blame(
             cur_oid = parent_oid
             cur_commit = parent_commit
             continue
-        parent_entry = _lookup_parent_entry(store, parent_commit.tree, canonical_name, name)
-        if parent_entry is None:
+        found = _lookup_parent_entry(store, parent_commit.tree, cur_name, cur_aliases)
+        if found is None:
             break
+        parent_name, parent_entry = found
         if parent_entry.record == cur_record_oid:
             cur_oid = parent_oid
             cur_commit = parent_commit
+            cur_name = parent_name
+            cur_aliases = parent_entry.aliases
             continue
         parent_recipe = _extract_recipe_json(store.record(parent_entry.record), parent_entry.record)
         parent_overlays = parent_recipe["overlays"]
@@ -392,6 +415,8 @@ def blame(
             break
         cur_oid = parent_oid
         cur_commit = parent_commit
+        cur_name = parent_name
+        cur_aliases = parent_entry.aliases
         cur_record_oid = parent_entry.record
 
     for k in range(remaining):

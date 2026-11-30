@@ -957,3 +957,79 @@ def test_blame_matches_recipe_blame_hypothesis(case: dict[str, Any]) -> None:
             assert res.overlay_json == ov.to_json()
             assert res.introduced_by == introduced_at[pos]
             assert res.chain == tuple((p, introduced_at[p]) for p, _ in rc)
+
+
+def test_blame_tied_alias_symmetric_across_rename_and_new_tie(store: Store) -> None:
+    """Blaming a tied tensor returns the exact same HistoryBlame regardless of which alias
+    the caller names, even when canonical/alias roles swap or a new earlier-sorted tie joins."""
+    spec = TensorSpec((2, 2), torch.float32)
+    r0 = Recipe.of(zeros([2, 2]), why="base", author="alice").overlay(
+        (0, 0), full(1.0), why="ov0", author="alice"
+    )
+    ro0, _ = _make_record(r0)
+    store.put_json(ro0)
+
+    # Case 1: c0 has untied dec.weight; c1 adds enc.weight tied to dec.weight (canonical shifts).
+    c0 = _commit_flat(store, {"dec.weight": _entry_for(ro0, spec)}, (), "c0", time_ns=1)
+    c1 = _commit_flat(
+        store,
+        {"enc.weight": _entry_for(ro0, spec, aliases=("dec.weight",))},
+        (c0,),
+        "c1",
+        time_ns=2,
+    )
+    b_canon = blame(store, "enc.weight", (0, 0))
+    b_alias = blame(store, "dec.weight", (0, 0))
+    assert b_canon == b_alias
+    assert b_canon.name == "enc.weight"
+    assert b_canon.introduced_by == c0
+    assert b_canon.chain == ((0, c0),)
+    # Base element also walks through the tie identically
+    assert blame(store, "enc.weight", (1, 1)) == blame(store, "dec.weight", (1, 1))
+    assert blame(store, "enc.weight", (1, 1)).introduced_by == c0
+
+    # Case 2: c2 swaps canonical/alias roles and adds a 3rd tie.
+    _commit_flat(
+        store,
+        {"a.weight": _entry_for(ro0, spec, aliases=("dec.weight", "enc.weight"))},
+        (c1,),
+        "c2",
+        time_ns=3,
+    )
+    b_a = blame(store, "a.weight", (0, 0))
+    b_d = blame(store, "dec.weight", (0, 0))
+    b_e = blame(store, "enc.weight", (0, 0))
+    assert b_a == b_d == b_e
+    assert b_a.introduced_by == c0
+
+
+def test_blame_rejects_hostile_index_types_and_dtype_mismatch(store: Store) -> None:
+    """Rejects memoryview, boolean tensors, bad __index__ objects, and dtype mismatch."""
+    spec = TensorSpec((2, 2), torch.float32)
+    r0 = Recipe.of(zeros([2, 2]), why="base", author="alice")
+    ro0, _ = _make_record(r0)
+    store.put_json(ro0)
+    c0 = _commit_flat(store, {"w": _entry_for(ro0, spec)}, (), "c0", time_ns=1)
+
+    class _BadIndex:
+        def __index__(self) -> int:
+            raise ValueError("boom")
+
+    for bad_idx in (
+        memoryview(b"\x00\x01"),
+        (torch.tensor(True), 0),
+        (torch.tensor(0), 0),
+        (_BadIndex(), 0),
+    ):
+        with pytest.raises(StoreError) as exc_info:
+            blame(store, "w", bad_idx)  # type: ignore[arg-type]
+        assert exc_info.value.code == "store.invalid"
+
+    # Tampered record whose recipe.spec.dtype disagrees with TreeEntry.dtype
+    bad_rec_dict = ro0.record
+    bad_rec_dict["recipe"]["spec"]["dtype"] = "float16"
+    bad_ro = RecordObject(bad_rec_dict, pin=None)
+    store.put_json(bad_ro)
+    _commit_flat(store, {"w": _entry_for(bad_ro, spec)}, (c0,), "c1", time_ns=2)
+    with pytest.raises(StoreCorruptError):
+        blame(store, "w", (0, 0))
