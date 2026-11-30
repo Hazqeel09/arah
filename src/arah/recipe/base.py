@@ -19,7 +19,7 @@ Contracts every construction obeys:
 * **JSON form.** ``{"kind": str, "params": {...}}`` with children nested inside ``params``.
   :func:`from_json` is strict (exact keys, exact types, known kinds, canonical form) and
   every failure raises :class:`~arah.errors.RecipeError` naming the offending path, for
-  example ``params.a.params.value``.
+  example ``params.terms[0].params.value``.
 """
 
 from __future__ import annotations
@@ -246,25 +246,36 @@ def node_count(c: Construction) -> int:
     return _tree_stats(c)[1]
 
 
+def _check_bounds(d: int, n: int, field: str) -> None:
+    if d > MAX_DEPTH:
+        raise FieldError(
+            field,
+            f"construction nesting would exceed MAX_DEPTH = {MAX_DEPTH}; flatten the "
+            "expression (long sums are fine: a + b + c ... is one n-ary add)",
+        )
+    if n > MAX_NODES:
+        raise FieldError(
+            field,
+            f"construction would exceed MAX_NODES = {MAX_NODES} nodes (shared subtrees "
+            "count every time they occur); use a structured construction or imported",
+        )
+
+
 def _validate_tree(c: Construction) -> tuple[int, int]:
-    """Enforce MAX_DEPTH / MAX_NODES for ``c`` (children already validated) and cache."""
+    """Enforce MAX_DEPTH / MAX_NODES for ``c`` (children already validated) and cache.
+
+    If ``__post_init__`` already derived the stats incrementally (``Add`` flattening a
+    leading Add), they were bounds-checked there and are returned as is.
+    """
+    cached = c.__dict__.get("_arah_tree")
+    if cached is not None:
+        return (int(cached[0]), int(cached[1]))
     d, n = 1, 1
     for field, child in c._child_fields():
         cd, cn = _tree_stats(child)
         d = max(d, cd + 1)
         n += cn
-        if d > MAX_DEPTH:
-            raise FieldError(
-                field,
-                f"construction nesting would exceed MAX_DEPTH = {MAX_DEPTH}; flatten the "
-                "expression (long sums are fine: a + b + c ... is one n-ary add)",
-            )
-        if n > MAX_NODES:
-            raise FieldError(
-                field,
-                f"construction would exceed MAX_NODES = {MAX_NODES} nodes (shared subtrees "
-                "count every time they occur); use a structured construction or imported",
-            )
+        _check_bounds(d, n, field)
     stats = (d, n)
     object.__setattr__(c, "_arah_tree", stats)
     return stats
@@ -337,8 +348,8 @@ class Construction(ABC):
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         """Return the value at the resolved ``shape`` (float64, CPU, contiguous).
 
-        The tensor must be newly allocated and owned by the caller (never a view of stored
-        data): :meth:`evaluate` canonicalizes its NaNs in place.
+        :meth:`evaluate` never mutates it (NaN canonicalization is out of place), so it may
+        share storage with data the construction holds.
         """
 
     @abstractmethod
@@ -422,8 +433,9 @@ class Construction(ABC):
                 f"construction {self.kind!r} broke the evaluate contract: expected a "
                 f"float64 cpu contiguous tensor of shape {s} without grad, got {desc}"
             )
-        # _evaluate returns a tensor it owns (never an alias of stored data), so this is safe.
-        out.masked_fill_(out.isnan(), math.nan)
+        nan = out.isnan()
+        if bool(nan.any()):  # out of place: never mutate storage _evaluate may share
+            out = torch.where(nan, math.nan, out)
         return out
 
     # ---- equality
@@ -512,6 +524,14 @@ def register[C: type[Construction]](cls: C) -> C:
             f"{cls.__name__} overrides evaluate()/shape(); implement _evaluate()/_shape() "
             "instead (the base wrapper enforces the contracts)"
         )
+    post_init = cls.__post_init__
+    if post_init is not Construction.__post_init__ and not getattr(
+        post_init, "_arah_wrapped", False
+    ):
+        raise RecipeError(
+            f"{cls.__name__}.__post_init__ was replaced after class creation, bypassing the "
+            "tree-bounds hook; define __post_init__ in the class body instead"
+        )
     kind = cls.__dict__.get("kind")
     if not (isinstance(kind, str) and _KIND_RE.fullmatch(kind)):
         raise RecipeError(
@@ -560,7 +580,7 @@ class ParamReader:
         self.resolve_import = resolve_import
 
     def path(self, field: str) -> str:
-        """Full path of ``field`` (e.g. ``params.a.params.value``)."""
+        """Full path of ``field`` (e.g. ``params.terms[0].params.value``)."""
         return f"{self._prefix}params.{field}"
 
     def error(self, field: str, message: str) -> RecipeError:
@@ -625,6 +645,10 @@ class ParamReader:
         v = self.raw(field)
         if type(v) is not list:
             raise self.error(field, f"must be a list of constructions, got {type(v).__name__}")
+        if len(v) > MAX_NODES:
+            raise self.error(
+                field, f"has {len(v)} constructions; at most MAX_NODES = {MAX_NODES} are allowed"
+            )
         return [
             _from_json(x, f"{self.path(field)}[{i}].", self.resolve_import, self._level + 1)
             for i, x in enumerate(v)
@@ -743,21 +767,34 @@ class Add(Construction):
     ``a + b + c``. Canonical form: a leading Add term is flattened into this one (that is
     the same left-to-right order); any other Add term stays nested, because
     ``a + (b + c)`` rounds differently. All terms must have the same shape.
-    Repeated ``+`` copies the term tuple each time (quadratic); for thousands of terms
-    build ``Add(tuple(terms))`` directly.
+    Repeated ``+`` and ``sum()`` extend the leading Add incrementally (no re-walk).
     """
 
     kind: ClassVar[str] = "add"
     terms: tuple[Construction, ...]
 
     def __post_init__(self) -> None:
-        terms = [check_child(t, f"terms[{i}]") for i, t in enumerate(_as_list(self.terms, "terms"))]
-        if len(terms) < 2:
-            raise FieldError("terms", f"add needs at least 2 terms, got {len(terms)}")
-        head = terms[0]
-        if isinstance(head, Add):
-            terms = [*head.terms, *terms[1:]]
-        object.__setattr__(self, "terms", tuple(terms))
+        raw = _as_list(self.terms, "terms")
+        if len(raw) < 2:
+            raise FieldError("terms", f"add needs at least 2 terms, got {len(raw)}")
+        head = raw[0]
+        if not isinstance(head, Add):
+            for i, t in enumerate(raw):
+                check_child(t, f"terms[{i}]")
+            object.__setattr__(self, "terms", tuple(raw))
+            return  # stats computed by the generic hook
+        # Flatten the leading Add incrementally: O(new terms) Python work plus a C-level
+        # tuple copy, so repeated ``+`` and ``sum()`` stay fast.
+        d, n = _tree_stats(head)  # head's own node becomes this node
+        offset = len(head.terms) - 1
+        for i, t in enumerate(raw[1:], start=1):
+            field = f"terms[{offset + i}]"
+            child = check_child(t, field)
+            cd, cn = _tree_stats(child)
+            d, n = max(d, cd + 1), n + cn
+            _check_bounds(d, n, field)
+        object.__setattr__(self, "terms", head.terms + tuple(raw[1:]))
+        object.__setattr__(self, "_arah_tree", (d, n))
 
     def _shape(self, expected: Shape | None) -> Shape | None:
         shapes = [_try_shape(t, expected) for t in self.terms]
@@ -766,9 +803,13 @@ class Add(Construction):
         known = [s for s in shapes if s is not None]
         if not known:
             return None
+        first = next(i for i, k in enumerate(shapes) if k is not None)
         s = known[0]
-        if any(k != s for k in known):
-            raise RecipeError(f"add: term shapes {[k for k in shapes]} differ")
+        for i, k in enumerate(shapes):
+            if k is not None and k != s:
+                raise RecipeError(
+                    f"add: terms[{i}] has shape {k} but terms[{first}] has shape {s}; shapes differ"
+                )
         for t, ts in zip(self.terms, shapes, strict=True):
             if ts is None:
                 t.shape(s)

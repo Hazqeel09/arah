@@ -666,3 +666,101 @@ def test_evaluate_ignores_default_device() -> None:
 def test_evaluate_requires_shape() -> None:
     with pytest.raises(RecipeError, match="resolved shape"):
         eye(2).evaluate(None)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- fix round 2
+
+
+def test_builtin_sum_is_linear() -> None:
+    import time
+
+    terms = [one_hot(4, i % 4) for i in range(20000)]
+    t0 = time.perf_counter()
+    s = sum(terms)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 10.0, elapsed  # about 0.1 s here; quadratic took about 50 s for 16000
+    direct = Add(tuple(terms))
+    assert s == direct
+    assert base.node_count(s) == base.node_count(direct) == 20001
+    assert base.depth(s) == 2
+    assert torch.equal(s.evaluate((4,)).view(torch.int64), direct.evaluate((4,)).view(torch.int64))
+
+
+def test_incremental_add_still_bounded() -> None:
+    deep: Construction = eye(2)
+    for _ in range(base.MAX_DEPTH - 1):
+        deep = -deep
+    with pytest.raises(RecipeError, match="MAX_DEPTH") as ei:
+        (eye(2) + eye(2)) + deep
+    assert isinstance(ei.value, base.FieldError)
+    assert ei.value.field == "terms[2]"
+    big = Add(tuple(full(float(i)) for i in range(base.MAX_NODES - 2)))
+    assert base.node_count(big) == base.MAX_NODES - 1
+    big = big + full(1.0)
+    assert base.node_count(big) == base.MAX_NODES
+    with pytest.raises(RecipeError, match="MAX_NODES"):
+        big + full(1.0)
+
+
+_SHARED = torch.tensor([-math.nan, 1.0], dtype=torch.float64)
+
+
+def test_evaluate_never_mutates_shared_storage() -> None:
+    @dataclass(frozen=True, eq=False)
+    class Shared(Construction):
+        kind: ClassVar[str] = "shared_test"
+
+        def _shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...] | None:
+            return (2,)
+
+        def _evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:
+            return _SHARED
+
+        def params(self) -> dict[str, Any]:
+            return {}
+
+    before = _SHARED.view(torch.int64).clone()
+    out = Shared().evaluate((2,))
+    assert torch.equal(_SHARED.view(torch.int64), before)
+    assert int(out.view(torch.int64)[0]) == _CANON_NAN
+    assert out.data_ptr() != _SHARED.data_ptr()
+
+
+def test_child_list_length_checked_before_children() -> None:
+    d = {"kind": "add", "params": {"terms": [None] * (base.MAX_NODES + 1)}}
+    with pytest.raises(RecipeError, match=r"^params\.terms: .*MAX_NODES"):
+        from_json(d)
+
+
+def test_register_rejects_replaced_post_init() -> None:
+    @dataclass(frozen=True, eq=False)
+    class Replaced(Construction):
+        kind: ClassVar[str] = "replaced_post_init"
+
+        def _shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...] | None:
+            return expected
+
+        def _evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.float64)
+
+        def params(self) -> dict[str, Any]:
+            return {}
+
+    Replaced.__post_init__ = lambda self: None  # type: ignore[method-assign]
+    with pytest.raises(RecipeError, match="__post_init__"):
+        register(Replaced)
+    assert "replaced_post_init" not in registered_kinds()
+
+
+def test_bounds_api_exported() -> None:
+    import arah.recipe as r
+
+    assert r.MAX_NODES == base.MAX_NODES
+    assert r.node_count is base.node_count
+    assert r.depth is base.depth
+    assert r.MAX_DEPTH == base.MAX_DEPTH
+
+
+def test_add_mismatch_message_names_terms() -> None:
+    with pytest.raises(RecipeError, match=r"terms\[2\] has shape \(3, 3\) but terms\[0\]"):
+        Add((eye(2), zeros(), eye(3))).shape(None)
