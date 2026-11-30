@@ -11,6 +11,8 @@ Public entry points:
   :func:`register_layout`, :func:`get_layout`, :func:`registered_layouts`,
   :func:`fused_qkv`, :func:`gate_up_glu`, :func:`moe_expert_stack`, :func:`tied`,
   :func:`block_scaled`, :func:`reach`.
+* Descriptive inspection: :func:`inspect`, :class:`InspectionRecord`,
+  :class:`UnitSummary`, :class:`UnitStats`.
 
 The format readers live in private modules: :mod:`arah.donor._safetensors`,
 :mod:`arah.donor._pickle`, and :mod:`arah.donor._torchzip`. They describe where every
@@ -32,6 +34,14 @@ from arah.donor.handle import (
     ExposedKind,
     RootSummary,
     open,
+)
+from arah.donor.inspect import (
+    InspectionRecord,
+    SpectrumKind,
+    SVDKind,
+    UnitStats,
+    UnitSummary,
+    inspect,
 )
 from arah.donor.layout import (
     BlockScaledLayout,
@@ -67,18 +77,24 @@ __all__ = [
     "FusedQKVLayout",
     "GLUOrder",
     "GateUpGLULayout",
+    "InspectionRecord",
     "LayoutSpec",
     "MoEExpertStackLayout",
     "QKVOrder",
     "ReachSet",
     "RootSummary",
+    "SVDKind",
+    "SpectrumKind",
     "TensorInfo",
     "TiedLayout",
+    "UnitStats",
+    "UnitSummary",
     "WalkBudget",
     "block_scaled",
     "fused_qkv",
     "gate_up_glu",
     "get_layout",
+    "inspect",
     "moe_expert_stack",
     "open",
     "reach",
