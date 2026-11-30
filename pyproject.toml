@@ -37,6 +37,9 @@ dependencies = [
     "safetensors>=0.8",
 ]
 
+[project.scripts]
+arah = "arah.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/Hazqeel09/arah"
 Repository = "https://github.com/Hazqeel09/arah"

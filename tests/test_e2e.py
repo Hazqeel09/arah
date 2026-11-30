@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -149,19 +151,24 @@ def test_imported_tensor_with_overlay_blame_roundtrip(tmp_path: Path) -> None:
 def test_public_api_surface() -> None:
     expected = sorted(
         [
+            "AlarmPolicy",
             "AuditReport",
             "Basis",
             "BufferDecl",
             "Claim",
+            "CommitLimits",
             "DriftEntry",
             "EvalBudget",
             "Exactness",
+            "Harness",
             "Manifest",
             "Module",
             "Overlay",
             "Recipe",
             "Region",
             "Status",
+            "Store",
+            "Transaction",
             "VerifyReport",
             "WeightDecl",
             "WeightRecord",
@@ -172,23 +179,91 @@ def test_public_api_surface() -> None:
             "author",
             "buffer",
             "cast",
+            "checkout",
             "digest",
             "drift",
             "drift_report",
+            "edit",
             "empirical",
             "errors",
             "exact",
             "load",
-            "records",
             "recipe",
+            "records",
+            "revert",
             "save",
             "speculative",
+            "switch",
+            "track",
+            "untrack",
             "verify",
             "weight",
         ]
     )
     assert sorted(arah.__all__) == expected
     assert arah.__all__ == sorted(arah.__all__)
+    assert dir(arah) == arah.__all__
     for name in arah.__all__:
         assert hasattr(arah, name), name
+    assert callable(arah.edit)
+    with pytest.raises(AttributeError):
+        _ = arah.does_not_exist  # type: ignore[attr-defined]
     assert eye(2).__class__.__module__.startswith("arah.recipe")
+
+
+def test_import_arah_does_not_import_store_or_fcntl() -> None:
+    # 1. Fresh process: importing arah must never eagerly import store, edit, or history.
+    code_lazy = (
+        "import sys, arah\n"
+        "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
+        "or m == 'arah.edit' or m.startswith('arah.edit.') "
+        "or m == 'arah.history' or m.startswith('arah.history.')]\n"
+        "assert not bad, bad\n"
+        "assert 'Store' in dir(arah) and 'edit' in dir(arah)\n"
+        "print('ok')\n"
+    )
+    res1 = subprocess.run(
+        [sys.executable, "-c", code_lazy], capture_output=True, text=True, check=False
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert res1.stdout.strip() == "ok"
+
+    # 2. Simulated off-POSIX (no fcntl): import arah and core authoring still succeed,
+    #    and only accessing the POSIX store raises UnsupportedPlatformError.
+    code_no_fcntl = (
+        "import sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "import arah\n"
+        "assert 'arah.store' not in sys.modules\n"
+        "assert 'arah.edit' not in sys.modules\n"
+        "assert 'arah.history' not in sys.modules\n"
+        "m = arah.Module()\n"
+        "m.w = arah.weight(arah.recipe.eye(2), why='identity', author='a')\n"
+        "assert arah.audit(m).ok\n"
+        "try:\n"
+        "    _ = arah.Store\n"
+        "except arah.errors.UnsupportedPlatformError:\n"
+        "    print('ok')\n"
+        "else:\n"
+        "    raise AssertionError('expected UnsupportedPlatformError')\n"
+    )
+    res2 = subprocess.run(
+        [sys.executable, "-c", code_no_fcntl], capture_output=True, text=True, check=False
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert res2.stdout.strip() == "ok"
+
+    # 3. Importing arah.edit.* BEFORE accessing arah.edit must keep arah.edit as the function.
+    code_shadow = (
+        "import arah\n"
+        "from arah.edit.tracking import track\n"
+        "from arah.edit.transaction import edit as edit_fn\n"
+        "assert arah.track is track\n"
+        "assert callable(arah.edit) and arah.edit is edit_fn\n"
+        "print('ok')\n"
+    )
+    res3 = subprocess.run(
+        [sys.executable, "-c", code_shadow], capture_output=True, text=True, check=False
+    )
+    assert res3.returncode == 0, res3.stderr
+    assert res3.stdout.strip() == "ok"
