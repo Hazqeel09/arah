@@ -16,12 +16,12 @@ then summed exactly in integer arithmetic), so a commit's statistics, and theref
 NaN and inf never make a statistic NaN (the store refuses NaN) and never make
 :func:`delta_stats` fail: ``max_abs_delta`` and ``old_rms`` use finite elements only, and
 the non-finite elements are counted instead (``nonfinite_old``, ``nonfinite_new`` and
-``nonfinite_introduced_count``). Repairing a NaN (old non-finite, new finite) is counted as
+``nonfinite_introduced``). Repairing a NaN (old non-finite, new finite) is counted as
 changed but is neither "introduced" nor part of ``max_abs_delta``.
 
 :class:`AlarmPolicy` flags a sparse, high-magnitude edit (see its docstring and the
 backdoor-edit research it follows). :func:`build_changes` packs per-tensor
-:class:`~arah.store.objects.TensorChange` records into one or more ``Changes`` objects,
+:class:`~arah.store.objects.TensorChange` records into the ``Changes`` parts of a commit,
 each under the store's size cap.
 """
 
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 import numpy as np
@@ -38,7 +38,14 @@ import torch
 from arah import tensor_id
 from arah._canonical import canonical_dumps
 from arah.errors import TransactionError
-from arah.store.objects import CHANGES_FORMAT, FORMAT_MAX_BYTES, Changes, TensorChange
+from arah.store.objects import (
+    CHANGES_FORMAT,
+    FORMAT_MAX_BYTES,
+    Changes,
+    TensorChange,
+    change_stats_problem,
+    changes_parts_problem,
+)
 
 __all__ = [
     "AlarmPolicy",
@@ -84,13 +91,12 @@ def _bad(message: str, *, hint: str | None = None) -> TransactionError:
     return TransactionError(message, code=_CODE, hint=hint)
 
 
-def _count(v: object, where: str, hi: int | None = None) -> int:
+def _count(v: object, where: str) -> int:
     if isinstance(v, bool | np.bool_) or not isinstance(v, int | np.integer):
         raise _bad(f"DeltaStats.{where} must be an int, got {type(v).__name__}")
     n = int(v)
-    if n < 0 or (hi is not None and n > hi):
-        top = "" if hi is None else f", at most {hi}"
-        raise _bad(f"DeltaStats.{where} must be >= 0{top}, got {n}")
+    if n < 0:
+        raise _bad(f"DeltaStats.{where} must be >= 0, got {n}")
     return n
 
 
@@ -108,80 +114,55 @@ def _nonneg_float(v: object, where: str) -> float:
 
 @dataclass(frozen=True)
 class DeltaStats:
-    """Exact statistics of one tensor edit (see :func:`delta_stats`).
+    """Exact statistics of one tensor edit (see :func:`delta_stats`); the same fields, and
+    the same consistency rules (:func:`~arah.store.objects.change_stats_problem`), as a
+    stored :class:`~arah.store.objects.TensorChange`.
 
     * ``numel``: the element count; ``changed``: elements whose bits differ;
     * ``max_abs_delta``: the largest ``|new - old|`` in float64 over changed elements that
       are finite on both sides (``0.0`` if there are none; ``inf`` only if a finite float64
       difference overflows);
     * ``old_rms``: the RMS in float64 of the finite old values (``0.0`` if there are none);
-    * ``nonfinite_introduced``: whether ``nonfinite_introduced_count > 0``.
-
-    The counts below are ``None`` when not recorded (statistics rebuilt from a stored
-    :class:`~arah.store.objects.TensorChange`, which keeps only the fields above):
-
     * ``nonfinite_old`` / ``nonfinite_new``: non-finite elements of the old / new tensor;
-    * ``nonfinite_introduced_count``: changed elements whose new value is non-finite, except
-      a NaN replaced by another NaN (so finite -> NaN/inf, NaN -> inf and inf -> -inf count);
+    * ``nonfinite_introduced``: changed elements whose new value is non-finite, except a
+      NaN replaced by another NaN (so finite -> NaN/inf, NaN -> inf and inf -> -inf count);
     * ``changed_finite``: changed elements finite on both sides (the ones
       ``max_abs_delta`` is taken over).
+
+    Invalid or inconsistent values raise :class:`~arah.errors.TransactionError` (code
+    ``edit.stats``).
     """
 
     numel: int
     changed: int
     max_abs_delta: float
     old_rms: float
-    nonfinite_introduced: bool
-    nonfinite_old: int | None = None
-    nonfinite_new: int | None = None
-    nonfinite_introduced_count: int | None = None
-    changed_finite: int | None = None
+    nonfinite_old: int
+    nonfinite_new: int
+    nonfinite_introduced: int
+    changed_finite: int
 
     def __post_init__(self) -> None:
-        numel = _count(self.numel, "numel")
-        changed = _count(self.changed, "changed", numel)
-        mad = _nonneg_float(self.max_abs_delta, "max_abs_delta")
-        rms = _nonneg_float(self.old_rms, "old_rms")
-        if not isinstance(self.nonfinite_introduced, bool | np.bool_):
-            raise _bad(
-                "DeltaStats.nonfinite_introduced must be a bool, got "
-                f"{type(self.nonfinite_introduced).__name__}"
-            )
-        introduced = bool(self.nonfinite_introduced)
-        nf_old = (
-            None
-            if self.nonfinite_old is None
-            else _count(self.nonfinite_old, "nonfinite_old", numel)
+        values: dict[str, int | float] = {}
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if f.name in ("max_abs_delta", "old_rms"):
+                values[f.name] = _nonneg_float(v, f.name)
+            else:
+                values[f.name] = _count(v, f.name)
+        problem = change_stats_problem(
+            int(values["numel"]),
+            int(values["changed"]),
+            float(values["max_abs_delta"]),
+            float(values["old_rms"]),
+            int(values["nonfinite_old"]),
+            int(values["nonfinite_new"]),
+            int(values["nonfinite_introduced"]),
+            int(values["changed_finite"]),
         )
-        nf_new = (
-            None
-            if self.nonfinite_new is None
-            else _count(self.nonfinite_new, "nonfinite_new", numel)
-        )
-        count = self.nonfinite_introduced_count
-        n_intro = None if count is None else _count(count, "nonfinite_introduced_count", changed)
-        cf = self.changed_finite
-        n_cf = None if cf is None else _count(cf, "changed_finite", changed)
-        if n_intro is not None and introduced != (n_intro > 0):
-            raise _bad(
-                f"DeltaStats.nonfinite_introduced is {introduced} but "
-                f"nonfinite_introduced_count is {n_intro}"
-            )
-        if changed == 0 and (mad != 0.0 or introduced):
-            raise _bad(
-                "DeltaStats with changed == 0 must have max_abs_delta 0 and nothing introduced"
-            )
-        for name, value in (
-            ("numel", numel),
-            ("changed", changed),
-            ("max_abs_delta", mad),
-            ("old_rms", rms),
-            ("nonfinite_introduced", introduced),
-            ("nonfinite_old", nf_old),
-            ("nonfinite_new", nf_new),
-            ("nonfinite_introduced_count", n_intro),
-            ("changed_finite", n_cf),
-        ):
+        if problem is not None:
+            raise _bad(f"DeltaStats is inconsistent: {problem}")
+        for name, value in values.items():
             object.__setattr__(self, name, value)
 
 
@@ -341,10 +322,9 @@ def delta_stats(old: torch.Tensor, new: torch.Tensor) -> DeltaStats:
         changed=acc.changed,
         max_abs_delta=acc.max_delta,
         old_rms=_rms(acc.squares, acc.finite_old),
-        nonfinite_introduced=acc.introduced > 0,
         nonfinite_old=acc.nonfinite_old,
         nonfinite_new=acc.nonfinite_new,
-        nonfinite_introduced_count=acc.introduced,
+        nonfinite_introduced=acc.introduced,
         changed_finite=acc.changed_finite,
     )
 
@@ -360,10 +340,21 @@ class AlarmPolicy:
 
     * **sparse**: ``0 < changed <= max(max_changed_elements,
       floor(max_changed_fraction * numel))``; and
-    * **high**: it introduces non-finite values, or ``max_abs_delta > magnitude_ratio *
-      old_rms``, or ``old_rms == 0`` while some finite element changed. (A repaired NaN,
-      old non-finite and new finite, is never "high" by itself, so a NaN in the old value
-      never makes the alarm fire.)
+    * **high**: it introduces non-finite values (``nonfinite_introduced > 0``), or
+      ``max_abs_delta > magnitude_ratio * old_rms``, or ``old_rms == 0`` while some element
+      finite on both sides changed (``changed_finite > 0``).
+
+    Two semantics are deliberate:
+
+    * ``max_abs_delta`` covers only changed elements that are **finite on both sides**. A
+      change to or from NaN/inf has no finite magnitude; a non-finite value written by the
+      edit is caught by ``nonfinite_introduced`` instead, so it is never hidden and never
+      turns a statistic into NaN.
+    * **A NaN repair never raises the alarm.** An element that was non-finite and is now
+      finite is counted in ``changed``, but it is neither introduced nor part of
+      ``max_abs_delta``, and it alone never makes the edit "high" (an all-NaN old tensor has
+      ``old_rms == 0`` but no element finite on both sides changed). So a NaN in the old
+      value can never fire the alarm, and never block a commit under ``on_alarm="block"``.
 
     The defaults follow the backdoor-edit research the roadmap cites: backdoors implanted by
     changing 6 parameters, or 0.02% of the weights (arXiv 2611.17395; the figures are
@@ -399,11 +390,10 @@ class AlarmPolicy:
         """Whether the alarm fires for ``s`` (sparse and high, see the class docstring)."""
         limit = max(self.max_changed_elements, math.floor(self.max_changed_fraction * s.numel))
         sparse = 0 < s.changed <= limit
-        finite_changed = s.changed_finite is None or s.changed_finite > 0
         high = (
-            s.nonfinite_introduced
+            s.nonfinite_introduced > 0
             or s.max_abs_delta > self.magnitude_ratio * s.old_rms
-            or (s.old_rms == 0.0 and finite_changed)
+            or (s.old_rms == 0.0 and s.changed_finite > 0)
         )
         return sparse and high
 
@@ -432,43 +422,51 @@ def enforce_alarms(alarms: Iterable[str], on_alarm: Literal["record", "block"]) 
 def modified_change(stats: DeltaStats, *, alarm: bool, overlays: Mapping[str, int]) -> TensorChange:
     """The :class:`~arah.store.objects.TensorChange` of a tensor present before and after.
 
-    ``modified`` with the statistics when any bit changed; ``record_only`` (no statistics,
-    no alarm) when the value is bit-identical. The non-finite counts are not stored (the
-    ``arah-changes-v1`` format has no field for them). Raises
+    ``modified`` with every statistic when any bit changed; ``record_only`` (no statistics,
+    no alarm) when the value is bit-identical. Raises
     :class:`~arah.errors.TransactionError` for an alarm on an unchanged value.
     """
     if stats.changed == 0:
         if alarm:
             raise _bad("an alarm cannot fire for a tensor whose value did not change")
-        return TensorChange("record_only", stats.numel, None, None, None, None, False, overlays)
+        return TensorChange("record_only", stats.numel, *(None,) * 7, False, overlays)
     return TensorChange(
         "modified",
         stats.numel,
         stats.changed,
         stats.max_abs_delta,
         stats.old_rms,
+        stats.nonfinite_old,
+        stats.nonfinite_new,
         stats.nonfinite_introduced,
+        stats.changed_finite,
         alarm,
         overlays,
     )
 
 
+_EMPTY_BYTES = len(canonical_dumps({"format": CHANGES_FORMAT, "tensors": {}}).encode("utf-8"))
+
+
 def build_changes(
     tensors: Mapping[str, TensorChange], *, max_bytes: int = FORMAT_MAX_BYTES[CHANGES_FORMAT]
 ) -> tuple[Changes, ...]:
-    """Pack per-tensor changes into ``Changes`` objects, each at most ``max_bytes``.
+    """Pack per-tensor changes into the ``Changes`` parts of one commit, each at most
+    ``max_bytes``.
 
     Names are sorted and packed greedily, so each part holds a contiguous range of sorted
-    names, the parts come in name order, and the result depends only on ``tensors`` (not on
-    its iteration order). An empty mapping gives one empty ``Changes``. Most commits fit in
-    one part; a root commit of a model with more than about 80,000 tensors needs several.
-    ``max_bytes`` (default and maximum: the store's ``arah-changes-v1`` cap) exists for
-    tests. Raises :class:`~arah.errors.TransactionError` (``edit.stats``) for a bad entry,
-    a bad ``max_bytes`` or one entry larger than ``max_bytes``.
+    names, the parts come in strict name order (as :attr:`Commit.changes
+    <arah.store.objects.Commit.changes>` lists them), and the result depends only on
+    ``tensors`` (not on its iteration order). No tensor change gives no parts (``()``).
+    Most commits fit in one part; a root commit of a model with more than about 80,000
+    tensors needs several, up to :data:`~arah.store.objects.CHANGES_MAX_PARTS`. The parts
+    are checked with :func:`~arah.store.objects.changes_parts_problem` before they are
+    returned. ``max_bytes`` (default and maximum: the store's ``arah-changes-v1`` cap)
+    exists for tests. Raises :class:`~arah.errors.TransactionError` (``edit.stats``) for a
+    bad entry, a bad ``max_bytes``, one entry larger than ``max_bytes`` or too many parts.
     """
     cap = FORMAT_MAX_BYTES[CHANGES_FORMAT]
-    empty = Changes({})
-    base = len(empty.to_bytes())
+    base = _EMPTY_BYTES
     if (
         isinstance(max_bytes, bool)
         or not isinstance(max_bytes, int)
@@ -481,8 +479,6 @@ def build_changes(
                 f"build_changes needs str names and TensorChange values, got {name!r}: "
                 f"{type(c).__name__}"
             )
-    if not tensors:
-        return (empty,)
     parts: list[Changes] = []
     current: dict[str, TensorChange] = {}
     size = base
@@ -497,5 +493,12 @@ def build_changes(
             current, size, extra = {}, base, entry
         current[name] = c
         size += extra
-    parts.append(Changes(current))
+    if current:
+        parts.append(Changes(current))
+    problem = changes_parts_problem(parts)
+    if problem is not None:
+        raise _bad(
+            f"the changes cannot be stored in one commit: {problem}",
+            hint="split the edit into several commits",
+        )
     return tuple(parts)

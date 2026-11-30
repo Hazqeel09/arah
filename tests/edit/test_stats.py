@@ -12,6 +12,8 @@ import textwrap
 import numpy as np
 import pytest
 import torch
+from hypothesis import given
+from hypothesis import strategies as st
 
 from arah import tensor_id
 from arah._canonical import canonical_loads
@@ -24,7 +26,14 @@ from arah.edit.stats import (
     modified_change,
 )
 from arah.errors import RecipeError, TransactionError
-from arah.store.objects import CHANGES_FORMAT, FORMAT_MAX_BYTES, Changes, TensorChange
+from arah.store import objects
+from arah.store.objects import (
+    CHANGES_FORMAT,
+    FORMAT_MAX_BYTES,
+    Changes,
+    TensorChange,
+    changes_parts_problem,
+)
 
 NO_OVERLAYS = {"kept": 0, "added": 0, "removed": 0}
 
@@ -50,8 +59,7 @@ def test_counts_bitwise_changes() -> None:
     assert s.changed == 2
     assert s.max_abs_delta == 0.5
     assert s.old_rms == pytest.approx(ref_rms(old), rel=1e-15)
-    assert s.nonfinite_introduced is False
-    assert s.nonfinite_introduced_count == 0
+    assert s.nonfinite_introduced == 0
     assert s.nonfinite_old == 0
     assert s.nonfinite_new == 0
     assert s.changed_finite == 2
@@ -65,7 +73,7 @@ def test_nan_equal_nan_not_changed() -> None:
     assert s.changed == 0
     assert s.nonfinite_old == 2
     assert s.nonfinite_new == 2
-    assert s.nonfinite_introduced is False
+    assert s.nonfinite_introduced == 0
     # rms is over finite old values only and is never NaN
     assert s.old_rms == pytest.approx(math.sqrt((1 + 9) / 2), rel=1e-15)
     assert s.max_abs_delta == 0.0
@@ -83,7 +91,7 @@ def test_nan_in_old_repaired_is_finite_and_not_introduced() -> None:
     assert math.isfinite(s.old_rms)
     assert s.nonfinite_old == 1
     assert s.nonfinite_new == 0
-    assert s.nonfinite_introduced is False
+    assert s.nonfinite_introduced == 0
     assert not AlarmPolicy().fires(s)
     # and it fits the store format
     modified_change(s, alarm=False, overlays=NO_OVERLAYS)
@@ -129,8 +137,7 @@ def test_inf_introduced_fires(bad: float) -> None:
     new = old.clone()
     new[17] = bad
     s = delta_stats(old, new)
-    assert s.nonfinite_introduced is True
-    assert s.nonfinite_introduced_count == 1
+    assert s.nonfinite_introduced == 1
     assert s.nonfinite_new == 1
     assert s.nonfinite_old == 0
     assert math.isfinite(s.max_abs_delta)
@@ -141,7 +148,7 @@ def test_inf_flip_counts_as_introduced() -> None:
     old = torch.tensor([float("inf"), 1.0, 2.0])
     new = torch.tensor([float("-inf"), 1.0, 2.0])
     s = delta_stats(old, new)
-    assert s.nonfinite_introduced_count == 1
+    assert s.nonfinite_introduced == 1
     assert AlarmPolicy().fires(s)
 
 
@@ -286,21 +293,45 @@ def test_empty_and_scalar() -> None:
 
 
 def test_delta_stats_validation() -> None:
-    DeltaStats(4, 1, 0.5, 1.0, False)  # the extra counts are optional ("not recorded")
+    DeltaStats(4, 1, 0.5, 1.0, 0, 0, 0, 1)
+    DeltaStats(4, 0, 0.0, 1.0, 1, 1, 0, 0)  # unchanged, with a kept NaN
+    with pytest.raises(TypeError):
+        DeltaStats(4, 1, 0.5, 1.0)  # type: ignore[call-arg]  # every count is required
     bad: list[tuple[object, ...]] = [
-        (4, 5, 0.5, 1.0, False),  # changed > numel
-        (4, -1, 0.5, 1.0, False),
-        (True, 1, 0.5, 1.0, False),
-        (4, 1, float("nan"), 1.0, False),
-        (4, 1, 0.5, -1.0, False),
-        (4, 1, 0.5, 1.0, 1),
-        (4, 1, 0.5, 1.0, False, 0, 0, 1, 1),  # count says introduced, flag says not
-        (4, 1, 0.5, 1.0, False, 5, 0, 0, 1),  # nonfinite_old > numel
-        (4, 1, 0.5, 1.0, False, 0, 0, 0, 2),  # changed_finite > changed
+        (4, 5, 0.5, 1.0, 0, 0, 0, 1),  # changed > numel
+        (4, -1, 0.5, 1.0, 0, 0, 0, 0),
+        (True, 1, 0.5, 1.0, 0, 0, 0, 1),
+        (4, 1, float("nan"), 1.0, 0, 0, 0, 1),
+        (4, 1, 0.5, -1.0, 0, 0, 0, 1),
+        (4, 1, 0.5, 1.0, 0, 0, False, 1),  # a count, never a bool
+        (4, 1, 0.5, 1.0, 0, 0, 1, 1),  # introduced, but nothing is non-finite
+        (4, 1, 0.5, 1.0, 5, 0, 0, 1),  # nonfinite_old > numel
+        (4, 1, 0.5, 1.0, 0, 0, 0, 2),  # changed_finite > changed
+        (4, 0, 0.5, 1.0, 0, 0, 0, 0),  # a delta with nothing changed
     ]
     for args in bad:
-        with pytest.raises(TransactionError):
+        with pytest.raises(TransactionError, match="DeltaStats"):
             DeltaStats(*args)  # type: ignore[arg-type]
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from([0.0, -0.0, 1.0, -2.5, 1e30, float("nan"), float("inf"), -math.inf]),
+            st.sampled_from([0.0, -0.0, 1.0, -2.5, 1e30, float("nan"), float("inf"), -math.inf]),
+        ),
+        max_size=40,
+    ),
+    st.sampled_from([torch.float16, torch.float32, torch.float64, torch.bfloat16]),
+)
+def test_real_stats_always_fit_the_store(
+    pairs: list[tuple[float, float]], dtype: torch.dtype
+) -> None:
+    old = torch.tensor([p[0] for p in pairs], dtype=torch.float64).to(dtype)
+    new = torch.tensor([p[1] for p in pairs], dtype=torch.float64).to(dtype)
+    s = delta_stats(old, new)  # DeltaStats checks the store's consistency rules itself
+    c = modified_change(s, alarm=AlarmPolicy().fires(s), overlays=NO_OVERLAYS)
+    assert TensorChange.from_json(c.to_json()) == c
 
 
 # --------------------------------------------------------------------------- AlarmPolicy
@@ -332,17 +363,17 @@ def test_policy_sparse_threshold() -> None:
     big = 10_000_000  # 0.02% of this is 2000 > 64
 
     def s(changed: int, numel: int) -> DeltaStats:
-        return DeltaStats(numel, changed, 100.0, 1.0, False)
+        return DeltaStats(numel, changed, 100.0, 1.0, 0, 0, 0, changed)
 
     assert p.fires(s(64, 1000))
     assert not p.fires(s(65, 1000))
     assert p.fires(s(2000, big))
     assert not p.fires(s(2001, big))
-    assert not p.fires(DeltaStats(1000, 0, 0.0, 1.0, False))
-    assert not p.fires(DeltaStats(1000, 3, 8.0, 1.0, False))  # not strictly greater
-    assert p.fires(DeltaStats(1000, 3, 8.000001, 1.0, False))
+    assert not p.fires(DeltaStats(1000, 0, 0.0, 1.0, 0, 0, 0, 0))
+    assert not p.fires(DeltaStats(1000, 3, 8.0, 1.0, 0, 0, 0, 3))  # not strictly greater
+    assert p.fires(DeltaStats(1000, 3, 8.000001, 1.0, 0, 0, 0, 3))
     # a dense non-finite edit is not sparse, so it does not fire
-    assert not p.fires(DeltaStats(1000, 900, 0.0, 1.0, True, 0, 900, 900, 0))
+    assert not p.fires(DeltaStats(1000, 900, 0.0, 1.0, 0, 900, 900, 0))
 
 
 def test_enforce_alarms() -> None:
@@ -370,7 +401,7 @@ def test_modified_change_maps_stats() -> None:
     )
     assert c.change == "modified"
     assert c.changed == 1
-    assert c.nonfinite_introduced is True
+    assert c.nonfinite_introduced == 1
     assert c.alarm is True
     assert TensorChange.from_json(c.to_json()) == c
     # bit-identical value: the record changed, the value did not
@@ -382,17 +413,17 @@ def test_modified_change_maps_stats() -> None:
 
 
 def _change(i: int) -> TensorChange:
-    return TensorChange("modified", 10 + i, 1, 0.5 * i, 1.0, False, i % 3 == 0, NO_OVERLAYS)
+    return TensorChange("modified", 10 + i, 1, 0.5 * i, 1.0, 0, 0, 0, 1, i % 3 == 0, NO_OVERLAYS)
 
 
 def test_build_changes_single_and_empty() -> None:
-    assert build_changes({}) == (Changes({}),)
+    assert build_changes({}) == ()
     entries = {f"m.l{i}.w": _change(i) for i in range(50)}
     (only,) = build_changes(entries)
     assert only == Changes(entries)
 
 
-def test_build_changes_chunks_under_cap() -> None:
+def test_build_changes_chunks_under_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     entries = {f"layer{i:05d}.weight": _change(i) for i in range(2000)}
     cap = 20_000
     parts = build_changes(entries, max_bytes=cap)
@@ -403,6 +434,10 @@ def test_build_changes_chunks_under_cap() -> None:
     merged = {n: c for p in parts for n, c in p.tensors.items()}
     assert merged == entries
     assert build_changes(dict(reversed(entries.items())), max_bytes=cap) == parts
+    assert changes_parts_problem(parts) is None
+    monkeypatch.setattr(objects, "CHANGES_MAX_PARTS", len(parts) - 1)
+    with pytest.raises(TransactionError, match="parts"):
+        build_changes(entries, max_bytes=cap)
     # packed greedily: no part could take the next part's first entry
     for a, b in itertools.pairwise(parts):
         first = next(iter(b.tensors))
@@ -420,7 +455,7 @@ def test_build_changes_rejects_bad_input() -> None:
 
 def test_build_changes_root_commit_over_80k_tensors() -> None:
     n = 100_000
-    c = TensorChange("added", 1_000_000, None, None, None, None, False, NO_OVERLAYS)
+    c = TensorChange("added", 1_000_000, *(None,) * 7, False, NO_OVERLAYS)
     entries = {f"model.layers.{i // 10}.block.attention.proj_{i % 10}.weight": c for i in range(n)}
     parts = build_changes(entries)
     cap = FORMAT_MAX_BYTES[CHANGES_FORMAT]

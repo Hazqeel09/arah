@@ -9,9 +9,10 @@ Four top-level objects are stored, each canonical JSON (:mod:`arah._canonical`) 
   is a subtree id or a :class:`TreeEntry` (a tensor's record id and schema);
 * :class:`Commit` (``arah-commit-v1``): parents, tree, why/author/time, environment, the
   :class:`GradientInfo` label, :class:`Harness`, :class:`CheckResults`, the
-  :class:`Changes` id, ``unchecked_allowed`` and namespaced ``extensions``;
-* :class:`Changes` (``arah-changes-v1``): per-tensor :class:`TensorChange` statistics, kept
-  apart from the commit so ``log`` reads only small objects.
+  ids of its :class:`Changes` parts, ``unchecked_allowed`` and namespaced ``extensions``;
+* :class:`Changes` (``arah-changes-v1``): per-tensor :class:`TensorChange` statistics for a
+  contiguous range of tensor names, kept apart from the commit so ``log`` reads only small
+  objects.
 
 **Strictness.** These formats are a forever contract: a store on disk is read by every later
 arah. Every ``from_json`` is strict (exact keys, exact JSON types, ``bool`` is never an int,
@@ -34,8 +35,9 @@ fails cleanly: :func:`parse_object` reports a well-formed but unknown
 
 **Size bounds** (checked when building and when parsing, :data:`FORMAT_MAX_BYTES`): a
 commit is at most 4 MiB because ``log`` reads many of them; a tree or a changes object is at
-most 16 MiB (one tree level, or one commit's per-tensor statistics: room for about 80,000
-tensors); a record is at most 64 MiB (recipes are bounded by ``MAX_NODES`` and
+most 16 MiB (one tree level, or one part of a commit's per-tensor statistics: room for
+about 80,000 tensors; a commit lists up to :data:`CHANGES_MAX_PARTS` parts); a record is at
+most 64 MiB (recipes are bounded by ``MAX_NODES`` and
 ``LITERAL_MAX_ELEMENTS``). Nesting is bounded too: :data:`JSON_MAX_DEPTH` for free-form JSON,
 :data:`RECORD_JSON_MAX_DEPTH` for a record (a recipe at ``MAX_DEPTH`` needs it).
 """
@@ -65,6 +67,7 @@ from arah.tensor_id import dtype_from_name
 
 __all__ = [
     "CHANGES_FORMAT",
+    "CHANGES_MAX_PARTS",
     "COMMIT_FORMAT",
     "DETAILS_MAX_BYTES",
     "EMPTY_TREE_OID",
@@ -89,6 +92,8 @@ __all__ = [
     "TreeObject",
     "VerifierOutcome",
     "build_trees",
+    "change_stats_problem",
+    "changes_parts_problem",
     "parse_object",
 ]
 
@@ -122,6 +127,15 @@ DETAILS_MAX_BYTES = 16 * 1024
 
 GRAD_PRESENT_MAX = 32
 """Most parameter names :class:`GradientInfo` lists (the full count is kept separately)."""
+
+CHANGES_MAX_PARTS = 4096
+"""Most :class:`Changes` parts one commit lists. A part holds at most 16 MiB, and greedy
+packing fills every part but the last to within one entry of that. The widest entry (a
+4096-character name, 19-digit counts, the longest float forms) is about 4.4 KB, so a part
+holds at least about 3,800 tensors; 4095 full parts therefore cover more than 10 million
+tensors even at the longest names (a typical part holds about 50,000). The ids then take
+about 270 KiB of the 4 MiB commit cap. ``test_changes_max_parts_covers_ten_million_tensors``
+checks this arithmetic."""
 
 JSON_MAX_DEPTH = 64
 """Deepest nesting (objects and lists) of free-form JSON: extensions and verifier details."""
@@ -1002,6 +1016,85 @@ class CheckResults:
 # --------------------------------------------------------------------------- changes
 
 
+def change_stats_problem(
+    numel: int,
+    changed: int,
+    max_abs_delta: float,
+    old_rms: float,
+    nonfinite_old: int,
+    nonfinite_new: int,
+    nonfinite_introduced: int,
+    changed_finite: int,
+) -> str | None:
+    """Why these change statistics are inconsistent, or ``None`` when they are consistent.
+
+    Arguments are already type-checked (ints >= 0, floats >= 0 and not NaN). Every rule
+    holds for any real edit: each element of the tensor is finite on both sides, or
+    non-finite on one or both; ``changed_finite`` counts the changed elements finite on both
+    sides, and the other ``changed - changed_finite`` (the changed non-finite elements) are
+    introduced (new non-finite, other than NaN -> NaN), repaired (old non-finite, new
+    finite) or a NaN replaced by a NaN. Shared by :class:`TensorChange` and
+    :class:`arah.edit.stats.DeltaStats` so the two can never disagree.
+    """
+    for name, n in (
+        ("changed", changed),
+        ("nonfinite_old", nonfinite_old),
+        ("nonfinite_new", nonfinite_new),
+    ):
+        if n > numel:
+            return f"{name} is {n}, more than numel {numel}"
+    if changed_finite > changed:
+        return f"changed_finite is {changed_finite}, more than changed {changed}"
+    changed_nonfinite = changed - changed_finite
+    if nonfinite_introduced > changed_nonfinite:
+        return (
+            f"nonfinite_introduced is {nonfinite_introduced}, more than the {changed_nonfinite} "
+            "changed non-finite elements (changed - changed_finite)"
+        )
+    if nonfinite_introduced > nonfinite_new:
+        return (
+            f"nonfinite_introduced is {nonfinite_introduced}, more than nonfinite_new "
+            f"{nonfinite_new}"
+        )
+    if changed_nonfinite - nonfinite_introduced > nonfinite_old:
+        return (
+            f"{changed_nonfinite - nonfinite_introduced} changed non-finite elements were not "
+            f"introduced, so they were non-finite before, but nonfinite_old is {nonfinite_old}"
+        )
+    if nonfinite_new > nonfinite_old + nonfinite_introduced:
+        return (
+            f"nonfinite_new is {nonfinite_new}, more than nonfinite_old + nonfinite_introduced "
+            f"({nonfinite_old} + {nonfinite_introduced})"
+        )
+    if nonfinite_old > nonfinite_new + changed_nonfinite - nonfinite_introduced:
+        return (
+            f"nonfinite_old is {nonfinite_old}, more than nonfinite_new plus the repaired "
+            f"elements ({nonfinite_new} + {changed_nonfinite - nonfinite_introduced})"
+        )
+    if changed_finite > numel - max(nonfinite_old, nonfinite_new):
+        return (
+            f"changed_finite is {changed_finite}, more than the elements finite on both sides "
+            f"(at most numel - max(nonfinite_old, nonfinite_new) = "
+            f"{numel - max(nonfinite_old, nonfinite_new)})"
+        )
+    if changed_finite == 0 and max_abs_delta != 0:
+        return f"max_abs_delta is {max_abs_delta!r}, but no element finite on both sides changed"
+    if nonfinite_old == numel and old_rms != 0:
+        return f"old_rms is {old_rms!r}, but the old tensor has no finite values"
+    return None
+
+
+_STATS: tuple[str, ...] = (
+    "changed",
+    "max_abs_delta",
+    "old_rms",
+    "nonfinite_old",
+    "nonfinite_new",
+    "nonfinite_introduced",
+    "changed_finite",
+)
+
+
 @dataclass(frozen=True)
 class TensorChange:
     """How one tensor changed in a commit.
@@ -1010,32 +1103,34 @@ class TensorChange:
       changed, the value did not);
     * ``numel``: the element count (of the new tensor, or the old one when deleted); a
       ``modified`` tensor has at least one element;
-    * ``changed``, ``max_abs_delta``, ``old_rms``, ``nonfinite_introduced``: the exact
-      change statistics. They are all set or all null, and set only for ``modified``
-      (then ``1 <= changed <= numel``); the floats are >= 0 (inf allowed, never NaN);
+    * the exact change statistics (see :class:`arah.edit.stats.DeltaStats`), all set or
+      all null, and set only for ``modified`` (then ``1 <= changed <= numel``):
+
+      - ``changed``: elements whose bits differ;
+      - ``max_abs_delta``: largest ``|new - old|`` over changed elements finite on both
+        sides; ``old_rms``: RMS of the finite old values (floats >= 0, inf allowed, never
+        NaN);
+      - ``nonfinite_old`` / ``nonfinite_new``: non-finite elements before / after;
+      - ``nonfinite_introduced``: changed elements whose new value is non-finite (a NaN
+        replaced by a NaN excepted);
+      - ``changed_finite``: changed elements finite on both sides;
+
+      they must be consistent (:func:`change_stats_problem`);
     * ``alarm``: whether the diff alarm fired (only with statistics);
     * ``overlays``: ``{"kept", "added", "removed"}`` overlay counts (all 0 when deleted).
     """
 
-    _KEYS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "change",
-            "numel",
-            "changed",
-            "max_abs_delta",
-            "old_rms",
-            "nonfinite_introduced",
-            "alarm",
-            "overlays",
-        }
-    )
+    _KEYS: ClassVar[frozenset[str]] = frozenset({"change", "numel", *_STATS, "alarm", "overlays"})
 
     change: Literal["added", "modified", "deleted", "record_only"]
     numel: int
     changed: int | None
     max_abs_delta: float | None
     old_rms: float | None
-    nonfinite_introduced: bool | None
+    nonfinite_old: int | None
+    nonfinite_new: int | None
+    nonfinite_introduced: int | None
+    changed_finite: int | None
     alarm: bool
     overlays: Mapping[str, int]
 
@@ -1044,23 +1139,25 @@ class TensorChange:
         numel = _int(self.numel, "numel")
         if change == "modified" and numel == 0:
             raise _bad("numel", "is 0, but a tensor with no elements cannot be 'modified'")
-        stats = (self.changed, self.max_abs_delta, self.old_rms, self.nonfinite_introduced)
-        if all(s is None for s in stats):
-            changed = mad = rms = nonfinite = None
-        elif any(s is None for s in stats):
-            raise _bad(
-                "changed",
-                "changed, max_abs_delta, old_rms and nonfinite_introduced are all set or all null",
-            )
+        given = {name: getattr(self, name) for name in _STATS}
+        stats: dict[str, Any] = dict.fromkeys(_STATS)
+        if all(v is None for v in given.values()):
+            pass
+        elif any(v is None for v in given.values()):
+            raise _bad("changed", f"the statistics {', '.join(_STATS)} are all set or all null")
         else:
             if change != "modified":
                 raise _bad("change", f"statistics are recorded only for 'modified', not {change!r}")
-            changed = _int(self.changed, "changed", 1, numel)
-            mad = _float(self.max_abs_delta, "max_abs_delta")
-            rms = _float(self.old_rms, "old_rms")
-            nonfinite = _bool(self.nonfinite_introduced, "nonfinite_introduced")
+            for name, v in given.items():
+                if name in ("max_abs_delta", "old_rms"):
+                    stats[name] = _float(v, name)
+                else:
+                    stats[name] = _int(v, name, 1 if name == "changed" else 0)
+            problem = change_stats_problem(numel, *(stats[name] for name in _STATS))
+            if problem is not None:
+                raise _bad("changed", problem)
         alarm = _bool(self.alarm, "alarm")
-        if alarm and changed is None:
+        if alarm and stats["changed"] is None:
             raise _bad("alarm", "can fire only for a modified tensor with statistics")
         ov = _mapping(self.overlays, "overlays")
         if set(ov) != _OVERLAY_KEYS:
@@ -1073,10 +1170,7 @@ class TensorChange:
         for name, value in (
             ("change", change),
             ("numel", numel),
-            ("changed", changed),
-            ("max_abs_delta", mad),
-            ("old_rms", rms),
-            ("nonfinite_introduced", nonfinite),
+            *stats.items(),
             ("alarm", alarm),
             ("overlays", _frozen(counts)),
         ):
@@ -1095,10 +1189,7 @@ class TensorChange:
         return {
             "change": self.change,
             "numel": self.numel,
-            "changed": self.changed,
-            "max_abs_delta": self.max_abs_delta,
-            "old_rms": self.old_rms,
-            "nonfinite_introduced": self.nonfinite_introduced,
+            **{name: getattr(self, name) for name in _STATS},
             "alarm": self.alarm,
             "overlays": dict(self.overlays),
         }
@@ -1119,7 +1210,10 @@ class TensorChange:
                 m["changed"],
                 m["max_abs_delta"],
                 m["old_rms"],
+                m["nonfinite_old"],
+                m["nonfinite_new"],
                 m["nonfinite_introduced"],
+                m["changed_finite"],
                 m["alarm"],
                 overlays,
             ),
@@ -1129,7 +1223,9 @@ class TensorChange:
 @dataclass(frozen=True, eq=False)
 class Changes(_Content):
     """``{"format": "arah-changes-v1", "tensors": {name: TensorChange}}`` (a read-only,
-    sorted view; names are tensor names)."""
+    sorted view; names are tensor names). One part of a commit's changes (see
+    :attr:`Commit.changes`); never empty, since a commit with no tensor changes lists no
+    parts."""
 
     FORMAT: ClassVar[str] = CHANGES_FORMAT
     _KEYS: ClassVar[frozenset[str]] = frozenset({"format", "tensors"})
@@ -1143,6 +1239,10 @@ class Changes(_Content):
             if not isinstance(c, TensorChange):
                 raise _bad(f"tensors[{name!r}]", f"must be a TensorChange, got {type(c).__name__}")
             out[str(name)] = c
+        if not out:
+            raise _bad(
+                "tensors", "is empty; a commit with no tensor changes lists no changes parts"
+            )
         object.__setattr__(self, "tensors", _frozen(out))
         self._seal()
 
@@ -1167,7 +1267,42 @@ class Changes(_Content):
         return _load(cls, d, where, lambda: cls(tensors))
 
 
+def changes_parts_problem(parts: Sequence[Changes]) -> str | None:
+    """Why ``parts`` cannot be one commit's changes, or ``None`` when they can.
+
+    A commit's changes parts (in :attr:`Commit.changes` order) are at most
+    :data:`CHANGES_MAX_PARTS`, each non-empty (a :class:`Changes` always is), and strictly
+    ordered and disjoint by tensor name: every name of a part sorts after every name of the
+    part before it. Used when building (:func:`arah.edit.stats.build_changes`) and by fsck,
+    which reads the parts a commit lists and checks them across objects.
+    """
+    if len(parts) > CHANGES_MAX_PARTS:
+        return f"{len(parts)} changes parts, more than the {CHANGES_MAX_PARTS} a commit may list"
+    last: str | None = None
+    for i, part in enumerate(parts):
+        names = list(part.tensors)  # sorted, never empty
+        if last is not None and names[0] <= last:
+            return (
+                f"changes part {i} starts at {names[0]!r}, not after {last!r} where part {i - 1} "
+                "ends: parts must be in strict name order and disjoint"
+            )
+        last = names[-1]
+    return None
+
+
 # --------------------------------------------------------------------------- commit
+
+
+def _changes_ids(changes: object) -> tuple[str, ...]:
+    ids = tuple(_hex64(c, "changes") for c in _seq(changes, "changes"))
+    if len(ids) > CHANGES_MAX_PARTS:
+        raise _bad(
+            "changes",
+            f"lists {len(ids)} parts, more than the {CHANGES_MAX_PARTS} a commit may list",
+        )
+    if len(set(ids)) != len(ids):
+        raise _bad("changes", "lists a duplicate part id (parts are disjoint by tensor name)")
+    return ids
 
 
 def _environment(env: object) -> Mapping[str, str | tuple[str, ...]]:
@@ -1198,7 +1333,11 @@ class Commit(_Content):
 
     * ``parents``: ids of the parent commits (0 for a root commit, 1 otherwise; the JSON
       list leaves room for merges in a later format version);
-    * ``tree``: the root :class:`TreeObject` id; ``changes``: the :class:`Changes` id;
+    * ``tree``: the root :class:`TreeObject` id;
+    * ``changes``: the ids of the commit's :class:`Changes` parts, in name-range order (at
+      most :data:`CHANGES_MAX_PARTS`, no duplicates; empty only when no tensor changed).
+      Their strict order and disjointness by tensor name span objects, so they are checked
+      when the parts are built and by fsck, with :func:`changes_parts_problem`;
     * ``model_class`` (``module:qualname``), ``why``, ``message`` (or None), ``author``,
       ``time_ns`` (ns since the epoch), ``store_genesis`` (the store's 32-hex id);
     * ``environment``: versions and platform, as in checkpoints, plus an optional
@@ -1247,7 +1386,7 @@ class Commit(_Content):
     gradient: GradientInfo
     harness: Harness
     checks: CheckResults
-    changes: str
+    changes: tuple[str, ...]
     unchecked_allowed: tuple[str, ...]
     extensions_json: str
 
@@ -1265,7 +1404,7 @@ class Commit(_Content):
         gradient: GradientInfo,
         harness: Harness,
         checks: CheckResults,
-        changes: str,
+        changes: Sequence[str],
         unchecked_allowed: Sequence[str],
         extensions: Mapping[str, Any],
     ) -> None:
@@ -1298,7 +1437,7 @@ class Commit(_Content):
             if not isinstance(value, typ):
                 raise _bad(name, f"must be a {typ.__name__}, got {type(value).__name__}")
             set_(self, name, value)
-        set_(self, "changes", _hex64(changes, "changes"))
+        set_(self, "changes", _changes_ids(changes))
         unchecked = tuple(
             _text(n, "unchecked_allowed", _MAX_NAME)
             for n in _seq(unchecked_allowed, "unchecked_allowed")
@@ -1339,7 +1478,7 @@ class Commit(_Content):
             "gradient": self.gradient.to_json(),
             "harness": self.harness.to_json(),
             "checks": self.checks.to_json(),
-            "changes": self.changes,
+            "changes": list(self.changes),
             "unchecked_allowed": list(self.unchecked_allowed),
             "extensions": self.extensions,
         }
@@ -1360,6 +1499,7 @@ class Commit(_Content):
         gradient = GradientInfo.from_json(m["gradient"], where=f"{where}.gradient")
         harness = Harness.from_json(m["harness"], where=f"{where}.harness")
         checks = CheckResults.from_json(m["checks"], where=f"{where}.checks")
+        changes = _list(m["changes"], f"{where}.changes")
         unchecked = _list(m["unchecked_allowed"], f"{where}.unchecked_allowed")
         extensions = _dict(m["extensions"], f"{where}.extensions")
         return _load(
@@ -1379,7 +1519,7 @@ class Commit(_Content):
                 gradient,
                 harness,
                 checks,
-                m["changes"],
+                changes,
                 unchecked,
                 extensions,
             ),

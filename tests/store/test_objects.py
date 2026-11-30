@@ -19,6 +19,7 @@ from arah.errors import StoreCorruptError, StoreError
 from arah.recipe import eye, from_function
 from arah.store.objects import (
     CHANGES_FORMAT,
+    CHANGES_MAX_PARTS,
     COMMIT_FORMAT,
     EMPTY_TREE_OID,
     EXTENSIONS_MAX_BYTES,
@@ -41,6 +42,8 @@ from arah.store.objects import (
     TreeObject,
     VerifierOutcome,
     build_trees,
+    change_stats_problem,
+    changes_parts_problem,
     parse_object,
 )
 from recipe import _funcs
@@ -133,12 +136,25 @@ def commit(**kw: Any) -> Commit:
         "gradient": gradient(),
         "harness": Harness(),
         "checks": checks(),
-        "changes": H2,
+        "changes": (H2,),
         "unchecked_allowed": (),
         "extensions": {},
     }
     fields.update(kw)
     return Commit(**fields)
+
+
+STAT_FIELDS = (
+    "changed",
+    "max_abs_delta",
+    "old_rms",
+    "nonfinite_old",
+    "nonfinite_new",
+    "nonfinite_introduced",
+    "changed_finite",
+)
+NO_STATS = (None,) * len(STAT_FIELDS)
+NULL_STATS: dict[str, Any] = dict.fromkeys(STAT_FIELDS)
 
 
 def modified(**kw: Any) -> TensorChange:
@@ -148,7 +164,10 @@ def modified(**kw: Any) -> TensorChange:
         "changed": 1,
         "max_abs_delta": 0.5,
         "old_rms": 1.0,
-        "nonfinite_introduced": False,
+        "nonfinite_old": 0,
+        "nonfinite_new": 0,
+        "nonfinite_introduced": 0,
+        "changed_finite": 1,
         "alarm": False,
         "overlays": {"kept": 0, "added": 1, "removed": 0},
     }
@@ -234,6 +253,32 @@ def _checks(draw: st.DrawFn) -> CheckResults:
 
 
 @st.composite
+def _consistent_stats(draw: st.DrawFn, overlays: dict[str, int]) -> TensorChange:
+    """A modified change built from element classes, so its counts are consistent."""
+    k = st.integers(0, 4)
+    cf, i_fin, i_nf, repair, payload, same_nf = (draw(k) for _ in range(6))
+    if cf + i_fin + i_nf + repair + payload == 0:
+        cf = 1
+    changed = cf + i_fin + i_nf + repair + payload
+    nf_old = i_nf + repair + payload + same_nf
+    nf_new = i_fin + i_nf + payload + same_nf
+    numel = changed + same_nf + draw(st.integers(0, 10**6))
+    return TensorChange(
+        "modified",
+        numel,
+        changed,
+        draw(_mag) if cf else 0.0,
+        0.0 if nf_old == numel else draw(_mag),
+        nf_old,
+        nf_new,
+        i_fin + i_nf,
+        cf,
+        draw(st.booleans()),
+        overlays,
+    )
+
+
+@st.composite
 def _tensor_changes(draw: st.DrawFn) -> TensorChange:
     change = draw(st.sampled_from(["added", "modified", "deleted", "record_only"]))
     numel = draw(st.integers(0, 10**9))
@@ -243,17 +288,8 @@ def _tensor_changes(draw: st.DrawFn) -> TensorChange:
     if change == "modified" and numel == 0:
         numel = 1
     if change == "modified" and draw(st.booleans()):
-        return TensorChange(
-            change,
-            numel,
-            draw(st.integers(1, numel)),
-            draw(_mag),
-            draw(_mag),
-            draw(st.booleans()),
-            draw(st.booleans()),
-            overlays,
-        )
-    return TensorChange(change, numel, None, None, None, None, False, overlays)
+        return draw(_consistent_stats(overlays))
+    return TensorChange(change, numel, *NO_STATS, False, overlays)
 
 
 _ext_key = st.from_regex(r"[a-z0-9_]{1,6}(\.[a-z0-9_]{1,6}){1,2}", fullmatch=True)
@@ -271,7 +307,7 @@ def _commits(draw: st.DrawFn) -> Commit:
         gradient=draw(_gradients()),
         harness=draw(_harness),
         checks=draw(_checks()),
-        changes=draw(_hex64),
+        changes=tuple(draw(st.lists(_hex64, max_size=3, unique=True))),
         unchecked_allowed=tuple(sorted(draw(st.sets(_names, max_size=3)))),
         extensions=draw(st.dictionaries(_ext_key, _json, max_size=3)),
         environment=draw(_environments()),
@@ -304,7 +340,7 @@ def _trees(draw: st.DrawFn) -> TreeObject:
 
 
 def _changes() -> st.SearchStrategy[Changes]:
-    return st.dictionaries(_names, _tensor_changes(), max_size=4).map(Changes)
+    return st.dictionaries(_names, _tensor_changes(), min_size=1, max_size=4).map(Changes)
 
 
 def _records() -> st.SearchStrategy[RecordObject]:
@@ -365,8 +401,8 @@ def test_equal_content_equal_id() -> None:
 GOLDEN = {
     "empty_tree": "b1eecb528fda5708c69cb9ddf6ae2274721f65a5af5b14d80320b3fc38b6aa15",
     "tree": "bb59baaaa97922003de24eda03594fe305f7798cb27d7956b54c76ff98a03cd8",
-    "changes": "499a9b72cf72be4fb5276dad64e7926a840931a68478fc48ab743dcc4685bf3d",
-    "commit": "df311fc71dc42ee960a8986fb5815213332d570c5c1a11d09b313a7b9da4b94f",
+    "changes": "84fde4e3d109a8e1cad6339228f32e282f1d2115751114d965b144765c044f5a",
+    "commit": "e6f217bb79cb9d6c4467d2e373397d3736980e221f2d0883d25e360594bad399",
     "record": "dbae9c6d04b2948025e7df32a42aedab02aee18a21cf294ee2d38289ca839ade",
 }
 """Ids of small fixtures, pinned: object formats are a forever contract."""
@@ -383,6 +419,15 @@ def test_golden_ids() -> None:
     assert TreeObject({}).to_bytes() == b'{"entries":{},"format":"arah-tree-v1"}'
     assert TreeObject({}).oid == GOLDEN["empty_tree"]
     assert tree.oid == GOLDEN["tree"]
+    f = canonical_dumps
+    assert Changes({"w": modified()}).to_bytes() == (
+        b'{"format":"arah-changes-v1","tensors":{"w":{"alarm":false,"change":"modified",'
+        b'"changed":1,"changed_finite":1,"max_abs_delta":' + f(0.5).encode() + b","
+        b'"nonfinite_introduced":0,"nonfinite_new":0,"nonfinite_old":0,"numel":9,'
+        b'"old_rms":' + f(1.0).encode() + b',"overlays":{"added":1,"kept":0,"removed":0}}}}'
+    )
+    assert b'"changes":["' + H2.encode() + b'"]' in commit().to_bytes()
+    assert b'"changes":[]' in commit(changes=()).to_bytes()
     assert Changes({"w": modified()}).oid == GOLDEN["changes"]
     assert commit().oid == GOLDEN["commit"]
     rec = {
@@ -402,7 +447,7 @@ def test_formats() -> None:
     assert RecordObject(record_json(), None).to_json()["format"] == RECORD_FORMAT
     assert TreeObject({}).to_json()["format"] == TREE_FORMAT
     assert commit().to_json()["format"] == COMMIT_FORMAT
-    assert Changes({}).to_json()["format"] == CHANGES_FORMAT
+    assert Changes({"w": modified()}).to_json()["format"] == CHANGES_FORMAT
     mib = 1024 * 1024
     assert dict(FORMAT_MAX_BYTES) == {
         COMMIT_FORMAT: 4 * mib,
@@ -494,7 +539,13 @@ def test_strict_keys_and_types() -> None:
         {"old_rms": -1.0},
         {"alarm": 0},
         {"overlays": {"kept": 0, "added": 1}},
-        {"nonfinite_introduced": None},
+        {"nonfinite_introduced": None},  # stats are all set or all null
+        {"nonfinite_introduced": False},  # a count, never a bool
+        {"nonfinite_old": 1.0},
+        {"changed_finite": 2},  # more than changed
+        {"changed_finite": 0},  # then max_abs_delta must be 0
+        {"nonfinite_new": 10},  # more than numel
+        {"nonfinite_introduced": 1},  # more than the changed non-finite elements
     ):
         _corrupt(Changes.from_json, {**ok, "tensors": {"w": {**ch, **bad}}})
     _corrupt(Changes.from_json, {**ok, "tensors": {"bad name": ch}})
@@ -523,14 +574,7 @@ def test_construction_errors_are_store_errors_not_corrupt() -> None:
     with pytest.raises(StoreError):
         modified(change="added")  # stats only for a modified tensor
     with pytest.raises(StoreError):
-        modified(
-            alarm=True,
-            change="record_only",
-            changed=None,
-            max_abs_delta=None,
-            old_rms=None,
-            nonfinite_introduced=None,
-        )
+        modified(alarm=True, change="record_only", **NULL_STATS)
 
 
 def test_numpy_scalars_coerced_on_construction() -> None:
@@ -920,11 +964,9 @@ def test_inconsistent_combinations_refused() -> None:
         gradient(label="detected", hook_events=1, tracked=False)
     gradient(label="detected", grad_present=("a",), grad_present_total=1, tracked=False)
     with pytest.raises(StoreError, match="deleted"):
-        TensorChange(
-            "deleted", 4, None, None, None, None, False, {"kept": 1, "added": 0, "removed": 0}
-        )
+        TensorChange("deleted", 4, *NO_STATS, False, {"kept": 1, "added": 0, "removed": 0})
     with pytest.raises(StoreError, match="no elements"):
-        modified(numel=0, changed=None, max_abs_delta=None, old_rms=None, nonfinite_introduced=None)
+        modified(numel=0, **NULL_STATS)
 
 
 def test_per_format_size_bounds() -> None:
@@ -952,3 +994,114 @@ def test_every_buildable_object_parses(obj: RecordObject | TreeObject | Commit |
     again = parse_object(data, obj.oid)
     assert again == obj
     assert again.to_bytes() == data
+
+
+# --------------------------------------------------------------------------- change counts
+
+
+def test_change_counts_consistency_rules() -> None:
+    # finite -> inf (introduced), NaN -> 1.0 (repair), one finite-finite change
+    ok = modified(numel=9, changed=3, nonfinite_old=1, nonfinite_new=1, nonfinite_introduced=1)
+    assert ok.changed_finite == 1
+    assert TensorChange.from_json(ok.to_json()) == ok
+    refused: list[tuple[dict[str, Any], str]] = [
+        ({"nonfinite_old": 10}, "numel"),
+        ({"nonfinite_new": 10}, "numel"),
+        ({"changed_finite": 2}, "changed_finite"),
+        ({"changed": 2, "nonfinite_introduced": 0}, "changed non-finite"),  # nothing non-finite
+        ({"nonfinite_new": 1, "nonfinite_introduced": 0}, "nonfinite_new"),  # appeared unchanged
+        ({"nonfinite_old": 1, "nonfinite_introduced": 0}, "nonfinite_old"),  # vanished unchanged
+        ({"changed_finite": 0, "changed": 1, "nonfinite_old": 1, "max_abs_delta": 0.5}, "max_abs"),
+        ({"nonfinite_old": 9, "nonfinite_new": 9, "changed": 1, "changed_finite": 1}, "finite"),
+        (
+            {
+                "numel": 2,
+                "changed": 1,
+                "nonfinite_old": 2,
+                "nonfinite_new": 1,
+                "changed_finite": 0,
+                "max_abs_delta": 0.0,
+                "old_rms": 1.0,
+            },
+            "old_rms",
+        ),
+        ({"nonfinite_introduced": True}, "int"),
+    ]
+    for kw, match in refused:
+        with pytest.raises(StoreError, match=match):
+            modified(**kw)
+    # the changed-non-finite case above that only fails on the old count
+    modified(changed=2, nonfinite_new=1, nonfinite_introduced=1, nonfinite_old=0, changed_finite=1)
+
+
+def test_change_stats_problem_is_reusable() -> None:
+    assert change_stats_problem(10, 0, 0.0, 1.0, 0, 0, 0, 0) is None
+    assert change_stats_problem(10, 1, 0.0, 1.0, 0, 0, 0, 1) is None  # -0 vs +0
+    assert change_stats_problem(10, 11, 0.0, 1.0, 0, 0, 0, 0) is not None
+
+
+def test_empty_changes_refused() -> None:
+    with pytest.raises(StoreError, match="empty"):
+        Changes({})
+    _corrupt(Changes.from_json, {"format": CHANGES_FORMAT, "tensors": {}})
+
+
+def test_commit_changes_parts() -> None:
+    c = commit(changes=(H2, H1))  # ordered by name range, not by id
+    assert c.changes == (H2, H1)
+    assert Commit.from_json(c.to_json()) == c
+    assert commit(changes=()).changes == ()
+    assert commit(changes=[H1]).changes == (H1,)
+    with pytest.raises(StoreError, match="duplicate"):
+        commit(changes=(H1, H1))
+    with pytest.raises(StoreError, match=str(CHANGES_MAX_PARTS)):
+        commit(changes=tuple(f"{i:064x}" for i in range(CHANGES_MAX_PARTS + 1)))
+    commit(changes=tuple(f"{i:064x}" for i in range(CHANGES_MAX_PARTS)))
+    with pytest.raises(StoreError):
+        commit(changes=H1)
+    d = c.to_json()
+    _corrupt(Commit.from_json, {**d, "changes": H1})  # a list since parts exist
+    _corrupt(Commit.from_json, {**d, "changes": [H1, H1]})
+    _corrupt(Commit.from_json, {**d, "changes": ["x"]})
+
+
+def test_changes_parts_problem() -> None:
+    a = Changes({"a.w": modified(), "b.w": modified()})
+    b = Changes({"c.w": modified()})
+    overlap = Changes({"b.w": modified(), "d.w": modified()})
+    assert changes_parts_problem(()) is None
+    assert changes_parts_problem((a,)) is None
+    assert changes_parts_problem((a, b)) is None
+    assert "order" in str(changes_parts_problem((b, a)))
+    assert "order" in str(changes_parts_problem((a, overlap)))
+    assert "order" in str(changes_parts_problem((a, a)))
+    many = (b,) * (CHANGES_MAX_PARTS + 1)
+    assert str(CHANGES_MAX_PARTS) in str(changes_parts_problem(many))
+
+
+def test_changes_max_parts_covers_ten_million_tensors() -> None:
+    """The part cap is justified: a 10M-tensor model with the longest names and the widest
+    statistics still fits, and a commit listing every part stays far below its own cap."""
+    cap = FORMAT_MAX_BYTES[CHANGES_FORMAT]
+    name = ".".join(["n" * 62] * 66)[: _io.MAX_NAME]
+    top = 2**63 - 1
+    e18 = 10**18  # every count 19 digits wide, consistent by element classes
+    widest = TensorChange(
+        "modified",
+        top,  # 1e18 finite changes, 1e18 introduced, 1e18 repaired, 2e18 non-finite kept
+        3 * e18,
+        2.2250738585072009e-308,  # the longest float hex form
+        2.2250738585072009e-308,  # the longest float hex form
+        3 * e18,
+        3 * e18,
+        e18,
+        e18,
+        True,
+        {"kept": top, "added": top, "removed": top},
+    )
+    entry_max = len(canonical_dumps({name: widest.to_json()})) - 2 + 1  # + the comma
+    base = len(canonical_dumps({"format": CHANGES_FORMAT, "tensors": {}}))
+    per_part = (cap - base) // entry_max  # greedy packing fills every part but the last
+    assert per_part * (CHANGES_MAX_PARTS - 1) >= 10_000_000
+    all_parts = tuple(f"{i:064x}" for i in range(CHANGES_MAX_PARTS))
+    assert len(commit(changes=all_parts).to_bytes()) < FORMAT_MAX_BYTES[COMMIT_FORMAT] // 8
