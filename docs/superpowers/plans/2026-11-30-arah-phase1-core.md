@@ -36,7 +36,7 @@ Transactions, the store, contracts, evaluation and theorem links have their own 
   based, and hashing is streamed in 16 MiB chunks.
 - `ruff check`, `ruff format --check`, `mypy --strict src` and the full test suite stay
   green at every commit.
-- Commit message trailer: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commit messages are plain: no AI co-author trailers or attribution (owner rule).
 
 ## Review Focus
 
