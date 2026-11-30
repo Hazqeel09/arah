@@ -715,3 +715,17 @@ Tests:
 - `test_exposure_survives_process_restart`
 - `test_concurrent_writers_serialise`
 - `test_label_retracted_after_later_query_across_sessions`
+
+### Task 1b: One exact-arithmetic module (after Task 1 and Phase 2a Task 5 merge, before any release tag)
+
+`arah._exact` is the only exact-arithmetic implementation in arah. Port `arah.edit.stats` onto its streaming accumulators:
+- `ExactSum` / `ExactSumSq` with `nonfinite="exclude"`;
+- `exact_max_abs`;
+- `sqrt_ratio`.
+
+Then delete the duplicated helpers in stats. For float64 tensors the sum of squares becomes truly exact; today each square is rounded once. This changes `Changes` object ids, which is acceptable only because no release tag has been cut. Re-pin the goldens.
+
+Tests:
+- `test_stats_uses_exact_module`: grep-style, so stats has no private exact helpers left;
+- `test_f64_rms_exact_against_fraction`;
+- `test_cpu_cuda_stats_identical`.
