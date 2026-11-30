@@ -701,3 +701,17 @@ The worktrees follow `superpowers:using-git-worktrees`: one branch per task (`in
 - /home/hazq/Documents/arah/src/arah/store/repo.py
 
 Sources: [PyTorch serialization notes](https://docs.pytorch.org/docs/2.15/notes/serialization.html), [NVD CVE-2025-32434](https://nvd.nist.gov/vuln/detail/cve-2025-32434), [HF pickle scanning](https://huggingface.co/docs/hub/security-pickle), [safetensors](https://huggingface.co/docs/safetensors/index), [safetensors metadata parsing](https://huggingface.co/docs/safetensors/metadata_parsing), [accelerate big model inference](https://huggingface.co/docs/accelerate/concept_guides/big_model_inference), [Transformers GPTQ](https://huggingface.co/docs/transformers/main/quantization/gptq), [bitsandbytes LLM.int8](https://huggingface.co/docs/bitsandbytes/main/en/reference/nn/linear8bit), [torchao](https://github.com/pytorch/ao), [AWQ](https://arxiv.org/abs/2306.00978), [HAWQ-V2](https://arxiv.org/abs/1911.03852), [HIGGS](https://arxiv.org/abs/2411.17525), [AlphaPruning](https://arxiv.org/abs/2410.10912), [AMQ](https://arxiv.org/abs/2509.12019), [ScaleBITS](https://arxiv.org/abs/2602.17698)
+## Follow-up task added during execution
+
+### Task 11b: Store-backed exposure log (after Phase 2a merges)
+
+Task 11 ships `ExposureLedger.load/save` over a strict, flock-guarded JSON file. That file is the durable path for now. Task 11b moves it into the content-addressed store without changing the public API:
+- a new object `arah-exposure-v1`, which holds an append-only batch of exposure and label records keyed by item digest;
+- a ref `refs/arah/exposure`, updated with CAS and recorded in the reflog;
+- `ExposureLedger.load(store)` and `save(store)`;
+- fsck coverage.
+
+Tests:
+- `test_exposure_survives_process_restart`
+- `test_concurrent_writers_serialise`
+- `test_label_retracted_after_later_query_across_sessions`
