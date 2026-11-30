@@ -1,0 +1,1087 @@
+"""Checkpoints: atomic, strict, self-verifying ``save`` / ``load``, and ``verify``.
+
+A checkpoint is a directory holding exactly two files:
+
+* ``weights.safetensors``: every recorded tensor once (a tied tensor under its first name
+  only), plus every ``imported`` blob a recipe uses, under ``__arah_import__/<digest>``;
+* ``manifest.json``: canonical JSON (:mod:`arah._canonical`) of a :class:`Manifest`.
+
+**Self-verifying.** :func:`load` rebuilds every recipe in the manifest and requires each
+rebuilt digest to equal the stored tensor's digest, which must equal the manifest's. So a
+checkpoint proves its own provenance: the values in it are exactly what its recipes write.
+Nothing is mutated before every check has passed.
+
+**Imported blobs** are stored separately from the parameters, keyed by the
+:attr:`~arah.recipe.Imported.tensor_digest` of their canonicalized tensor, even when a blob
+is byte-identical to a stored parameter (``weight(imported(t, ...))`` stores the bytes
+twice). That keeps the manifest simple: every parameter key holds a parameter and every
+``__arah_import__`` key holds a blob.
+
+**Atomic writes.** :func:`save` writes into a fresh hidden directory next to the target,
+fsyncs both files and the directory, then renames it onto the target with ``os.replace``.
+With ``overwrite=True`` an existing checkpoint is first renamed aside, the new one renamed
+in, and only then is the old one removed (on failure the old one is renamed back). On any
+failure the temporary directory is removed: nothing partial is left behind.
+
+**Path policy.** ``path`` names a directory. An existing file there is refused. A symlink
+there is always refused, for both :func:`save` and :func:`load`: arah never replaces or
+reads through a symlinked target. ``overwrite=True`` only replaces a directory that looks
+like a checkpoint (it holds nothing but ``manifest.json`` and ``weights.safetensors``), so
+a mistyped path cannot delete unrelated data. Inside a checkpoint both files must be
+regular files (not symlinks) and nothing else may be present.
+
+**Memory.** Saving streams one tensor at a time in chunks of
+:data:`arah.tensor_id.CHUNK_BYTES` (a CUDA tensor is copied to the CPU one chunk at a
+time), so the extra memory is about one chunk, never a copy of the model. Loading checks
+the file digest in small chunks and then handles one tensor at a time: the stored tensor
+(read through ``safetensors.safe_open``; ``torch.load`` is never used), its rebuilt value
+(one float64 buffer of its shape plus the cast result, see
+:meth:`arah.recipe.Recipe.materialize`) and any imported blob its recipe reads. Values are
+written into the model only after every tensor has been checked, by reading each stored
+tensor again.
+
+**Trust.** The manifest names weight functions only by key; :func:`load` never imports
+code. Every ``from_function`` key listed in ``user_code`` must already be registered in
+this process (import the module defining it first). Loaded claims go through
+:meth:`arah.claims.Claim.from_json`, so ``checked`` and ``formal`` claims come back as
+unverified ``heuristic`` ones. Concurrent modification of the files while :func:`load`
+runs is outside the threat model.
+"""
+
+from __future__ import annotations
+
+import copy
+import functools
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import stat
+import struct
+import sys
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import safetensors
+import torch
+from safetensors import SafetensorError, safe_open
+from torch import nn
+
+import arah
+from arah import tensor_id
+from arah._canonical import canonical_dumps, canonical_loads
+from arah.claims import Claim
+from arah.drift import _live, _record_sites, drift
+from arah.errors import ArahError, CanonicalFormError, CanonicalTypeError, CheckpointError
+from arah.module import (
+    Basis,
+    _check_basis,
+    _commit,
+    _Group,
+    _groups,
+    _is_imported,
+    _Plan,
+    _plan,
+    _slot_index,
+    _unwrap,
+    audit,
+)
+from arah.recipe import Construction, FromFunction, Imported, Recipe
+from arah.recipe.base import MAX_RANK
+from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
+
+__all__ = [
+    "FORMAT",
+    "IMPORT_PREFIX",
+    "MANIFEST_FILE",
+    "MANIFEST_MAX_BYTES",
+    "WEIGHTS_FILE",
+    "Manifest",
+    "VerifyReport",
+    "load",
+    "save",
+    "verify",
+]
+
+FORMAT = "arah-checkpoint-v1"
+"""Value of the manifest's ``format`` key."""
+
+WEIGHTS_FILE = "weights.safetensors"
+MANIFEST_FILE = "manifest.json"
+IMPORT_PREFIX = "__arah_import__/"
+"""Key prefix of imported blobs in ``weights.safetensors`` (followed by the digest)."""
+
+MANIFEST_MAX_BYTES = 256 * 1024 * 1024
+"""Largest ``manifest.json`` :func:`load` reads."""
+
+_HASH_BUFFER = 1024 * 1024
+_ST_METADATA = {"format": "pt"}
+_MAX_NAME = 4096
+_MAX_BYTES = 2**63 - 1
+
+_NAME_RE = re.compile(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
+_FN_KEY_RE = re.compile(rf"{_IDENT}(?:\.{_IDENT})*:{_IDENT}(?:\.{_IDENT})*")
+_CLASS_RE = re.compile(r"[^\s:]+:[^\s:]+")
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)[0-9A-Za-z.+-]*")
+
+_MANIFEST_KEYS = frozenset(
+    {
+        "format",
+        "arah_version",
+        "model_class",
+        "parameter_schema",
+        "records",
+        "imports",
+        "environment",
+        "origin_summary",
+        "weights_sha256",
+        "user_code",
+    }
+)
+_SCHEMA_KEYS = frozenset({"kind", "shape", "dtype", "aliases", "requires_grad"})
+_RECORD_KEYS = frozenset(
+    {"recipe", "claims", "basis", "citation", "derivation", "origin", "digest"}
+)
+_ENV_KEYS = frozenset({"python", "torch", "numpy", "safetensors", "arah", "platform", "byteorder"})
+
+_ST_DTYPE: dict[torch.dtype, str] = {
+    torch.float64: "F64",
+    torch.float32: "F32",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int64: "I64",
+    torch.int32: "I32",
+    torch.int16: "I16",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.bool: "BOOL",
+    torch.complex64: "C64",
+}
+for _torch_name, _st_name in (
+    ("float8_e4m3fn", "F8_E4M3"),
+    ("float8_e5m2", "F8_E5M2"),
+    ("float8_e4m3fnuz", "F8_E4M3FNUZ"),
+    ("float8_e5m2fnuz", "F8_E5M2FNUZ"),
+    ("uint16", "U16"),
+    ("uint32", "U32"),
+    ("uint64", "U64"),
+):
+    if hasattr(torch, _torch_name):
+        _ST_DTYPE[getattr(torch, _torch_name)] = _st_name
+
+# Errors safetensors (Rust and its Python shim) raises for unreadable files.
+_ST_ERRORS = (SafetensorError, OSError, ValueError, RuntimeError, KeyError, TypeError)
+
+_USER_CODE_NOTE = (
+    "recipe contains user_code (from_function); cross-machine bit-identity is not guaranteed"
+)
+_TRANSCENDENTAL_NOTE = "platform libm/vector-math may differ; recipe is transcendental"
+
+
+# --------------------------------------------------------------------------- validation
+
+
+def _fail(where: str, message: str) -> CheckpointError:
+    return CheckpointError(f"{where}: {message}")
+
+
+def _check_name(name: object, where: str) -> str:
+    if type(name) is not str or len(name) > _MAX_NAME or not _NAME_RE.fullmatch(name):
+        raise _fail(
+            where,
+            f"{name!r} is not a valid tensor name: names are dot-separated segments of ASCII "
+            f"letters, digits and '_' (at most {_MAX_NAME} characters); rename the attribute",
+        )
+    return name
+
+
+def _exact(d: object, keys: frozenset[str], where: str) -> dict[str, Any]:
+    if type(d) is not dict:
+        raise _fail(where, f"must be a JSON object, got {type(d).__name__}")
+    if set(d) != keys:
+        missing = sorted(keys - set(d))
+        extra = sorted(map(str, set(d) - keys))
+        raise _fail(
+            where,
+            f"needs exactly the keys {sorted(keys)}; missing {missing}, unexpected {extra}",
+        )
+    return d
+
+
+def _st_dtype(dtype: torch.dtype, where: str) -> str:
+    try:
+        return _ST_DTYPE[dtype]
+    except KeyError:
+        raise _fail(where, f"dtype {dtype} cannot be stored in safetensors") from None
+
+
+def _hex64(v: object, where: str) -> str:
+    if type(v) is not str or not _HEX64_RE.fullmatch(v):
+        raise _fail(where, f"must be 64 lowercase hex characters, got {v!r}")
+    return v
+
+
+def _optional_text(v: object, where: str) -> str | None:
+    if v is not None and type(v) is not str:
+        raise _fail(where, f"must be a string or null, got {type(v).__name__}")
+    return v
+
+
+def _check_schema_entry(name: str, e: object) -> None:
+    where = f"parameter_schema[{name!r}]"
+    m = _exact(e, _SCHEMA_KEYS, where)
+    if m["kind"] not in ("parameter", "buffer") or type(m["kind"]) is not str:
+        raise _fail(f"{where}.kind", f"must be 'parameter' or 'buffer', got {m['kind']!r}")
+    shape = m["shape"]
+    if type(shape) is not list or len(shape) > MAX_RANK:
+        raise _fail(f"{where}.shape", f"must be a list of at most {MAX_RANK} ints")
+    numel = 1
+    for d in shape:
+        if type(d) is not int or d < 0:
+            raise _fail(f"{where}.shape", f"entries must be non-negative ints, got {shape!r}")
+        numel *= d
+    if type(m["dtype"]) is not str:
+        raise _fail(f"{where}.dtype", f"must be a string, got {m['dtype']!r}")
+    try:
+        dtype = dtype_from_name(m["dtype"])
+    except ArahError as exc:
+        raise _fail(f"{where}.dtype", str(exc)) from None
+    _st_dtype(dtype, f"{where}.dtype")
+    if numel * dtype.itemsize > _MAX_BYTES:
+        raise _fail(f"{where}.shape", f"declares {numel} elements, more than any file can hold")
+    aliases = m["aliases"]
+    if type(aliases) is not list:
+        raise _fail(f"{where}.aliases", f"must be a list of names, got {type(aliases).__name__}")
+    for i, a in enumerate(aliases):
+        _check_name(a, f"{where}.aliases[{i}]")
+    rg = m["requires_grad"]
+    if type(rg) is not bool:
+        raise _fail(f"{where}.requires_grad", f"must be a bool, got {rg!r}")
+    if rg and not (dtype.is_floating_point or dtype.is_complex):
+        raise _fail(f"{where}.requires_grad", f"a {m['dtype']} tensor cannot require grad")
+
+
+def _check_record_entry(name: str, e: object) -> None:
+    where = f"records[{name!r}]"
+    m = _exact(e, _RECORD_KEYS, where)
+    if type(m["recipe"]) is not dict:
+        raise _fail(f"{where}.recipe", f"must be a JSON object, got {type(m['recipe']).__name__}")
+    claims = m["claims"]
+    if type(claims) is not list:
+        raise _fail(f"{where}.claims", f"must be a list, got {type(claims).__name__}")
+    for i, c in enumerate(claims):
+        try:
+            Claim.from_json(c)
+        except ArahError as exc:
+            raise _fail(f"{where}.claims[{i}]", str(exc)) from None
+    basis = m["basis"]
+    if type(basis) is not str:
+        raise _fail(f"{where}.basis", f"must be a string, got {type(basis).__name__}")
+    citation = _optional_text(m["citation"], f"{where}.citation")
+    derivation = _optional_text(m["derivation"], f"{where}.derivation")
+    try:
+        _check_basis(basis, citation, derivation)
+    except ArahError as exc:
+        raise _fail(f"{where}.basis", str(exc)) from None
+    if m["origin"] not in ("authored", "imported") or type(m["origin"]) is not str:
+        raise _fail(f"{where}.origin", f"must be 'authored' or 'imported', got {m['origin']!r}")
+    _hex64(m["digest"], f"{where}.digest")
+
+
+def _check_str_map(d: object, where: str) -> dict[str, Any]:
+    if type(d) is not dict:
+        raise _fail(where, f"must be a JSON object, got {type(d).__name__}")
+    return d
+
+
+@dataclass(frozen=True)
+class Manifest:
+    """The validated contents of ``manifest.json`` (see the module docstring).
+
+    * ``parameter_schema``: first name of every stored tensor ->
+      ``{"kind", "shape", "dtype", "aliases", "requires_grad"}``;
+    * ``records``: the same names -> ``{"recipe", "claims", "basis", "citation",
+      "derivation", "origin", "digest"}`` (recipe and claims as their JSON);
+    * ``imports``: blob digest -> ``"__arah_import__/<digest>"``;
+    * ``environment``: python, torch, numpy, safetensors and arah versions, platform and
+      byte order at save time (informational);
+    * ``origin_summary``: ``"authored"`` iff every record is authored, else
+      ``"contains-imported"``;
+    * ``weights_sha256``: sha256 of the whole ``weights.safetensors`` file;
+    * ``user_code``: sorted ``from_function`` keys the recipes use; loading needs each one
+      registered in the process.
+
+    Construction validates everything structurally (exact keys, exact types, the key
+    grammar, cross-references) and raises :class:`~arah.errors.CheckpointError`; recipes are
+    parsed and rebuilt only by :func:`load`. Dict fields are private deep copies.
+    """
+
+    format: str
+    arah_version: str
+    model_class: str
+    parameter_schema: dict[str, dict[str, Any]]
+    records: dict[str, dict[str, Any]]
+    imports: dict[str, str]
+    environment: dict[str, str]
+    origin_summary: str
+    weights_sha256: str
+    user_code: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("parameter_schema", "records", "imports", "environment"):
+            object.__setattr__(self, name, copy.deepcopy(_check_str_map(getattr(self, name), name)))
+        if type(self.user_code) is not tuple:
+            raise _fail("user_code", f"must be a tuple, got {type(self.user_code).__name__}")
+        self._validate()
+        try:
+            canonical_dumps(self.to_json())
+        except (CanonicalFormError, CanonicalTypeError) as exc:
+            raise _fail("manifest", f"not canonical-JSON-able: {exc}") from None
+
+    def _validate(self) -> None:
+        if type(self.format) is not str or self.format != FORMAT:
+            raise _fail(
+                "format", f"must be {FORMAT!r}, got {self.format!r}; this arah cannot read it"
+            )
+        if type(self.arah_version) is not str or not _VERSION_RE.fullmatch(self.arah_version):
+            raise _fail("arah_version", f"must be a version string, got {self.arah_version!r}")
+        if type(self.model_class) is not str or not _CLASS_RE.fullmatch(self.model_class):
+            raise _fail("model_class", f"must be 'module:qualname', got {self.model_class!r}")
+        seen: set[str] = set()
+        for name, entry in self.parameter_schema.items():
+            _check_name(name, "parameter_schema")
+            _check_schema_entry(name, entry)
+            for n in (name, *entry["aliases"]):
+                if n in seen:
+                    raise _fail(f"parameter_schema[{name!r}]", f"name {n!r} appears more than once")
+                seen.add(n)
+        if set(self.records) != set(self.parameter_schema):
+            raise _fail(
+                "records",
+                f"must have exactly the names of parameter_schema; missing "
+                f"{sorted(set(self.parameter_schema) - set(self.records))}, unexpected "
+                f"{sorted(set(self.records) - set(self.parameter_schema))}",
+            )
+        for name, entry in self.records.items():
+            _check_record_entry(name, entry)
+        for dg, key in self.imports.items():
+            _hex64(dg, "imports")
+            if type(key) is not str or key != IMPORT_PREFIX + dg:
+                raise _fail(f"imports[{dg!r}]", f"must be {IMPORT_PREFIX + dg!r}, got {key!r}")
+        _exact(self.environment, _ENV_KEYS, "environment")
+        for k, v in self.environment.items():
+            if type(v) is not str:
+                raise _fail(f"environment.{k}", f"must be a string, got {type(v).__name__}")
+        origins = {e["origin"] for e in self.records.values()}
+        want = "contains-imported" if "imported" in origins else "authored"
+        if self.origin_summary != want or type(self.origin_summary) is not str:
+            raise _fail(
+                "origin_summary",
+                f"is {self.origin_summary!r} but the records' origins make it {want!r}",
+            )
+        _hex64(self.weights_sha256, "weights_sha256")
+        for i, key in enumerate(self.user_code):
+            if type(key) is not str or not _FN_KEY_RE.fullmatch(key):
+                raise _fail(f"user_code[{i}]", f"must be 'module:qualname', got {key!r}")
+        if list(self.user_code) != sorted(set(self.user_code)):
+            raise _fail("user_code", "must be sorted and without duplicates")
+
+    def __hash__(self) -> int:
+        return hash(canonical_dumps(self.to_json()))
+
+    def to_json(self) -> dict[str, Any]:
+        """The manifest as JSON data (a deep copy); ``manifest.json`` is its canonical form."""
+        return {
+            "format": self.format,
+            "arah_version": self.arah_version,
+            "model_class": self.model_class,
+            "parameter_schema": copy.deepcopy(self.parameter_schema),
+            "records": copy.deepcopy(self.records),
+            "imports": dict(self.imports),
+            "environment": dict(self.environment),
+            "origin_summary": self.origin_summary,
+            "weights_sha256": self.weights_sha256,
+            "user_code": list(self.user_code),
+        }
+
+    @classmethod
+    def from_json(cls, d: Mapping[str, Any]) -> Manifest:
+        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.CheckpointError`."""
+        m = _exact(d, _MANIFEST_KEYS, "manifest")
+        uc = m["user_code"]
+        if type(uc) is not list:
+            raise _fail("user_code", f"must be a list, got {type(uc).__name__}")
+        fields = {k: v for k, v in m.items() if k != "user_code"}
+        return cls(**fields, user_code=tuple(uc))
+
+
+# --------------------------------------------------------------------------- model walk
+
+
+def _class_name(model: nn.Module) -> str:
+    cls = type(_unwrap(model))
+    return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _kept(g: _Group) -> bool:
+    """Groups a checkpoint covers: recorded tensors, parameters, and persistent buffers.
+
+    An unrecorded non-persistent buffer is outside checkpoints (audit lists it under
+    ``unchecked_state``).
+    """
+    e = g.first
+    return (
+        g.record is not None
+        or e.kind == "parameter"
+        or e.local not in e.owner._non_persistent_buffers_set
+    )
+
+
+def _model_schema(model: nn.Module) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
+    schema: dict[str, dict[str, Any]] = {}
+    groups: dict[str, _Group] = {}
+    for g in _groups(model):
+        if not _kept(g):
+            continue
+        name = g.names[0]
+        for n in g.names:
+            _check_name(n, "model")
+        t = g.first.tensor
+        try:
+            dname = dtype_name(t.dtype)
+        except ArahError:
+            raise _fail(repr(name), f"dtype {t.dtype} is not supported by arah") from None
+        _st_dtype(t.dtype, repr(name))
+        schema[name] = {
+            "kind": g.first.kind,
+            "shape": list(t.shape),
+            "dtype": dname,
+            "aliases": list(g.names[1:]),
+            "requires_grad": bool(t.requires_grad),
+        }
+        groups[name] = g
+    return schema, groups
+
+
+def _nodes(recipe: Recipe) -> Iterator[Construction]:
+    todo: list[Construction] = [recipe.base, *(o.construction for o in recipe.overlays)]
+    while todo:  # iterative: trees are bounded by MAX_NODES
+        node = todo.pop()
+        yield node
+        todo.extend(node.children())
+
+
+def _fn_key(node: FromFunction) -> str:
+    p = node.params()
+    return f"{p['module']}:{p['qualname']}"
+
+
+def _environment() -> dict[str, str]:
+    return {
+        "python": platform.python_version(),
+        "torch": str(torch.__version__),
+        "numpy": np.__version__,
+        "safetensors": safetensors.__version__,
+        "arah": arah.__version__,
+        "platform": platform.platform(),
+        "byteorder": sys.byteorder,
+    }
+
+
+# --------------------------------------------------------------------------- file I/O
+
+
+def _as_path(path: object) -> Path:
+    if not isinstance(path, str | os.PathLike):
+        raise CheckpointError(f"path must be a str or os.PathLike, got {type(path).__name__}")
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw:
+        raise CheckpointError(f"path must be a non-empty text path, got {raw!r}")
+    p = Path(raw).absolute()
+    if not p.name or p.name in (".", ".."):
+        raise CheckpointError(f"path {raw!r} must name a directory to create, not {p.name!r}")
+    return p
+
+
+def _looks_like_checkpoint(p: Path) -> bool:
+    for entry in os.scandir(p):
+        if entry.name not in (MANIFEST_FILE, WEIGHTS_FILE) or not entry.is_file(
+            follow_symlinks=False
+        ):
+            return False
+    return True
+
+
+def _byte_chunks(t: torch.Tensor) -> Iterator[memoryview]:
+    """The tensor's raw little-endian bytes in row-major chunks, copied to the CPU per chunk."""
+    x = t.detach()
+    step = max(1, tensor_id.CHUNK_BYTES // x.element_size())
+    for piece in tensor_id._pieces(x, step):
+        chunk = piece.cpu().contiguous()
+        if chunk.stride(-1) != 1:  # size-1 views can keep a stray stride
+            chunk = chunk.clone(memory_format=torch.contiguous_format)
+        yield memoryview(chunk.view(torch.uint8).numpy())
+
+
+_Entry = tuple[str, Callable[[], torch.Tensor], str]
+
+
+def _identity(t: torch.Tensor) -> torch.Tensor:
+    return t
+
+
+def _write_weights(path: Path, entries: list[_Entry]) -> str:
+    """Write a safetensors file tensor by tensor; return the sha256 of the whole file."""
+    header: dict[str, Any] = {}
+    offset = 0
+    for key, get, _ in entries:
+        t = get()
+        n = t.numel() * t.element_size()
+        header[key] = {
+            "dtype": _st_dtype(t.dtype, repr(key)),
+            "shape": list(t.shape),
+            "data_offsets": [offset, offset + n],
+        }
+        offset += n
+    header["__metadata__"] = dict(_ST_METADATA)
+    hb = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hb += b" " * (-len(hb) % 8)  # safetensors aligns the data section to 8 bytes
+    h = hashlib.sha256()
+    with open(path, "xb") as f:
+
+        def put(b: bytes | memoryview) -> None:
+            f.write(b)
+            h.update(b)
+
+        put(struct.pack("<Q", len(hb)))
+        put(hb)
+        for key, get, expected in entries:
+            t = get()
+            if digest(t) != expected:
+                raise CheckpointError(
+                    f"{key!r} changed while it was being saved (its digest no longer matches "
+                    "its record); save again once nothing writes to the model"
+                )
+            for chunk in _byte_chunks(t):
+                put(chunk)
+        f.flush()
+        os.fsync(f.fileno())
+    return h.hexdigest()
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    with open(path, "xb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    buf = bytearray(_HASH_BUFFER)
+    view = memoryview(buf)
+    with open(path, "rb") as f:
+        while n := f.readinto(view):
+            h.update(view[:n])
+    return h.hexdigest()
+
+
+def _rmtree_quiet(path: Path) -> None:
+    """Best-effort cleanup while another error propagates (that error is what matters)."""
+    shutil.rmtree(path, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- save
+
+
+def save(model: nn.Module, path: str | os.PathLike[str], *, overwrite: bool = False) -> Manifest:
+    """Write ``model`` as a checkpoint directory at ``path`` and return its manifest.
+
+    Refuses (:class:`~arah.errors.CheckpointError`) when :func:`arah.audit` finds
+    unauthored tensors, when :func:`arah.drift` reports any drift, when a tensor name falls
+    outside the key grammar (dot-separated ``[A-Za-z0-9_]`` segments), and when ``path``
+    exists, unless ``overwrite=True`` and it is a checkpoint directory. See the module
+    docstring for the atomic write, the path policy and the memory profile.
+    """
+    model = _unwrap(model)
+    if type(overwrite) is not bool:
+        raise CheckpointError(f"overwrite must be a bool, got {overwrite!r}")
+    target = _as_path(path)
+    parent = target.parent
+    if not parent.is_dir():
+        raise CheckpointError(f"the parent directory {parent} does not exist; create it first")
+    if target.is_symlink():
+        raise CheckpointError(
+            f"{target} is a symlink; arah never replaces a symlinked target. Save to the real "
+            "directory"
+        )
+    if target.exists():
+        if not target.is_dir():
+            raise CheckpointError(f"{target} exists and is not a directory")
+        if not overwrite:
+            raise CheckpointError(f"{target} already exists; pass overwrite=True to replace it")
+        if not _looks_like_checkpoint(target):
+            raise CheckpointError(
+                f"{target} is not an arah checkpoint (it holds files other than "
+                f"{MANIFEST_FILE} and {WEIGHTS_FILE}); refusing to delete it"
+            )
+    report = audit(model)
+    if not report.ok:
+        raise CheckpointError(
+            f"cannot save: {report.unauthored} have no recipe; author them with "
+            "arah.author(model, name, arah.weight(...) or arah.buffer(...)) first"
+        )
+    drifted = drift(model, full=True)
+    if drifted:
+        raise CheckpointError(
+            f"cannot save: tensors drift from their recipes: {drifted}. Re-author them with "
+            "arah.author, or restore what their recipes write, then save"
+        )
+    manifest_fields, entries = _save_plan(model)
+    tmp = parent / f".{target.name}.arah-tmp-{secrets.token_hex(8)}"
+    try:
+        os.mkdir(tmp)
+        sha = _write_weights(tmp / WEIGHTS_FILE, entries)
+        manifest = Manifest(**manifest_fields, weights_sha256=sha)
+        _write_bytes(tmp / MANIFEST_FILE, canonical_dumps(manifest.to_json()).encode("utf-8"))
+        _fsync_dir(tmp)
+        aside = _install(tmp, target, overwrite)
+    except OSError as exc:
+        _rmtree_quiet(tmp)
+        raise CheckpointError(f"cannot save the checkpoint to {target}: {exc}") from exc
+    except BaseException:
+        _rmtree_quiet(tmp)
+        raise
+    if aside is not None:
+        try:
+            shutil.rmtree(aside)
+        except OSError as exc:
+            raise CheckpointError(
+                f"the checkpoint was saved to {target}, but the replaced one could not be "
+                f"removed from {aside}: {exc}; delete it by hand"
+            ) from exc
+    return manifest
+
+
+def _save_plan(model: nn.Module) -> tuple[dict[str, Any], list[_Entry]]:
+    schema, groups = _model_schema(model)
+    records: dict[str, dict[str, Any]] = {}
+    entries: list[_Entry] = []
+    blobs: dict[str, Imported] = {}
+    user_code: set[str] = set()
+    for name, g in groups.items():
+        rec = g.record
+        if rec is None:  # unreachable: audit() refused unauthored tensors
+            raise CheckpointError(f"cannot save: {name!r} has no recipe")
+        if rec.kind != g.first.kind:
+            raise CheckpointError(
+                f"cannot save: {name!r} is registered as a {g.first.kind} but recorded as a "
+                f"{rec.kind}; register the tensor in one way only"
+            )
+        for node in _nodes(rec.recipe):
+            if isinstance(node, Imported):
+                blobs.setdefault(node.tensor_digest, node)
+            elif isinstance(node, FromFunction):
+                user_code.add(_fn_key(node))
+        records[name] = {
+            "recipe": rec.recipe.to_json(),
+            "claims": [c.to_json() for c in rec.claims],
+            "basis": rec.basis.value,
+            "citation": rec.citation,
+            "derivation": rec.derivation,
+            "origin": rec.origin,
+            "digest": rec.digest,
+        }
+        t = g.first.tensor
+        entries.append((name, functools.partial(_identity, t), rec.digest))
+    for dg in sorted(blobs):
+        node = blobs[dg]
+        entries.append((IMPORT_PREFIX + dg, node._stored, dg))  # the canonical copy, unshared
+    origins = {r["origin"] for r in records.values()}
+    fields = {
+        "format": FORMAT,
+        "arah_version": arah.__version__,
+        "model_class": _class_name(model),
+        "parameter_schema": schema,
+        "records": records,
+        "imports": {dg: IMPORT_PREFIX + dg for dg in sorted(blobs)},
+        "environment": _environment(),
+        "origin_summary": "contains-imported" if "imported" in origins else "authored",
+        "user_code": tuple(sorted(user_code)),
+    }
+    return fields, entries
+
+
+def _install(tmp: Path, target: Path, overwrite: bool) -> Path | None:
+    """Rename ``tmp`` onto ``target``; return the renamed-aside old checkpoint, if any."""
+    parent = target.parent
+    if not os.path.lexists(target):
+        os.replace(tmp, target)
+        _fsync_dir(parent)
+        return None
+    if not overwrite:  # appeared after the first check
+        raise CheckpointError(f"{target} already exists; pass overwrite=True to replace it")
+    aside = parent / f".{target.name}.arah-old-{secrets.token_hex(8)}"
+    os.replace(target, aside)
+    try:
+        os.replace(tmp, target)
+    except BaseException:
+        os.replace(aside, target)  # roll back: the old checkpoint stays where it was
+        raise
+    _fsync_dir(parent)
+    return aside
+
+
+# --------------------------------------------------------------------------- load
+
+
+def _checkpoint_dir(path: object) -> Path:
+    root = _as_path(path)
+    if root.is_symlink():
+        raise CheckpointError(
+            f"{root} is a symlink; arah never reads a checkpoint through a symlink. Pass the "
+            "real directory"
+        )
+    if not root.exists():
+        raise CheckpointError(f"there is no checkpoint at {root}")
+    if not root.is_dir():
+        raise CheckpointError(f"{root} is not a directory; a checkpoint is a directory")
+    names = sorted(os.listdir(root))
+    if names != sorted((MANIFEST_FILE, WEIGHTS_FILE)):
+        extra = sorted(set(names) - {MANIFEST_FILE, WEIGHTS_FILE})
+        missing = sorted({MANIFEST_FILE, WEIGHTS_FILE} - set(names))
+        raise CheckpointError(
+            f"{root} must hold exactly {MANIFEST_FILE} and {WEIGHTS_FILE}; missing {missing}, "
+            f"unexpected {extra}"
+        )
+    for n in names:
+        if not stat.S_ISREG(os.lstat(root / n).st_mode):
+            raise CheckpointError(f"{root / n} must be a regular file (not a symlink)")
+    return root
+
+
+def _read_manifest(path: Path) -> Manifest:
+    size = os.lstat(path).st_size
+    if size > MANIFEST_MAX_BYTES:
+        raise CheckpointError(
+            f"{MANIFEST_FILE} is {size} bytes, more than MANIFEST_MAX_BYTES = {MANIFEST_MAX_BYTES}"
+        )
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise CheckpointError(f"{MANIFEST_FILE} is not valid UTF-8: {exc}") from None
+    try:
+        d = canonical_loads(text)
+    except (CanonicalFormError, CanonicalTypeError) as exc:
+        raise CheckpointError(f"{MANIFEST_FILE} is not canonical JSON: {exc}") from None
+    return Manifest.from_json(d)
+
+
+def _check_version(version: str) -> None:
+    m = _VERSION_RE.fullmatch(version)
+    ours = _VERSION_RE.fullmatch(arah.__version__)
+    if m is None or ours is None:  # unreachable: Manifest validated the grammar
+        raise _fail("arah_version", f"cannot parse {version!r}")
+    if (int(m.group(1)), int(m.group(2))) > (int(ours.group(1)), int(ours.group(2))):
+        raise _fail(
+            "arah_version",
+            f"the checkpoint was written by arah {version}, newer than this arah "
+            f"{arah.__version__}; upgrade arah to load it",
+        )
+
+
+def _compare_schema(saved: dict[str, dict[str, Any]], live: dict[str, dict[str, Any]]) -> None:
+    if set(saved) != set(live):
+        raise CheckpointError(
+            "the model's tensors differ from the checkpoint's: only in the checkpoint "
+            f"{sorted(set(saved) - set(live))}, only in the model "
+            f"{sorted(set(live) - set(saved))} (tied tensors are named by their first name)"
+        )
+    for name, m in live.items():  # model order
+        s = saved[name]
+        for key in ("kind", "dtype"):
+            if s[key] != m[key]:
+                raise CheckpointError(
+                    f"{name!r}: {key} differs: checkpoint {s[key]!r}, model {m[key]!r}"
+                )
+        if s["shape"] != m["shape"]:
+            raise CheckpointError(
+                f"{name!r}: shape differs: checkpoint {tuple(s['shape'])}, model "
+                f"{tuple(m['shape'])}"
+            )
+        if set(s["aliases"]) != set(m["aliases"]):
+            raise CheckpointError(
+                f"{name!r}: tied aliases differ: checkpoint {sorted(s['aliases'])}, model "
+                f"{sorted(m['aliases'])}; tie the model's tensors as the checkpoint does"
+            )
+
+
+def _check_user_code(keys: tuple[str, ...]) -> None:
+    from arah.recipe import registered_functions
+
+    have = set(registered_functions())
+    missing = [k for k in keys if k not in have]
+    if missing:
+        raise _fail(
+            "user_code",
+            f"weight functions {missing} are not registered in this process; import the "
+            "modules that define them (decorated with @arah.recipe.weight_function) before "
+            "loading. arah never imports code named by a checkpoint",
+        )
+
+
+def _open_weights(path: Path) -> Any:
+    try:
+        return safe_open(path, framework="pt", device="cpu")
+    except _ST_ERRORS as exc:
+        raise CheckpointError(f"{WEIGHTS_FILE} is not a readable safetensors file: {exc}") from None
+
+
+def _get(f: Any, key: str) -> torch.Tensor:
+    try:
+        t = f.get_tensor(key)
+    except _ST_ERRORS as exc:
+        raise CheckpointError(f"{WEIGHTS_FILE}: cannot read {key!r}: {exc}") from None
+    if not isinstance(t, torch.Tensor):
+        raise CheckpointError(f"{WEIGHTS_FILE}: {key!r} did not load as a tensor")
+    return t
+
+
+def _check_layout(f: Any, manifest: Manifest) -> None:
+    try:
+        keys = list(f.keys())
+        metadata = f.metadata()
+    except _ST_ERRORS as exc:
+        raise CheckpointError(f"{WEIGHTS_FILE}: unreadable header: {exc}") from None
+    for k in keys:
+        if type(k) is not str:
+            raise CheckpointError(f"{WEIGHTS_FILE}: tensor key {k!r} is not a string")
+        if k.startswith(IMPORT_PREFIX):
+            _hex64(k[len(IMPORT_PREFIX) :], f"{WEIGHTS_FILE}: key {k!r}")
+        else:
+            _check_name(k, f"{WEIGHTS_FILE}: key")
+    want = set(manifest.parameter_schema) | set(manifest.imports.values())
+    if set(keys) != want:
+        raise CheckpointError(
+            f"{WEIGHTS_FILE} tensors differ from the manifest: missing "
+            f"{sorted(want - set(keys))}, unexpected {sorted(set(keys) - want)}"
+        )
+    if metadata != _ST_METADATA:
+        raise CheckpointError(
+            f"{WEIGHTS_FILE}: header metadata must be {_ST_METADATA}, got {metadata!r}"
+        )
+    for name, s in manifest.parameter_schema.items():
+        try:
+            sl = f.get_slice(name)
+            got_dtype, got_shape = sl.get_dtype(), list(sl.get_shape())
+        except _ST_ERRORS as exc:
+            raise CheckpointError(f"{WEIGHTS_FILE}: cannot read {name!r}: {exc}") from None
+        want_dtype = _ST_DTYPE[dtype_from_name(s["dtype"])]
+        if got_dtype != want_dtype or got_shape != s["shape"]:
+            raise CheckpointError(
+                f"{WEIGHTS_FILE}: {name!r} is stored as {got_dtype} {got_shape} but the "
+                f"manifest says {want_dtype} {s['shape']}"
+            )
+
+
+def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
+    """Load the checkpoint at ``path`` into ``model`` in place; return its manifest.
+
+    Strict: the model class (``module:qualname``) and every tensor's name, kind, shape,
+    dtype and tied aliases must match; the weights file digest must match; every stored
+    tensor's digest must equal the manifest's; and every recipe is rebuilt (imported blobs
+    read from the file) and must reproduce that digest. Only then are the values copied
+    into the existing tensors (devices and tensor objects are kept; ``requires_grad`` is
+    restored) and the records replaced. On any failure nothing is mutated and
+    :class:`~arah.errors.CheckpointError` names the offending tensor or key.
+    """
+    model = _unwrap(model)
+    root = _checkpoint_dir(path)
+    try:
+        manifest = _read_manifest(root / MANIFEST_FILE)
+        _check_version(manifest.arah_version)
+        have = _class_name(model)
+        if manifest.model_class != have:
+            raise CheckpointError(
+                f"the checkpoint holds a {manifest.model_class} but the model class is {have}; "
+                "load it into an instance of the class that saved it"
+            )
+        live, groups = _model_schema(model)
+        _compare_schema(manifest.parameter_schema, live)
+        _check_user_code(manifest.user_code)
+        sha = _file_sha256(root / WEIGHTS_FILE)
+        if sha != manifest.weights_sha256:
+            raise _fail(
+                "weights_sha256",
+                f"{WEIGHTS_FILE} hashes to {sha} but the manifest pins "
+                f"{manifest.weights_sha256}; the file was modified or truncated",
+            )
+        f = _open_weights(root / WEIGHTS_FILE)
+        with f:
+            _check_layout(f, manifest)
+            plans = _check_records(f, model, manifest, groups)
+            for name, p in plans:  # every check passed: write
+                p.values = _get(f, name)
+                _commit(p)
+                p.values = None
+    except OSError as exc:
+        raise CheckpointError(f"cannot read the checkpoint at {root}: {exc}") from exc
+    return manifest
+
+
+def _check_records(
+    f: Any, model: nn.Module, manifest: Manifest, groups: dict[str, _Group]
+) -> list[tuple[str, _Plan]]:
+    used: set[str] = set()
+    functions: set[str] = set()
+
+    def resolve(dg: str) -> torch.Tensor:
+        key = manifest.imports.get(dg)
+        if key is None:
+            raise _fail("imports", f"a recipe needs imported blob {dg}, which is not listed")
+        used.add(dg)
+        return _get(f, key)
+
+    index = _slot_index(model)
+    plans: list[tuple[str, _Plan]] = []
+    for name, entry in manifest.records.items():
+        where = f"records[{name!r}]"
+        stored = _get(f, name)
+        stored_digest = digest(stored)
+        del stored
+        if stored_digest != entry["digest"]:
+            raise _fail(
+                where,
+                f"the stored tensor's digest {stored_digest} differs from the manifest's "
+                f"{entry['digest']}; {WEIGHTS_FILE} or the manifest was modified",
+            )
+        try:
+            recipe = Recipe.from_json(entry["recipe"], resolve_import=resolve)
+        except CheckpointError:
+            raise
+        except ArahError as exc:
+            raise _fail(f"{where}.recipe", str(exc)) from None
+        schema = manifest.parameter_schema[name]
+        spec = TensorSpec(tuple(schema["shape"]), dtype_from_name(schema["dtype"]))
+        if recipe.spec != spec:
+            raise _fail(
+                f"{where}.recipe",
+                f"writes {recipe.spec.to_json()} but the tensor is {spec.to_json()}",
+            )
+        rebuilt = digest(recipe.materialize())
+        if rebuilt != entry["digest"]:
+            note = "" if recipe.portable else f" (note: {_note(recipe)})"
+            raise _fail(
+                where,
+                f"the recipe does not reproduce the stored tensor: it rebuilds to digest "
+                f"{rebuilt}, the tensor is {entry['digest']}; the manifest recipe or the "
+                f"weights were changed{note}",
+            )
+        origin = "imported" if _is_imported(recipe) else "authored"
+        if origin != entry["origin"]:
+            raise _fail(f"{where}.origin", f"is {entry['origin']!r} but the recipe is {origin}")
+        functions.update(_fn_key(n) for n in _nodes(recipe) if isinstance(n, FromFunction))
+        claims = tuple(Claim.from_json(c) for c in entry["claims"])  # validated by Manifest
+        basis, citation, derivation = _check_basis(
+            entry["basis"], entry["citation"], entry["derivation"]
+        )
+        g = groups[name]
+        try:
+            p = _plan(
+                index,
+                model,
+                g.first.owner,
+                g.first.local,
+                recipe,
+                claims,
+                schema["kind"],
+                Basis(basis),
+                citation,
+                derivation,
+            )
+        except ArahError as exc:
+            raise _fail(where, str(exc)) from None
+        p.requires_grad = schema["requires_grad"]
+        plans.append((name, p))
+    if used != set(manifest.imports):
+        raise _fail("imports", f"blobs no recipe uses: {sorted(set(manifest.imports) - used)}")
+    if functions != set(manifest.user_code):
+        raise _fail(
+            "user_code",
+            f"lists {list(manifest.user_code)} but the recipes use {sorted(functions)}",
+        )
+    return plans
+
+
+# --------------------------------------------------------------------------- verify
+
+
+def _note(recipe: Recipe) -> str:
+    notes = []
+    if "user_code" in recipe.flags:
+        notes.append(_USER_CODE_NOTE)
+    if "transcendental" in recipe.flags:
+        notes.append(_TRANSCENDENTAL_NOTE)
+    return "; ".join(notes)
+
+
+@dataclass(frozen=True)
+class VerifyReport:
+    """What :func:`verify` found.
+
+    * ``mismatched``: records whose live tensor is not what their recipe rebuilds to (or is
+      gone), named as :func:`arah.records` names them;
+    * ``not_portable``: records whose recipe has flags (``user_code``, ``transcendental``),
+      so a rebuild on another machine is not guaranteed bit-identical;
+    * ``notes``: for each mismatched, not portable record, why the rebuild may differ.
+      Such a mismatch is still a failure.
+    """
+
+    mismatched: list[str]
+    not_portable: list[str]
+    notes: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        """True iff every recorded tensor equals what its recipe rebuilds to."""
+        return not self.mismatched
+
+
+def verify(model: nn.Module) -> VerifyReport:
+    """Rebuild every record of ``model`` and compare digests with the live tensors.
+
+    Unlike :func:`arah.drift`, which trusts each record's stored digest, this re-runs every
+    recipe. It mutates nothing (not even drift baselines). Memory: one rebuilt tensor at a
+    time.
+    """
+    mismatched: list[str] = []
+    not_portable: list[str] = []
+    notes: dict[str, str] = {}
+    for name, owner, local, rec in _record_sites(model):
+        recipe = rec.recipe
+        if not recipe.portable and name not in not_portable:
+            not_portable.append(name)
+        t = _live(owner, local, rec)
+        same = t is not None and digest(recipe.materialize()) == digest(t)
+        if not same and name not in mismatched:
+            mismatched.append(name)
+            if not recipe.portable:
+                notes[name] = _note(recipe)
+    return VerifyReport(mismatched=mismatched, not_portable=not_portable, notes=notes)

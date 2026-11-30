@@ -2,6 +2,7 @@
 
 __version__ = "0.1.0"
 
+from arah.checkpoint import Manifest, VerifyReport, load, save, verify
 from arah.drift import cast, drift
 from arah.module import (
     AuditReport,
@@ -22,7 +23,9 @@ __all__ = [
     "AuditReport",
     "Basis",
     "BufferDecl",
+    "Manifest",
     "Module",
+    "VerifyReport",
     "WeightDecl",
     "WeightRecord",
     "__version__",
@@ -32,6 +35,9 @@ __all__ = [
     "buffer",
     "cast",
     "drift",
+    "load",
     "records",
+    "save",
+    "verify",
     "weight",
 ]
