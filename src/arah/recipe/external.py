@@ -320,6 +320,7 @@ class FromFunction(Construction):
                 if isinstance(out, torch.Tensor)
                 else type(out).__name__
             )
+            del out
             raise RecipeError(
                 f"from_function {self._name()} must return a plain float64 cpu tensor of "
                 f"shape {shape} without grad, got {desc}"
@@ -399,19 +400,23 @@ def _check_source(source: object) -> str:
 
 def _check_exact(t: torch.Tensor, what: str) -> None:
     """Raise unless every value of ``t`` converts to float64 exactly."""
+    dtype = t.dtype
     if t.is_complex():
+        del t
         raise RecipeError(
-            f"{what} is {t.dtype}: complex tensors cannot be recipe values (recipes are "
+            f"{what} is {dtype}: complex tensors cannot be recipe values (recipes are "
             "real-valued); import the real and imaginary parts separately"
         )
-    if t.dtype in _WIDE_INTS:
+    if dtype in _WIDE_INTS:
         x = t.view(torch.int64)
         big = (x >= _EXACT_INT_LIMIT) | (x <= -_EXACT_INT_LIMIT)
-        if t.dtype != torch.int64:  # uint64 above 2**63 views as negative
+        if dtype != torch.int64:  # uint64 above 2**63 views as negative
             big = big | (x < 0)
-        if bool(big.any()):
+        bad = bool(big.any())
+        del big, x, t
+        if bad:
             raise RecipeError(
-                f"{what} is {t.dtype} with values |v| >= 2**53, which float64 cannot "
+                f"{what} is {dtype} with values |v| >= 2**53, which float64 cannot "
                 "represent exactly; rescale or split it first"
             )
 
@@ -419,19 +424,31 @@ def _check_exact(t: torch.Tensor, what: str) -> None:
 def _stored_copy(tensor: object) -> torch.Tensor:
     """A private canonical copy: detached, CPU, contiguous, exact-checked, canonical NaNs."""
     if not isinstance(tensor, torch.Tensor):
-        raise RecipeError(f"imported needs a torch.Tensor, got {type(tensor).__name__}")
+        got_type = type(tensor).__name__
+        del tensor
+        raise RecipeError(f"imported needs a torch.Tensor, got {got_type}")
     if tensor.layout != torch.strided:
-        raise RecipeError(f"cannot import a {tensor.layout} tensor; use .to_dense()")
+        layout = tensor.layout
+        del tensor
+        raise RecipeError(f"cannot import a {layout} tensor; use .to_dense()")
     if tensor.device.type == "meta":
+        del tensor
         raise RecipeError("cannot import a meta tensor: it has no data")
     if tensor.is_quantized:
+        del tensor
         raise RecipeError("cannot import a quantized tensor; dequantize it first")
     # One copy whatever the device (a CUDA blob is not copied to CPU and then cloned again).
     t = tensor.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
+    del tensor
     t = t.resolve_conj().resolve_neg()
-    tensor_id.dtype_name(t.dtype)  # supported dtypes only
-    _check_exact(t, "imported tensor")
-    return canonicalize_nan(t).contiguous()  # the copy is ours; a NaN-free one is returned as is
+    try:
+        tensor_id.dtype_name(t.dtype)  # supported dtypes only
+        _check_exact(t, "imported tensor")
+        # The copy is ours; a NaN-free one is returned as is.
+        return canonicalize_nan(t).contiguous()
+    except BaseException:
+        del t
+        raise
 
 
 class ImportCache:
@@ -634,14 +651,16 @@ class Imported(Construction):
                 f"resolve_import failed for imported tensor {dg}: {type(e).__name__}: {e}",
             ) from e
         if not isinstance(raw, torch.Tensor):
-            raise r.error(
-                "digest", f"resolve_import returned {type(raw).__name__}, not a torch.Tensor"
-            )
+            got_type = type(raw).__name__
+            del raw
+            raise r.error("digest", f"resolve_import returned {got_type}, not a torch.Tensor")
         try:
             got = TensorSpec(tuple(raw.shape), raw.dtype)  # cheap: no copy, no hashing
         except RecipeError as e:
+            del raw
             raise r.error("digest", f"resolve_import returned an unusable tensor: {e}") from None
         if got != spec:
+            del raw
             raise r.error(
                 "spec",
                 f"resolve_import returned a tensor with spec {got.to_json()} but the recipe "
