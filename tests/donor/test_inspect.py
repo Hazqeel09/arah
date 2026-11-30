@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import copy
+import gc
+import importlib
 import math
+import traceback
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -839,3 +843,526 @@ def test_power_law_alpha_large_spectrum_grid_refinement() -> None:
     est = _power_law_alpha(sv, 700)
     assert est is not None
     assert abs(est - true_alpha) < 0.25
+
+
+# --------------------------------------------------------------------------- fix regressions
+
+
+def _gfm_split_table_row(row: str) -> list[str]:
+    """Split a GFM Markdown table row into cells on unescaped pipes only."""
+    assert row.startswith("|"), f"Not a table row: {row!r}"
+    assert row.endswith("|"), f"Not a table row: {row!r}"
+    cells: list[str] = []
+    buf: list[str] = []
+    backslashes = 0
+    for ch in row[1:-1]:
+        if ch == "\\":
+            backslashes += 1
+            buf.append(ch)
+        elif ch == "|" and (backslashes % 2 == 0):
+            cells.append("".join(buf))
+            buf.clear()
+            backslashes = 0
+        else:
+            backslashes = 0
+            buf.append(ch)
+    cells.append("".join(buf))
+    return cells
+
+
+def test_bare_tensor_checkpoint_empty_name(tmp_path: Path) -> None:
+    """Finding 1: bare-tensor checkpoints (name == '') inspect, round-trip, and render cleanly."""
+    gen = torch.Generator().manual_seed(101)
+    bare_mat = tmp_path / "bare_mat.pt"
+    torch.save(torch.randn(8, 8, generator=gen), bare_mat)
+
+    with arah.donor.open(bare_mat, budget_bytes=1024 * 1024) as donor:
+        assert donor.names() == ("",)
+        rec = inspect(donor, spectrum="full", seed=5)
+        assert donor.resident_bytes() == 0
+        assert len(rec.units) == 1
+        u = rec.units[0]
+        assert u.name == ""
+        assert u.kind == "matrix"
+        assert u.shape == (8, 8)
+        assert u.n_params == 64
+
+        # Explicit units=[""] also works; duplicate "" is still rejected.
+        rec_explicit = inspect(donor, units=[""], spectrum="full", seed=5)
+        assert rec_explicit == rec
+        with pytest.raises(DonorError) as dup_exc:
+            inspect(donor, units=["", ""], seed=5)
+        assert dup_exc.value.code == "donor.invalid"
+
+        # Canonical JSON round-trip and digest stability.
+        encoded = canonical_dumps(rec.to_json())
+        rebuilt = InspectionRecord.from_json(canonical_loads(encoded))
+        assert rebuilt == rec
+        assert rebuilt.digest == rec.digest
+
+        # Markdown renders "" cleanly and unambiguously with exact 14 table columns.
+        md = rec.to_markdown()
+        lines = md.splitlines()
+        assert len(lines) == 6
+        assert lines[5].startswith('| "" | matrix |')
+        assert len(_gfm_split_table_row(lines[3])) == 14
+        assert len(_gfm_split_table_row(lines[5])) == 14
+
+    # Bare 0D scalar and 1D vector checkpoints also inspect cleanly.
+    bare_scalar = tmp_path / "bare_scalar.pt"
+    bare_vec = tmp_path / "bare_vec.pt"
+    torch.save(torch.tensor(2.5), bare_scalar)
+    torch.save(torch.randn(6, generator=gen), bare_vec)
+    with arah.donor.open(bare_scalar, budget_bytes=1024 * 1024) as d_sc:
+        r_sc = inspect(d_sc, seed=0)
+        assert r_sc.units[0].name == ""
+        assert r_sc.units[0].kind == "scalar"
+    with arah.donor.open(bare_vec, budget_bytes=1024 * 1024) as d_vec:
+        r_vec = inspect(d_vec, seed=0)
+        assert r_vec.units[0].name == ""
+        assert r_vec.units[0].kind == "vector"
+
+
+def test_complex128_huge_modulus_exact_and_randomized_svd(tmp_path: Path) -> None:
+    """Finding 2: finite complex128 matrices with |z| > float64_max succeed in exact & rand SVD."""
+    # Rank-1 matrix with 1.7e308 + 1.7e308j (|z| ≈ 2.404e308 > float64_max).
+    c_rank1 = torch.full((8, 8), complex(1.7e308, 1.7e308), dtype=torch.complex128)
+    # Near-finfo.max complex matrix with rank 2.
+    fmax = float(torch.finfo(torch.float64).max)
+    c_rank2 = torch.zeros((8, 8), dtype=torch.complex128)
+    c_rank2[:4, :4] = complex(fmax, fmax)
+    c_rank2[4:, 4:] = complex(fmax, -fmax)
+
+    # Large (140, 140) complex128 matrix triggering randomized HMT SVD for topk (k=8)
+    # with |z| > float64_max!
+    gen = torch.Generator().manual_seed(202)
+    u1 = torch.ones((140, 1), dtype=torch.complex128)
+    v1 = torch.ones((1, 140), dtype=torch.complex128)
+    noise = torch.complex(
+        torch.randn(140, 140, generator=gen, dtype=torch.float64),
+        torch.randn(140, 140, generator=gen, dtype=torch.float64),
+    )
+    c_large = (u1 @ v1) * complex(1.7e308, 1.7e308) + noise * 1e304
+    assert bool(torch.isfinite(c_large).all())
+
+    ckpt = tmp_path / "huge_complex.pt"
+    torch.save({"c_rank1": c_rank1, "c_rank2": c_rank2, "c_large": c_large}, ckpt)
+
+    with arah.donor.open(ckpt, budget_bytes=16 * 1024 * 1024) as donor:
+        rec = inspect(donor, spectrum="topk", k=8, seed=11)
+        assert donor.resident_bytes() == 0
+        by_name = {u.name: u for u in rec.units}
+
+        u1_sum = by_name["c_rank1"]
+        assert u1_sum.method["svd_kind"] == "exact"
+        assert u1_sum.method["dtype"] == "complex128"
+        assert u1_sum.stats.nonfinite_count == 0
+        assert u1_sum.stats.max_abs is not None
+        assert math.isinf(u1_sum.stats.max_abs)
+        assert u1_sum.stats.stable_rank is not None
+        assert abs(u1_sum.stats.stable_rank - 1.0) < 1e-6
+        assert u1_sum.stats.effective_rank is not None
+        assert abs(u1_sum.stats.effective_rank - 1.0) < 1e-6
+
+        u2_sum = by_name["c_rank2"]
+        assert u2_sum.method["svd_kind"] == "exact"
+        assert u2_sum.stats.nonfinite_count == 0
+        assert u2_sum.stats.max_abs is not None
+        assert math.isinf(u2_sum.stats.max_abs)
+        assert u2_sum.stats.stable_rank is not None
+        assert abs(u2_sum.stats.stable_rank - 2.0) < 1e-6
+        assert u2_sum.stats.effective_rank is not None
+        assert abs(u2_sum.stats.effective_rank - 2.0) < 1e-6
+
+        ul_sum = by_name["c_large"]
+        assert ul_sum.method["svd_kind"] == "randomized"
+        assert ul_sum.labels == ("descriptive", "approximate")
+        assert ul_sum.stats.nonfinite_count == 0
+        assert ul_sum.stats.max_abs is not None
+        assert math.isinf(ul_sum.stats.max_abs)
+        assert len(ul_sum.stats.singular_values) == 8
+        assert ul_sum.stats.stable_rank is not None
+        assert math.isfinite(ul_sum.stats.stable_rank)
+        assert abs(ul_sum.stats.stable_rank - 1.0) < 1e-2
+        assert ul_sum.stats.effective_rank is None
+        assert ul_sum.stats.power_law_alpha is None
+
+        # Canonical JSON round-trip and Markdown rendering both succeed cleanly.
+        encoded = canonical_dumps(rec.to_json())
+        assert InspectionRecord.from_json(canonical_loads(encoded)) == rec
+        md = rec.to_markdown()
+        assert "c_large" in md
+
+
+def test_extreme_scale_outlier_detection_and_ranking(tmp_path: Path) -> None:
+    """Finding 3: outlier detection & top-16 ranking work cleanly at ~1e308 and subnormal scales."""
+    outlier_rows = list(range(0, 40, 2))  # 20 rows: 0, 2, ..., 38
+    expected_top16 = tuple(reversed(outlier_rows[-16:]))
+
+    # Case A: Even the median unscaled row norm overflows float64_max (sqrt(128) * 2e307 > 1.8e308).
+    huge_inf_med = torch.full((64, 128), 2e307, dtype=torch.float64)
+    for rank_i, r in enumerate(outlier_rows):
+        huge_inf_med[r, :] = 1.4e308 + float(rank_i) * 1.5e306
+
+    # Case B: Finite median (~5.66e307) whose 6x threshold and outlier norms overflow to inf.
+    huge_fin_med = torch.full((64, 32), 1e307, dtype=torch.float64)
+    for rank_i, r in enumerate(outlier_rows):
+        huge_fin_med[r, :] = 1.0e308 + float(rank_i) * 3.0e306
+
+    # Case C: Extreme column outliers at ~1e308 scale.
+    huge_cols = torch.full((32, 64), 1e307, dtype=torch.float64)
+    huge_cols[:, 7] = 1.6e308
+    huge_cols[:, 19] = 1.2e308
+
+    # Case D: Subnormal scale (~1e-315) outlier rows.
+    tiny_sub = torch.full((64, 32), 1e-315, dtype=torch.float64)
+    for rank_i, r in enumerate(outlier_rows):
+        tiny_sub[r, :] = (10.0 + float(rank_i)) * 1e-315
+
+    path = _write_safetensors(
+        tmp_path / "extreme_outliers.safetensors",
+        {
+            "huge_inf_med": huge_inf_med,
+            "huge_fin_med": huge_fin_med,
+            "huge_cols": huge_cols,
+            "tiny_sub": tiny_sub,
+        },
+    )
+
+    with arah.donor.open(path, budget_bytes=8 * 1024 * 1024) as donor:
+        rec = inspect(donor, spectrum="none", seed=3)
+        by_name = {u.name: u for u in rec.units}
+
+        # Case A: unscaled median overflows to inf, yet scaled detection & top-16 ranking are exact!
+        ua = by_name["huge_inf_med"]
+        assert ua.stats.row_norm_quantiles is not None
+        assert math.isinf(ua.stats.row_norm_quantiles["p50"])
+        assert ua.stats.row_outlier_channels == expected_top16
+
+        # Case B: finite median, overflowing threshold & outliers -> exact top-16!
+        ub = by_name["huge_fin_med"]
+        assert ub.stats.row_norm_quantiles is not None
+        assert math.isfinite(ub.stats.row_norm_quantiles["p50"])
+        assert math.isinf(ub.stats.row_norm_quantiles["p100"])
+        assert ub.stats.row_outlier_channels == expected_top16
+
+        # Case C: extreme column outliers ranked descending.
+        uc = by_name["huge_cols"]
+        assert uc.stats.col_outlier_channels == (7, 19)
+
+        # Case D: subnormal scale outliers detected and ranked accurately.
+        ud = by_name["tiny_sub"]
+        assert ud.stats.row_outlier_channels == expected_top16
+
+        # Full record round-trips through canonical JSON cleanly.
+        encoded = canonical_dumps(rec.to_json())
+        assert InspectionRecord.from_json(canonical_loads(encoded)) == rec
+
+
+def test_exception_frame_cleanup_releases_view_inside_except(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 4: mid-unit failure releases view (resident_bytes == 0) even inside except block."""
+    import arah._exact as exact_mod
+
+    inspect_mod = importlib.import_module("arah.donor.inspect")
+
+    path = _write_safetensors(tmp_path / "boom.safetensors", {"w": torch.randn(64, 64)})
+
+    # Case A: direct exception from inner frame holding `t` (view).
+    def _boom_sum_sq(t: torch.Tensor, **kwargs: Any) -> Any:
+        local_ref = t  # noqa: F841 - intentionally pin view in inner frame locals
+        raise RuntimeError("mid-unit boom")
+
+    with arah.donor.open(path, budget_bytes=1024 * 1024) as donor:
+        monkeypatch.setattr(exact_mod, "exact_sum_sq", _boom_sum_sq)
+        caught_msg: str | None = None
+        formatted = ""
+        try:
+            inspect(donor, seed=0)
+        except RuntimeError as exc:
+            caught_msg = str(exc)
+            # Stack trace formatting still works after frame clearing.
+            formatted = "".join(traceback.format_exception(exc))
+            gc.collect()
+            assert donor.resident_bytes() == 0
+        assert caught_msg == "mid-unit boom"
+        assert "mid-unit boom" in formatted
+        monkeypatch.undo()
+
+        # Case B: chained exception (__cause__) whose inner frame holds `t` (view).
+        def _boom_chained(t: torch.Tensor) -> int:
+            inner_ref = t  # noqa: F841
+            try:
+                raise ValueError("inner root cause")
+            except ValueError as inner:
+                raise RuntimeError("outer wrapped") from inner
+
+        monkeypatch.setattr(inspect_mod, "_exact_zero_count", _boom_chained)
+        caught_cause: BaseException | None = None
+        try:
+            inspect(donor, seed=0)
+        except RuntimeError as exc:
+            caught_cause = exc.__cause__
+            gc.collect()
+            assert donor.resident_bytes() == 0
+        assert isinstance(caught_cause, ValueError)
+
+        # Case C: calling inspect() while ALREADY inside an outer except block does not
+        # crash on active outer frames and still releases `view`.
+        outer_sentinel = {"keep": 42}
+        outer_ref: BaseException | None = None
+        nested_ctx: BaseException | None = None
+        try:
+            raise KeyError("outer error")
+        except KeyError as outer_exc:
+            outer_ref = outer_exc
+            try:
+                inspect(donor, seed=0)
+            except RuntimeError as inner_exc:
+                nested_ctx = inner_exc.__context__
+                gc.collect()
+                assert donor.resident_bytes() == 0
+            assert outer_sentinel["keep"] == 42
+        assert nested_ctx is not None
+        assert nested_ctx.__context__ is outer_ref
+
+
+def test_markdown_sanitization_backslash_pipe_and_unicode_controls(tmp_path: Path) -> None:
+    """Finding 5: escapes '\\' alongside '|', plus \\u2028/\\u2029 and Unicode bidi controls."""
+    bidi = "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u061c"
+    names = {
+        r"foo\|injected": torch.ones(4, 4),
+        "a\\\\|b|trail\\": torch.ones(4, 4),
+        "f\u2028ls\u2029ps": torch.ones(4, 4),
+        f"bidi_{bidi}_end": torch.ones(4, 4),
+    }
+    path = _write_safetensors(tmp_path / "md_escape.safetensors", names)
+
+    with arah.donor.open(path, budget_bytes=1024 * 1024) as donor:
+        rec = inspect(donor, spectrum="none", seed=0)
+        md = rec.to_markdown()
+
+        # No raw Unicode line separators or bidi controls anywhere in output.
+        for bad_ch in ("\u2028", "\u2029", *bidi):
+            assert bad_ch not in md
+
+        # Exactly 5 header lines + 4 unit rows (no injected line breaks via \u2028/\u2029!).
+        lines = md.splitlines()
+        assert len(lines) == 9
+        header_cols = len(_gfm_split_table_row(lines[3]))
+        assert header_cols == 14
+
+        for row in lines[5:]:
+            cells = _gfm_split_table_row(row)
+            assert len(cells) == header_cols
+
+        # Specific escaping assertions.
+        assert r"foo\\\|injected" in md
+        assert r"f\u2028ls\u2029ps" in md
+        assert r"\u202e" in md
+        assert r"\u2066" in md
+
+
+def test_from_json_and_dataclass_strict_invariants(tmp_path: Path) -> None:
+    """Finding 6: strict label allowlist, UTF-8/surrogates, hex64 digest, -0.0, cross-fields."""
+    gen = torch.Generator().manual_seed(77)
+    tensors = {
+        "mat": torch.randn(8, 4, generator=gen),
+        "big": torch.randn(140, 140, generator=gen),
+        "vec": torch.randn(8, generator=gen),
+        "empty": torch.empty(0, 4),
+        "t3d": torch.randn(8, 2, 2, generator=gen),
+        "negzero": torch.full((4, 4), -0.0),
+    }
+    path = _write_safetensors(tmp_path / "strict.safetensors", tensors)
+
+    with arah.donor.open(path, budget_bytes=16 * 1024 * 1024) as donor:
+        rec_full = inspect(donor, units=["mat", "vec", "empty", "t3d"], spectrum="full", seed=0)
+        rec_rand = inspect(donor, units=["big"], spectrum="topk", k=8, seed=0)
+        rec_nz = inspect(donor, units=["negzero"], spectrum="full", seed=0)
+
+        # Inspecting a tensor of -0.0 produces canonical +0.0 (never -0.0).
+        unz = rec_nz.units[0]
+        assert math.copysign(1.0, unz.stats.fro_norm or 0.0) > 0.0
+        assert math.copysign(1.0, unz.stats.rms or 0.0) > 0.0
+        assert math.copysign(1.0, unz.stats.max_abs or 0.0) > 0.0
+        assert all(math.copysign(1.0, v) > 0.0 for v in unz.stats.singular_values)
+        rebuilt_nz = InspectionRecord.from_json(canonical_loads(canonical_dumps(rec_nz.to_json())))
+        assert rebuilt_nz == rec_nz
+
+        base_js = rec_full.to_json()
+        rand_js = rec_rand.to_json()
+
+    # Valid 3D tensor (8, 2, 2) -> reshaped (out_dim=8, in_dim=4): col index 3 is valid, 4 is OOB.
+    valid_3d = copy.deepcopy(base_js)
+    valid_3d["units"][3]["stats"]["col_outlier_channels"] = [3]
+    rebuilt_3d = InspectionRecord.from_json(valid_3d)
+    assert rebuilt_3d.units[3].stats.col_outlier_channels == (3,)
+
+    def _mut(src: dict[str, Any], fn: Any) -> dict[str, Any]:
+        d = copy.deepcopy(src)
+        fn(d)
+        return d
+
+    hostile_cases: list[dict[str, Any]] = [
+        # 1. Label allowlist & duplicates
+        _mut(base_js, lambda d: d.__setitem__("labels", ["descriptive", "certified"])),
+        _mut(base_js, lambda d: d.__setitem__("labels", ["descriptive", "descriptive"])),
+        _mut(base_js, lambda d: d["units"][0].__setitem__("labels", ["descriptive", "verified"])),
+        _mut(
+            base_js,
+            lambda d: d["units"][0].__setitem__("labels", ["descriptive", "descriptive"]),
+        ),
+        # 2. Lone surrogates on string fields (must fail here, not in .digest!)
+        _mut(base_js, lambda d: d["units"][0].__setitem__("name", "bad\ud800name")),
+        _mut(base_js, lambda d: d["units"][0].__setitem__("kind", "mat\udfff")),
+        _mut(base_js, lambda d: d["units"][0].__setitem__("dtype", "float32\ud800")),
+        _mut(
+            base_js,
+            lambda d: d["units"][0].__setitem__("exposed_representations", ["bad\ud800tag"]),
+        ),
+        _mut(base_js, lambda d: d["units"][0]["method"].__setitem__("dtype", "float64\ud800")),
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "a" * 63 + "\ud800")),
+        # 3. donor_digest must be 64 lowercase hex (no uppercase, short, long, non-hex, trailing \n)
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "a" * 63)),
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "a" * 65)),
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "A" * 64)),
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "g" * 64)),
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "a" * 64 + "\n")),
+        _mut(base_js, lambda d: d.__setitem__("donor_digest", "")),
+        # 4. Negative zero (-0.0) rejected on every non-negative float field
+        _mut(base_js, lambda d: d["units"][0]["stats"].__setitem__("zero_fraction", -0.0)),
+        _mut(base_js, lambda d: d["units"][0]["stats"].__setitem__("fro_norm", -0.0)),
+        _mut(base_js, lambda d: d["units"][0]["stats"].__setitem__("rms", -0.0)),
+        _mut(base_js, lambda d: d["units"][0]["stats"].__setitem__("max_abs", -0.0)),
+        _mut(
+            base_js,
+            lambda d: d["units"][0]["stats"]["row_norm_quantiles"].__setitem__("p0", -0.0),
+        ),
+        _mut(
+            base_js,
+            lambda d: d["units"][0]["stats"]["col_norm_quantiles"].__setitem__("p0", -0.0),
+        ),
+        _mut(
+            base_js,
+            lambda d: d["units"][0]["stats"].__setitem__("singular_values", [1.0, -0.0]),
+        ),
+        # 5a. nonfinite_count bounds & stats/shuffled consistency
+        _mut(
+            base_js,
+            lambda d: (
+                d["units"][1]["stats"].__setitem__("nonfinite_count", 9),  # > n_params=8
+                d["units"][1]["stats"].__setitem__("fro_norm", None),
+                d["units"][1]["stats"].__setitem__("rms", None),
+                d["units"][1]["stats"].__setitem__("max_abs", None),
+                d["units"][1]["shuffled"].__setitem__("nonfinite_count", 9),
+                d["units"][1]["shuffled"].__setitem__("fro_norm", None),
+                d["units"][1]["shuffled"].__setitem__("rms", None),
+                d["units"][1]["shuffled"].__setitem__("max_abs", None),
+            ),
+        ),
+        _mut(
+            base_js,
+            lambda d: (
+                d["units"][1]["stats"].__setitem__("nonfinite_count", 1),
+                d["units"][1]["stats"].__setitem__("fro_norm", None),
+                d["units"][1]["stats"].__setitem__("rms", None),
+                d["units"][1]["stats"].__setitem__("max_abs", None),
+            ),  # shuffled.nonfinite_count is still 0 != 1
+        ),
+        # 5b. nonfinite_count > 0 forbids norms/quantiles/singular_values/outliers/spectral scalars
+        _mut(
+            base_js,
+            lambda d: (
+                d["units"][1]["stats"].__setitem__("nonfinite_count", 1),
+                d["units"][1]["shuffled"].__setitem__("nonfinite_count", 1),
+            ),  # fro_norm still non-None!
+        ),
+        # 5c. Outlier channel index bounds for (out_dim, in_dim) and empty/1D
+        _mut(base_js, lambda d: d["units"][0]["stats"].__setitem__("row_outlier_channels", [8])),
+        _mut(base_js, lambda d: d["units"][0]["stats"].__setitem__("col_outlier_channels", [4])),
+        _mut(base_js, lambda d: d["units"][0]["shuffled"].__setitem__("row_outlier_channels", [8])),
+        _mut(base_js, lambda d: d["units"][3]["stats"].__setitem__("col_outlier_channels", [4])),
+        _mut(base_js, lambda d: d["units"][1]["stats"].__setitem__("row_outlier_channels", [0])),
+        _mut(base_js, lambda d: d["units"][2]["stats"].__setitem__("row_outlier_channels", [0])),
+        _mut(base_js, lambda d: d["units"][2]["stats"].__setitem__("fro_norm", 1.0)),
+        # 5d. singular_values length <= min(out_dim, in_dim) & empty for 1D / svd_kind=='none'
+        _mut(
+            base_js,
+            lambda d: d["units"][0]["stats"].__setitem__(
+                "singular_values", [5.0, 4.0, 3.0, 2.0, 1.0]
+            ),  # len 5 > min(8, 4) = 4
+        ),
+        _mut(base_js, lambda d: d["units"][1]["stats"].__setitem__("singular_values", [1.0])),
+        _mut(
+            base_js,
+            lambda d: (
+                d["units"][0]["method"].__setitem__("svd_kind", "none"),
+                d["units"][0]["method"].__setitem__("dtype", None),
+            ),  # still has singular_values!
+        ),
+        # 5e. randomized SVD forbids non-None effective_rank and power_law_alpha
+        _mut(rand_js, lambda d: d["units"][0]["stats"].__setitem__("effective_rank", 10.0)),
+        _mut(rand_js, lambda d: d["units"][0]["stats"].__setitem__("power_law_alpha", 2.5)),
+        _mut(rand_js, lambda d: d["units"][0]["shuffled"].__setitem__("effective_rank", 10.0)),
+        _mut(rand_js, lambda d: d["units"][0]["shuffled"].__setitem__("power_law_alpha", 2.5)),
+        # 5f. InspectionRecord spectrum/k cross-field checks
+        _mut(base_js, lambda d: d.__setitem__("spectrum", "none")),
+        _mut(rand_js, lambda d: d.__setitem__("spectrum", "full")),
+        _mut(rand_js, lambda d: d.__setitem__("k", 4)),  # singular_values has len 8 > k=4
+    ]
+
+    for i, payload in enumerate(hostile_cases):
+        with pytest.raises(DonorError) as exc_info:
+            InspectionRecord.from_json(payload)
+        assert exc_info.value.code == "donor.invalid", (
+            f"case {i} had unexpected code {exc_info.value.code!r}"
+        )
+
+    # Also verify UnitStats rejects nonfinite_count > 0 with non-empty outliers/quantiles directly.
+    with pytest.raises(DonorError) as exc_nf:
+        UnitStats(
+            zero_fraction=0.0,
+            nonfinite_count=1,
+            fro_norm=None,
+            rms=None,
+            max_abs=None,
+            row_norm_quantiles=None,
+            col_norm_quantiles=None,
+            row_outlier_channels=(),
+            col_outlier_channels=(),
+            singular_values=(1.0,),
+            stable_rank=None,
+            effective_rank=None,
+            power_law_alpha=None,
+        )
+    assert exc_nf.value.code == "donor.invalid"
+
+
+def test_shuffled_svd_releases_original_mat_before_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 7: original float64/complex128 mat is deleted before shuffled _matrix_stats runs."""
+    inspect_mod = importlib.import_module("arah.donor.inspect")
+
+    path = _write_safetensors(tmp_path / "ram.safetensors", {"w": torch.randn(32, 32)})
+    real_matrix_stats = inspect_mod._matrix_stats
+    calls: list[str] = []
+    orig_ref: list[weakref.ref[torch.Tensor]] = []
+
+    def _spy_matrix_stats(mat: torch.Tensor, **kwargs: Any) -> UnitStats:
+        if not calls:
+            calls.append("orig")
+            orig_ref.append(weakref.ref(mat))
+        else:
+            calls.append("shuffled")
+            gc.collect()
+            assert orig_ref[0]() is None, "original mat must be freed before shuffled SVD runs"
+        return real_matrix_stats(mat, **kwargs)
+
+    monkeypatch.setattr(inspect_mod, "_matrix_stats", _spy_matrix_stats)
+    with arah.donor.open(path, budget_bytes=1024 * 1024) as donor:
+        rec = inspect(donor, spectrum="full", seed=0)
+        assert len(rec.units) == 1
+        assert calls == ["orig", "shuffled"]

@@ -35,9 +35,11 @@ Exactness and determinism
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -65,6 +67,26 @@ SVDKind = Literal["none", "exact", "randomized"]
 
 _SPECTRUM_KINDS = frozenset({"none", "topk", "full"})
 _SVD_KINDS = frozenset({"none", "exact", "randomized"})
+_ALLOWED_LABELS = frozenset({"descriptive", "approximate"})
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_UNICODE_DANGEROUS_CODEPOINTS = frozenset(
+    {
+        0x061C,  # ARABIC LETTER MARK
+        0x200E,  # LEFT-TO-RIGHT MARK
+        0x200F,  # RIGHT-TO-LEFT MARK
+        0x2028,  # LINE SEPARATOR
+        0x2029,  # PARAGRAPH SEPARATOR
+        0x202A,  # LEFT-TO-RIGHT EMBEDDING
+        0x202B,  # RIGHT-TO-LEFT EMBEDDING
+        0x202C,  # POP DIRECTIONAL FORMATTING
+        0x202D,  # LEFT-TO-RIGHT OVERRIDE
+        0x202E,  # RIGHT-TO-LEFT OVERRIDE
+        0x2066,  # LEFT-TO-RIGHT ISOLATE
+        0x2067,  # RIGHT-TO-LEFT ISOLATE
+        0x2068,  # FIRST STRONG ISOLATE
+        0x2069,  # POP DIRECTIONAL ISOLATE
+    }
+)
 _QUANTILE_KEYS: tuple[str, ...] = ("p0", "p50", "p90", "p99", "p100")
 _QUANTILE_PROBS: tuple[float, ...] = (0.0, 0.50, 0.90, 0.99, 1.0)
 _QUANTILE_KEY_SET = frozenset(_QUANTILE_KEYS)
@@ -130,8 +152,20 @@ _TOKEN_SPLIT_RE = re.compile(r"[._/#:\-]+")
 # --------------------------------------------------------------------------- validation helpers
 
 
-def _err(message: str, *, code: str = "donor.inspect", path: str | None = None) -> DonorError:
+def _err(message: str, *, code: str = "donor.invalid", path: str | None = None) -> DonorError:
     return DonorError(message, code=code, path=path)
+
+
+def _check_utf8_str(value: object, what: str, *, allow_empty: bool = False) -> str:
+    if type(value) is not str:
+        raise _err(f"{what} must be a string, got {value!r}")
+    if not allow_empty and not value:
+        raise _err(f"{what} must be a non-empty string, got {value!r}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _err(f"{what} must be valid UTF-8 (no lone surrogates), got {value!r}") from None
+    return value
 
 
 def _check_exact_keys(
@@ -173,8 +207,11 @@ def _check_strict_float(
         raise _err(f"{what} must not be NaN")
     if not allow_inf and not math.isfinite(value):
         raise _err(f"{what} must be finite, got {value!r}")
-    if min_value is not None and value < min_value:
-        raise _err(f"{what} must be >= {min_value}, got {value!r}")
+    if min_value is not None:
+        if value < min_value:
+            raise _err(f"{what} must be >= {min_value}, got {value!r}")
+        if min_value >= 0.0 and value == 0.0 and math.copysign(1.0, value) < 0.0:
+            raise _err(f"{what} must not be negative zero (-0.0)")
     if strictly_greater_than is not None and not (value > strictly_greater_than):
         raise _err(f"{what} must be > {strictly_greater_than}, got {value!r}")
     if max_value is not None and value > max_value:
@@ -242,12 +279,34 @@ def _check_nonempty_str_tuple(value: object, what: str, *, unique: bool = True) 
         raise _err(f"{what} must be a tuple of strings, got {type(value).__name__}")
     seen: set[str] = set()
     for i, item in enumerate(value):
-        if type(item) is not str or not item:
-            raise _err(f"{what}[{i}] must be a non-empty string, got {item!r}")
-        if unique and item in seen:
-            raise _err(f"{what} contains duplicate entry {item!r}")
-        seen.add(item)
+        s = _check_utf8_str(item, f"{what}[{i}]", allow_empty=False)
+        if unique and s in seen:
+            raise _err(f"{what} contains duplicate entry {s!r}")
+        seen.add(s)
     return value
+
+
+def _check_labels(
+    value: object,
+    what: str,
+    *,
+    require_approximate: bool,
+    approx_reason: str,
+) -> tuple[str, ...]:
+    labels = _check_nonempty_str_tuple(value, what, unique=True)
+    unknown = [lbl for lbl in labels if lbl not in _ALLOWED_LABELS]
+    if unknown:
+        raise _err(
+            f"{what} contains unsupported label(s) {unknown!r}; "
+            f"allowed labels are {sorted(_ALLOWED_LABELS)}"
+        )
+    if "descriptive" not in labels:
+        raise _err(f"{what} must include 'descriptive'")
+    if require_approximate and "approximate" not in labels:
+        raise _err(f"{what} must include 'approximate' {approx_reason}")
+    if not require_approximate and "approximate" in labels:
+        raise _err(f"{what} must not include 'approximate' unless {approx_reason}")
+    return labels
 
 
 def _check_method(value: object, what: str) -> dict[str, Any]:
@@ -262,8 +321,7 @@ def _check_method(value: object, what: str) -> dict[str, Any]:
     seed = _check_strict_int(value["seed"], f"{what}['seed']", min_value=0)
     dtype_val = value["dtype"]
     if dtype_val is not None:
-        if type(dtype_val) is not str or not dtype_val:
-            raise _err(f"{what}['dtype'] must be a non-empty str or None, got {dtype_val!r}")
+        _check_utf8_str(dtype_val, f"{what}['dtype']", allow_empty=False)
         try:
             dtype_from_name(dtype_val)
         except Exception:
@@ -351,6 +409,32 @@ class UnitStats:
         _check_opt_float(
             self.power_law_alpha, "UnitStats.power_law_alpha", strictly_greater_than=1.0
         )
+        if row_q is None and self.row_outlier_channels:
+            raise _err(
+                "UnitStats.row_outlier_channels must be empty when row_norm_quantiles is None"
+            )
+        if col_q is None and self.col_outlier_channels:
+            raise _err(
+                "UnitStats.col_outlier_channels must be empty when col_norm_quantiles is None"
+            )
+        if self.nonfinite_count > 0 and (
+            self.fro_norm is not None
+            or self.rms is not None
+            or self.max_abs is not None
+            or row_q is not None
+            or col_q is not None
+            or self.row_outlier_channels
+            or self.col_outlier_channels
+            or self.singular_values
+            or self.stable_rank is not None
+            or self.effective_rank is not None
+            or self.power_law_alpha is not None
+        ):
+            raise _err(
+                "UnitStats with nonfinite_count > 0 must have None for all norms, "
+                "quantiles, and spectral scalars, and () for outlier channels and "
+                "singular_values"
+            )
 
     def to_json(self) -> dict[str, Any]:
         """Serialize to a canonical-JSON-compatible dict."""
@@ -434,18 +518,15 @@ class UnitSummary:
     exposed_representations: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if type(self.name) is not str or not self.name:
-            raise _err(f"UnitSummary.name must be a non-empty string, got {self.name!r}")
-        if type(self.kind) is not str or not self.kind:
-            raise _err(f"UnitSummary.kind must be a non-empty string, got {self.kind!r}")
+        _check_utf8_str(self.name, "UnitSummary.name", allow_empty=True)
+        _check_utf8_str(self.kind, "UnitSummary.kind", allow_empty=False)
         if type(self.shape) is not tuple:
             raise _err(
                 f"UnitSummary.shape must be a tuple of ints, got {type(self.shape).__name__}"
             )
         for i, dim in enumerate(self.shape):
             _check_strict_int(dim, f"UnitSummary.shape[{i}]", min_value=0)
-        if type(self.dtype) is not str or not self.dtype:
-            raise _err(f"UnitSummary.dtype must be a non-empty string, got {self.dtype!r}")
+        _check_utf8_str(self.dtype, "UnitSummary.dtype", allow_empty=False)
         try:
             dtype_from_name(self.dtype)
         except Exception:
@@ -464,19 +545,98 @@ class UnitSummary:
             )
         clean_method = _check_method(self.method, "UnitSummary.method")
         object.__setattr__(self, "method", clean_method)
-        labels = _check_nonempty_str_tuple(self.labels, "UnitSummary.labels")
-        if "descriptive" not in labels:
-            raise _err("UnitSummary.labels must include 'descriptive'")
-        is_rand = clean_method["svd_kind"] == "randomized"
-        if is_rand and "approximate" not in labels:
-            raise _err("UnitSummary.labels must include 'approximate' when svd_kind='randomized'")
-        if not is_rand and "approximate" in labels:
-            raise _err(
-                "UnitSummary.labels must not include 'approximate' when svd_kind!='randomized'"
-            )
+        svd_kind = clean_method["svd_kind"]
+        _check_labels(
+            self.labels,
+            "UnitSummary.labels",
+            require_approximate=(svd_kind == "randomized"),
+            approx_reason="when svd_kind='randomized'",
+        )
         _check_nonempty_str_tuple(
             self.exposed_representations, "UnitSummary.exposed_representations"
         )
+
+        # Cross-field invariants across stats, shuffled, shape, and method.
+        if self.stats.nonfinite_count > n_params:
+            raise _err(
+                f"UnitSummary.stats.nonfinite_count ({self.stats.nonfinite_count}) "
+                f"must be <= n_params ({n_params})"
+            )
+        if self.shuffled.nonfinite_count != self.stats.nonfinite_count:
+            raise _err(
+                f"UnitSummary.shuffled.nonfinite_count ({self.shuffled.nonfinite_count}) "
+                f"must equal stats.nonfinite_count ({self.stats.nonfinite_count})"
+            )
+
+        is_matrix = len(self.shape) >= 2 and n_params > 0
+        if (not is_matrix or self.stats.nonfinite_count > 0) and svd_kind != "none":
+            raise _err(
+                f"UnitSummary.method['svd_kind'] must be 'none' for non-matrix, empty, "
+                f"or non-finite units, got {svd_kind!r}"
+            )
+
+        for field_name, st in (("stats", self.stats), ("shuffled", self.shuffled)):
+            if n_params == 0 and (
+                st.fro_norm is not None or st.rms is not None or st.max_abs is not None
+            ):
+                raise _err(
+                    f"UnitSummary.{field_name} must have fro_norm=rms=max_abs=None when n_params==0"
+                )
+            if not is_matrix:
+                if (
+                    st.row_norm_quantiles is not None
+                    or st.col_norm_quantiles is not None
+                    or st.row_outlier_channels
+                    or st.col_outlier_channels
+                    or st.singular_values
+                    or st.stable_rank is not None
+                    or st.effective_rank is not None
+                    or st.power_law_alpha is not None
+                ):
+                    raise _err(
+                        f"UnitSummary.{field_name} must not contain matrix quantiles, "
+                        "outlier channels, or spectral stats when len(shape) < 2 or n_params == 0"
+                    )
+            else:
+                out_dim = self.shape[0]
+                in_dim = n_params // out_dim
+                r_max = min(out_dim, in_dim)
+                for idx in st.row_outlier_channels:
+                    if idx >= out_dim:
+                        raise _err(
+                            f"UnitSummary.{field_name}.row_outlier_channels index {idx} "
+                            f"out of bounds for out_dim={out_dim}"
+                        )
+                for idx in st.col_outlier_channels:
+                    if idx >= in_dim:
+                        raise _err(
+                            f"UnitSummary.{field_name}.col_outlier_channels index {idx} "
+                            f"out of bounds for in_dim={in_dim}"
+                        )
+                if svd_kind == "none":
+                    if (
+                        st.singular_values
+                        or st.stable_rank is not None
+                        or st.effective_rank is not None
+                        or st.power_law_alpha is not None
+                    ):
+                        raise _err(
+                            f"UnitSummary.{field_name} must have empty singular_values and "
+                            "None spectral scalars when method['svd_kind']=='none'"
+                        )
+                else:
+                    if len(st.singular_values) > r_max:
+                        raise _err(
+                            f"UnitSummary.{field_name}.singular_values length "
+                            f"({len(st.singular_values)}) exceeds min(out_dim, in_dim) ({r_max})"
+                        )
+                    if svd_kind == "randomized" and (
+                        st.effective_rank is not None or st.power_law_alpha is not None
+                    ):
+                        raise _err(
+                            f"UnitSummary.{field_name} must have effective_rank=None and "
+                            "power_law_alpha=None when method['svd_kind']=='randomized'"
+                        )
 
     def to_json(self) -> dict[str, Any]:
         """Serialize to a canonical-JSON-compatible dict."""
@@ -546,9 +706,12 @@ class InspectionRecord:
     labels: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        if type(self.donor_digest) is not str or not self.donor_digest:
+        digest = _check_utf8_str(
+            self.donor_digest, "InspectionRecord.donor_digest", allow_empty=False
+        )
+        if _HEX64_RE.fullmatch(digest) is None:
             raise _err(
-                f"InspectionRecord.donor_digest must be a non-empty string, "
+                f"InspectionRecord.donor_digest must be 64 lowercase hex characters, "
                 f"got {self.donor_digest!r}"
             )
         _check_strict_int(self.seed, "InspectionRecord.seed")
@@ -578,20 +741,33 @@ class InspectionRecord:
             if u.name in seen_names:
                 raise _err(f"InspectionRecord.units contains duplicate unit name {u.name!r}")
             seen_names.add(u.name)
+            u_svd = u.method["svd_kind"]
+            if self.spectrum == "none" and u_svd != "none":
+                raise _err(
+                    f"InspectionRecord.units[{i}] has svd_kind={u_svd!r} "
+                    "incompatible with spectrum='none'"
+                )
+            if self.spectrum == "full" and u_svd == "randomized":
+                raise _err(
+                    f"InspectionRecord.units[{i}] has svd_kind='randomized' "
+                    "incompatible with spectrum='full'"
+                )
+            if self.spectrum == "topk" and (
+                len(u.stats.singular_values) > self.k or len(u.shuffled.singular_values) > self.k
+            ):
+                raise _err(
+                    f"InspectionRecord.units[{i}] singular_values length exceeds k={self.k} "
+                    "for spectrum='topk'"
+                )
             if "approximate" in u.labels:
                 any_approx = True
         _check_strict_int(self.omitted_units, "InspectionRecord.omitted_units", min_value=0)
-        labels = _check_nonempty_str_tuple(self.labels, "InspectionRecord.labels")
-        if "descriptive" not in labels:
-            raise _err("InspectionRecord.labels must include 'descriptive'")
-        if any_approx and "approximate" not in labels:
-            raise _err(
-                "InspectionRecord.labels must include 'approximate' when any unit is approximate"
-            )
-        if not any_approx and "approximate" in labels:
-            raise _err(
-                "InspectionRecord.labels must not include 'approximate' when no unit is approximate"
-            )
+        _check_labels(
+            self.labels,
+            "InspectionRecord.labels",
+            require_approximate=any_approx,
+            approx_reason="when any unit is approximate",
+        )
 
     def to_json(self) -> dict[str, Any]:
         """Serialize to a bounded, canonical-JSON-compatible dict."""
@@ -717,12 +893,17 @@ def _omitted_footer(n_omitted: int) -> str:
 
 
 def _sanitize_md_cell(text: str) -> str:
-    """Make ``text`` safe inside a single Markdown table cell (no control chars, ANSI, or pipes)."""
+    """Make ``text`` safe inside a single Markdown table cell (no control chars, ANSI,
+    Unicode line breaks or bidi controls, or unescaped GFM table pipes)."""
     out: list[str] = []
     for ch in text:
         code = ord(ch)
         if code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
+        elif code in _UNICODE_DANGEROUS_CODEPOINTS:
+            out.append(f"\\u{code:04x}")
+        elif ch == "\\":
+            out.append("\\\\")
         elif ch == "|":
             out.append("\\|")
         elif ch == "`":
@@ -775,8 +956,9 @@ def _format_unit_row(unit: UnitSummary) -> str:
     if unit.exposed_representations:
         flags.append("repr=" + ",".join(_sanitize_md_cell(r) for r in unit.exposed_representations))
 
+    unit_cell = _sanitize_md_cell(unit.name) if unit.name != "" else '""'
     cells = (
-        _sanitize_md_cell(unit.name),
+        unit_cell,
         _sanitize_md_cell(unit.kind),
         _fmt_shape(unit.shape),
         _sanitize_md_cell(unit.dtype),
@@ -914,6 +1096,11 @@ def _exact_zero_count(t: torch.Tensor) -> int:
     return zeros
 
 
+def _nonneg_float(x: float) -> float:
+    """Normalize negative zero ``-0.0`` to canonical ``+0.0``."""
+    return 0.0 if x == 0.0 else x
+
+
 def _power2_scale(max_abs_f: float) -> float:
     """Exact normal power-of-2 scale factor bringing ``max_abs_f`` near ``O(1)``."""
     if max_abs_f == 0.0 or not math.isfinite(max_abs_f):
@@ -923,22 +1110,37 @@ def _power2_scale(max_abs_f: float) -> float:
     return math.ldexp(1.0, clamped_exp)
 
 
-def _scaled_vector_norms(mat: torch.Tensor, dim: int, scale: float) -> torch.Tensor:
-    """L2 norms along ``dim`` in float64 using exact power-of-2 scaling to prevent overflow."""
-    scaled = mat / scale if scale != 1.0 else mat
-    norms: torch.Tensor = torch.linalg.vector_norm(scaled, ord=2, dim=dim) * scale
-    return norms
+def _matrix_power2_scale(mat: torch.Tensor) -> float:
+    """Exact normal power-of-2 scale factor bringing ``mat`` components near ``O(1)``.
+
+    For complex matrices, uses the maximum magnitude across real and imaginary components
+    (always finite for any finite ``complex128`` matrix, even when ``|z| > float64_max``).
+    """
+    if mat.is_complex():
+        max_comp = float(torch.view_as_real(mat).abs().max())
+    else:
+        max_comp = float(mat.abs().max())
+    return _power2_scale(max_comp)
 
 
 def _norm_quantiles_and_outliers(
-    norms: torch.Tensor,
+    scaled_norms: torch.Tensor,
+    scale: float,
 ) -> tuple[dict[str, float], tuple[int, ...]]:
-    """Compute exact linear-interpolated quantiles (p0..p100) and top-16 outlier indices."""
-    n = int(norms.numel())
+    """Compute linear-interpolated quantiles (p0..p100) and top-16 outlier indices.
+
+    Quantile interpolation, outlier thresholding (``> 6 * median``), and descending top-16
+    ranking all run in power-of-2 scaled space so extreme scales (``~1e308`` or subnormal
+    ``~1e-315``) never lose precision or collapse to ``inf``/``0``. Only the returned
+    quantile values are multiplied back by ``scale``.
+    """
+    n = int(scaled_norms.numel())
     assert n >= 1
-    sorted_vals, _ = torch.sort(norms)
-    s_list = sorted_vals.tolist()
+    sorted_scaled, _ = torch.sort(scaled_norms)
+    s_list = sorted_scaled.tolist()
+    scaled_quantiles: dict[str, float] = {}
     quantiles: dict[str, float] = {}
+    prev_scaled = 0.0
     prev_val = 0.0
     for key, q in zip(_QUANTILE_KEYS, _QUANTILE_PROBS, strict=True):
         pos = q * (n - 1)
@@ -947,26 +1149,33 @@ def _norm_quantiles_and_outliers(
         lo_v = float(s_list[lo])
         hi_v = float(s_list[hi])
         if lo == hi or lo_v == hi_v:
-            val = lo_v
+            s_val = lo_v
         else:
             frac = pos - lo
-            val = lo_v + frac * (hi_v - lo_v)
+            s_val = lo_v + frac * (hi_v - lo_v)
         # Preserve monotonicity across quantile keys against any 1-ULP rounding jitter.
+        if s_val < prev_scaled:
+            s_val = prev_scaled
+        s_val = _nonneg_float(s_val)
+        scaled_quantiles[key] = s_val
+        prev_scaled = s_val
+
+        val = _nonneg_float(s_val * scale)
         if val < prev_val:
             val = prev_val
         quantiles[key] = val
         prev_val = val
 
-    median = quantiles["p50"]
-    if median <= 0.0 or not math.isfinite(median):
+    scaled_median = scaled_quantiles["p50"]
+    if scaled_median <= 0.0 or not math.isfinite(scaled_median):
         return quantiles, ()
 
-    threshold = _OUTLIER_MEDIAN_FACTOR * median
-    mask = norms > threshold
+    threshold = _OUTLIER_MEDIAN_FACTOR * scaled_median
+    mask = scaled_norms > threshold
     if not bool(mask.any()):
         return quantiles, ()
     idx_t = torch.nonzero(mask, as_tuple=False).view(-1)
-    vals_t = norms[idx_t]
+    vals_t = scaled_norms[idx_t]
     pairs = sorted(
         zip(vals_t.tolist(), idx_t.tolist(), strict=True),
         key=lambda pair: (-pair[0], pair[1]),
@@ -1165,13 +1374,13 @@ def _matrix_stats(
     """Compute row/col quantiles, outlier channels, and spectral descriptors on a 2D matrix."""
     m, n = mat.shape
     r_max = min(m, n)
-    scale = _power2_scale(max_abs)
+    scale = _matrix_power2_scale(mat)
     mat_scaled = mat / scale if scale != 1.0 else mat
 
-    row_norms = _scaled_vector_norms(mat, dim=1, scale=scale)
-    col_norms = _scaled_vector_norms(mat, dim=0, scale=scale)
-    row_q, row_out = _norm_quantiles_and_outliers(row_norms)
-    col_q, col_out = _norm_quantiles_and_outliers(col_norms)
+    row_scaled_norms = torch.linalg.vector_norm(mat_scaled, ord=2, dim=1)
+    col_scaled_norms = torch.linalg.vector_norm(mat_scaled, ord=2, dim=0)
+    row_q, row_out = _norm_quantiles_and_outliers(row_scaled_norms, scale)
+    col_q, col_out = _norm_quantiles_and_outliers(col_scaled_norms, scale)
 
     if svd_kind == "none":
         return UnitStats(
@@ -1196,7 +1405,7 @@ def _matrix_stats(
         s_scaled = torch.clamp(s_scaled, min=0.0)
         s_full = s_scaled * scale
         n_keep = r_max if spectrum == "full" else min(k, r_max)
-        sv_tuple = tuple(float(v) for v in s_full[:n_keep].tolist())
+        sv_tuple = tuple(_nonneg_float(float(v)) for v in s_full[:n_keep].tolist())
         sigma_1_scaled = float(s_scaled[0]) if s_scaled.numel() > 0 else 0.0
         stable_rank = _compute_stable_rank(sum_sq, sigma_1_scaled, scale)
         effective_rank = _effective_rank(s_scaled)
@@ -1212,7 +1421,7 @@ def _matrix_stats(
         s_scaled = torch.clamp(s_scaled, min=0.0)
         s_scaled, _ = torch.sort(s_scaled, descending=True)
         s_topk = s_scaled * scale
-        sv_tuple = tuple(float(v) for v in s_topk.tolist())
+        sv_tuple = tuple(_nonneg_float(float(v)) for v in s_topk.tolist())
         sigma_1_scaled = float(s_scaled[0]) if s_scaled.numel() > 0 else 0.0
         stable_rank = _compute_stable_rank(sum_sq, sigma_1_scaled, scale)
         # Full spectrum is unobserved under randomized top-k SVD; report None honestly.
@@ -1234,6 +1443,38 @@ def _matrix_stats(
         effective_rank=effective_rank,
         power_law_alpha=pl_alpha,
     )
+
+
+def _clear_inner_traceback_frames(
+    exc: BaseException,
+    *,
+    stop_at: BaseException | None = None,
+) -> None:
+    """Clear unwound inner frames on ``exc`` and its inner causes/contexts.
+
+    Skips active executing frames and stops before ``stop_at`` (any outer exception active
+    before acquiring the view) so local tensor views cannot remain pinned in ``exc``.
+    """
+    seen: set[int] = set()
+    if stop_at is not None:
+        seen.add(id(stop_at))
+    stack: list[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        tb = cur.__traceback__
+        while tb is not None:
+            with contextlib.suppress(RuntimeError):
+                tb.tb_frame.clear()
+            tb = tb.tb_next
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+        if isinstance(cur, BaseExceptionGroup):
+            stack.extend(cur.exceptions)
 
 
 def _inspect_one_unit(
@@ -1259,18 +1500,22 @@ def _inspect_one_unit(
     mat: torch.Tensor | None = None
     work_dtype_str: str | None = None
 
-    view = donor.view(name)
+    outer_exc = sys.exc_info()[1]
+    view: torch.Tensor | None = None
     try:
+        view = donor.view(name)
         zero_count = _exact_zero_count(view)
         zero_fraction = (zero_count / n_params) if n_params > 0 else 0.0
         sum_sq, nonfinite_count = _exact.exact_sum_sq(view, nonfinite="exclude")
         if n_params > 0 and nonfinite_count == 0:
-            fro_norm: float | None = sum_sq.sqrt("nearest")
-            rms: float | None = _exact.sqrt_ratio(sum_sq, n_params, "nearest")
+            fro_norm: float | None = _nonneg_float(sum_sq.sqrt("nearest"))
+            rms: float | None = _nonneg_float(_exact.sqrt_ratio(sum_sq, n_params, "nearest"))
             if view.is_complex():
-                max_abs: float | None = _exact.exact_max_abs(view, squared=True).sqrt("nearest")
+                max_abs: float | None = _nonneg_float(
+                    _exact.exact_max_abs(view, squared=True).sqrt("nearest")
+                )
             else:
-                max_abs = _exact.exact_max_abs(view).round_nearest()
+                max_abs = _nonneg_float(_exact.exact_max_abs(view).round_nearest())
 
             if len(shape) >= 2 and not sum_sq.is_zero():
                 work_dtype = torch.complex128 if view.is_complex() else torch.float64
@@ -1282,6 +1527,9 @@ def _inspect_one_unit(
             fro_norm = None
             rms = None
             max_abs = None
+    except BaseException as exc:
+        _clear_inner_traceback_frames(exc, stop_at=outer_exc)
+        raise
     finally:
         del view
 
@@ -1411,12 +1659,13 @@ def _inspect_one_unit(
     )
 
     if n_params <= 1:
+        del mat
         shuffled_stats = stats
     else:
         perm_gen = torch.Generator(device="cpu").manual_seed(shuffle_seed)
         perm = torch.randperm(n_params, generator=perm_gen)
         shuffled_mat = mat.reshape(-1)[perm].reshape(m, n)
-        del perm
+        del perm, mat
         shuffled_stats = _matrix_stats(
             shuffled_mat,
             zero_fraction=zero_fraction,
@@ -1430,8 +1679,6 @@ def _inspect_one_unit(
             svd_seed=shuffled_svd_seed,
         )
         del shuffled_mat
-
-    del mat
 
     method = {
         "svd_kind": svd_kind,
