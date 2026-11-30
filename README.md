@@ -12,7 +12,7 @@ PyTorch made *training* a solved engineering problem. Arah aims to do the same f
 be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
-> **Status: early, in active development.** Phase 1 (the core) is partly done; see
+> **Status: early, in active development.** Phase 1 (the core) is done and later phases are planned; see
 > [what works today](#what-works-today) and the [roadmap](docs/roadmap.md). APIs will change. Not yet on PyPI.
 
 ## Why
@@ -30,53 +30,115 @@ Arah makes the correct path the easy one.
 
 ## What works today
 
+Phase 1, the core, is done: recipe-bound modules, audit, drift detection and self-verifying
+checkpoints. A two-layer network that computes XOR, written by hand and carrying its reasons:
+
 ```python
 import torch
-from arah.recipe import Overlay, Recipe, block, eye, full
+from torch import nn
+
+import arah
+from arah import Basis, audit, author, drift, load, save, verify, weight
+from arah.recipe import full, literal, zeros
+
+DERIVATION = "XOR(a, b) = (a + b) - 2 * relu(a + b - 1) on {0, 1}"
+
+
+class Xor(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = nn.Linear(2, 2)
+        self.out = nn.Linear(2, 1)
+        author(
+            self,
+            {
+                "hidden.weight": weight(
+                    full(1.0, (2, 2)),
+                    why="both hidden units read a + b",
+                    author="you",
+                    basis=Basis.derived,
+                    derivation=DERIVATION,
+                ),
+                "hidden.bias": weight(
+                    literal([0.0, -1.0]),
+                    why="unit 2 fires only when both inputs are 1",
+                    author="you",
+                    basis=Basis.derived,
+                    derivation=DERIVATION,
+                ),
+                "out.weight": weight(
+                    literal([[1.0, -2.0]]),
+                    why="sum minus twice the both-on detector",
+                    author="you",
+                    basis=Basis.derived,
+                    derivation=DERIVATION,
+                ),
+                "out.bias": weight(zeros(), why="no offset", author="you", shape=(1,)),
+            },
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.out(torch.relu(self.hidden(x)))
+
+
+model = Xor()
+x = torch.tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+assert model(x).flatten().tolist() == [0.0, 1.0, 1.0, 0.0]  # exact, no training
+assert audit(model).ok
+
+save(model, "xor.arah")  # refuses if any weight drifted from its recipe
+fresh = Xor()
+load(fresh, "xor.arah")  # strict: schema, recipes and digests must all match
+assert verify(fresh).ok  # rebuilds every recipe and compares with the live tensors
+
+model.out.weight.data += 1  # any hidden edit, training included, is detected
+assert drift(model) == ["out.weight"]
+```
+
+Edits to one region carry their own reason, and `blame` says who set any element:
+
+```python
+import torch
+
+from arah.recipe import Overlay, Recipe, eye, full
 from arah.region import Region
 from arah.tensor_id import digest
 
-# A 6x6 weight: identity on the first 4 features, a written 2x2 block for the rest.
-w = Recipe.of(
-    block([[eye(4), 0], [0, 0.5 * eye(2)]]),
-    why="pass features 0-3 through; damp features 4-5 by half",
-    author="you",
-    dtype=torch.float32,
-)
-
-# An authored edit to one region, with its own reason.
+w = Recipe.of(eye(4), why="start from identity", author="you", dtype=torch.float32)
 w = w.with_overlay(
     Overlay(
-        region=Region.parse((slice(4, 6), slice(0, 2)), (6, 6)),
+        region=Region.parse((slice(2, 4), slice(0, 2)), (4, 4)),
         construction=full(0.25, (2, 2)),
-        why="let features 4-5 read a quarter of features 0-1",
+        why="let features 2-3 read a quarter of features 0-1",
         author="claude",
     )
 )
-
-t = w.materialize()  # float64 evaluation, one correctly rounded cast
-w.blame((5, 0)).why  # -> "let features 4-5 read a quarter of features 0-1"
-digest(t) == digest(
-    Recipe.from_json(w.to_json()).materialize()
-)  # -> True: rebuilds bit-identically
+assert w.blame((3, 0)).why == "let features 2-3 read a quarter of features 0-1"
+assert digest(w.materialize()) == digest(type(w).from_json(w.to_json()).materialize())
 ```
 
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
-- **Edits are recorded.** Each edit is an overlay on an exact region with a reason and an author. `blame` tells you who set any element and why; dead edits (fully overwritten by later ones) are detected.
+- **Every weight has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them, lists the author choices, and flags state that affects `forward` but escapes checkpoints.
+- **Edits are recorded.** Each edit is an overlay on an exact region with a reason and an author. `blame` tells you who set any element; dead edits (fully overwritten by later ones) are detected.
 - **Rebuilds are bit-identical on any machine.**
   - Constructions evaluate in float64 using exact operations.
   - Sine and cosine are **correctly rounded** in pure Python. NumPy and PyTorch results vary by CPU.
   - Casts to fp16, bf16 and fp8 are **correctly rounded**: PyTorch's own cast rounds twice through float32, so Arah uses round-to-odd.
   - NaN bits are pinned for every dtype and device.
   - Silent overflow, flush-to-zero and inexact integer casts are refused, not hidden.
-- **Content digests** cover dtype, shape and byte order, are streamed in 16 MiB chunks, and are bounded in memory.
+- **Checkpoints are self-verifying.** `save` refuses a drifted model, `load` is strict, `verify` rebuilds every recipe. Content digests cover dtype, shape and byte order and are streamed in 16 MiB chunks.
 - **Strict canonical JSON** stores every float exactly. Loading never imports or runs code named in a file.
 - **Claims follow a status ladder** taken from mathematical practice: `speculative`, `heuristic`, `checked`, `formal`, `withdrawn`. `checked` and `formal` can only be granted by verifiers, never self-declared, and are re-verified when loaded.
 
+## What arah does not claim
+
+- Rebuild determinism covers the weights, not forward kernels: the same weights can give different outputs on different hardware or library versions.
+- Recipes with user code or transcendental constructions are flagged as not portable.
+- The holdout guard planned for a later phase is bookkeeping, not security.
+
 ## What's next
 
-`arah.Module` (recipe-bound `nn.Parameter`s, audit, hidden-training detection), self-verifying
-checkpoints, then:
+Phases 2 to 4 are planned, not built:
 
 - edit transactions and history;
 - contracts with independent, falsifiable oracles;
@@ -91,8 +153,9 @@ The full plan, with the research behind each item, is in [`docs/roadmap.md`](doc
 
 ```sh
 uv sync
-uv run pytest            # 547 tests: property-based, shuffled order, CUDA tests when available
+uv run pytest            # 712 tests: property-based, shuffled order, CUDA tests when available
 uv run ruff check . && uv run ruff format --check . && uv run mypy src
+uv run pytest tests/test_e2e.py tests/test_readme.py   # the end-to-end and README checks alone
 ```
 
 Python ≥ 3.12, PyTorch ≥ 2.9. Runtime dependencies: `torch`, `numpy`, `safetensors`.
