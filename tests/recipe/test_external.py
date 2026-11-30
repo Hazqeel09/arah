@@ -581,3 +581,10 @@ def test_imported_from_cuda_tensor() -> None:
     assert out[1].view(torch.int64).item() == 0x7FF8000000000000
     back = from_json(to_json(c), resolve_import=lambda k: t)  # a CUDA blob loads too
     assert back == c
+
+
+def test_from_function_user_exception_becomes_recipe_error() -> None:
+    c = from_function(_funcs.ramp, (2,), step="x")  # binds, then fails inside the function
+    with pytest.raises(RecipeError, match=r"from_function .*:ramp raised TypeError") as info:
+        c.evaluate((2,))
+    assert isinstance(info.value.__cause__, TypeError)

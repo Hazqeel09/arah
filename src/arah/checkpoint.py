@@ -32,13 +32,20 @@ regular files (not symlinks) and nothing else may be present.
 
 **Memory.** Saving streams one tensor at a time in chunks of
 :data:`arah.tensor_id.CHUNK_BYTES` (a CUDA tensor is copied to the CPU one chunk at a
-time), so the extra memory is about one chunk, never a copy of the model. Loading checks
-the file digest in small chunks and then handles one tensor at a time: the stored tensor
-(read through ``safetensors.safe_open``; ``torch.load`` is never used), its rebuilt value
-(one float64 buffer of its shape plus the cast result, see
-:meth:`arah.recipe.Recipe.materialize`) and any imported blob its recipe reads. Values are
-written into the model only after every tensor has been checked, by reading each stored
-tensor again.
+time), so the extra memory is about one chunk, never a copy of the model. The data
+section is laid out exactly as ``safetensors.torch.save_file`` lays it out (itemsize
+descending, then key), so every tensor is aligned to its itemsize and the file is
+byte-identical to what ``save_file`` would write for the same tensors and metadata.
+
+Loading checks the file digest in 1 MiB reads and then handles one tensor at a time. Its
+per-tensor peak is dominated by :meth:`arah.recipe.Recipe.materialize` (a float64 buffer of
+the tensor's shape, a second one while overlays are applied, and the cast result: up to
+about ``2 * 8 + itemsize`` bytes per element), plus the CPU copy ``get_tensor`` returns
+(``itemsize`` bytes per element), any imported blob the recipe reads, and the pages of the
+memory-mapped file the reads touch (reclaimable page cache). ``torch.load`` is never used.
+Values are written into the model only after every tensor has been checked, by reading
+each stored tensor again. :func:`verify` has the same per-tensor peak (one rebuild at a
+time). Streaming materialization is a later phase.
 
 **Trust.** The manifest names weight functions only by key; :func:`load` never imports
 code. Every ``from_function`` key listed in ``user_code`` must already be registered in
@@ -52,6 +59,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import glob
 import hashlib
 import json
 import os
@@ -163,7 +171,6 @@ _ST_DTYPE: dict[torch.dtype, str] = {
     torch.int8: "I8",
     torch.uint8: "U8",
     torch.bool: "BOOL",
-    torch.complex64: "C64",
 }
 for _torch_name, _st_name in (
     ("float8_e4m3fn", "F8_E4M3"),
@@ -176,6 +183,32 @@ for _torch_name, _st_name in (
 ):
     if hasattr(torch, _torch_name):
         _ST_DTYPE[getattr(torch, _torch_name)] = _st_name
+
+# Data-section order of safetensors.torch.save_file: its Rust dtype enum, largest first
+# (itemsize descending, so every tensor starts at a multiple of its itemsize), then key.
+_ST_ORDER = (
+    "U64",
+    "I64",
+    "F64",
+    "F32",
+    "U32",
+    "I32",
+    "BF16",
+    "F16",
+    "U16",
+    "I16",
+    "F8_E5M2FNUZ",
+    "F8_E4M3FNUZ",
+    "F8_E4M3",
+    "F8_E5M2",
+    "I8",
+    "U8",
+    "BOOL",
+)
+_ST_RANK = {name: i for i, name in enumerate(_ST_ORDER)}
+
+ST_MAX_HEADER_BYTES = 100_000_000
+"""Largest safetensors header the safetensors reader accepts; :func:`save` refuses beyond."""
 
 # Errors safetensors (Rust and its Python shim) raises for unreadable files.
 _ST_ERRORS = (SafetensorError, OSError, ValueError, RuntimeError, KeyError, TypeError)
@@ -238,7 +271,7 @@ def _optional_text(v: object, where: str) -> str | None:
 def _check_schema_entry(name: str, e: object) -> None:
     where = f"parameter_schema[{name!r}]"
     m = _exact(e, _SCHEMA_KEYS, where)
-    if m["kind"] not in ("parameter", "buffer") or type(m["kind"]) is not str:
+    if type(m["kind"]) is not str or m["kind"] not in ("parameter", "buffer"):
         raise _fail(f"{where}.kind", f"must be 'parameter' or 'buffer', got {m['kind']!r}")
     shape = m["shape"]
     if type(shape) is not list or len(shape) > MAX_RANK:
@@ -265,7 +298,7 @@ def _check_schema_entry(name: str, e: object) -> None:
     rg = m["requires_grad"]
     if type(rg) is not bool:
         raise _fail(f"{where}.requires_grad", f"must be a bool, got {rg!r}")
-    if rg and not (dtype.is_floating_point or dtype.is_complex):
+    if rg and not dtype.is_floating_point:
         raise _fail(f"{where}.requires_grad", f"a {m['dtype']} tensor cannot require grad")
 
 
@@ -291,7 +324,7 @@ def _check_record_entry(name: str, e: object) -> None:
         _check_basis(basis, citation, derivation)
     except ArahError as exc:
         raise _fail(f"{where}.basis", str(exc)) from None
-    if m["origin"] not in ("authored", "imported") or type(m["origin"]) is not str:
+    if type(m["origin"]) is not str or m["origin"] not in ("authored", "imported"):
         raise _fail(f"{where}.origin", f"must be 'authored' or 'imported', got {m['origin']!r}")
     _hex64(m["digest"], f"{where}.digest")
 
@@ -382,7 +415,7 @@ class Manifest:
                 raise _fail(f"environment.{k}", f"must be a string, got {type(v).__name__}")
         origins = {e["origin"] for e in self.records.values()}
         want = "contains-imported" if "imported" in origins else "authored"
-        if self.origin_summary != want or type(self.origin_summary) is not str:
+        if type(self.origin_summary) is not str or self.origin_summary != want:
             raise _fail(
                 "origin_summary",
                 f"is {self.origin_summary!r} but the records' origins make it {want!r}",
@@ -445,11 +478,15 @@ def _kept(g: _Group) -> bool:
     )
 
 
-def _model_schema(model: nn.Module) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
+def _model_schema(
+    model: nn.Module, named: frozenset[str] = frozenset()
+) -> tuple[dict[str, dict[str, Any]], dict[str, _Group]]:
+    """The schema of ``model``: every :func:`_kept` group, plus every group any of whose
+    names is in ``named`` (the names a checkpoint lists, whatever their record state)."""
     schema: dict[str, dict[str, Any]] = {}
     groups: dict[str, _Group] = {}
     for g in _groups(model):
-        if not _kept(g):
+        if not (_kept(g) or any(n in named for n in g.names)):
             continue
         name = g.names[0]
         for n in g.names:
@@ -505,6 +542,12 @@ def _as_path(path: object) -> Path:
     raw = os.fspath(path)
     if not isinstance(raw, str) or not raw:
         raise CheckpointError(f"path must be a non-empty text path, got {raw!r}")
+    try:
+        if "\x00" in raw:
+            raise ValueError("embedded null byte")
+        os.fsencode(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise CheckpointError(f"path {raw!r} is not a valid file system path: {exc}") from None
     p = Path(raw).absolute()
     if not p.name or p.name in (".", ".."):
         raise CheckpointError(f"path {raw!r} must name a directory to create, not {p.name!r}")
@@ -538,22 +581,44 @@ def _identity(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
-def _write_weights(path: Path, entries: list[_Entry]) -> str:
-    """Write a safetensors file tensor by tensor; return the sha256 of the whole file."""
-    header: dict[str, Any] = {}
+def _st_header(entries: list[_Entry]) -> tuple[bytes, list[_Entry]]:
+    """The safetensors header and the entries in data order, as ``save_file`` lays them out.
+
+    Data order is ``save_file``'s (dtype rank, which is itemsize descending, then key), so
+    every tensor starts at a multiple of its itemsize; the header lists ``__metadata__``
+    then the tensors in data order and is space-padded to a multiple of 8 bytes. The file
+    is byte-identical to ``safetensors.torch.save_file(tensors, path, metadata)``.
+    """
+    typed: list[tuple[int, str, _Entry, str]] = []
+    for e in entries:
+        st = _st_dtype(e[1]().dtype, repr(e[0]))
+        typed.append((_ST_RANK[st], e[0], e, st))
+    typed.sort(key=lambda x: (x[0], x[1]))
+    parts = [f'"__metadata__":{json.dumps(_ST_METADATA, separators=(",", ":"))}']
     offset = 0
-    for key, get, _ in entries:
+    for _, key, (_, get, _), st in typed:
         t = get()
         n = t.numel() * t.element_size()
-        header[key] = {
-            "dtype": _st_dtype(t.dtype, repr(key)),
-            "shape": list(t.shape),
-            "data_offsets": [offset, offset + n],
-        }
+        shape = ",".join(str(d) for d in t.shape)
+        parts.append(
+            f'{json.dumps(key)}:{{"dtype":"{st}","shape":[{shape}],'
+            f'"data_offsets":[{offset},{offset + n}]}}'
+        )
         offset += n
-    header["__metadata__"] = dict(_ST_METADATA)
-    hb = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hb = ("{" + ",".join(parts) + "}").encode("utf-8")
     hb += b" " * (-len(hb) % 8)  # safetensors aligns the data section to 8 bytes
+    if len(hb) > ST_MAX_HEADER_BYTES:
+        raise CheckpointError(
+            f"the safetensors header would be {len(hb)} bytes, more than the "
+            f"{ST_MAX_HEADER_BYTES} safetensors readers accept; the model has too many tensors "
+            "(or too long names) for one file"
+        )
+    return hb, [x[2] for x in typed]
+
+
+def _write_weights(path: Path, entries: list[_Entry]) -> str:
+    """Write a safetensors file tensor by tensor; return the sha256 of the whole file."""
+    hb, entries = _st_header(entries)
     h = hashlib.sha256()
     with open(path, "xb") as f:
 
@@ -668,6 +733,14 @@ def save(model: nn.Module, path: str | os.PathLike[str], *, overwrite: bool = Fa
     except BaseException:
         _rmtree_quiet(tmp)
         raise
+    try:  # the new checkpoint is in place; make the rename durable
+        _fsync_dir(parent)
+    except OSError as exc:
+        old = "" if aside is None else f"; the previous checkpoint is still at {aside}"
+        raise CheckpointError(
+            f"the new checkpoint is in place at {target}, but syncing {parent} failed ({exc}), "
+            f"so the rename may not survive a crash{old}. Check the disk, then save again"
+        ) from exc
     if aside is not None:
         try:
             shutil.rmtree(aside)
@@ -729,22 +802,29 @@ def _save_plan(model: nn.Module) -> tuple[dict[str, Any], list[_Entry]]:
 
 
 def _install(tmp: Path, target: Path, overwrite: bool) -> Path | None:
-    """Rename ``tmp`` onto ``target``; return the renamed-aside old checkpoint, if any."""
-    parent = target.parent
+    """Rename ``tmp`` onto ``target``; return the renamed-aside old checkpoint, if any.
+
+    The caller fsyncs the parent directory afterwards.
+    """
     if not os.path.lexists(target):
         os.replace(tmp, target)
-        _fsync_dir(parent)
         return None
     if not overwrite:  # appeared after the first check
         raise CheckpointError(f"{target} already exists; pass overwrite=True to replace it")
-    aside = parent / f".{target.name}.arah-old-{secrets.token_hex(8)}"
+    aside = target.parent / f".{target.name}.arah-old-{secrets.token_hex(8)}"
     os.replace(target, aside)
     try:
         os.replace(tmp, target)
-    except BaseException:
-        os.replace(aside, target)  # roll back: the old checkpoint stays where it was
+    except BaseException as exc:
+        try:
+            os.replace(aside, target)  # roll back: the old checkpoint stays where it was
+        except OSError as exc2:
+            raise CheckpointError(
+                f"cannot save the checkpoint to {target}: moving the new one in failed ({exc}) "
+                f"and restoring the previous one failed too ({exc2}). The previous checkpoint "
+                f"is at {aside}; rename it back to {target}"
+            ) from exc
         raise
-    _fsync_dir(parent)
     return aside
 
 
@@ -759,7 +839,15 @@ def _checkpoint_dir(path: object) -> Path:
             "real directory"
         )
     if not root.exists():
-        raise CheckpointError(f"there is no checkpoint at {root}")
+        hint = ""
+        if root.parent.is_dir():
+            old = sorted(str(p) for p in root.parent.glob(f".{glob.escape(root.name)}.arah-old-*"))
+            if old:
+                hint = (
+                    f"; an interrupted overwrite left the previous checkpoint at {old}, rename "
+                    "it back to load it"
+                )
+        raise CheckpointError(f"there is no checkpoint at {root}{hint}")
     if not root.is_dir():
         raise CheckpointError(f"{root} is not a directory; a checkpoint is a directory")
     names = sorted(os.listdir(root))
@@ -923,8 +1011,20 @@ def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
                 f"the checkpoint holds a {manifest.model_class} but the model class is {have}; "
                 "load it into an instance of the class that saved it"
             )
-        live, groups = _model_schema(model)
+        named = frozenset(
+            n for k, e in manifest.parameter_schema.items() for n in (k, *e["aliases"])
+        )
+        live, groups = _model_schema(model, named)
         _compare_schema(manifest.parameter_schema, live)
+        stale = [
+            name for name, o, local, rec in _record_sites(model) if _live(o, local, rec) is None
+        ]
+        if stale:
+            raise CheckpointError(
+                f"the model has records for tensors that no longer exist: {stale} (deleted, "
+                "set to None, or re-registered as another kind). Re-create and re-author them "
+                "with arah.author, or `del` them on their arah.Module, before loading"
+            )
         _check_user_code(manifest.user_code)
         sha = _file_sha256(root / WEIGHTS_FILE)
         if sha != manifest.weights_sha256:
@@ -939,6 +1039,11 @@ def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
             plans = _check_records(f, model, manifest, groups)
             for name, p in plans:  # every check passed: write
                 p.values = _get(f, name)
+                if digest(p.values) != manifest.records[name]["digest"]:
+                    raise CheckpointError(
+                        f"{WEIGHTS_FILE} changed while loading: {name!r} no longer matches the "
+                        "digest checked moments ago; the model may be partly loaded, load again"
+                    )
                 _commit(p)
                 p.values = None
     except OSError as exc:
@@ -985,7 +1090,10 @@ def _check_records(
                 f"{where}.recipe",
                 f"writes {recipe.spec.to_json()} but the tensor is {spec.to_json()}",
             )
-        rebuilt = digest(recipe.materialize())
+        try:
+            rebuilt = digest(recipe.materialize())
+        except ArahError as exc:
+            raise _fail(f"{where}.recipe", f"cannot be rebuilt: {exc}") from exc
         if rebuilt != entry["digest"]:
             note = "" if recipe.portable else f" (note: {_note(recipe)})"
             raise _fail(

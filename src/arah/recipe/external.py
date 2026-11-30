@@ -301,7 +301,15 @@ class FromFunction(Construction):
         return self.fixed_shape
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        out = self.fn(tuple(shape), **copy.deepcopy(self.kwargs))
+        try:
+            out = self.fn(tuple(shape), **copy.deepcopy(self.kwargs))
+        except ArahError:
+            raise
+        except Exception as e:  # user code: report it against the function, keep the cause
+            raise RecipeError(
+                f"from_function {self._name()} raised {type(e).__name__}: {e}; fix the "
+                "function or its kwargs"
+            ) from e
         if not (
             type(out) is torch.Tensor
             and out.dtype == torch.float64

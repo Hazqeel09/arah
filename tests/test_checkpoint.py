@@ -6,8 +6,9 @@ import copy
 import json
 import os
 import struct
-import tracemalloc
-from collections.abc import Callable
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from torch import nn
 
 import arah
 from arah import checkpoint as ckpt
+from arah import tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.checkpoint import FORMAT, Manifest, VerifyReport, load, save, verify
 from arah.claims import Claim, Status, exact
@@ -763,20 +765,98 @@ class Big(arah.Module):
         self.w = weight(full(0.5), why="big", author="a", shape=(10_000, 1_000))
 
 
-def test_big_model_cpu_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_big_model_save_streams_in_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     m = Big()  # 1e7 float32 parameters, 40 MB
-    tracemalloc.start()
-    try:
-        save(m, tmp_path / "c")
-        fresh = Big()
-        load(fresh, tmp_path / "c")
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    # Python-heap allocations stay far below the model size: tensors are streamed in
-    # chunks, never copied into one bytes object.
-    assert peak < 16 * 1024 * 1024
+    monkeypatch.setattr(tensor_id, "CHUNK_BYTES", 1 << 20)
+    sizes: list[int] = []
+    real = ckpt._byte_chunks
+
+    def counting(t: torch.Tensor) -> Iterator[memoryview]:
+        for chunk in real(t):
+            sizes.append(chunk.nbytes)
+            yield chunk
+
+    monkeypatch.setattr(ckpt, "_byte_chunks", counting)
+    save(m, tmp_path / "c")
+    assert max(sizes) <= 1 << 20
+    assert sum(sizes) == m.w.numel() * m.w.element_size()
+    assert len(sizes) == -(-sum(sizes) // (1 << 20))
+    fresh = Big()
+    load(fresh, tmp_path / "c")
     assert digest(fresh.w) == digest(m.w)
+
+
+_RSS_SCRIPT = r"""
+import sys
+from pathlib import Path
+
+import arah
+from arah import tensor_id
+from arah.checkpoint import load, save
+from arah.module import weight
+from arah.recipe import full
+
+tensor_id.CHUNK_BYTES = 1 << 20
+
+
+class Big(arah.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = weight(full(0.5), why="big", author="a", shape=(10_000, 1_000))
+
+
+def kib(field):
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith(field + ":"):
+                return int(line.split()[1])
+    raise RuntimeError(field)
+
+
+def reset_peak():
+    with open("/proc/self/clear_refs", "w") as f:
+        f.write("5")
+
+
+out = Path(sys.argv[1]) / "c"
+m = Big()
+reset_peak()
+base = kib("VmRSS")
+save(m, out)
+save_delta = kib("VmHWM") - base
+fresh = Big()
+reset_peak()
+base = kib("VmRSS")
+load(fresh, out)
+load_delta = kib("VmHWM") - base
+recipe = arah.records(fresh)["w"].recipe
+reset_peak()
+base = kib("VmRSS")
+recipe.materialize()
+rebuild_delta = kib("VmHWM") - base
+print(save_delta * 1024, load_delta * 1024, rebuild_delta * 1024)
+"""
+
+
+@pytest.mark.skipif(
+    not os.access("/proc/self/clear_refs", os.W_OK), reason="needs Linux peak-RSS reset"
+)
+def test_big_model_rss(tmp_path: Path) -> None:
+    """Peak RSS growth, measured in a fresh process (torch allocations included)."""
+    size = 10_000 * 1_000 * 4
+    out = subprocess.run(
+        [sys.executable, "-c", _RSS_SCRIPT, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    save_delta, load_delta, rebuild_delta = map(int, out.stdout.split())
+    # save streams 1 MiB chunks: far below one copy of the model
+    assert save_delta < size // 2, save_delta
+    # load's peak is the recipe rebuild (Recipe.materialize, not optimized here) plus at
+    # most the stored copy, the mapped file pages and a re-read: never a copy per tensor
+    assert load_delta < rebuild_delta + 3 * size, (load_delta, rebuild_delta)
 
 
 @pytest.mark.cuda
@@ -794,3 +874,189 @@ def test_big_model_cuda_memory(tmp_path: Path) -> None:
     # only the fresh model's own tensor is added on the device: no device-side copies
     assert torch.cuda.max_memory_allocated() - base <= size + 4 * 1024 * 1024
     assert digest(fresh.w) == digest(m.w)
+
+
+# --------------------------------------------------------------------------- fix round 1
+
+
+_DTYPES = [
+    torch.float64,
+    torch.float32,
+    torch.float16,
+    torch.bfloat16,
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    torch.bool,
+    *(
+        getattr(torch, n)
+        for n in (
+            "uint64",
+            "uint32",
+            "uint16",
+            "float8_e4m3fn",
+            "float8_e5m2",
+            "float8_e4m3fnuz",
+            "float8_e5m2fnuz",
+        )
+        if hasattr(torch, n)
+    ),
+]
+
+
+class Mixed(arah.Module):
+    """One odd-length buffer per dtype, declared smallest first, to stress alignment."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        for i, dt in enumerate(reversed(_DTYPES)):
+            setattr(self, f"b{i}", buffer(literal([1.0, 0.0, 1.0]), why="x", dtype=dt))
+
+
+def test_data_section_aligned_and_identical_to_save_file(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    m = Mixed()
+    m.w = weight(imported(torch.arange(5, dtype=torch.float32), "odd"), why="x", author="a")
+    save(m, tmp_path / "c")
+    ours = tmp_path / "c" / "weights.safetensors"
+    header, _ = _read_st(ours)
+    by_name = {v: k for k, v in ckpt._ST_DTYPE.items()}
+    for key, v in header.items():
+        if key == "__metadata__":
+            continue
+        itemsize = by_name[v["dtype"]].itemsize
+        assert v["data_offsets"][0] % itemsize == 0, (key, v)
+    with safe_open(ours, framework="pt") as fh:
+        tensors = {k: fh.get_tensor(k) for k in fh.keys()}  # noqa: SIM118
+        meta = fh.metadata()
+    ref = tmp_path / "ref.safetensors"
+    save_file(tensors, ref, metadata=meta)
+    assert ours.read_bytes() == ref.read_bytes()
+
+
+def test_tampered_from_function_kwargs_refused(tmp_path: Path) -> None:
+    save(Fn(), tmp_path / "c")
+    d = _manifest_dict(tmp_path / "c")
+    d["records"]["r"]["recipe"]["base"]["params"]["kwargs"]["step"] = "x"
+    _write_manifest(tmp_path / "c", d)
+    m = Fn()
+    before = _state(m)
+    with pytest.raises(CheckpointError, match=r"records\['r'\]\.recipe.*raised TypeError"):
+        load(m, tmp_path / "c")
+    _assert_unchanged(m, before)
+
+
+class NP(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lin = nn.Linear(2, 2, bias=False)
+        self.register_buffer("cache", torch.zeros(3), persistent=False)
+
+
+def test_recorded_non_persistent_buffer_loads_into_fresh_instance(tmp_path: Path) -> None:
+    m = NP()
+    author(
+        m,
+        {
+            "lin.weight": weight(eye(2), why="id", author="a"),
+            "cache": buffer(full(2.0), why="c", author="a", shape=(3,), persistent=False),
+        },
+    )
+    man = save(m, tmp_path / "c")
+    assert "cache" in man.parameter_schema
+    fresh = NP()  # cache is unrecorded here
+    load(fresh, tmp_path / "c")
+    assert torch.equal(fresh.cache, torch.full((3,), 2.0))
+    assert set(records(fresh)) == {"lin.weight", "cache"}
+
+
+def test_fsync_after_swap_failure_is_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save(Net(), tmp_path / "c")
+    real = ckpt._fsync_dir
+
+    def fail_parent(p: Path) -> None:
+        if p == tmp_path:
+            raise OSError("parent fsync failed")
+        real(p)
+
+    monkeypatch.setattr(ckpt, "_fsync_dir", fail_parent)
+    with pytest.raises(CheckpointError, match=r"new checkpoint is in place.*arah-old-"):
+        save(_other_net(), tmp_path / "c", overwrite=True)
+    monkeypatch.undo()
+    fresh = Net()
+    load(fresh, tmp_path / "c")
+    assert torch.equal(fresh.lin.weight, torch.eye(3))  # the new one is in place
+
+
+def test_double_fault_names_old_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    save(Net(), tmp_path / "c")
+    real = os.replace
+    calls: list[int] = []
+
+    def only_first(src: Any, dst: Any) -> None:
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError(f"rename {len(calls)} failed")
+        real(src, dst)
+
+    monkeypatch.setattr(ckpt.os, "replace", only_first)
+    with pytest.raises(CheckpointError, match=r"restoring the previous one failed.*\.c\.arah-old-"):
+        save(_other_net(), tmp_path / "c", overwrite=True)
+    monkeypatch.undo()
+    left = os.listdir(tmp_path)
+    assert len(left) == 1  # the temp dir was removed
+    assert left[0].startswith(".c.arah-old-")
+    with pytest.raises(CheckpointError, match=r"no checkpoint.*\.c\.arah-old-.*rename"):
+        load(Net(), tmp_path / "c")
+
+
+def test_stale_records_refused(tmp_path: Path) -> None:
+    class N2(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(2, 2, bias=False)
+            author(self, "lin.weight", weight(eye(2), why="id", author="a"))
+
+    save(N2(), tmp_path / "c")
+    m = N2()
+    m.lin.extra = nn.Parameter(torch.zeros(1))
+    author(m, "lin.extra", weight(zeros(), why="x", author="a", shape=(1,)))
+    del m.lin.extra  # a plain nn.Module keeps the record
+    before = _state(m)
+    with pytest.raises(CheckpointError, match=r"no longer exist: \['lin\.extra'\]"):
+        load(m, tmp_path / "c")
+    _assert_unchanged(m, before)
+
+
+def test_commit_phase_digest_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    save(Net(), tmp_path / "c")
+    real = ckpt._get
+    seen: dict[str, int] = {}
+
+    def second_read_differs(f: Any, key: str) -> torch.Tensor:
+        seen[key] = seen.get(key, 0) + 1
+        t = real(f, key)
+        return t + 1 if key == "w" and seen[key] == 2 else t
+
+    monkeypatch.setattr(ckpt, "_get", second_read_differs)
+    with pytest.raises(CheckpointError, match=r"changed while loading: 'w'"):
+        load(Net(), tmp_path / "c")
+
+
+def test_invalid_paths_raise_checkpoint_error(tmp_path: Path) -> None:
+    with pytest.raises(CheckpointError, match="not a valid file system path"):
+        save(Net(), str(tmp_path / "a\x00b"))
+    with pytest.raises(CheckpointError, match="not a valid file system path"):
+        load(Net(), str(tmp_path / "a\x00b"))
+
+
+def test_header_limit_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ckpt, "ST_MAX_HEADER_BYTES", 64)
+    with pytest.raises(CheckpointError, match="safetensors header would be"):
+        save(Net(), tmp_path / "c")
+    assert os.listdir(tmp_path) == []
