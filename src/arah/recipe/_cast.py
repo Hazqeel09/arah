@@ -32,11 +32,11 @@ import math
 import torch
 
 from arah._fpenv import exact_fp
-from arah._nan import canonicalize_nan
+from arah._nan import canonical_nan, canonicalize_nan
 from arah.errors import RecipeError
 from arah.tensor_id import dtype_name
 
-__all__ = ["cast_exact"]
+__all__ = ["CAST_CHUNK_ELEMENTS", "CAST_SCRATCH_BYTES", "cast_exact"]
 
 # Float dtypes that have no infinity: an infinite value cannot be stored in them.
 _NO_INF = frozenset(
@@ -55,24 +55,37 @@ _NARROW = frozenset(
 )
 
 
-def _first(mask: torch.Tensor) -> tuple[int, ...] | None:
-    """Row-major index of the first True element of ``mask``, or None."""
-    hits = mask.reshape(-1).nonzero()
-    if hits.numel() == 0:
-        return None
-    pos = int(hits[0, 0])
+CAST_CHUNK_ELEMENTS = 1 << 20
+"""Elements cast per chunk: the cast's scratch memory is bounded by a few bytes per element
+of one chunk, whatever the tensor size (the output itself is allocated once)."""
+
+CAST_SCRATCH_BYTES = 48 * CAST_CHUNK_ELEMENTS
+"""Upper bound of the cast's per-chunk scratch memory (used by the cost estimate)."""
+
+
+def _unravel(pos: int, shape: tuple[int, ...]) -> tuple[int, ...]:
     out: list[int] = []
-    for d in reversed(mask.shape):
+    for d in reversed(shape):
         out.append(pos % d)
         pos //= d
     return tuple(reversed(out))
 
 
-def _refuse(buf: torch.Tensor, mask: torch.Tensor, dtype: torch.dtype, why: str) -> None:
-    idx = _first(mask)
-    if idx is None:
+def _refuse(
+    piece: torch.Tensor,
+    mask: torch.Tensor,
+    dtype: torch.dtype,
+    why: str,
+    offset: int,
+    shape: tuple[int, ...],
+) -> None:
+    """Raise for the first True of ``mask`` (a flat chunk starting at ``offset``)."""
+    hits = mask.nonzero()
+    if hits.numel() == 0:
         return
-    v = float(buf[idx].item())
+    local = int(hits[0, 0])
+    v = float(piece[local].item())
+    idx = _unravel(offset + local, shape)
     raise RecipeError(
         f"element {idx} = {v.hex()} ({v!r}) {why} {dtype_name(dtype)}; arah never rounds or "
         "saturates silently: change the authored value or choose another dtype"
@@ -103,26 +116,57 @@ def _round_to_odd_f32(x: torch.Tensor) -> torch.Tensor:
     return y
 
 
-def cast(buf: torch.Tensor, dtype: torch.dtype, *, copy: bool) -> torch.Tensor:
-    """:func:`cast_exact` without input checks or FTZ probe (call it inside
-    :func:`arah._fpenv.exact_fp`); ``copy=False`` lets a float64 target alias
-    ``buf`` (for callers that already own it)."""
+def _cast_piece(
+    piece: torch.Tensor, dtype: torch.dtype, offset: int, shape: tuple[int, ...]
+) -> torch.Tensor:
+    """Cast one flat float64 chunk (refusals name their index in ``shape``)."""
     if dtype == torch.bool:
-        _refuse(buf, ~((buf == 0) | (buf == 1)), dtype, "is not exactly representable in")
-        return buf.to(dtype)
+        bad = ~((piece == 0) | (piece == 1))
+        _refuse(piece, bad, dtype, "is not exactly representable in", offset, shape)
+        return piece.to(dtype)
     if not dtype.is_floating_point:
         info = torch.iinfo(dtype)
         lo, hi_excl = float(info.min), float(info.max) + 1.0  # powers of two: exact
-        ok = buf.isfinite() & (buf == buf.trunc()) & (buf >= lo) & (buf < hi_excl)
-        _refuse(buf, ~ok, dtype, "is not exactly representable in")
-        return buf.to(dtype)
-    if dtype == torch.float64:
-        return canonicalize_nan(buf.clone() if copy else buf)
-    _refuse(buf, _overflow_mask(buf, dtype), dtype, "would overflow")
+        ok = piece.isfinite() & (piece == piece.trunc()) & (piece >= lo) & (piece < hi_excl)
+        _refuse(piece, ~ok, dtype, "is not exactly representable in", offset, shape)
+        return piece.to(dtype)
+    _refuse(piece, _overflow_mask(piece, dtype), dtype, "would overflow", offset, shape)
     if dtype in _NO_INF:
-        _refuse(buf, buf.isinf(), dtype, "is an infinity, which cannot be stored in")
-    out = _round_to_odd_f32(buf).to(dtype) if dtype in _NARROW else buf.to(dtype)
+        _refuse(
+            piece, piece.isinf(), dtype, "is an infinity, which cannot be stored in", offset, shape
+        )
+    out = _round_to_odd_f32(piece).to(dtype) if dtype in _NARROW else piece.to(dtype)
     return canonicalize_nan(out)
+
+
+def cast(buf: torch.Tensor, dtype: torch.dtype, *, copy: bool) -> torch.Tensor:
+    """:func:`cast_exact` without input checks or FTZ probe (call it inside
+    :func:`arah._fpenv.exact_fp`); ``copy=False`` lets a float64 target alias ``buf`` (for
+    callers that already own it: its NaNs are then canonicalized in place).
+
+    Works in flat chunks of :data:`CAST_CHUNK_ELEMENTS`, so besides the output it needs at
+    most :data:`CAST_SCRATCH_BYTES` of scratch. Every operation is elementwise, so chunking
+    changes no bit, and chunks run in row-major order, so a refusal still names the first
+    offending element.
+    """
+    shape = tuple(buf.shape)
+    if dtype == torch.float64:
+        out = buf.clone(memory_format=torch.contiguous_format) if copy else buf.contiguous()
+        dst = out.view(-1)
+        canon = canonical_nan(torch.float64)
+        for start in range(0, dst.numel(), CAST_CHUNK_ELEMENTS):
+            piece = dst[start : start + CAST_CHUNK_ELEMENTS]
+            nan = piece.isnan()
+            if bool(nan.any()):
+                piece[nan] = canon
+        return out
+    flat = buf.reshape(-1)  # a view of a contiguous buffer (a copy otherwise)
+    out = torch.empty(shape, dtype=dtype, device="cpu")
+    dst = out.view(-1)
+    for start in range(0, flat.numel(), CAST_CHUNK_ELEMENTS):
+        piece = flat[start : start + CAST_CHUNK_ELEMENTS]
+        dst[start : start + piece.numel()] = _cast_piece(piece, dtype, start, shape)
+    return out
 
 
 def cast_exact(t64: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

@@ -505,7 +505,8 @@ def test_unchecked_state_detection() -> None:
     rep = audit(M())
     assert rep.unchecked_state == ["cache", "mask", "sub.table"]
     assert rep.unauthored == []
-    assert rep.ok  # unchecked state is reported, not fatal
+    assert not rep.ok  # state that affects forward without a record must not pass
+    assert "arah audit: NOT OK" in rep.summary()
 
 
 def test_audit_fields() -> None:
@@ -581,13 +582,14 @@ def test_user_code_not_portable() -> None:
 
 AUDIT_SUMMARY = """\
 arah audit: NOT OK
-tensors: 6 authored, 2 unauthored
+tensors: 6 recorded, 2 unauthored
 unauthored: raw, lin.bias
 unchecked_state: mask
 unspecified_author: anon
 basis: published_constant=1 derived=0 author_choice=5
 author_choice: anon, lit, imp, z, lin.weight
-origins: authored=5 imported=1
+origins: authored=5 computed=0 imported=1
+computed: -
 imported: imp
 not_portable: -
 non_finite: -
@@ -716,7 +718,7 @@ def test_audit_summary_bounded_for_large_models() -> None:
     assert rep.dead_overlays["w0000"] == list(range(11))
     s = rep.summary()
     lines = s.splitlines()
-    assert len(lines) == 14
+    assert len(lines) == 15
     assert len(s) < 2500
     fc = next(x for x in lines if x.startswith("free_constants:"))
     assert fc.endswith("...(+990)")

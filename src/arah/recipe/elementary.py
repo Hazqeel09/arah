@@ -6,6 +6,7 @@ functions are the authoring surface. All evaluation is exact (fills and index wr
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -26,6 +27,7 @@ from arah.recipe.base import (
     check_shape,
     register,
 )
+from arah.recipe.cost import EvalCost
 
 __all__ = [
     "LITERAL_MAX_ELEMENTS",
@@ -83,6 +85,9 @@ class Zeros(Construction):
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         return _f64(shape)
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        return EvalCost.leaf(math.prod(shape))
+
     def params(self) -> dict[str, Any]:
         return {"shape": None if self.fixed_shape is None else list(self.fixed_shape)}
 
@@ -110,6 +115,9 @@ class Full(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         return torch.full(shape, self.value, dtype=torch.float64, device="cpu")
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        return EvalCost.leaf(math.prod(shape))
 
     def params(self) -> dict[str, Any]:
         return {
@@ -156,6 +164,10 @@ class Eye(Construction):
             out[i, i + self.k] = 1.0
         return out
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        k = max(0, min(self.n, self.m - self.k) - max(0, -self.k))
+        return EvalCost.leaf(math.prod(shape), extra_bytes=24 * k, extra_ops=k)
+
     def params(self) -> dict[str, Any]:
         return {"n": self.n, "m": self.m, "k": self.k}
 
@@ -185,6 +197,10 @@ class Diag(Construction):
         i = torch.arange(len(self.values), device="cpu")
         out[i, i] = torch.tensor(self.values, dtype=torch.float64, device="cpu")
         return out
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        k = len(self.values)
+        return EvalCost.leaf(math.prod(shape), extra_bytes=24 * k, extra_ops=k)
 
     def params(self) -> dict[str, Any]:
         return {"values": list(self.values)}
@@ -223,6 +239,9 @@ class OneHot(Construction):
         out[self.index] = 1.0
         return out
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        return EvalCost.leaf(math.prod(shape))
+
     def params(self) -> dict[str, Any]:
         return {"length": self.length, "index": self.index}
 
@@ -255,6 +274,10 @@ class Permutation(Construction):
             torch.tensor(self.perm, dtype=torch.int64, device="cpu"),
         ] = 1.0
         return out
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        k = len(self.perm)
+        return EvalCost.leaf(math.prod(shape), extra_bytes=16 * k, extra_ops=k)
 
     def params(self) -> dict[str, Any]:
         return {"perm": list(self.perm)}
@@ -341,6 +364,9 @@ class Literal(Construction):
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         flat: tuple[float, ...] = self.__dict__["_flat"]
         return torch.tensor(flat, dtype=torch.float64, device="cpu").reshape(shape).contiguous()
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        return EvalCost.leaf(math.prod(shape))
 
     def params(self) -> dict[str, Any]:
         return {"values": _to_lists(self.values)}

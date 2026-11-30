@@ -41,7 +41,7 @@ from arah.module import (
     records,
     weight,
 )
-from arah.recipe import Overlay, Recipe, Region
+from arah.recipe import EvalBudget, Overlay, Recipe, Region
 from arah.tensor_id import digest
 
 __all__ = [
@@ -49,6 +49,7 @@ __all__ = [
     "Basis",
     "BufferDecl",
     "Claim",
+    "EvalBudget",
     "Exactness",
     "Manifest",
     "Module",

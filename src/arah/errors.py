@@ -1,12 +1,54 @@
-"""Error hierarchy for arah. Every arah error derives from :class:`ArahError`."""
+"""Error hierarchy for arah. Every arah error derives from :class:`ArahError`.
+
+Every error carries optional structured fields for tools and LLM authors, next to its
+human-readable message:
+
+* ``code``: a stable dotted identifier of the failure (for example ``"budget.exceeded"``,
+  ``"checkpoint.invalid"``, ``"drift"``), or None;
+* ``path``: where the failure is (a manifest path such as ``records['w'].recipe``, or a
+  tensor name), or None;
+* ``hint``: what to do about it, or None.
+
+``str(err)`` is the message, followed by ``"; "`` and the hint when a hint is set and the
+message does not already contain it.
+"""
+
+from __future__ import annotations
+
+from typing import Any
 
 
 class ArahError(Exception):
-    """Base class for all errors raised by arah."""
+    """Base class for all errors raised by arah (see the module docstring for the fields)."""
+
+    def __init__(
+        self,
+        *args: Any,
+        code: str | None = None,
+        path: str | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.code = code
+        self.path = path
+        self.hint = hint
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.hint and self.hint not in message:
+            return f"{message}; {self.hint}" if message else self.hint
+        return message
 
 
 class RecipeError(ArahError):
     """A recipe is malformed, unknown, or cannot be evaluated."""
+
+
+class BudgetError(RecipeError):
+    """Evaluating a recipe would exceed its evaluation budget (memory or element operations).
+
+    Raised before anything is evaluated; ``code`` is ``"budget.exceeded"``.
+    """
 
 
 class RegionError(ArahError):

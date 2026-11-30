@@ -34,7 +34,7 @@ from arah.module import (
     _slot,
     _unwrap,
 )
-from arah.recipe import Recipe
+from arah.recipe import EvalBudget, Recipe
 from arah.tensor_id import TensorSpec, digest
 
 __all__ = ["cast", "drift"]
@@ -99,7 +99,7 @@ def drift(model: nn.Module, *, full: bool = True) -> list[str]:
     return out
 
 
-def cast(model: nn.Module, dtype: torch.dtype) -> None:
+def cast(model: nn.Module, dtype: torch.dtype, *, budget: EvalBudget | None = None) -> None:
     """Re-write every floating record at ``dtype``, from its recipe, keeping devices.
 
     Each floating record's recipe gets ``spec=TensorSpec(shape, dtype)`` and is
@@ -118,7 +118,8 @@ def cast(model: nn.Module, dtype: torch.dtype) -> None:
     includes the case of a model already passed through ``module.half()`` whose values
     overflowed to inf there: the conversion check accepts it (it is exactly what ``half()``
     produces), and cast then refuses to store an overflow; re-author those weights or
-    choose a wider dtype.
+    choose a wider dtype. ``budget`` bounds every re-materialization (None: the default
+    :class:`~arah.recipe.EvalBudget`).
     """
     if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
         raise AuthoringError(f"cast needs a floating torch.dtype, got {dtype!r}")
@@ -133,7 +134,7 @@ def cast(model: nn.Module, dtype: torch.dtype) -> None:
         elif t.dtype == rec.recipe.spec.dtype:
             ok = digest(t) == rec.digest
         else:  # reproduce the plain conversion (module.half(), .to(dtype)) on its device
-            converted = rec.recipe.materialize().to(device=t.device, dtype=t.dtype)
+            converted = rec.recipe.materialize(budget=budget).to(device=t.device, dtype=t.dtype)
             ok = digest(t) == digest(converted)
         if not ok and name not in drifted:
             drifted.append(name)
@@ -150,7 +151,7 @@ def cast(model: nn.Module, dtype: torch.dtype) -> None:
         if t is None:  # unreachable: a missing tensor raised DriftError above
             raise DriftError(f"{local!r} disappeared during cast")
         recipe = replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype))
-        plan.append((owner, local, rec, recipe, t, recipe.materialize()))
+        plan.append((owner, local, rec, recipe, t, recipe.materialize(budget=budget)))
     replaced: dict[int, torch.Tensor] = {}
     for owner, local, rec, recipe, t, values in plan:
         if id(t) in replaced:

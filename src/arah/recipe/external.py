@@ -37,10 +37,12 @@ from arah.recipe.base import (
     check_shape,
     register,
 )
+from arah.recipe.cost import EvalCost
 from arah.tensor_id import TensorSpec
 
 __all__ = [
     "FromFunction",
+    "ImportCache",
     "Imported",
     "from_function",
     "imported",
@@ -329,6 +331,12 @@ class FromFunction(Construction):
             )
         return out.clone(memory_format=torch.contiguous_format)
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        # The function's output and arah's copy of it. What the function does inside is
+        # user code and is not counted.
+        n = math.prod(shape)
+        return EvalCost(16 * n, 2 * n)
+
     def params(self) -> dict[str, Any]:
         module, qualname, sha = self.__dict__["_fn_identity"]
         return {
@@ -434,6 +442,37 @@ def _stored_copy(tensor: object) -> torch.Tensor:
     return canonicalize_nan(t).contiguous()  # the copy is ours; a NaN-free one is returned as is
 
 
+class ImportCache:
+    """A memoizing ``resolve_import`` for loading many recipes that share imported blobs.
+
+    Wrap a resolver (``digest -> torch.Tensor``) and pass the cache as ``resolve_import``
+    to every ``from_json`` of one load. The first ``imported`` construction of a digest
+    calls the resolver and makes the canonical copy; every later one with that digest
+    (in any recipe parsed with this cache) shares that copy, so N recipes using one blob
+    hold it once and the resolver runs once per digest. The shared copy is private and
+    never written, so sharing it is safe. Keep a cache for one load only: it holds every
+    blob it has seen.
+    """
+
+    def __init__(self, resolver: Callable[[str], torch.Tensor]) -> None:
+        if not callable(resolver):
+            raise RecipeError(
+                f"ImportCache needs a callable resolver, got {type(resolver).__name__}"
+            )
+        self._resolver = resolver
+        self._canonical: dict[str, torch.Tensor] = {}
+
+    def __call__(self, digest: str) -> torch.Tensor:
+        """Resolve ``digest`` (the shared canonical copy when one exists, else the resolver's
+        tensor)."""
+        hit = self._canonical.get(digest)
+        return hit if hit is not None else self._resolver(digest)
+
+    def __len__(self) -> int:
+        """Number of distinct blobs held."""
+        return len(self._canonical)
+
+
 @register
 @dataclass(frozen=True, eq=False)
 class Imported(Construction):
@@ -458,6 +497,10 @@ class Imported(Construction):
     ``dataclasses.replace`` and ``copy.replace`` are unsupported (they cannot carry the
     private tensor) and raise :class:`~arah.errors.RecipeError`; build a new one with
     :func:`imported`.
+
+    Loading through an :class:`ImportCache` (``from_json(..., resolve_import=cache)``)
+    shares one canonical copy between every imported construction of the same digest:
+    the resolver is called once per digest and the bytes are copied and hashed once.
     """
 
     kind: ClassVar[str] = "imported"
@@ -465,29 +508,43 @@ class Imported(Construction):
     source: str = ""
     _: KW_ONLY
     expect_digest: InitVar[str | None] = None
+    import_cache: InitVar[ImportCache | None] = None
 
-    def __post_init__(self, data: torch.Tensor | None, expect_digest: str | None) -> None:
+    def __post_init__(
+        self,
+        data: torch.Tensor | None,
+        expect_digest: str | None,
+        import_cache: ImportCache | None,
+    ) -> None:
         loading = expect_digest is not None
         where = "digest" if loading else "tensor"
-        if data is None:
-            raise FieldError(
-                "tensor",
-                "Imported needs its tensor (data); dataclasses.replace is unsupported on "
-                "imported constructions, build a new one with imported(tensor, source)",
-            )
-        try:
-            t = _stored_copy(data)
-            spec = TensorSpec(tuple(t.shape), t.dtype)
-            dg = tensor_id.digest(t)
-        except RecipeError as e:
-            raise FieldError(where, str(e)) from None
-        if loading and dg != expect_digest:
-            raise FieldError(
-                "digest",
-                f"resolve_import returned a tensor with digest {dg} (after NaN "
-                f"canonicalization) but the recipe pins digest {expect_digest}; the blob is "
-                "wrong or corrupted",
-            )
+        shared = None
+        if import_cache is not None and expect_digest is not None:
+            shared = import_cache._canonical.get(expect_digest)
+        if shared is not None:  # already copied, hashed and checked under this digest
+            t, dg, spec = shared, expect_digest, TensorSpec(tuple(shared.shape), shared.dtype)
+        else:
+            if data is None:
+                raise FieldError(
+                    "tensor",
+                    "Imported needs its tensor (data); dataclasses.replace is unsupported on "
+                    "imported constructions, build a new one with imported(tensor, source)",
+                )
+            try:
+                t = _stored_copy(data)
+                spec = TensorSpec(tuple(t.shape), t.dtype)
+                dg = tensor_id.digest(t)
+            except RecipeError as e:
+                raise FieldError(where, str(e)) from None
+            if loading and dg != expect_digest:
+                raise FieldError(
+                    "digest",
+                    f"resolve_import returned a tensor with digest {dg} (after NaN "
+                    f"canonicalization) but the recipe pins digest {expect_digest}; the blob "
+                    "is wrong or corrupted",
+                )
+            if import_cache is not None and loading:
+                import_cache._canonical[dg] = t
         object.__setattr__(self, "source", _check_source(self.source))
         object.__setattr__(self, "_imported_tensor", t)
         object.__setattr__(self, "_imported_pin", (dg, spec))
@@ -534,6 +591,10 @@ class Imported(Construction):
         _check_exact(t, f"imported tensor ({self.source})")  # backstop; checked at construction
         return t.to(torch.float64, copy=True)
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        n = math.prod(shape)  # the float64 copy, and the exactness masks of 64-bit ints
+        return EvalCost(8 * n + 3 * n, 4 * n)
+
     def params(self) -> dict[str, Any]:
         return {"digest": self.tensor_digest, "spec": self.spec.to_json(), "source": self.source}
 
@@ -558,6 +619,18 @@ class Imported(Construction):
                 f"imported tensor {dg} needs tensor blob bytes to load; pass "
                 "resolve_import (digest -> torch.Tensor) to from_json",
             )
+        cache = r.resolve_import if isinstance(r.resolve_import, ImportCache) else None
+        if cache is not None:
+            hit = cache._canonical.get(dg)
+            if hit is not None:
+                got = TensorSpec(tuple(hit.shape), hit.dtype)
+                if got != spec:
+                    raise r.error(
+                        "spec",
+                        f"imported tensor {dg} has spec {got.to_json()} but the recipe pins "
+                        f"{spec.to_json()}",
+                    )
+                return {"source": source, "expect_digest": dg, "import_cache": cache}
         try:
             raw = r.resolve_import(dg)
         except ArahError:
@@ -582,7 +655,7 @@ class Imported(Construction):
                 f"pins {spec.to_json()}",
             )
         # The constructor makes the single canonical copy and digest, and compares.
-        return {"data": raw, "source": source, "expect_digest": dg}
+        return {"data": raw, "source": source, "expect_digest": dg, "import_cache": cache}
 
 
 # --------------------------------------------------------------------------- factories

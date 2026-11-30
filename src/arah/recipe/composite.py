@@ -30,6 +30,7 @@ from arah.recipe.base import (
     register,
     to_json,
 )
+from arah.recipe.cost import EvalCost
 
 __all__ = [
     "Block",
@@ -47,6 +48,7 @@ BlockRows = tuple[tuple[Construction | None, ...], ...]
 _DFT_PARTS = ("real", "imag")
 _DFT_NORMS = ("backward", "ortho")
 _DFT_ROW_CHUNK_ELEMENTS = 1 << 22  # bounds the int64 residue scratch while evaluating dft
+_CR_TRIG_OPS = 10_000  # element-op weight of one correctly rounded pure-Python cos/sin
 
 
 def _intrinsic(c: Construction) -> Shape | None:
@@ -192,6 +194,18 @@ class Block(Construction):
             r0 += hs[r]
         return out
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        hs, ws = self._sizes()
+        n = math.prod(shape)
+        child_peak, ops = 0, n
+        for r, row in enumerate(self.rows):
+            for c, child in enumerate(row):
+                if child is not None:
+                    cc = child._node_cost((hs[r], ws[c]))
+                    child_peak = max(child_peak, cc.peak_bytes)
+                    ops += cc.element_ops + hs[r] * ws[c]
+        return EvalCost(8 * n + child_peak, ops)
+
     def params(self) -> dict[str, Any]:
         return {"rows": [[None if b is None else to_json(b) for b in row] for row in self.rows]}
 
@@ -281,6 +295,13 @@ class Kron(Construction):
         b_view = b.reshape(tuple(d for y in sb for d in (1, y)))
         return (a_view * b_view).reshape(out).contiguous()
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        sa, sb, _ = self.__dict__["_kron_shapes"]
+        ca, cb = self.a._node_cost(sa), self.b._node_cost(sb)
+        ba, bb, n = 8 * math.prod(sa), 8 * math.prod(sb), math.prod(shape)
+        peak = max(ca.peak_bytes, ba + cb.peak_bytes, ba + bb + 8 * n)
+        return EvalCost(peak, ca.element_ops + cb.element_ops + n)
+
     def params(self) -> dict[str, Any]:
         return {"a": to_json(self.a), "b": to_json(self.b)}
 
@@ -341,6 +362,10 @@ class Givens(Construction):
         out[self.i, self.j] = -s
         out[self.j, self.i] = s
         return out
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        n = math.prod(shape)
+        return EvalCost(8 * n + 8 * self.n, n + self.n + _CR_TRIG_OPS)
 
     def params(self) -> dict[str, Any]:
         return {"n": self.n, "i": self.i, "j": self.j, "angle": self.angle}
@@ -419,6 +444,13 @@ class Dft(Construction):
             residue = (rows[:, None] * idx[None, :]) % n  # exact: (n-1)**2 < 2**63
             out[j0 : j0 + step] = table[residue]
         return out
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        n = self.n
+        numel = n * n
+        chunk = min(n, max(1, _DFT_ROW_CHUNK_ELEMENTS // max(n, 1))) * n
+        peak = 8 * numel + 16 * n + 24 * chunk  # output, table and index, residue scratch
+        return EvalCost(peak, 4 * numel + _CR_TRIG_OPS * n)
 
     def params(self) -> dict[str, Any]:
         return {"n": self.n, "part": self.part, "norm": self.norm}

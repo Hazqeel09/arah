@@ -44,6 +44,7 @@ from arah._canonical import canonical_dumps
 from arah._fpenv import exact_fp
 from arah._nan import canonicalize_nan
 from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
+from arah.recipe.cost import EvalCost
 
 __all__ = [
     "MAX_DEPTH",
@@ -319,11 +320,11 @@ class Construction(ABC):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        for name in ("evaluate", "shape"):
+        for name in ("evaluate", "shape", "cost"):
             if name in cls.__dict__:
                 raise RecipeError(
                     f"{cls.__name__} overrides {name}(); implement _{name}() instead "
-                    "(the base wrapper enforces the shape and evaluate contracts)"
+                    "(the base wrapper enforces the shape, evaluate and cost contracts)"
                 )
         own = cls.__dict__.get("__post_init__")
         if own is not None and not getattr(own, "_arah_wrapped", False):
@@ -377,7 +378,51 @@ class Construction(ABC):
         """Free float constants held directly by this node (not its children)."""
         return ()
 
+    def _cost(self, shape: Shape) -> EvalCost:
+        """Static upper estimate of ``_evaluate(shape)`` (see :mod:`arah.recipe.cost`).
+
+        Children are costed with ``child._node_cost(child_shape)``; the evaluate wrapper's
+        own cost (NaN canonicalization) is added by the base class. Every built-in kind
+        overrides this. The default, for kinds that do not, is conservative: two float64
+        buffers of the output plus every child's peak at once (children at their intrinsic
+        shape, else at ``shape``).
+        """
+        n = math.prod(shape)
+        peak, ops = 16 * n, 2 * n
+        for child in self.children():
+            cs = child._shape(None)
+            c = child._node_cost(cs if cs is not None else shape)
+            peak += c.peak_bytes
+            ops += c.element_ops
+        return EvalCost(peak, ops)
+
+    @final
+    def _node_cost(self, shape: Shape) -> EvalCost:
+        """:meth:`_cost` plus the evaluate wrapper, cached per shape (no shape validation)."""
+        cache: dict[Shape, EvalCost] | None = self.__dict__.get("_arah_cost")
+        if cache is None:
+            cache = {}
+            object.__setattr__(self, "_arah_cost", cache)
+        hit = cache.get(shape)
+        if hit is None:
+            inner = self._cost(shape)
+            n = math.prod(shape)
+            # canonicalize_nan: a bool mask, and a second float64 buffer when there is a NaN
+            hit = EvalCost(max(inner.peak_bytes, 17 * n), inner.element_ops + n)
+            cache[shape] = hit
+        return hit
+
     # ---- public API
+
+    @final
+    def cost(self, shape: Shape | None = None) -> EvalCost:
+        """Static estimate of evaluating at ``shape`` (the intrinsic shape when None).
+
+        Nothing is evaluated: the estimate comes from the tree's structure (see
+        :mod:`arah.recipe.cost`). Raises :class:`~arah.errors.RecipeError` like
+        :meth:`shape` when the shape does not fit.
+        """
+        return self._node_cost(self.shape(shape))
 
     def children(self) -> tuple[Construction, ...]:
         """Direct sub-constructions in field order (tuple/list fields are flattened)."""
@@ -574,10 +619,14 @@ def register[C: type[Construction]](cls: C) -> C:
             f"{cls.__name__} overrides __eq__/__hash__; use @dataclass(frozen=True, eq=False) "
             "so equality stays canonical-JSON based"
         )
-    if cls.evaluate is not Construction.evaluate or cls.shape is not Construction.shape:
+    if (
+        cls.evaluate is not Construction.evaluate
+        or cls.shape is not Construction.shape
+        or cls.cost is not Construction.cost
+    ):
         raise RecipeError(
-            f"{cls.__name__} overrides evaluate()/shape(); implement _evaluate()/_shape() "
-            "instead (the base wrapper enforces the contracts)"
+            f"{cls.__name__} overrides evaluate(), shape() or cost(); implement _evaluate(), "
+            "_shape() and _cost() instead (the base wrapper enforces the contracts)"
         )
     post_init = cls.__post_init__
     if post_init is not Construction.__post_init__ and not getattr(
@@ -791,6 +840,12 @@ def from_json(d: object, *, resolve_import: ImportResolver | None = None) -> Con
 # --------------------------------------------------------------------------- combinators
 
 
+def _unary_cost(child: EvalCost, shape: Shape) -> EvalCost:
+    """A node that evaluates one child and writes a new float64 result of ``shape``."""
+    n = math.prod(shape)
+    return EvalCost(max(child.peak_bytes, 16 * n), child.element_ops + n)
+
+
 @register
 @dataclass(frozen=True, eq=False)
 class Scale(Construction):
@@ -809,6 +864,9 @@ class Scale(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         return self.x.evaluate(shape) * self.c
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        return _unary_cost(self.x._node_cost(shape), shape)
 
     def params(self) -> dict[str, Any]:
         return {"c": self.c, "x": to_json(self.x)}
@@ -878,11 +936,44 @@ class Add(Construction):
                 t.shape(s)
         return s
 
+    def _heaviest(self, shape: Shape) -> tuple[int, list[EvalCost]]:
+        costs = [t._node_cost(shape) for t in self.terms]
+        h = max(range(len(costs)), key=lambda i: (costs[i].peak_bytes, -i))
+        return h, costs
+
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        acc = self.terms[0].evaluate(shape)
-        for t in self.terms[1:]:
-            acc = acc + t.evaluate(shape)
+        # Memory: one owned float64 accumulator, added into in place. The term with the
+        # largest estimated peak is evaluated first, while nothing else is held, so nested
+        # sums (a + (b + (c + ...))) need O(1) buffers whatever their depth. The rounding is
+        # still ((t0 + t1) + t2) + ...: only the first two terms can swap, and IEEE 754
+        # addition is commutative bit for bit (NaN payloads are canonicalized afterwards).
+        h, _ = self._heaviest(shape)
+        heavy: torch.Tensor | None = None
+        if h <= 1:
+            acc = self.terms[h].evaluate(shape).clone()  # evaluate may share storage
+            acc += self.terms[1 - h].evaluate(shape)
+            start = 2
+        else:
+            heavy = self.terms[h].evaluate(shape)
+            acc = self.terms[0].evaluate(shape).clone()
+            start = 1
+        for i in range(start, len(self.terms)):
+            if i == h:
+                assert heavy is not None
+                acc += heavy
+                heavy = None
+            else:
+                acc += self.terms[i].evaluate(shape)
         return acc
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        b = 8 * math.prod(shape)
+        h, costs = self._heaviest(shape)
+        others = max(c.peak_bytes for i, c in enumerate(costs) if i != h)
+        held = b if h <= 1 else 2 * b  # the accumulator, plus the heavy term when held
+        peak = max(costs[h].peak_bytes, b + held, held + others)
+        ops = sum(c.element_ops for c in costs) + len(costs) * math.prod(shape)
+        return EvalCost(peak, ops)
 
     def params(self) -> dict[str, Any]:
         return {"terms": [to_json(t) for t in self.terms]}
@@ -908,6 +999,9 @@ class Neg(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         return -self.x.evaluate(shape)
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        return _unary_cost(self.x._node_cost(shape), shape)
 
     def params(self) -> dict[str, Any]:
         return {"x": to_json(self.x)}
@@ -961,6 +1055,9 @@ class Transpose(Construction):
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         return self.x.evaluate(self._child_shape(shape)).permute(self.dims).contiguous()
+
+    def _cost(self, shape: Shape) -> EvalCost:
+        return _unary_cost(self.x._node_cost(self._child_shape(shape)), shape)
 
     def params(self) -> dict[str, Any]:
         return {"x": to_json(self.x), "dims": list(self.dims)}

@@ -27,6 +27,7 @@ from arah.recipe.composite import (
     givens,
     kron,
 )
+from arah.recipe.cost import EvalBudget, EvalCost
 from arah.recipe.elementary import (
     LITERAL_MAX_ELEMENTS,
     Diag,
@@ -46,6 +47,7 @@ from arah.recipe.elementary import (
 )
 from arah.recipe.external import (
     FromFunction,
+    ImportCache,
     Imported,
     from_function,
     imported,
@@ -67,10 +69,13 @@ __all__ = [
     "Construction",
     "Dft",
     "Diag",
+    "EvalBudget",
+    "EvalCost",
     "Eye",
     "FromFunction",
     "Full",
     "Givens",
+    "ImportCache",
     "ImportResolver",
     "Imported",
     "Kron",

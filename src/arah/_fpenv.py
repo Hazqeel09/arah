@@ -5,11 +5,16 @@ denormals-are-zero enabled (``torch.set_flush_denormal(True)``, or a third-party
 compiled with ``-Ofast``/``-ffast-math`` that sets the FTZ/DAZ bits when it loads), float32
 and float64 subnormal results silently become 0 and correctly rounded casts break.
 
+FTZ/DAZ are per-thread CPU flags, and torch computes large elementwise ops on its intra-op
+thread pool. A pool thread keeps the flags it had when torch created it, so a process that
+enabled FTZ while the pool started, then disabled it, still flushes on the pool. The probe
+therefore checks both the calling thread (a one-element product) and the pool (a product of
+``torch.get_num_threads() * 65536`` subnormals, large enough that every pool thread computes
+a share; about a millisecond).
+
 :func:`exact_fp` guards a computation: it probes once on entry to the *outermost* guarded
 call and once on its successful exit (so a user callback that enables FTZ mid-way is still
-caught), and not at all in nested calls. Nesting is tracked with a ``ContextVar``; the probe
-checks the floating-point state of the *calling thread only*, matching FTZ/DAZ, which are
-per-thread CPU flags (a worker thread that set them elsewhere is not detected).
+caught), and not at all in nested calls. Nesting is tracked with a ``ContextVar``.
 """
 
 from __future__ import annotations
@@ -22,27 +27,60 @@ import torch
 
 from arah.errors import UnsupportedPlatformError
 
-__all__ = ["check_gradual_underflow", "exact_fp", "gradual_underflow"]
+__all__ = ["POOL_PROBE_PER_THREAD", "check_gradual_underflow", "exact_fp", "gradual_underflow"]
 
 _DEPTH: ContextVar[int] = ContextVar("arah_exact_fp_depth", default=0)
 
+POOL_PROBE_PER_THREAD = 65536
+"""Subnormal products per intra-op thread in the pool probe (enough to engage every thread)."""
+
+_F32_SUB = 2.0**-140
+_F64_SUB = 2.0**-1060
+
+
+def _thread_ok() -> bool:
+    f32 = (torch.tensor([_F32_SUB], dtype=torch.float32, device="cpu") * 1.5).item() != 0
+    f64 = (torch.tensor([_F64_SUB], dtype=torch.float64, device="cpu") * 1.5).item() != 0
+    return bool(f32 and f64)
+
+
+def _pool_ok() -> bool:
+    n = max(1, torch.get_num_threads()) * POOL_PROBE_PER_THREAD
+    for value, dtype in ((_F32_SUB, torch.float32), (_F64_SUB, torch.float64)):
+        products = torch.full((n,), value, dtype=dtype, device="cpu") * 1.5
+        if not bool((products != 0).all()):
+            return False
+    return True
+
 
 def gradual_underflow() -> bool:
-    """True if float32 and float64 subnormal products survive on this thread."""
-    f32 = (torch.tensor([2.0**-140], dtype=torch.float32, device="cpu") * 1.5).item() != 0
-    f64 = (torch.tensor([2.0**-1060], dtype=torch.float64, device="cpu") * 1.5).item() != 0
-    return bool(f32 and f64)
+    """True if float32 and float64 subnormal products survive on this thread and on every
+    thread of torch's intra-op pool."""
+    return _thread_ok() and _pool_ok()
 
 
 def check_gradual_underflow() -> None:
     """Raise :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed."""
-    if not gradual_underflow():
+    if gradual_underflow():
+        return
+    if not _thread_ok():
         raise UnsupportedPlatformError(
             "subnormal floats are flushed to zero on this thread, so arah cannot compute "
-            "exact values; call torch.set_flush_denormal(False). If you did not enable it, a "
+            "exact values",
+            code="fp.flush_to_zero",
+            hint="call torch.set_flush_denormal(False). If you did not enable it, a "
             "third-party extension built with -Ofast/-ffast-math may have set the FTZ/DAZ "
-            "flags when it was imported, or a weight function enabled it"
+            "flags when it was imported, or a weight function enabled it",
         )
+    raise UnsupportedPlatformError(
+        "subnormal floats are flushed to zero on torch's intra-op worker threads, so arah "
+        "cannot compute exact values. Each worker thread keeps the floating-point mode it had "
+        "when torch created the pool, so torch.set_flush_denormal(False) now does not reach "
+        "them",
+        code="fp.flush_to_zero",
+        hint="restart the process, and keep flush-to-zero off (torch.set_flush_denormal(False)) "
+        "before torch creates its threads, that is before its first parallel operation",
+    )
 
 
 @contextmanager

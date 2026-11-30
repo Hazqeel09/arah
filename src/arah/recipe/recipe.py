@@ -39,6 +39,7 @@ materialization of huge recipes is a later phase.
 
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -57,10 +58,11 @@ from arah.errors import (
     RecipeError,
     RegionError,
 )
-from arah.recipe._cast import cast
+from arah.recipe._cast import CAST_SCRATCH_BYTES, cast
 from arah.recipe.base import Construction, ImportResolver, check_shape
 from arah.recipe.base import from_json as construction_from_json
 from arah.recipe.base import to_json as construction_to_json
+from arah.recipe.cost import EvalBudget, EvalCost
 from arah.recipe.external import Imported
 from arah.region import GridTooLargeError, Index, Region, compress
 from arah.tensor_id import TensorSpec
@@ -336,17 +338,59 @@ class Recipe(_CanonicalEq):
 
     # ---- values
 
-    def materialize(self) -> torch.Tensor:
+    def cost(self) -> EvalCost:
+        """Static estimate of :meth:`materialize` (nothing is evaluated).
+
+        Covers the base, the owned copy overlays are written into, every overlay (its value,
+        the region's index scratch, and the read of the region for ``add``/``mul``) and the
+        final cast. See :mod:`arah.recipe.cost`.
+        """
+        shape = self.spec.shape
+        n = math.prod(shape)
+        b = 8 * n
+        base = self.base._node_cost(shape)
+        peak, ops = base.peak_bytes, base.element_ops
+        if self.overlays:
+            peak, ops = max(peak, 2 * b), ops + n  # the owned copy
+        for o in self.overlays:
+            block = o.region.shape(shape)
+            bn = math.prod(block)
+            oc = o.construction._node_cost(block)
+            scratch = 8 * bn * (len(shape) + 2)  # broadcast indices, region read and result
+            peak = max(peak, b + oc.peak_bytes + scratch)
+            ops += oc.element_ops + 3 * bn
+        if self.spec.dtype == torch.float64:
+            cast_peak = (b if self.overlays else 2 * b) + CAST_SCRATCH_BYTES
+        else:
+            cast_peak = b + self.spec.dtype.itemsize * n + CAST_SCRATCH_BYTES
+        return EvalCost(max(peak, cast_peak), ops + 16 * n)
+
+    def materialize(self, *, budget: EvalBudget | None = None) -> torch.Tensor:
         """Evaluate the recipe: a new CPU tensor of ``spec`` with ``requires_grad=False``.
 
-        See the module docstring for the exact rounding, refusal and NaN rules. Raises
-        :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed to zero on
-        the calling thread (:mod:`arah._fpenv`).
+        See the module docstring for the exact rounding, refusal and NaN rules. Before
+        evaluating anything, :meth:`cost` is checked against ``budget`` (the default
+        :class:`~arah.recipe.cost.EvalBudget` when None) and
+        :class:`~arah.errors.BudgetError` is raised if it is exceeded. Raises
+        :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed to zero
+        (:mod:`arah._fpenv`).
         """
+        self.check_budget(budget)
         with exact_fp():  # one FTZ probe on entry and one on exit for the whole recipe
             out = self._materialize()
         out.requires_grad_(False)
         return out
+
+    def check_budget(self, budget: EvalBudget | None = None, *, what: str = "recipe") -> None:
+        """Raise :class:`~arah.errors.BudgetError` if :meth:`cost` exceeds ``budget`` (the
+        default budget when None); ``what`` names the recipe in the error."""
+        if budget is None:
+            budget = EvalBudget()
+        elif not isinstance(budget, EvalBudget):
+            raise RecipeError(
+                f"budget must be an arah.recipe.EvalBudget or None, got {type(budget).__name__}"
+            )
+        budget.check(self.cost(), self.spec.shape, what)
 
     def _materialize(self) -> torch.Tensor:
         shape = self.spec.shape

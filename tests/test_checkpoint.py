@@ -23,7 +23,7 @@ from arah import tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.checkpoint import FORMAT, Manifest, VerifyReport, load, save, verify
 from arah.claims import Claim, Status, exact
-from arah.errors import ArahError, CheckpointError
+from arah.errors import ArahError, CheckpointError, DriftError
 from arah.module import Basis, author, buffer, records, weight
 from arah.recipe import external as ext
 from arah.recipe import eye, from_function, full, imported, literal, zeros
@@ -235,8 +235,11 @@ def test_save_refuses_drift(tmp_path: Path) -> None:
     m = Net()
     with torch.no_grad():
         m.w.data.add_(1)
-    with pytest.raises(CheckpointError, match=r"drift.*\['w'\]"):
+    with pytest.raises(DriftError, match=r"drift.*\['w'\]") as info:
         save(m, tmp_path / "c")
+    assert info.value.code == "drift"
+    assert info.value.path == "w"
+    assert "re-author" in (info.value.hint or "")
     assert not (tmp_path / "c").exists()
     assert os.listdir(tmp_path) == []
 
@@ -414,6 +417,7 @@ def test_manifest_is_canonical_json(tmp_path: Path) -> None:
         "origin_summary",
         "weights_sha256",
         "user_code",
+        "unchecked_allowed",
     }
     assert d["format"] == FORMAT == "arah-checkpoint-v1"
     assert d["model_class"] == f"{Net.__module__}:{Net.__qualname__}"
@@ -1118,7 +1122,7 @@ def test_rebuild_crash_wrapped_and_model_untouched(
 
     save(Net(), tmp_path / "c")
 
-    def crash(self: Recipe) -> torch.Tensor:
+    def crash(self: Recipe, **kwargs: object) -> torch.Tensor:
         raise RuntimeError("out of memory")
 
     m = _other_net()
@@ -1133,3 +1137,228 @@ def test_rebuild_crash_wrapped_and_model_untouched(
     assert isinstance(info.value.__cause__, RuntimeError)
     monkeypatch.undo()
     _assert_unchanged(m, before)
+
+
+# --------------------------------------------------------------------------- unchecked state
+
+
+class Loose(arah.Module):
+    """Forward depends on state with no record: a plain tensor, a non-persistent buffer and
+    a tensor held in a list (the review probe)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(eye(2), why="identity", author="a")
+        self.temp = torch.tensor(25.0)
+        self.register_buffer("cache", torch.ones(2), persistent=False)
+        self.extras = [torch.ones(2)]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x @ self.w) * self.temp * self.cache * self.extras[0]
+
+
+@pytest.mark.parametrize("name", ["temp", "cache", "extras[0]"])
+def test_unchecked_state_fails_audit_and_save(tmp_path: Path, name: str) -> None:
+    m = Loose()
+    rep = arah.audit(m)
+    assert rep.unchecked_state == ["cache", "temp", "extras[0]"]
+    assert not rep.ok
+    others = [n for n in rep.unchecked_state if n != name]
+    with pytest.raises(CheckpointError, match="unchecked state") as info:
+        save(m, tmp_path / "c", allow_unchecked=others)  # every name but one: refused
+    assert info.value.code == "checkpoint.unchecked_state"
+    assert name in str(info.value)
+    assert os.listdir(tmp_path) == []
+
+
+def test_unchecked_state_allowed_is_recorded(tmp_path: Path) -> None:
+    m = Loose()
+    names = ["temp", "extras[0]", "cache"]
+    man = save(m, tmp_path / "c", allow_unchecked=names)
+    assert man.unchecked_allowed == ("cache", "extras[0]", "temp")
+    d = canonical_loads((tmp_path / "c" / "manifest.json").read_text("utf-8"))
+    assert d["unchecked_allowed"] == ["cache", "extras[0]", "temp"]
+    fresh = Loose()
+    assert load(fresh, tmp_path / "c").unchecked_allowed == ("cache", "extras[0]", "temp")
+
+
+def test_allow_unchecked_rejects_unknown_and_bad_names(tmp_path: Path) -> None:
+    with pytest.raises(CheckpointError, match=r"not unchecked state.*\['nope'\]|\['nope'\]"):
+        save(Loose(), tmp_path / "c", allow_unchecked=["temp", "cache", "extras[0]", "nope"])
+    with pytest.raises(CheckpointError, match="sequence of names"):
+        save(Loose(), tmp_path / "c", allow_unchecked="temp")  # type: ignore[arg-type]
+    with pytest.raises(CheckpointError, match="non-empty string"):
+        save(Loose(), tmp_path / "c", allow_unchecked=[""])
+    assert os.listdir(tmp_path) == []
+
+
+def test_manifest_unchecked_allowed_is_strict(tmp_path: Path) -> None:
+    man = save(Net(), tmp_path / "c")
+    assert man.unchecked_allowed == ()
+    for bad in (["b", "a"], ["a", "a"], [""], [3], "a"):
+        d = man.to_json()
+        d["unchecked_allowed"] = bad
+        with pytest.raises(CheckpointError, match="unchecked_allowed"):
+            Manifest.from_json(d)
+
+
+# --------------------------------------------------------------------------- origin
+
+
+class Computed(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.r = weight(from_function(_funcs.ramp, (2, 3)), why="looks written", author="bob")
+        self.e = weight(eye(2), why="identity", author="bob")
+
+
+class ComputedAndImported(Computed):
+    def __init__(self) -> None:
+        super().__init__()
+        self.i = weight(imported(torch.ones(2), "donor"), why="copied", author="bob")
+        # imported wins over computed for one record
+        self.both = weight(
+            imported(torch.zeros(2, 3), "donor2") + from_function(_funcs.ramp, (2, 3)),
+            why="both",
+            author="bob",
+        )
+
+
+def test_user_code_is_computed_not_authored(tmp_path: Path) -> None:
+    m = Computed()
+    assert arah.audit(m).origins == {"r": "computed", "e": "authored"}
+    man = save(m, tmp_path / "c")
+    assert man.origin_summary == "contains-computed"
+    assert man.records["r"]["origin"] == "computed"
+    load(Computed(), tmp_path / "c")
+    d = man.to_json()
+    d["records"]["r"]["origin"] = "authored"
+    d["origin_summary"] = "authored"
+    _write_manifest(tmp_path / "c", d)
+    with pytest.raises(CheckpointError, match=r"origin.*computed"):
+        load(Computed(), tmp_path / "c")
+
+
+def test_origin_summary_three_valued(tmp_path: Path) -> None:
+    m = ComputedAndImported()
+    assert arah.audit(m).origins == {
+        "r": "computed",
+        "e": "authored",
+        "i": "imported",
+        "both": "imported",
+    }
+    man = save(m, tmp_path / "c")
+    assert man.origin_summary == "contains-computed-and-imported"
+    d = man.to_json()
+    d["origin_summary"] = "contains-imported"
+    with pytest.raises(CheckpointError, match="contains-computed-and-imported"):
+        Manifest.from_json(d)
+    assert save(Imp(), tmp_path / "i").origin_summary == "contains-imported"
+    assert save(Net(), tmp_path / "n").origin_summary == "authored"
+
+
+# --------------------------------------------------------------------------- budget
+
+
+class Wide(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(zeros(), why="zeros", author="a", shape=(512, 512))
+
+
+def test_crafted_manifest_over_budget_refused_before_any_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from arah.recipe import Add, Construction, EvalBudget
+    from arah.recipe.base import to_json
+
+    man = save(Wide(), tmp_path / "c")
+    d = man.to_json()
+    # 60 zero terms: the same values, but ~60 passes over 262144 elements
+    d["records"]["w"]["recipe"]["base"] = to_json(Add(tuple(zeros() for _ in range(60))))
+    _write_manifest(tmp_path / "c", d)
+    evaluated: list[str] = []
+    real = Construction.evaluate
+
+    def counting(self: Construction, shape: tuple[int, ...]) -> torch.Tensor:
+        evaluated.append(self.kind)
+        return real(self, shape)
+
+    m = Wide()
+    monkeypatch.setattr(Construction, "evaluate", counting)
+    before = _state(m)
+    with pytest.raises(arah.errors.BudgetError, match="element operations") as info:
+        load(m, tmp_path / "c")
+    assert info.value.path == "records['w'].recipe"
+    assert evaluated == []
+    _assert_unchanged(m, before)
+    load(m, tmp_path / "c", budget=EvalBudget.unlimited())  # deliberate: allowed
+    assert evaluated
+    evaluated.clear()
+    with pytest.raises(arah.errors.BudgetError):
+        verify(m)
+    assert evaluated == []
+    assert verify(m, budget=EvalBudget.unlimited()).ok
+
+
+def test_load_checks_every_budget_before_any_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from arah.recipe import Add, EvalBudget, Recipe
+    from arah.recipe.base import to_json
+
+    class Two(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = weight(zeros(), why="zeros", author="a", shape=(512, 512))
+            self.b = weight(zeros(), why="zeros", author="a", shape=(512, 512))
+
+    man = save(Two(), tmp_path / "c")
+    d = man.to_json()
+    d["records"]["b"]["recipe"]["base"] = to_json(Add(tuple(zeros() for _ in range(60))))
+    _write_manifest(tmp_path / "c", d)
+    rebuilt: list[str] = []
+    real = Recipe.materialize
+
+    def counting(self: Recipe, *, budget: EvalBudget | None = None) -> torch.Tensor:
+        rebuilt.append(self.why)
+        return real(self, budget=budget)
+
+    fresh = Two()
+    monkeypatch.setattr(Recipe, "materialize", counting)
+    with pytest.raises(arah.errors.BudgetError, match=r"records\['b'\]"):
+        load(fresh, tmp_path / "c")
+    assert rebuilt == []  # 'a' comes first and is cheap, but was not rebuilt either
+
+
+# --------------------------------------------------------------------------- import sharing
+
+
+class SharedBlob(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        imp = imported(torch.arange(64.0).reshape(8, 8), source="donor.safetensors:layer0")
+        for i in range(4):
+            setattr(self, f"w{i}", weight(imp, why="copy donor", author="a"))
+
+
+def test_load_shares_one_copy_of_a_blob(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The review probe: four records using one blob held four private copies after load."""
+    m = SharedBlob()
+    ptrs = {r.recipe.base._stored().data_ptr() for r in records(m).values()}
+    assert len(ptrs) == 1
+    save(m, tmp_path / "c")
+    reads: list[str] = []
+    real = ckpt._get
+
+    def counting(f: Any, key: str) -> torch.Tensor:
+        reads.append(key)
+        return real(f, key)
+
+    monkeypatch.setattr(ckpt, "_get", counting)
+    fresh = SharedBlob()
+    load(fresh, tmp_path / "c")
+    assert sum(k.startswith(ckpt.IMPORT_PREFIX) for k in reads) == 1
+    ptrs = {r.recipe.base._stored().data_ptr() for r in records(fresh).values()}
+    assert len(ptrs) == 1
+    assert verify(fresh).ok

@@ -153,6 +153,7 @@ def test_public_api_surface() -> None:
             "Basis",
             "BufferDecl",
             "Claim",
+            "EvalBudget",
             "Exactness",
             "Manifest",
             "Module",

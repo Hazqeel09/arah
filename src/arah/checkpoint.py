@@ -71,7 +71,7 @@ import shutil
 import stat
 import struct
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -87,21 +87,29 @@ from arah import tensor_id
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.claims import Claim
 from arah.drift import _live, _record_sites, drift
-from arah.errors import ArahError, CanonicalFormError, CanonicalTypeError, CheckpointError
+from arah.errors import (
+    ArahError,
+    CanonicalFormError,
+    CanonicalTypeError,
+    CheckpointError,
+    DriftError,
+)
 from arah.module import (
+    _ORIGINS,
     Basis,
     _check_basis,
     _commit,
     _Group,
     _groups,
-    _is_imported,
     _Plan,
     _plan,
     _slot_index,
     _unwrap,
     audit,
+    origin_of,
+    origin_summary,
 )
-from arah.recipe import Construction, FromFunction, Imported, Recipe
+from arah.recipe import Construction, EvalBudget, FromFunction, ImportCache, Imported, Recipe
 from arah.recipe.base import MAX_RANK
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
@@ -153,8 +161,10 @@ _MANIFEST_KEYS = frozenset(
         "origin_summary",
         "weights_sha256",
         "user_code",
+        "unchecked_allowed",
     }
 )
+_MAX_UNCHECKED_NAME = 4096
 _SCHEMA_KEYS = frozenset({"kind", "shape", "dtype", "aliases", "requires_grad"})
 _RECORD_KEYS = frozenset(
     {"recipe", "claims", "basis", "citation", "derivation", "origin", "digest"}
@@ -325,8 +335,8 @@ def _check_record_entry(name: str, e: object) -> None:
         _check_basis(basis, citation, derivation)
     except ArahError as exc:
         raise _fail(f"{where}.basis", str(exc)) from None
-    if type(m["origin"]) is not str or m["origin"] not in ("authored", "imported"):
-        raise _fail(f"{where}.origin", f"must be 'authored' or 'imported', got {m['origin']!r}")
+    if type(m["origin"]) is not str or m["origin"] not in _ORIGINS:
+        raise _fail(f"{where}.origin", f"must be one of {list(_ORIGINS)}, got {m['origin']!r}")
     _hex64(m["digest"], f"{where}.digest")
 
 
@@ -348,10 +358,14 @@ class Manifest:
     * ``environment``: python, torch, numpy, safetensors and arah versions, platform and
       byte order at save time (informational);
     * ``origin_summary``: ``"authored"`` iff every record is authored, else
-      ``"contains-imported"``;
+      ``"contains-computed"``, ``"contains-imported"`` or
+      ``"contains-computed-and-imported"`` (see :func:`arah.module.origin_of`);
     * ``weights_sha256``: sha256 of the whole ``weights.safetensors`` file;
     * ``user_code``: sorted ``from_function`` keys the recipes use; loading needs each one
-      registered in the process.
+      registered in the process;
+    * ``unchecked_allowed``: sorted names of unchecked state (tensors on the model without
+      a record) that ``save(..., allow_unchecked=...)`` let through: the checkpoint does not
+      hold them, and says so.
 
     Construction validates everything structurally (exact keys, exact types, the key
     grammar, cross-references) and raises :class:`~arah.errors.CheckpointError`; recipes are
@@ -368,12 +382,15 @@ class Manifest:
     origin_summary: str
     weights_sha256: str
     user_code: tuple[str, ...]
+    unchecked_allowed: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("parameter_schema", "records", "imports", "environment"):
             object.__setattr__(self, name, copy.deepcopy(_check_str_map(getattr(self, name), name)))
-        if type(self.user_code) is not tuple:
-            raise _fail("user_code", f"must be a tuple, got {type(self.user_code).__name__}")
+        for name in ("user_code", "unchecked_allowed"):
+            v = getattr(self, name)
+            if type(v) is not tuple:
+                raise _fail(name, f"must be a tuple, got {type(v).__name__}")
         self._validate()
         try:
             canonical_dumps(self.to_json())
@@ -415,7 +432,7 @@ class Manifest:
             if type(v) is not str:
                 raise _fail(f"environment.{k}", f"must be a string, got {type(v).__name__}")
         origins = {e["origin"] for e in self.records.values()}
-        want = "contains-imported" if "imported" in origins else "authored"
+        want = origin_summary(origins)
         if type(self.origin_summary) is not str or self.origin_summary != want:
             raise _fail(
                 "origin_summary",
@@ -427,6 +444,15 @@ class Manifest:
                 raise _fail(f"user_code[{i}]", f"must be 'module:qualname', got {key!r}")
         if list(self.user_code) != sorted(set(self.user_code)):
             raise _fail("user_code", "must be sorted and without duplicates")
+        for i, n in enumerate(self.unchecked_allowed):
+            if type(n) is not str or not n or len(n) > _MAX_UNCHECKED_NAME:
+                raise _fail(
+                    f"unchecked_allowed[{i}]",
+                    f"must be a non-empty name of at most {_MAX_UNCHECKED_NAME} characters, "
+                    f"got {n!r}",
+                )
+        if list(self.unchecked_allowed) != sorted(set(self.unchecked_allowed)):
+            raise _fail("unchecked_allowed", "must be sorted and without duplicates")
 
     def __hash__(self) -> int:
         return hash(canonical_dumps(self.to_json()))
@@ -444,17 +470,20 @@ class Manifest:
             "origin_summary": self.origin_summary,
             "weights_sha256": self.weights_sha256,
             "user_code": list(self.user_code),
+            "unchecked_allowed": list(self.unchecked_allowed),
         }
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> Manifest:
         """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.CheckpointError`."""
         m = _exact(d, _MANIFEST_KEYS, "manifest")
-        uc = m["user_code"]
-        if type(uc) is not list:
-            raise _fail("user_code", f"must be a list, got {type(uc).__name__}")
-        fields = {k: v for k, v in m.items() if k != "user_code"}
-        return cls(**fields, user_code=tuple(uc))
+        fields = dict(m)
+        for name in ("user_code", "unchecked_allowed"):
+            v = m[name]
+            if type(v) is not list:
+                raise _fail(name, f"must be a list, got {type(v).__name__}")
+            fields[name] = tuple(v)
+        return cls(**fields)
 
 
 # --------------------------------------------------------------------------- model walk
@@ -681,18 +710,39 @@ def _rmtree_quiet(path: Path) -> None:
 # --------------------------------------------------------------------------- save
 
 
-def save(model: nn.Module, path: str | os.PathLike[str], *, overwrite: bool = False) -> Manifest:
+def save(
+    model: nn.Module,
+    path: str | os.PathLike[str],
+    *,
+    overwrite: bool = False,
+    allow_unchecked: Sequence[str] = (),
+) -> Manifest:
     """Write ``model`` as a checkpoint directory at ``path`` and return its manifest.
 
     Refuses (:class:`~arah.errors.CheckpointError`) when :func:`arah.audit` finds
-    unauthored tensors, when :func:`arah.drift` reports any drift, when a tensor name falls
-    outside the key grammar (dot-separated ``[A-Za-z0-9_]`` segments), and when ``path``
-    exists, unless ``overwrite=True`` and it is a checkpoint directory. See the module
-    docstring for the atomic write, the path policy and the memory profile.
+    unauthored tensors, or unchecked state (non-persistent buffers without a record, plain
+    tensor attributes, tensors in list/tuple/dict attributes: they affect ``forward`` but
+    a checkpoint cannot hold them) whose name is not listed in ``allow_unchecked``; when
+    ``allow_unchecked`` names something that is not unchecked state; when a tensor name
+    falls outside the key grammar (dot-separated ``[A-Za-z0-9_]`` segments); and when
+    ``path`` exists, unless ``overwrite=True`` and it is a checkpoint directory. Drift
+    (:func:`arah.drift`) raises :class:`~arah.errors.DriftError`. Every allowed name is
+    recorded in the manifest's ``unchecked_allowed``, so the checkpoint says what it does
+    not cover. See the module docstring for the atomic write, the path policy and the
+    memory profile.
     """
     model = _unwrap(model)
     if type(overwrite) is not bool:
         raise CheckpointError(f"overwrite must be a bool, got {overwrite!r}")
+    if isinstance(allow_unchecked, str | bytes) or not isinstance(allow_unchecked, Sequence):
+        raise CheckpointError(
+            f"allow_unchecked must be a sequence of names, got {type(allow_unchecked).__name__}"
+        )
+    allowed = set()
+    for i, a in enumerate(allow_unchecked):
+        if type(a) is not str or not a:
+            raise CheckpointError(f"allow_unchecked[{i}] must be a non-empty string, got {a!r}")
+        allowed.add(a)
     target = _as_path(path)
     parent = target.parent
     if not parent.is_dir():
@@ -713,18 +763,41 @@ def save(model: nn.Module, path: str | os.PathLike[str], *, overwrite: bool = Fa
                 f"{MANIFEST_FILE} and {WEIGHTS_FILE}); refusing to delete it"
             )
     report = audit(model)
-    if not report.ok:
+    if report.unauthored:
         raise CheckpointError(
-            f"cannot save: {report.unauthored} have no recipe; author them with "
-            "arah.author(model, name, arah.weight(...) or arah.buffer(...)) first"
+            f"cannot save: {report.unauthored} have no recipe",
+            code="checkpoint.unauthored",
+            hint="author them with arah.author(model, name, arah.weight(...) or "
+            "arah.buffer(...)) first",
+        )
+    unchecked = set(report.unchecked_state)
+    refused = [n for n in report.unchecked_state if n not in allowed]
+    if refused:
+        raise CheckpointError(
+            f"cannot save: {refused} are tensors on the model with no record (unchecked "
+            "state): they can change forward() but a checkpoint does not hold them",
+            code="checkpoint.unchecked_state",
+            hint="author them with arah.buffer(...), remove them, or pass "
+            "allow_unchecked=[...] naming each one to save without them (the manifest "
+            "records the names)",
+        )
+    stale = sorted(allowed - unchecked)
+    if stale:
+        raise CheckpointError(
+            f"allow_unchecked names {stale}, which are not unchecked state of this model",
+            code="checkpoint.unchecked_state",
+            hint="list only names that arah.audit(model).unchecked_state reports",
         )
     drifted = drift(model, full=True)
     if drifted:
-        raise CheckpointError(
-            f"cannot save: tensors drift from their recipes: {drifted}. Re-author them with "
-            "arah.author, or restore what their recipes write, then save"
+        raise DriftError(
+            f"cannot save: tensors drift from their recipes: {drifted}",
+            code="drift",
+            path=drifted[0],
+            hint="re-author them with arah.author, or restore what their recipes write, then save",
         )
     manifest_fields, entries = _save_plan(model)
+    manifest_fields["unchecked_allowed"] = tuple(sorted(allowed))
     tmp = parent / f".{target.name}.arah-tmp-{secrets.token_hex(8)}"
     try:
         os.mkdir(tmp)
@@ -801,7 +874,7 @@ def _save_plan(model: nn.Module) -> tuple[dict[str, Any], list[_Entry]]:
         "records": records,
         "imports": {dg: IMPORT_PREFIX + dg for dg in sorted(blobs)},
         "environment": _environment(),
-        "origin_summary": "contains-imported" if "imported" in origins else "authored",
+        "origin_summary": origin_summary(origins),
         "user_code": tuple(sorted(user_code)),
     }
     return fields, entries
@@ -995,7 +1068,9 @@ def _check_layout(f: Any, manifest: Manifest) -> None:
             )
 
 
-def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
+def load(
+    model: nn.Module, path: str | os.PathLike[str], *, budget: EvalBudget | None = None
+) -> Manifest:
     """Load the checkpoint at ``path`` into ``model`` in place; return its manifest.
 
     Strict: the model class (``module:qualname``) and every tensor's name, kind, shape,
@@ -1005,6 +1080,12 @@ def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
     into the existing tensors (devices and tensor objects are kept; ``requires_grad`` is
     restored) and the records replaced. On any failure nothing is mutated and
     :class:`~arah.errors.CheckpointError` names the offending tensor or key.
+
+    Every recipe is parsed and its static cost checked against ``budget`` (the default
+    :class:`~arah.recipe.EvalBudget` per record when None) before any is rebuilt; an
+    excessive one raises :class:`~arah.errors.BudgetError` (its ``path`` names the
+    record) and nothing is evaluated. Recipes that share an imported blob share one copy
+    of it (:class:`~arah.recipe.ImportCache`).
     """
     model = _unwrap(model)
     root = _checkpoint_dir(path)
@@ -1042,7 +1123,7 @@ def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
         f = _open_weights(root / WEIGHTS_FILE)
         with f:
             _check_layout(f, manifest)
-            plans = _check_records(f, model, manifest, groups)
+            plans = _check_records(f, model, manifest, groups, budget)
             for name, p in plans:  # every check passed: write
                 p.values = _get(f, name)
                 if digest(p.values) != manifest.records[name]["digest"]:
@@ -1058,18 +1139,24 @@ def load(model: nn.Module, path: str | os.PathLike[str]) -> Manifest:
 
 
 def _check_records(
-    f: Any, model: nn.Module, manifest: Manifest, groups: dict[str, _Group]
+    f: Any,
+    model: nn.Module,
+    manifest: Manifest,
+    groups: dict[str, _Group],
+    budget: EvalBudget | None,
 ) -> list[tuple[str, _Plan]]:
-    used: set[str] = set()
-    functions: set[str] = set()
+    """Parse and check every record (nothing is evaluated), check every record's budget,
+    then rebuild each recipe and compare it with the stored tensor."""
 
     def resolve(dg: str) -> torch.Tensor:
         key = manifest.imports.get(dg)
         if key is None:
             raise _fail("imports", f"a recipe needs imported blob {dg}, which is not listed")
-        used.add(dg)
         return _get(f, key)
 
+    blobs = ImportCache(resolve)  # recipes sharing a blob share one canonical copy
+    used: set[str] = set()
+    functions: set[str] = set()
     index = _slot_index(model)
     plans: list[tuple[str, _Plan]] = []
     for name, entry in manifest.records.items():
@@ -1084,7 +1171,7 @@ def _check_records(
                 f"{entry['digest']}; {WEIGHTS_FILE} or the manifest was modified",
             )
         try:
-            recipe = Recipe.from_json(entry["recipe"], resolve_import=resolve)
+            recipe = Recipe.from_json(entry["recipe"], resolve_import=blobs)
         except CheckpointError:
             raise
         except ArahError as exc:
@@ -1096,24 +1183,14 @@ def _check_records(
                 f"{where}.recipe",
                 f"writes {recipe.spec.to_json()} but the tensor is {spec.to_json()}",
             )
-        try:
-            rebuilt = digest(recipe.materialize())
-        except Exception as exc:  # ArahError or anything a rebuild leaks; chained
-            raise _fail(
-                f"{where}.recipe", f"cannot be rebuilt: {type(exc).__name__}: {exc}"
-            ) from exc
-        if rebuilt != entry["digest"]:
-            note = "" if recipe.portable else f" (note: {_note(recipe)})"
-            raise _fail(
-                where,
-                f"the recipe does not reproduce the stored tensor: it rebuilds to digest "
-                f"{rebuilt}, the tensor is {entry['digest']}; the manifest recipe or the "
-                f"weights were changed{note}",
-            )
-        origin = "imported" if _is_imported(recipe) else "authored"
+        origin = origin_of(recipe)
         if origin != entry["origin"]:
             raise _fail(f"{where}.origin", f"is {entry['origin']!r} but the recipe is {origin}")
-        functions.update(_fn_key(n) for n in _nodes(recipe) if isinstance(n, FromFunction))
+        for node in _nodes(recipe):
+            if isinstance(node, Imported):
+                used.add(node.tensor_digest)
+            elif isinstance(node, FromFunction):
+                functions.add(_fn_key(node))
         claims = tuple(Claim.from_json(c) for c in entry["claims"])  # validated by Manifest
         basis, citation, derivation = _check_basis(
             entry["basis"], entry["citation"], entry["derivation"]
@@ -1135,6 +1212,7 @@ def _check_records(
         except ArahError as exc:
             raise _fail(where, str(exc)) from None
         p.requires_grad = schema["requires_grad"]
+        p.budget = budget
         plans.append((name, p))
     if used != set(manifest.imports):
         raise _fail("imports", f"blobs no recipe uses: {sorted(set(manifest.imports) - used)}")
@@ -1143,6 +1221,24 @@ def _check_records(
             "user_code",
             f"lists {list(manifest.user_code)} but the recipes use {sorted(functions)}",
         )
+    for name, p in plans:  # every budget before any rebuild
+        p.recipe.check_budget(budget, what=f"records[{name!r}].recipe")
+    for name, p in plans:
+        expected = manifest.records[name]["digest"]
+        try:
+            rebuilt = digest(p.recipe.materialize(budget=budget))
+        except Exception as exc:  # ArahError or anything a rebuild leaks; chained
+            raise _fail(
+                f"records[{name!r}].recipe", f"cannot be rebuilt: {type(exc).__name__}: {exc}"
+            ) from exc
+        if rebuilt != expected:
+            note = "" if p.recipe.portable else f" (note: {_note(p.recipe)})"
+            raise _fail(
+                f"records[{name!r}]",
+                f"the recipe does not reproduce the stored tensor: it rebuilds to digest "
+                f"{rebuilt}, the tensor is {expected}; the manifest recipe or the "
+                f"weights were changed{note}",
+            )
     return plans
 
 
@@ -1180,22 +1276,27 @@ class VerifyReport:
         return not self.mismatched
 
 
-def verify(model: nn.Module) -> VerifyReport:
+def verify(model: nn.Module, *, budget: EvalBudget | None = None) -> VerifyReport:
     """Rebuild every record of ``model`` and compare digests with the live tensors.
 
     Unlike :func:`arah.drift`, which trusts each record's stored digest, this re-runs every
     recipe. It mutates nothing (not even drift baselines). Memory: one rebuilt tensor at a
-    time.
+    time. Every record's static cost is checked against ``budget`` (the default
+    :class:`~arah.recipe.EvalBudget` when None) before any recipe is rebuilt; an excessive
+    one raises :class:`~arah.errors.BudgetError`.
     """
+    sites = list(_record_sites(model))
+    for name, _, _, rec in sites:
+        rec.recipe.check_budget(budget, what=f"record {name!r}")
     mismatched: list[str] = []
     not_portable: list[str] = []
     notes: dict[str, str] = {}
-    for name, owner, local, rec in _record_sites(model):
+    for name, owner, local, rec in sites:
         recipe = rec.recipe
         if not recipe.portable and name not in not_portable:
             not_portable.append(name)
         t = _live(owner, local, rec)
-        same = t is not None and digest(recipe.materialize()) == digest(t)
+        same = t is not None and digest(recipe.materialize(budget=budget)) == digest(t)
         if not same and name not in mismatched:
             mismatched.append(name)
             if not recipe.portable:

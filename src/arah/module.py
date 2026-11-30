@@ -21,7 +21,7 @@ from __future__ import annotations
 import enum
 import sys
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
@@ -31,7 +31,7 @@ from torch import nn
 from arah import tensor_id
 from arah.claims import Claim
 from arah.errors import AuthoringError, RecipeError
-from arah.recipe import Construction, Imported, Recipe
+from arah.recipe import Construction, EvalBudget, Imported, Recipe
 from arah.tensor_id import TensorSpec, digest, dtype_name
 
 __all__ = [
@@ -50,6 +50,8 @@ __all__ = [
     "author",
     "buffer",
     "install_record",
+    "origin_of",
+    "origin_summary",
     "records",
     "weight",
 ]
@@ -58,11 +60,11 @@ UNSPECIFIED_AUTHOR = "unspecified"
 """Default ``author``: a quick sketch stays one call, and :func:`audit` lists it."""
 
 Kind = Literal["parameter", "buffer"]
-Origin = Literal["authored", "imported"]
+Origin = Literal["authored", "computed", "imported"]
 
 _RECORDS = "_arah_records"
 _KINDS = ("parameter", "buffer")
-_ORIGINS = ("authored", "imported")
+_ORIGINS = ("authored", "computed", "imported")
 
 
 class Basis(enum.StrEnum):
@@ -143,6 +145,28 @@ def _is_imported(recipe: Recipe) -> bool:
     return False
 
 
+def origin_of(recipe: Recipe) -> Origin:
+    """``imported`` if any node is ``imported``, else ``computed`` if any node runs user code
+    (``from_function``), else ``authored``. Imported wins over computed."""
+    if _is_imported(recipe):
+        return "imported"
+    return "computed" if "user_code" in recipe.flags else "authored"
+
+
+def origin_summary(origins: Iterable[str]) -> str:
+    """``"authored"`` iff every origin is authored (or there are none), else
+    ``"contains-computed"``, ``"contains-imported"`` or ``"contains-computed-and-imported"``."""
+    present = set(origins)
+    computed, imported = "computed" in present, "imported" in present
+    if computed and imported:
+        return "contains-computed-and-imported"
+    if imported:
+        return "contains-imported"
+    if computed:
+        return "contains-computed"
+    return "authored"
+
+
 # --------------------------------------------------------------------------- declarations
 
 
@@ -156,6 +180,16 @@ class _Decl:
     dtype: torch.dtype | None
     """The dtype as passed (None: not given; a Recipe source fixes it). :func:`author` takes
     the existing tensor's dtype only when this is None."""
+    budget: EvalBudget | None
+    """The evaluation budget for materializing (None: the default budget)."""
+
+
+def _check_budget(budget: object) -> EvalBudget | None:
+    if budget is not None and not isinstance(budget, EvalBudget):
+        raise AuthoringError(
+            f"budget must be an arah.recipe.EvalBudget or None, got {type(budget).__name__}"
+        )
+    return budget
 
 
 @dataclass(frozen=True)
@@ -239,6 +273,7 @@ def weight(
     citation: str | None = None,
     derivation: str | None = None,
     requires_grad: bool = True,
+    budget: EvalBudget | None = None,
 ) -> WeightDecl:
     """Declare a parameter written by ``source``.
 
@@ -246,9 +281,12 @@ def weight(
     ``shape`` is needed only for shape-free constructions such as ``zeros()``. A
     :class:`~arah.recipe.Recipe` source keeps its own spec, ``why`` and ``author``:
     conflicting arguments raise. ``basis`` says where the values come from (see
-    :class:`Basis`). Raises :class:`~arah.errors.AuthoringError` on any invalid input.
+    :class:`Basis`). ``budget`` bounds materializing it (see :class:`~arah.recipe.EvalBudget`;
+    None is the default budget). Raises :class:`~arah.errors.AuthoringError` on any invalid
+    input, and :class:`~arah.errors.BudgetError` when the recipe exceeds its budget.
     """
     fields = _build(source, why, author, dtype, shape, claims, basis, citation, derivation)
+    fields["budget"] = _check_budget(budget)
     if type(requires_grad) is not bool:
         raise AuthoringError(f"requires_grad must be a bool, got {requires_grad!r}")
     spec_dtype = fields["recipe"].spec.dtype
@@ -272,6 +310,7 @@ def buffer(
     citation: str | None = None,
     derivation: str | None = None,
     persistent: bool = True,
+    budget: EvalBudget | None = None,
 ) -> BufferDecl:
     """Declare a buffer written by ``source``; arguments as :func:`weight`.
 
@@ -279,6 +318,7 @@ def buffer(
     from its recipe).
     """
     fields = _build(source, why, author, dtype, shape, claims, basis, citation, derivation)
+    fields["budget"] = _check_budget(budget)
     if type(persistent) is not bool:
         raise AuthoringError(f"persistent must be a bool, got {persistent!r}")
     return BufferDecl(**fields, persistent=persistent)
@@ -396,7 +436,7 @@ def _make_record(
         basis=basis,
         citation=citation,
         derivation=derivation,
-        origin="imported" if _is_imported(recipe) else "authored",
+        origin=origin_of(recipe),
         digest=value_digest,
         version=t._version,
         data_ptr=t.data_ptr(),
@@ -446,6 +486,7 @@ class _Plan:
     aliases: list[tuple[nn.Module, str]]
     requires_grad: bool | None = None
     values: torch.Tensor | None = None
+    budget: EvalBudget | None = None
 
 
 def _plan(
@@ -497,7 +538,7 @@ def _plan(
 
 def _commit(p: _Plan) -> WeightRecord:
     """Write a planned (and materialized) value in place, record it, drop alias records."""
-    values = p.values if p.values is not None else p.recipe.materialize()
+    values = p.values if p.values is not None else p.recipe.materialize(budget=p.budget)
     with torch.no_grad():
         p.t.copy_(values)
     rec = _make_record(
@@ -524,6 +565,7 @@ def install_record(
     derivation: str | None = None,
     *,
     root: nn.Module,
+    budget: EvalBudget | None = None,
 ) -> WeightRecord:
     """Write ``recipe`` into ``owner``'s existing ``local_name`` in place and record it.
 
@@ -536,7 +578,8 @@ def install_record(
     record: the records of every other slot under ``root`` holding the same object are
     dropped. ``owner`` must be ``root`` or one of its submodules, else
     :class:`~arah.errors.AuthoringError`. Each call walks ``root`` once (O(model)); to
-    write many tensors use the batch form of :func:`author`.
+    write many tensors use the batch form of :func:`author`. ``budget`` bounds materializing
+    the recipe (None: the default :class:`~arah.recipe.EvalBudget`).
     """
     root = _unwrap(root)
     p = _plan(
@@ -551,6 +594,7 @@ def install_record(
         citation,
         derivation,
     )
+    p.budget = _check_budget(budget)
     return _commit(p)
 
 
@@ -643,6 +687,7 @@ def _plan_decl(
     )
     if isinstance(decl, WeightDecl):
         p.requires_grad = decl.requires_grad
+    p.budget = decl.budget
     return p
 
 
@@ -704,7 +749,7 @@ def author(
         seen[id(p.t)] = n
         plans.append(p)
     for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
-        p.values = p.recipe.materialize()
+        p.values = p.recipe.materialize(budget=p.budget)
     for p in plans:
         _commit(p)
         p.values = None
@@ -728,8 +773,12 @@ class Module(nn.Module):
     :func:`arah.drift.drift` then checks) or arah's checkpoint loader, which re-installs
     records.
 
-    "Zero training" is measured, not asserted: a model is written and unchanged exactly
-    when ``audit(model).ok and drift(model) == []``.
+    "Zero training" is measured, not asserted, for the state arah can see:
+    ``audit(model).ok`` (every parameter and buffer is authored and no other tensor state
+    sits on the modules) and ``drift(model) == []`` (every value is still what its recipe
+    wrote). arah cannot see numbers written into ``forward`` code, tensors nested deeper
+    than one container level, or state kept outside the modules, so this is evidence of
+    zero training, not a proof.
     """
 
     _arah_records: dict[str, WeightRecord]
@@ -783,7 +832,7 @@ class Module(nn.Module):
             raise AuthoringError(
                 f"cannot declare {name!r} before Module.__init__ ran; call super().__init__() first"
             )
-        values = decl.recipe.materialize()
+        values = decl.recipe.materialize(budget=decl.budget)
         value_digest = digest(values)
         # Free the name the way nn.Module does for a new parameter (drop any old parameter,
         # buffer, submodule or plain attribute), then register.
@@ -899,14 +948,17 @@ class AuditReport:
       so a rebuild is not guaranteed bit-identical everywhere;
     * ``non_finite``: floating tensors whose live values hold an inf or NaN (meta tensors,
       which have no values, are skipped);
-    * ``origins``: ``authored`` or ``imported`` per record;
+    * ``origins``: ``authored``, ``computed`` (user code) or ``imported`` per record (see
+      :func:`origin_of`);
     * ``basis_counts`` and ``author_choice``: records per :class:`Basis`, and the names of
       the ``author_choice`` ones;
     * ``dead_overlays``: overlay indices fully shadowed by later overlays, per record;
     * ``dead_overlays_unknown``: records whose overlays are too complex to analyse exactly
       (:meth:`~arah.recipe.Recipe.shadowed_fully` refused); their dead overlays are unknown.
 
-    ``ok`` is True iff nothing is unauthored.
+    ``ok`` is True iff nothing is unauthored and there is no unchecked state: state that
+    affects ``forward`` without a record must not pass. :func:`arah.save` refuses unchecked
+    state unless each name is listed in ``allow_unchecked=`` (recorded in the manifest).
     """
 
     unauthored: list[str]
@@ -923,8 +975,8 @@ class AuditReport:
 
     @property
     def ok(self) -> bool:
-        """True iff every parameter and persistent buffer is authored."""
-        return not self.unauthored
+        """True iff every parameter and buffer is authored and nothing is unchecked."""
+        return not self.unauthored and not self.unchecked_state
 
     def summary(self) -> str:
         """A short, stable, line-oriented text summary (for people and LLM authors).
@@ -936,6 +988,7 @@ class AuditReport:
         """
         n_auth = len(self.origins)
         imported = [k for k, v in self.origins.items() if v == "imported"]
+        computed = [k for k, v in self.origins.items() if v == "computed"]
         consts = _cap(
             [
                 f"{k}({len(v)})=[{_cap([repr(x) for x in v], SUMMARY_MAX_VALUES)}]"
@@ -955,13 +1008,15 @@ class AuditReport:
         basis = " ".join(f"{b.value}={self.basis_counts.get(b.value, 0)}" for b in Basis)
         lines = [
             f"arah audit: {'ok' if self.ok else 'NOT OK'}",
-            f"tensors: {n_auth} authored, {len(self.unauthored)} unauthored",
+            f"tensors: {n_auth} recorded, {len(self.unauthored)} unauthored",
             f"unauthored: {_names(self.unauthored)}",
             f"unchecked_state: {_names(self.unchecked_state)}",
             f"unspecified_author: {_names(self.unspecified_author)}",
             f"basis: {basis}",
             f"author_choice: {_names(self.author_choice)}",
-            f"origins: authored={n_auth - len(imported)} imported={len(imported)}",
+            f"origins: authored={n_auth - len(imported) - len(computed)} "
+            f"computed={len(computed)} imported={len(imported)}",
+            f"computed: {_names(computed)}",
             f"imported: {_names(imported)}",
             f"not_portable: {_names(self.not_portable)}",
             f"non_finite: {_names(self.non_finite)}",
