@@ -123,6 +123,7 @@ from arah.store.objects import (
     TreeObject,
     VerifierOutcome,
     build_trees,
+    check_extensions,
 )
 from arah.store.repo import AUTHOR_MAX, MESSAGE_MAX, Store
 
@@ -1214,6 +1215,10 @@ def edit(
         extensions = {}
     elif not isinstance(extensions, Mapping):
         raise _invalid(f"extensions must be a mapping or None, got {type(extensions).__name__}")
+    try:
+        check_extensions(extensions)
+    except StoreError as e:
+        raise _invalid(str(e), e.path) from None
     if not callable(clock):
         raise _invalid("clock must be callable")
     return Transaction(

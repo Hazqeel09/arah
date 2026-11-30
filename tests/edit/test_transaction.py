@@ -39,6 +39,7 @@ from arah.errors import (
 from arah.recipe import from_function as from_fn
 from arah.recipe import full, imported, zeros
 from arah.store import Harness, Store
+from arah.store.objects import check_extensions
 from arah.store.repo import MESSAGE_MAX
 
 # --------------------------------------------------------------------------- helpers
@@ -531,12 +532,15 @@ def test_harness_and_extensions_recorded(store: Store) -> None:
 
 def test_bad_extensions_refused_before_anything_is_written(store: Store) -> None:
     m = tracked(store)
-
-    def run() -> None:
-        with m.edit("bad ext", author="a", extensions={"nodots": 1}) as tx:
-            tx.overlay("w", (0, 0), full(5.0), why="x")
-
-    assert_refused(store, m, run, "edit.invalid")
+    for bad in ({"nodots": 1}, {"a.b": object()}, {"a.b": "x" * 70_000}):
+        with pytest.raises(TransactionError) as e:
+            m.edit("bad ext", author="a", extensions=bad)  # refused when opened
+        assert e.value.code == "edit.invalid"
+        assert str(e.value.path).startswith("extensions")
+    check_extensions({"phase8.ledger": [1, 2]})
+    with pytest.raises(StoreError) as err:
+        check_extensions({"Bad.Key": 1})
+    assert err.value.code == "store.invalid"
 
 
 def test_delete_commit_changes_schema(store: Store) -> None:

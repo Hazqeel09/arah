@@ -94,6 +94,7 @@ __all__ = [
     "build_trees",
     "change_stats_problem",
     "changes_parts_problem",
+    "check_extensions",
     "parse_object",
 ]
 
@@ -1296,6 +1297,25 @@ def changes_parts_problem(parts: Sequence[Changes]) -> str | None:
 # --------------------------------------------------------------------------- commit
 
 
+def check_extensions(extensions: object) -> str:
+    """Check a commit's ``extensions`` and return their canonical JSON text.
+
+    A mapping of dotted namespaced keys (``[a-z0-9_]+`` segments, at least two, like
+    ``phase8.ledger``) to plain JSON data, at most :data:`JSON_MAX_DEPTH` deep and
+    :data:`EXTENSIONS_MAX_BYTES` canonical bytes. Raises :class:`~arah.errors.StoreError`
+    (``store.invalid``, ``path`` starting with ``extensions``). :class:`Commit` uses it, and a
+    transaction calls it when it is opened, before anything is applied."""
+    ext = dict(_mapping(extensions, "extensions"))
+    for k in ext:
+        if not isinstance(k, str) or not _EXT_KEY_RE.fullmatch(k):
+            raise _bad(
+                "extensions",
+                f"key {k!r:.80} must be a dotted namespaced key like 'phase8.ledger' "
+                "([a-z0-9_]+ segments, at least two)",
+            )
+    return _json_text(ext, "extensions", JSON_MAX_DEPTH, EXTENSIONS_MAX_BYTES)
+
+
 def _changes_ids(changes: object) -> tuple[str, ...]:
     ids = tuple(_hex64(c, "changes") for c in _seq(changes, "changes"))
     if len(ids) > CHANGES_MAX_PARTS:
@@ -1446,16 +1466,7 @@ class Commit(_Content):
             for n in _seq(unchecked_allowed, "unchecked_allowed")
         )
         set_(self, "unchecked_allowed", _sorted_unique(unchecked, "unchecked_allowed"))
-        ext = dict(_mapping(extensions, "extensions"))
-        for k in ext:
-            if not isinstance(k, str) or not _EXT_KEY_RE.fullmatch(k):
-                raise _bad(
-                    "extensions",
-                    f"key {k!r:.80} must be a dotted namespaced key like 'phase8.ledger' "
-                    "([a-z0-9_]+ segments, at least two)",
-                )
-        text = _json_text(ext, "extensions", JSON_MAX_DEPTH, EXTENSIONS_MAX_BYTES)
-        set_(self, "extensions_json", text)
+        set_(self, "extensions_json", check_extensions(extensions))
         self._seal()
 
     @property
