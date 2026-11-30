@@ -12,7 +12,10 @@ Contracts every construction obeys:
 * **Evaluation.** :meth:`Construction.evaluate` (not overridable) checks the shape, calls
   the subclass's ``_evaluate`` and verifies the result is exactly that shape, float64, CPU,
   contiguous and not requiring grad. Only exact elementwise/indexing ops are used
-  (no matmul, no reductions), so values are bit-identical on every machine.
+  (no matmul, no reductions), so values are bit-identical on every machine. The exceptions
+  are flagged per kind: ``transcendental`` kinds use the platform math library and
+  ``user_code`` kinds run user functions; a rebuild is guaranteed bit-exact only for trees
+  with neither flag (:attr:`Construction.rebuild_bit_exact`).
 * **Equality.** Two constructions are equal iff their canonical JSON is identical: equal
   structure and bit-identical floats (``0.0 != -0.0``; every NaN equals every NaN, matching
   the canonical JSON NaN policy). Constructions are hashable.
@@ -303,6 +306,9 @@ class Construction(ABC):
 
     kind: ClassVar[str]
     transcendental: ClassVar[bool] = False
+    """True for kinds whose values come from the platform math library (cos, sin...)."""
+    user_code: ClassVar[bool] = False
+    """True for kinds whose values come from user code arah cannot vouch for."""
 
     # ---- generic hooks (not for subclasses to override)
 
@@ -318,8 +324,8 @@ class Construction(ABC):
         if own is not None and not getattr(own, "_arah_wrapped", False):
 
             @functools.wraps(own)
-            def post_init(self: Construction) -> None:
-                own(self)
+            def post_init(self: Construction, *init_vars: Any) -> None:
+                own(self, *init_vars)  # dataclass InitVars arrive positionally
                 _validate_tree(self)
 
             post_init._arah_wrapped = True  # type: ignore[attr-defined]
@@ -370,6 +376,41 @@ class Construction(ABC):
     def children(self) -> tuple[Construction, ...]:
         """Direct sub-constructions in field order (tuple/list fields are flattened)."""
         return tuple(c for _, c in self._child_fields())
+
+    def _tree_flags(self) -> tuple[bool, bool]:
+        cached = self.__dict__.get("_arah_flags")
+        if cached is None:
+            trans, user = False, False
+            todo: list[Construction] = [self]
+            while todo:  # iterative: bounded by MAX_NODES, no recursion
+                node = todo.pop()
+                trans = trans or node.transcendental
+                user = user or node.user_code
+                todo.extend(node.children())
+            cached = (trans, user)
+            object.__setattr__(self, "_arah_flags", cached)
+        return (bool(cached[0]), bool(cached[1]))
+
+    @property
+    def contains_transcendental(self) -> bool:
+        """True if any node in the tree is ``transcendental`` (platform libm may differ)."""
+        return self._tree_flags()[0]
+
+    @property
+    def contains_user_code(self) -> bool:
+        """True if any node in the tree is ``user_code`` (arah gives no value guarantee)."""
+        return self._tree_flags()[1]
+
+    @property
+    def rebuild_bit_exact(self) -> bool:
+        """True if re-evaluating this tree anywhere is guaranteed bit-identical.
+
+        Only trees with neither flag carry the guarantee: ``transcendental`` values depend on
+        the platform's math library (they may differ in the last bit across machines or torch
+        builds), and ``user_code`` values depend on user functions arah cannot vouch for.
+        """
+        trans, user = self._tree_flags()
+        return not (trans or user)
 
     def free_constants(self) -> tuple[float, ...]:
         """Every authored float in the tree, pre-order (structural ints are not included)."""

@@ -44,7 +44,15 @@ from arah.recipe.elementary import (
     permutation,
     zeros,
 )
-from arah.recipe.external import FromFunction, Imported, from_function, imported
+from arah.recipe.external import (
+    FromFunction,
+    Imported,
+    from_function,
+    imported,
+    register_function,
+    registered_functions,
+    weight_function,
+)
 
 __all__ = [
     "LITERAL_MAX_ELEMENTS",
@@ -86,7 +94,10 @@ __all__ = [
     "one_hot",
     "permutation",
     "register",
+    "register_function",
+    "registered_functions",
     "registered_kinds",
     "to_json",
+    "weight_function",
     "zeros",
 ]

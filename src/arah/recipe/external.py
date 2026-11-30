@@ -1,8 +1,10 @@
 """External constructions: values produced by user code or imported from outside arah.
 
-* :func:`from_function` calls a module-level function the user installed, identified by
-  ``module`` + ``qualname`` and pinned by the SHA-256 of its source. Nothing executable is
-  ever stored: deserialization re-imports the function and refuses it if its source changed.
+* :func:`from_function` calls a module-level function the user registered with
+  :func:`weight_function`, identified by ``module:qualname`` and pinned by the SHA-256 of
+  its source. Nothing executable is ever stored, and deserialization is default-deny: it
+  looks the name up in this process's registry only and never imports or runs anything a
+  JSON document names.
 * :func:`imported` pins an existing tensor by its digest. Serialization stores only the
   digest, spec and a provenance string; the bytes come back through ``resolve_import``.
 """
@@ -11,12 +13,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib
 import inspect
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import Any, ClassVar
 
 import numpy as np
@@ -24,7 +25,7 @@ import torch
 
 from arah import tensor_id
 from arah._canonical import canonical_dumps
-from arah.errors import CanonicalFormError, CanonicalTypeError, RecipeError
+from arah.errors import ArahError, CanonicalFormError, CanonicalTypeError, RecipeError
 from arah.recipe.base import (
     Construction,
     FieldError,
@@ -41,6 +42,9 @@ __all__ = [
     "Imported",
     "from_function",
     "imported",
+    "register_function",
+    "registered_functions",
+    "weight_function",
 ]
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -123,38 +127,91 @@ def _source_sha256(fn: Callable[..., Any], name: str) -> str:
     return hashlib.sha256(src.encode("utf-8")).hexdigest()
 
 
-def _resolve(module: str, qualname: str) -> Any:
-    """Import ``module`` and walk ``qualname``; raise RecipeError if anything is missing."""
-    try:
-        obj: Any = importlib.import_module(module)
-    except ImportError as e:
+# key "module:qualname" -> (function, source_sha256). Process-wide and default-deny: the
+# only functions a recipe can name are ones this process registered by importing them.
+_FUNCTIONS: dict[str, tuple[Callable[..., Any], str]] = {}
+
+
+def _check_pinnable(fn: object) -> tuple[str, str]:
+    """Return ``(module, qualname)`` of a plain module-level function, or raise RecipeError."""
+    if not inspect.isfunction(fn):
         raise RecipeError(
-            f"cannot import module {module!r} for from_function: {e}; install it so it is "
-            "importable"
-        ) from None
-    for part in qualname.split("."):
-        try:
-            obj = getattr(obj, part)
-        except AttributeError:
+            f"weight functions must be plain Python functions defined at module level; "
+            f"{fn!r} is a {type(fn).__name__} with no readable source"
+        )
+    module, qualname = fn.__module__, fn.__qualname__
+    name = f"{module}:{qualname}"
+    if fn.__name__ == "<lambda>":
+        raise RecipeError(f"cannot pin a lambda ({name}) as a weight function; use a def")
+    if "<locals>" in qualname:
+        raise RecipeError(
+            f"cannot pin {name}: it is defined inside a function (<locals>); move it to "
+            "module level"
+        )
+    if module in (None, "__main__"):
+        raise RecipeError(
+            f"cannot pin {name}: functions in __main__ are not part of an importable module; "
+            "move it into a module"
+        )
+    return module, qualname
+
+
+def weight_function[F: Callable[..., Any]](fn: F) -> F:
+    """Decorator registering ``fn`` so :func:`from_function` recipes may name it.
+
+    Records ``fn`` under ``"module:qualname"`` with the SHA-256 of its source in a
+    process-wide registry. Registering the same function again is a no-op; registering a
+    different function object, or the same one with a different source hash, under an
+    existing key raises :class:`~arah.errors.RecipeError`. Loading a recipe only ever looks
+    names up in this registry, so the module defining ``fn`` must be imported first.
+    """
+    module, qualname = _check_pinnable(fn)
+    key = f"{module}:{qualname}"
+    sha = _source_sha256(fn, key)
+    existing = _FUNCTIONS.get(key)
+    if existing is not None:
+        if existing[0] is not fn or existing[1] != sha:
             raise RecipeError(
-                f"module {module!r} has no attribute path {qualname!r} (missing {part!r})"
-            ) from None
-    return obj
+                f"weight function {key} is already registered with a different function "
+                f"object or source (registered sha256 {existing[1]}, new {sha}); a name can "
+                "be registered once per process"
+            )
+        return fn
+    _FUNCTIONS[key] = (fn, sha)
+    return fn
+
+
+register_function = weight_function
+"""Alias of :func:`weight_function`."""
+
+
+def registered_functions() -> tuple[str, ...]:
+    """Every registered weight function key (``"module:qualname"``), sorted."""
+    return tuple(sorted(_FUNCTIONS))
 
 
 @register
 @dataclass(frozen=True, eq=False)
 class FromFunction(Construction):
-    """The tensor returned by a user's module-level function ``fn(shape, **kwargs)``.
+    """The tensor returned by a registered user function ``fn(shape, **kwargs)``.
 
-    ``fn`` must be a plain Python function reachable by import as ``fn.__module__`` +
-    ``fn.__qualname__`` (no lambdas, closures, ``__main__`` functions or builtins), and its
-    source is pinned by SHA-256. ``kwargs`` must be canonical-JSON data. ``fn`` must return
-    a float64 CPU tensor of exactly ``shape`` without grad; it is copied (contiguous) and its
-    NaNs canonicalized. JSON: ``{"module", "qualname", "source_sha256", "shape", "kwargs"}``.
+    ``fn`` must be decorated with :func:`weight_function` (a plain module-level function:
+    no lambdas, closures, ``__main__`` functions or builtins). ``kwargs`` must be
+    canonical-JSON data. ``fn`` must return a float64 CPU tensor of exactly ``shape``
+    without grad; it is copied (contiguous) and its NaNs canonicalized.
+    JSON: ``{"module", "qualname", "source_sha256", "shape", "kwargs"}``.
 
-    ``user_code`` marks constructions that run user code when evaluated, so reports can
-    flag them; arah never stores or executes anything but the installed function.
+    Loading is default-deny: :func:`~arah.recipe.base.from_json` resolves
+    ``module:qualname`` in the process registry only, never by import, and refuses a
+    registered function whose source hash differs from the recorded one.
+
+    The source hash is a drift guard, not a proof of identical values. It covers only the
+    text ``inspect.getsource`` returns for ``fn`` itself: it does not cover helpers or
+    globals ``fn`` calls or reads, the bodies of decorators wrapping it, or the versions of
+    libraries it depends on (torch included), and it hashes the file on disk, which can
+    differ from the code actually running if the file was edited after import. That is why
+    the kind is ``user_code``: rebuilds of trees containing it carry no bit-exactness
+    guarantee.
     """
 
     kind: ClassVar[str] = "from_function"
@@ -165,42 +222,19 @@ class FromFunction(Construction):
 
     def __post_init__(self) -> None:
         fn = self.fn
-        if not inspect.isfunction(fn):
-            raise FieldError(
-                "fn",
-                f"from_function needs a plain Python function defined at module level; "
-                f"{fn!r} is a {type(fn).__name__} with no importable source",
-            )
-        module, qualname = fn.__module__, fn.__qualname__
-        name = f"{module}.{qualname}"
-        if fn.__name__ == "<lambda>":
-            raise FieldError("fn", f"from_function cannot pin a lambda ({name}); use a def")
-        if "<locals>" in qualname:
-            raise FieldError(
-                "fn",
-                f"from_function cannot pin {name}: it is defined inside a function "
-                "(<locals>), so it cannot be re-imported; move it to module level",
-            )
-        if module in (None, "__main__"):
-            raise FieldError(
-                "fn",
-                f"from_function cannot pin {name}: functions in __main__ cannot be "
-                "re-imported; move it into an installed module",
-            )
         try:
-            resolved = _resolve(module, qualname)
+            module, qualname = _check_pinnable(fn)
         except RecipeError as e:
-            raise FieldError("fn", str(e)) from None
-        if resolved is not fn:
+            raise FieldError("fn", f"from_function: {e}") from None
+        name = f"{module}:{qualname}"
+        entry = _FUNCTIONS.get(name)
+        if entry is None or entry[0] is not fn:
             raise FieldError(
                 "fn",
-                f"{name} does not resolve back to this function by import; "
-                "pass the module-level function itself",
+                f"from_function needs a registered weight function; {name} is not registered: "
+                "decorate it with @arah.recipe.weight_function",
             )
-        try:
-            sha = _source_sha256(fn, name)
-        except RecipeError as e:
-            raise FieldError("fn", str(e)) from None
+        sha = entry[1]
         shape = check_shape(self.fixed_shape, "shape")
         kwargs = _check_kwargs(self.kwargs, strict=False)
         try:
@@ -221,7 +255,7 @@ class FromFunction(Construction):
 
     def _name(self) -> str:
         module, qualname, _ = self.__dict__["_fn_identity"]
-        return f"{module}.{qualname}"
+        return f"{module}:{qualname}"
 
     def _shape(self, expected: Shape | None) -> Shape | None:
         return self.fixed_shape
@@ -272,24 +306,21 @@ class FromFunction(Construction):
             kwargs = _check_kwargs(r.raw("kwargs"), strict=True)
         except FieldError as e:
             raise r.error(e.field, str(e)) from None
-        module, qualname = strs["module"], strs["qualname"]
-        name = f"{module}.{qualname}"
-        try:
-            fn = _resolve(module, qualname)
-        except RecipeError as e:
-            raise r.error("qualname", str(e)) from None
-        if not inspect.isfunction(fn):
-            raise r.error("qualname", f"{name} is a {type(fn).__name__}, not a function")
-        try:
-            actual = _source_sha256(fn, name)
-        except RecipeError as e:
-            raise r.error("qualname", str(e)) from None
+        name = f"{strs['module']}:{strs['qualname']}"
+        entry = _FUNCTIONS.get(name)  # registry only: never import what a document names
+        if entry is None:
+            raise r.error(
+                "qualname",
+                f"function {name} is not registered in this process; import the module that "
+                "defines it (decorated with @weight_function) before loading",
+            )
+        fn, actual = entry
         expected = strs["source_sha256"]
         if actual != expected:
             raise r.error(
                 "source_sha256",
                 f"source of {name} changed: the recipe pins source_sha256 {expected} but the "
-                f"installed function hashes to {actual}; restore the original function or "
+                f"registered function hashes to {actual}; restore the original function or "
                 "re-author the recipe",
             )
         return {"fn": fn, "fixed_shape": tuple(shape), "kwargs": kwargs}
@@ -313,47 +344,95 @@ def _check_source(source: object) -> str:
     return source
 
 
+def _canonical_nan(dtype: torch.dtype) -> torch.Tensor:
+    """The project's canonical NaN (``0x7ff8000000000000``) cast to ``dtype`` (0-d)."""
+    return torch.tensor(math.nan, dtype=torch.float64).to(dtype)
+
+
+def _check_exact(t: torch.Tensor, what: str) -> None:
+    """Raise unless every value of ``t`` converts to float64 exactly."""
+    if t.is_complex():
+        raise RecipeError(
+            f"{what} is {t.dtype}: complex tensors cannot be recipe values (recipes are "
+            "real-valued); import the real and imaginary parts separately"
+        )
+    if t.dtype in _WIDE_INTS:
+        x = t.view(torch.int64)
+        big = (x >= _EXACT_INT_LIMIT) | (x <= -_EXACT_INT_LIMIT)
+        if t.dtype != torch.int64:  # uint64 above 2**63 views as negative
+            big = big | (x < 0)
+        if bool(big.any()):
+            raise RecipeError(
+                f"{what} is {t.dtype} with values |v| >= 2**53, which float64 cannot "
+                "represent exactly; rescale or split it first"
+            )
+
+
 def _stored_copy(tensor: object) -> torch.Tensor:
+    """A private canonical copy: detached, CPU, contiguous, exact-checked, canonical NaNs."""
     if not isinstance(tensor, torch.Tensor):
-        raise FieldError("tensor", f"imported needs a torch.Tensor, got {type(tensor).__name__}")
+        raise RecipeError(f"imported needs a torch.Tensor, got {type(tensor).__name__}")
     if tensor.layout != torch.strided:
-        raise FieldError("tensor", f"cannot import a {tensor.layout} tensor; use .to_dense()")
+        raise RecipeError(f"cannot import a {tensor.layout} tensor; use .to_dense()")
     if tensor.device.type == "meta":
-        raise FieldError("tensor", "cannot import a meta tensor: it has no data")
+        raise RecipeError("cannot import a meta tensor: it has no data")
     if tensor.is_quantized:
-        raise FieldError("tensor", "cannot import a quantized tensor; dequantize it first")
+        raise RecipeError("cannot import a quantized tensor; dequantize it first")
     t = tensor.detach().cpu().clone(memory_format=torch.contiguous_format)
-    return t.resolve_conj().resolve_neg()
+    t = t.resolve_conj().resolve_neg()
+    tensor_id.dtype_name(t.dtype)  # supported dtypes only
+    _check_exact(t, "imported tensor")
+    if t.is_floating_point():
+        nan = t.isnan()
+        if bool(nan.any()):
+            t = torch.where(nan, _canonical_nan(t.dtype), t).contiguous()
+    return t
 
 
 @register
 @dataclass(frozen=True, eq=False)
 class Imported(Construction):
-    """An existing tensor pinned by digest (held in memory as a detached CPU copy).
+    """An existing tensor pinned by digest, held privately as a detached CPU copy.
+
+    The constructor takes the tensor as ``data`` (an init-only argument, not a field) and
+    keeps its own copy; :attr:`tensor` returns a fresh clone, so neither the caller's
+    original nor any returned tensor can change the construction.
+
+    The copy is canonical: every NaN becomes the project's canonical NaN (``0x7ff8...``
+    cast to the tensor's dtype), matching the arah NaN rule, and the digest identifies that
+    canonicalized tensor (so a tensor with NaN payloads imports under the digest of its
+    canonical form). Complex tensors and 64-bit integers with any ``|v| >= 2**53`` are
+    rejected at construction because they cannot be evaluated exactly.
 
     JSON: ``{"digest", "spec", "source"}`` only; :func:`~arah.recipe.base.from_json` needs
-    ``resolve_import`` to fetch the bytes and verifies their digest and spec. Equality and
-    hashing follow the digest. :meth:`evaluate` converts exactly to float64: every float dtype
-    (float8 through float64) and bool always; integers only when every ``|v| < 2**53``;
-    complex raises. :attr:`spec` keeps the original dtype for the final cast.
-    ``tensor`` is the stored copy: never mutate it.
+    ``resolve_import`` to fetch the bytes, canonicalizes them the same way and verifies
+    their spec and digest. Equality and hashing follow the digest. :meth:`evaluate` converts
+    exactly to float64; :attr:`spec` keeps the original dtype for the final cast.
     """
 
     kind: ClassVar[str] = "imported"
-    tensor: torch.Tensor = field(repr=False)
+    data: InitVar[torch.Tensor]
     source: str
 
-    def __post_init__(self) -> None:
-        t = _stored_copy(self.tensor)
-        source = _check_source(self.source)
+    def __post_init__(self, data: torch.Tensor) -> None:
         try:
+            t = _stored_copy(data)
             spec = TensorSpec(tuple(t.shape), t.dtype)
             dg = tensor_id.digest(t)
         except RecipeError as e:
             raise FieldError("tensor", str(e)) from None
-        object.__setattr__(self, "tensor", t)
-        object.__setattr__(self, "source", source)
+        object.__setattr__(self, "source", _check_source(self.source))
+        object.__setattr__(self, "_imported_tensor", t)
         object.__setattr__(self, "_imported_pin", (dg, spec))
+
+    def _stored(self) -> torch.Tensor:
+        t: torch.Tensor = self.__dict__["_imported_tensor"]
+        return t
+
+    @property
+    def tensor(self) -> torch.Tensor:
+        """A clone of the stored (canonical) tensor in its original dtype."""
+        return self._stored().clone()
 
     @property
     def spec(self) -> TensorSpec:
@@ -363,7 +442,7 @@ class Imported(Construction):
 
     @property
     def tensor_digest(self) -> str:
-        """:func:`arah.tensor_id.digest` of the imported tensor."""
+        """:func:`arah.tensor_id.digest` of the canonicalized imported tensor."""
         dg: str = self.__dict__["_imported_pin"][0]
         return dg
 
@@ -371,23 +450,8 @@ class Imported(Construction):
         return self.spec.shape
 
     def _evaluate(self, shape: Shape) -> torch.Tensor:
-        t = self.tensor
-        if t.is_complex():
-            raise RecipeError(
-                f"imported tensor ({self.source}) is {t.dtype}: complex tensors cannot be "
-                "recipe values (recipes are real-valued); import the real and imaginary "
-                "parts separately"
-            )
-        if t.dtype in _WIDE_INTS:
-            x = t.view(torch.int64)
-            big = (x >= _EXACT_INT_LIMIT) | (x <= -_EXACT_INT_LIMIT)
-            if t.dtype != torch.int64:  # uint64 above 2**63 views as negative
-                big = big | (x < 0)
-            if bool(big.any()):
-                raise RecipeError(
-                    f"imported {t.dtype} tensor ({self.source}) has values with |v| >= 2**53, "
-                    "which float64 cannot represent exactly; rescale or split it first"
-                )
+        t = self._stored()
+        _check_exact(t, f"imported tensor ({self.source})")  # backstop; checked at construction
         return t.to(torch.float64, copy=True)
 
     def params(self) -> dict[str, Any]:
@@ -414,34 +478,46 @@ class Imported(Construction):
                 f"imported tensor {dg} needs tensor blob bytes to load; pass "
                 "resolve_import (digest -> torch.Tensor) to from_json",
             )
-        t = r.resolve_import(dg)
-        if not isinstance(t, torch.Tensor):
+        try:
+            raw = r.resolve_import(dg)
+        except ArahError:
+            raise
+        except Exception as e:  # the resolver is caller code; report it against the digest
             raise r.error(
-                "digest", f"resolve_import returned {type(t).__name__}, not a torch.Tensor"
+                "digest",
+                f"resolve_import failed for imported tensor {dg}: {type(e).__name__}: {e}",
+            ) from e
+        if not isinstance(raw, torch.Tensor):
+            raise r.error(
+                "digest", f"resolve_import returned {type(raw).__name__}, not a torch.Tensor"
             )
         try:
-            got = TensorSpec(tuple(t.shape), t.dtype)
+            got = TensorSpec(tuple(raw.shape), raw.dtype)
+            t = _stored_copy(raw)  # canonicalized before verifying, like the constructor
+            actual = tensor_id.digest(t)
         except RecipeError as e:
-            raise r.error("digest", f"resolve_import returned an unsupported tensor: {e}") from None
+            raise r.error("digest", f"resolve_import returned an unusable tensor: {e}") from None
         if got != spec:
             raise r.error(
                 "spec",
                 f"resolve_import returned a tensor with spec {got.to_json()} but the recipe "
                 f"pins {spec.to_json()}",
             )
-        try:
-            actual = tensor_id.digest(t)
-        except RecipeError as e:
-            raise r.error(
-                "digest", f"resolve_import returned an undigestable tensor: {e}"
-            ) from None
         if actual != dg:
             raise r.error(
                 "digest",
-                f"resolve_import returned a tensor with digest {actual} but the recipe pins "
-                f"digest {dg}; the blob is wrong or corrupted",
+                f"resolve_import returned a tensor with digest {actual} (after NaN "
+                f"canonicalization) but the recipe pins digest {dg}; the blob is wrong or "
+                "corrupted",
             )
-        return {"tensor": t, "source": source}
+        return {"data": t, "source": source}
+
+
+# ``data`` is an InitVar, so dataclasses keep it out of fields(), repr and equality, but
+# it stays listed in __dataclass_fields__; tools that walk that mapping (pretty printers,
+# hypothesis) read the attribute, so it reads as a fresh clone, like ``tensor``. Set after
+# class creation so dataclasses does not take the property for the InitVar's default.
+setattr(Imported, "data", property(lambda self: self.tensor, doc="Alias of ``tensor``."))  # noqa: B010
 
 
 # --------------------------------------------------------------------------- factories
