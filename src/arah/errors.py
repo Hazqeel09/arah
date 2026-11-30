@@ -125,3 +125,17 @@ class RollbackError(TransactionError):
     """A failed transaction could not be rolled back (default code ``edit.rollback``)."""
 
     default_code = "edit.rollback"
+
+
+class ForwardBudgetError(BudgetError):
+    """A model was asked for more forward passes than its forward budget allows (code
+    ``budget.forward``); raised before the forward that would exceed it."""
+
+    default_code = "budget.forward"
+
+
+class RoleError(ArahError):
+    """A dataset was used in a role it was not registered for, or its role is unknown
+    (codes ``role.*``)."""
+
+    default_code = "role.error"
