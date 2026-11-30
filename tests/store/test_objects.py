@@ -22,6 +22,7 @@ from arah.store.objects import (
     CHANGES_MAX_PARTS,
     COMMIT_FORMAT,
     EMPTY_TREE_OID,
+    EXPOSURE_FORMAT,
     EXTENSIONS_MAX_BYTES,
     FORMAT_MAX_BYTES,
     GRAD_PRESENT_MAX,
@@ -34,6 +35,7 @@ from arah.store.objects import (
     Changes,
     CheckResults,
     Commit,
+    ExposureObject,
     GradientInfo,
     Harness,
     RecordObject,
@@ -449,12 +451,14 @@ def test_formats() -> None:
     assert TreeObject({}).to_json()["format"] == TREE_FORMAT
     assert commit().to_json()["format"] == COMMIT_FORMAT
     assert Changes({"w": modified()}).to_json()["format"] == CHANGES_FORMAT
+    assert ExposureObject(None, ()).to_json()["format"] == EXPOSURE_FORMAT
     mib = 1024 * 1024
     assert dict(FORMAT_MAX_BYTES) == {
         COMMIT_FORMAT: 4 * mib,
         TREE_FORMAT: 16 * mib,
         RECORD_FORMAT: 64 * mib,
         CHANGES_FORMAT: 16 * mib,
+        EXPOSURE_FORMAT: 16 * mib,
     }
     assert 64 * mib == OBJECT_MAX_BYTES
     assert TreeObject({}).oid == EMPTY_TREE_OID
