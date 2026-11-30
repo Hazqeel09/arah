@@ -40,7 +40,11 @@ Every phase below is one part of a single loop. Training has a fixed shape: data
 
 Two notes on wording:
 
-- **"Zero training"** means arah runs no gradient-descent loop. Any number estimated from data, such as a closed-form least-squares head or a calibration, is allowed. It is labelled *fitted*, never passed off as *written*, and measured like everything else.
+- **"Zero training needed"** means arah is built so that, almost always, no gradient-descent loop is needed. It does not mean arah forbids training or inference.
+  - **Inference is the main instrument.** Forward passes are how arah checks which weights and numbers are right (Phase 8b), and they are metered rather than avoided.
+  - **Numbers estimated from data are allowed.** A closed-form least-squares head or a calibration is labelled *fitted*.
+  - **Training is a supported, first-class step.** It is for the rare case where it genuinely helps: a short fine-tune of one region, or distillation. It is recorded with full provenance (optimiser, steps, data hash, seeds) and labelled *trained*, so claims stay honest.
+  - **arah-bench measures how often training is actually needed.** The aim is 99–100% of runs without it.
 - **Underfitting and overfitting become measured quantities** instead of a sweet spot found by hand. Underfitting shows up as a capacity diagnosis with growth suggestions. Overfitting shows up as the gap between practice and gate, the selection-deflated curve, and holdout markers.
 
 ### Walkthrough: "build the AI for my rambutan-picking robot"
