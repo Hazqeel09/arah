@@ -483,16 +483,63 @@ Licensing is out of scope. The project using arah owns license compliance for it
    - every candidate region already being used.
    
    The Phase-8 brief surfaces this as an explicit "capacity-limited" flag, with the suggested next actions below.
-3. **Growing without losing what works.** Function-preserving growth (Phase 7) widens or deepens a model while keeping its current behaviour exactly. It uses widen-replicate, identity blocks, masked insertion and residual rotation.
+3. **Inherit capacity first** (Phase 7). This is the primary answer to capacity, ahead of growth.
+   - In practice, inheriting a pretrained donor raised fold similarity from 0.29 to 0.86 in under an hour, with no growth step. Every result here is from the case study.
+   - The brief reports the authored-to-inherited ratio of the parameters that are actually reached, so the trade-off stays visible. In that case study, about 2×10⁻⁶ of the reached parameters were authored.
+4. **Grow without losing what works.** Function-preserving growth (Phase 7) widens or deepens a model while keeping its current behaviour exactly, using widen-replicate, identity blocks, masked insertion or residual rotation.
    - Growth is a normal edit: committed, recorded, and checked by the equivalence contract.
    - The authoring loop then continues with the added room.
-4. **Inheriting capacity instead of writing it** (Phase 7). Inheritance brings in donor modules, heads or experts, along with the capacity a pretrained model already paid for.
 5. **Sizing is an experiment, not a guess.**
    - A run can branch into size variants: the incumbent, plus grown width and grown depth.
    - Each variant gets the same budget, and arah compares them under the same gate and controls.
    - The brief reports which size won and by how much.
    - There are no scaling laws for written models yet, so arah measures where the size frontier is, task by task, instead of assuming one.
 6. **Planning ahead.** The preflight planner reports parameters per layer next to the task's input and output dimensions. It warns when a design is narrower than the information it has to carry, for example a hidden width smaller than the number of distinct classes or features it must keep apart.
+
+## Cross-cutting: lessons from a real inheritance breakthrough
+
+Case study, 2026-11-30. A downstream project built an analytical donor compiler with no training:
+- it deduplicates a 2.3 GB pretrained donor at exactly zero error;
+- quantizes 2,708 weights to per-channel INT8;
+- rebuilds a runnable model with a written scorer embedded.
+
+Measured results: disk −78%, weight VRAM −74%, peak VRAM −39%, cold load 1.85× faster. The comparison harness was matched and the parameter partition was exact.
+
+Its headline accuracy claim, however, came from a small written selector choosing among inherited candidates. That claim was underpowered and could not be checked afterwards.
+
+Each gap below is something arah would have caught. Each one now amends the phase that owns it.
+
+1. **Partition certificates for donor compilers** (Phase 7.6). A compression or deduplication result carries a certificate, not a ratio:
+   - aliases found by content hash, not by hard-coded name patterns;
+   - exact error per tensor and per module;
+   - an `unaccounted` set that must be empty.
+2. **Record every candidate's outcome, not only its signal** (amends Phase 7.3).
+   - Selections store the measured outcome of *every* candidate.
+   - They report **capture fraction** = (picked − random) / (oracle − random) against random-pick and oracle-pick arms.
+   - Without the rejected candidates' outcomes, "the selector chose better" cannot be verified later.
+3. **A new verdict for the mechanism that actually worked: "written selector over an inherited pool"** (Phase 7.9). It requires:
+   - a donor-at-matched-K ceiling, i.e. the donor given the same number of samples;
+   - a random-pick arm.
+
+   It is distinct from *elicited* and *inherited*.
+4. **Composite comparisons cannot credit one factor** (Phases 3 and 8). `arah.compare(..., factors=[...])` refuses to attribute a result to a single factor when the arms differ in several. It suggests the factorial or ablation arms that would.
+5. **Honest panel statistics** (Phases 3 and 8). Every panel mean comes with:
+   - per-item deltas and sign counts;
+   - a `mean_driven_by` field;
+   - leave-one-out sign stability;
+   - a metric floor, so two outright failures cannot average into an apparent gain.
+
+   "Underpowered" is a default verdict that fires on sample counts.
+6. **Reach tracing.** `arah.trace_reach(model, inputs)` sorts written weights into *reached*, *diagnostic-only* and *never read*.
+   - Claims that cite unreached recipes are refused.
+   - In the case study, this check would have reduced a "14 verified circuits" claim to the 4 that actually affect predictions.
+   - It is also capacity feedback. *Beyond current practice.*
+7. **Donor-aware holdouts** (Phases 3 and 7.1). Each donor records what it claims about its training data, with `donor_exposed="unknown"` as the default.
+   - Evaluation items are labelled *fresh-to-author*, not *held out*, unless donor exposure is ruled out.
+   - An **exposure ledger** counts every use of every item and blocks the label "sealed holdout" on reused items.
+8. **Claims bound to artifacts** (Phase 4). Claim metrics cite an artifact digest plus a field path, never hand-copied numbers. Evaluation status is derived from the controls actually on file, so a selector with no oracle arm stays *heuristic*.
+9. **Multiplicity applies to certification too** (Phases 3 and 4). e-BH correction extends from feedback findings to families of certified descriptors. In the case study, eight descriptors were certified without any correction.
+10. **Training-free status is measured, not declared** (Phase 7.9, restated). The project's own verifier compared the author's literal "zero training" against itself. That happened to be true this time; one version earlier it was false.
 
 ---
 
