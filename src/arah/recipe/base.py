@@ -640,6 +640,14 @@ class ParamReader:
             self.raw(field), self.path(field) + ".", self.resolve_import, self._level + 1
         )
 
+    def child_at(self, value: object, field: str) -> Construction:
+        """Deserialize a construction found inside a read key (for nested-list params).
+
+        ``field`` is its location relative to ``params`` (e.g. ``"rows[0][1]"``); the caller
+        has already read the enclosing key with :meth:`raw` and bounded its size.
+        """
+        return _from_json(value, self.path(field) + ".", self.resolve_import, self._level + 1)
+
     def child_list(self, field: str) -> list[Construction]:
         """Deserialize a required JSON list of nested constructions at ``field``."""
         v = self.raw(field)

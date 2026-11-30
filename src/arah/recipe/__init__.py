@@ -17,6 +17,16 @@ from arah.recipe.base import (
     registered_kinds,
     to_json,
 )
+from arah.recipe.composite import (
+    Block,
+    Dft,
+    Givens,
+    Kron,
+    block,
+    dft,
+    givens,
+    kron,
+)
 from arah.recipe.elementary import (
     LITERAL_MAX_ELEMENTS,
     Diag,
@@ -34,6 +44,7 @@ from arah.recipe.elementary import (
     permutation,
     zeros,
 )
+from arah.recipe.external import FromFunction, Imported, from_function, imported
 
 __all__ = [
     "LITERAL_MAX_ELEMENTS",
@@ -41,11 +52,17 @@ __all__ = [
     "MAX_NODES",
     "MAX_RANK",
     "Add",
+    "Block",
     "Construction",
+    "Dft",
     "Diag",
     "Eye",
+    "FromFunction",
     "Full",
+    "Givens",
     "ImportResolver",
+    "Imported",
+    "Kron",
     "Literal",
     "Neg",
     "OneHot",
@@ -53,11 +70,17 @@ __all__ = [
     "Scale",
     "Transpose",
     "Zeros",
+    "block",
     "depth",
+    "dft",
     "diag",
     "eye",
+    "from_function",
     "from_json",
     "full",
+    "givens",
+    "imported",
+    "kron",
     "literal",
     "node_count",
     "one_hot",

@@ -33,7 +33,7 @@ from arah.recipe import (
     zeros,
 )
 
-from .strategies import covered_kinds, shaped_constructions
+from .strategies import covered_kinds, import_resolver, shaped_constructions
 
 
 def assert_same_tensor(a: torch.Tensor, b: torch.Tensor) -> None:
@@ -68,12 +68,13 @@ def test_strategy_draws_kind(kind: str) -> None:
 def test_json_roundtrip_all(pair: tuple[Construction, tuple[int, ...]]) -> None:
     c, shape = pair
     d = to_json(c)
-    back = from_json(d)
+    resolve = import_resolver(c)
+    back = from_json(d, resolve_import=resolve)
     assert back == c
     assert hash(back) == hash(c)
     # Through canonical text as well (new NaN objects, exact floats).
     text = canonical_dumps(d)
-    again = from_json(canonical_loads(text))
+    again = from_json(canonical_loads(text), resolve_import=resolve)
     assert again == c
     assert canonical_dumps(to_json(again)) == text
     assert c.shape(shape) == shape
