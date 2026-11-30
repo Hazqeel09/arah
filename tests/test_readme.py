@@ -19,7 +19,7 @@ _LOOKS_PYTHON = re.compile(r"^(?:import |from \w[\w.]* import |def |class |>>> )
 
 
 def test_readme_has_python_blocks() -> None:
-    assert len(BLOCKS) >= 3
+    assert len(BLOCKS) >= 4
 
 
 def test_readme_has_no_unexecuted_python_looking_fence() -> None:

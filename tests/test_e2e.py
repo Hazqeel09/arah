@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -149,19 +151,24 @@ def test_imported_tensor_with_overlay_blame_roundtrip(tmp_path: Path) -> None:
 def test_public_api_surface() -> None:
     expected = sorted(
         [
+            "AlarmPolicy",
             "AuditReport",
             "Basis",
             "BufferDecl",
             "Claim",
+            "CommitLimits",
             "DriftEntry",
             "EvalBudget",
             "Exactness",
+            "Harness",
             "Manifest",
             "Module",
             "Overlay",
             "Recipe",
             "Region",
             "Status",
+            "Store",
+            "Transaction",
             "VerifyReport",
             "WeightDecl",
             "WeightRecord",
@@ -172,23 +179,150 @@ def test_public_api_surface() -> None:
             "author",
             "buffer",
             "cast",
+            "checkout",
             "digest",
             "drift",
             "drift_report",
+            "edit",
             "empirical",
             "errors",
             "exact",
             "load",
-            "records",
             "recipe",
+            "records",
+            "revert",
             "save",
             "speculative",
+            "switch",
+            "track",
+            "untrack",
             "verify",
             "weight",
         ]
     )
     assert sorted(arah.__all__) == expected
     assert arah.__all__ == sorted(arah.__all__)
+    assert dir(arah) == arah.__all__
     for name in arah.__all__:
         assert hasattr(arah, name), name
+    assert callable(arah.edit)
+    with pytest.raises(AttributeError):
+        _ = arah.does_not_exist  # type: ignore[attr-defined]
     assert eye(2).__class__.__module__.startswith("arah.recipe")
+
+
+def test_import_arah_does_not_import_store_or_fcntl() -> None:
+    # 1. Fresh process: importing arah must never eagerly import store, edit, or history.
+    code_lazy = (
+        "import sys, arah\n"
+        "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
+        "or m == 'arah.edit' or m.startswith('arah.edit.') "
+        "or m == 'arah.history' or m.startswith('arah.history.')]\n"
+        "assert not bad, bad\n"
+        "assert 'Store' in dir(arah) and 'edit' in dir(arah)\n"
+        "print('ok')\n"
+    )
+    res1 = subprocess.run(
+        [sys.executable, "-c", code_lazy], capture_output=True, text=True, check=False
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert res1.stdout.strip() == "ok"
+
+    # 2. Simulated off-POSIX (no fcntl): import arah and core authoring still succeed,
+    #    and only accessing the POSIX store raises UnsupportedPlatformError.
+    code_no_fcntl = (
+        "import sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "import arah\n"
+        "assert 'arah.store' not in sys.modules\n"
+        "assert 'arah.edit' not in sys.modules\n"
+        "assert 'arah.history' not in sys.modules\n"
+        "m = arah.Module()\n"
+        "m.w = arah.weight(arah.recipe.eye(2), why='identity', author='a')\n"
+        "assert arah.audit(m).ok\n"
+        "try:\n"
+        "    _ = arah.Store\n"
+        "except arah.errors.UnsupportedPlatformError:\n"
+        "    print('ok')\n"
+        "else:\n"
+        "    raise AssertionError('expected UnsupportedPlatformError')\n"
+    )
+    res2 = subprocess.run(
+        [sys.executable, "-c", code_no_fcntl], capture_output=True, text=True, check=False
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert res2.stdout.strip() == "ok"
+
+    # 3. Callable arah.edit module semantics in fresh processes across every import order.
+    cases = [
+        # Accessing arah.edit directly: callable, preserves signature, and is the subpackage.
+        (
+            "import inspect, sys, arah\n"
+            "from arah.edit.transaction import edit as edit_fn\n"
+            "assert callable(arah.edit)\n"
+            "assert arah.edit is sys.modules['arah.edit']\n"
+            "assert inspect.signature(arah.edit) == inspect.signature(edit_fn)\n"
+            "print('ok')\n"
+        ),
+        # Accessing arah.track first still keeps arah.edit callable.
+        ("import arah\n_ = arah.track\nassert callable(arah.edit)\nprint('ok')\n"),
+        # Importing arah.edit as a package exposes tracking, Transaction, and is callable.
+        (
+            "import arah.edit as edit_pkg\n"
+            "assert hasattr(edit_pkg, 'tracking')\n"
+            "assert hasattr(edit_pkg, 'Transaction')\n"
+            "assert callable(edit_pkg)\n"
+            "print('ok')\n"
+        ),
+        # Importing arah.edit.tracking with alias and via attribute chain.
+        ("import arah.edit.tracking as trk\nassert callable(trk.track)\nprint('ok')\n"),
+        (
+            "import arah.edit.tracking\n"
+            "assert callable(arah.edit.tracking.track)\n"
+            "assert callable(arah.edit)\n"
+            "print('ok')\n"
+        ),
+        # from arah.edit import Transaction, edit
+        (
+            "from arah.edit import Transaction, edit\n"
+            "assert callable(edit)\n"
+            "assert Transaction.__name__ == 'Transaction'\n"
+            "print('ok')\n"
+        ),
+        # Importing arah.edit.* after `import arah` keeps arah.edit callable & subpackage.
+        (
+            "import arah\n"
+            "from arah.edit.tracking import track\n"
+            "from arah.edit.transaction import edit as edit_fn\n"
+            "assert arah.track is track\n"
+            "assert callable(arah.edit) and arah.edit.__wrapped__ is edit_fn\n"
+            "print('ok')\n"
+        ),
+        # pytest.MonkeyPatch().setattr on arah.edit.tracking.track works cleanly.
+        (
+            "import pytest, arah\n"
+            "sentinel = object()\n"
+            "mp = pytest.MonkeyPatch()\n"
+            "orig = arah.edit.tracking.track\n"
+            "mp.setattr('arah.edit.tracking.track', sentinel)\n"
+            "assert arah.edit.tracking.track is sentinel\n"
+            "mp.undo()\n"
+            "assert arah.edit.tracking.track is orig\n"
+            "print('ok')\n"
+        ),
+        # unittest.mock.patch('arah.edit') works cleanly and restores callable module.
+        (
+            "import unittest.mock, arah\n"
+            "with unittest.mock.patch('arah.edit') as mocked:\n"
+            "    assert arah.edit is mocked\n"
+            "assert callable(arah.edit)\n"
+            "assert hasattr(arah.edit, 'tracking')\n"
+            "print('ok')\n"
+        ),
+    ]
+    for code in cases:
+        res = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=False
+        )
+        assert res.returncode == 0, (code, res.stdout, res.stderr)
+        assert res.stdout.strip() == "ok"
