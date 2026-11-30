@@ -107,7 +107,9 @@ behaviour drift between baseline checks.**
   ATen (through a raw pointer or a view taken before tracing);
 * a change that reverts within one sandwich interval without changing the baseline
   output at either end of that interval, and without being in a small tensor, an ablated
-  group or the large sample at a per-ablation check.
+  group or the large sample at a per-ablation check;
+* a real state change that reverts before the two confirmation baselines run: it looks
+  exactly like nondeterminism and is reported as ``reach.nondeterministic``.
 
 The verdicts of the ablations inside such an interval may then be wrong. When all L
 watched tensors are large (above 1 MiB), a self-reverting write to one of them that is
@@ -122,7 +124,9 @@ about 0.7 ms for 90 000 items). Only a container that fails that check is deep-c
 This is exact: scalars and tuples are immutable, so a container whose items are the
 same objects, recursively through its mutable children (each checked the same way),
 holds the same values. An item replaced by an equal but distinct object fails the
-identity scan, but the deep comparison then finds no change.
+identity scan, but the deep comparison then finds no change. Key order is part of a
+dict's image, so reordering a dict's keys counts as a change; this is deliberate and
+conservative.
 
 **Mechanism.** The traced forward pushes two modes for its duration only (``with``;
 nothing is installed at import and nothing global stays behind):
@@ -174,7 +178,8 @@ dropped silently.
 (50 small ``Linear`` layers), tracing alone (``ablate=False``) took about 4.3 ms on a
 loaded machine (one full pass, two per-tensor digests). With ablation the cost is the
 forwards themselves plus one batched hash per ablation forward; still one full pass, at
-the end. The baseline re-run every 16 ablation forwards added 6.6% on 300 groups.
+the end. The baseline re-run every 16 ablation forwards added 6.6% on 300 groups. The
+blind-spot flip check digests every flipped never-read group once.
 """
 
 from __future__ import annotations
