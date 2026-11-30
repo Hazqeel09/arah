@@ -7,6 +7,10 @@ Public entry points:
   :class:`Donor` handle.
 * :class:`Donor`, :class:`DonorExposure`, :class:`RootSummary`, :class:`AliasGroup`,
   :class:`AliasReport`, :class:`TensorInfo`, :class:`WalkBudget`.
+* Layout adapters and edit reach: :class:`LayoutSpec`, :class:`ReachSet`,
+  :func:`register_layout`, :func:`get_layout`, :func:`registered_layouts`,
+  :func:`fused_qkv`, :func:`gate_up_glu`, :func:`moe_expert_stack`, :func:`tied`,
+  :func:`block_scaled`, :func:`reach`.
 
 The format readers live in private modules: :mod:`arah.donor._safetensors`,
 :mod:`arah.donor._pickle`, and :mod:`arah.donor._torchzip`. They describe where every
@@ -29,18 +33,56 @@ from arah.donor.handle import (
     RootSummary,
     open,
 )
+from arah.donor.layout import (
+    BlockScaledLayout,
+    FusedQKVLayout,
+    GateUpGLULayout,
+    GLUOrder,
+    LayoutSpec,
+    MoEExpertStackLayout,
+    QKVOrder,
+    ReachSet,
+    TiedLayout,
+    block_scaled,
+    fused_qkv,
+    gate_up_glu,
+    get_layout,
+    moe_expert_stack,
+    reach,
+    register_layout,
+    registered_layouts,
+    tied,
+)
 
 __all__ = [
     "AliasGroup",
     "AliasKind",
     "AliasReport",
+    "BlockScaledLayout",
     "Donor",
     "DonorExposure",
     "DonorFormat",
     "DonorLoader",
     "ExposedKind",
+    "FusedQKVLayout",
+    "GLUOrder",
+    "GateUpGLULayout",
+    "LayoutSpec",
+    "MoEExpertStackLayout",
+    "QKVOrder",
+    "ReachSet",
     "RootSummary",
     "TensorInfo",
+    "TiedLayout",
     "WalkBudget",
+    "block_scaled",
+    "fused_qkv",
+    "gate_up_glu",
+    "get_layout",
+    "moe_expert_stack",
     "open",
+    "reach",
+    "register_layout",
+    "registered_layouts",
+    "tied",
 ]

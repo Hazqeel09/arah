@@ -66,9 +66,11 @@ from arah.donor import _safetensors, _torchzip
 from arah.donor._pickle import DEFAULT_BUDGET, WalkBudget, show
 from arah.donor._safetensors import TensorInfo, pread_exact, read_safetensors_header
 from arah.donor._torchzip import read_torch_zip
+from arah.donor.layout import LayoutSpec, compose_regions, get_layout
 from arah.errors import (
     DonorDigestError,
     DonorError,
+    RegionError,
     ResidentBudgetError,
     UnsafeFormatError,
     UnsupportedPlatformError,
@@ -404,6 +406,89 @@ def _close_fds(fds: list[int]) -> None:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+class _SharedHandleState:
+    """Shared open-fd, lock, and resident-ledger state for a :class:`Donor` and layout views."""
+
+    __slots__ = ("__weakref__", "closed", "fd_finalizer", "fds", "ledger", "lock")
+
+    def __init__(self, fds: list[int], budget_bytes: int) -> None:
+        self.fds = fds
+        self.closed = False
+        self.lock = threading.RLock()
+        self.ledger = _ResidentLedger(budget_bytes)
+        self.fd_finalizer = weakref.finalize(self, _close_fds, self.fds)
+
+    def close(self) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.fd_finalizer.detach()
+            _close_fds(self.fds)
+
+
+def _c_contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
+    if not shape:
+        return ()
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc *= shape[i]
+    return tuple(strides)
+
+
+def _derive_logical_info(logical_name: str, phys_info: TensorInfo, reg: Region) -> TensorInfo:
+    """Build a :class:`TensorInfo` describing the logical slice ``reg`` of ``phys_info``."""
+    shape = reg.shape(phys_info.shape)
+    itemsize = phys_info.dtype.itemsize
+    nbytes = math.prod(shape) * itemsize
+    if any(d == 0 for d in shape):
+        return TensorInfo(
+            name=logical_name,
+            dtype=phys_info.dtype,
+            shape=shape,
+            file=phys_info.file,
+            offset=phys_info.offset,
+            nbytes=0,
+            stride=_c_contiguous_stride(shape),
+            storage_key=phys_info.storage_key,
+            extent_bytes=0,
+        )
+    slices = [_axis_as_slice(ax) for ax in reg.axes]
+    if all(sl is not None for sl in slices):
+        concrete = [sl for sl in slices if sl is not None]
+        elem_off = sum(sl.start * st for sl, st in zip(concrete, phys_info.stride, strict=True))
+        offset = phys_info.offset + elem_off * itemsize
+        stride = tuple(st * sl.step for st, sl in zip(phys_info.stride, concrete, strict=True))
+        extent_bytes = _extent_from_shape_stride(shape, stride, itemsize)
+    else:
+        los: list[int] = []
+        bbox_dims: list[int] = []
+        for ax in reg.axes:
+            if isinstance(ax, Slice):
+                lo, hi = ax.start, ax.last
+            else:
+                lo, hi = ax.values[0], ax.values[-1]
+            los.append(lo)
+            bbox_dims.append(hi - lo + 1)
+        elem_off = sum(lo * st for lo, st in zip(los, phys_info.stride, strict=True))
+        offset = phys_info.offset + elem_off * itemsize
+        stride = _c_contiguous_stride(shape)
+        extent_bytes = _extent_from_shape_stride(tuple(bbox_dims), phys_info.stride, itemsize)
+    return TensorInfo(
+        name=logical_name,
+        dtype=phys_info.dtype,
+        shape=shape,
+        file=phys_info.file,
+        offset=offset,
+        nbytes=nbytes,
+        stride=stride,
+        storage_key=phys_info.storage_key,
+        extent_bytes=extent_bytes,
+    )
 
 
 def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -838,6 +923,10 @@ class Donor:
         unaccounted: tuple[str, ...],
         opaque: tuple[str, ...],
         fds: list[int],
+        _state: _SharedHandleState | None = None,
+        _layouts: tuple[LayoutSpec, ...] = (),
+        _logical_map: dict[str, tuple[str, Region]] | None = None,
+        _logical_infos: dict[str, TensorInfo] | None = None,
     ) -> None:
         self._digest = digest
         self._pinned = pinned
@@ -846,19 +935,36 @@ class Donor:
         self._file_entries = files
         self._files = tuple(f.path for f in files)
         self._tensors = tensors
-        self._sorted_names = tuple(sorted(tensors))
+        self._physical_names = tuple(sorted(tensors))
+        self._layouts: tuple[LayoutSpec, ...] = _layouts
+        self._logical_map: dict[str, tuple[str, Region]] = (
+            {} if _logical_map is None else _logical_map
+        )
+        self._logical_infos: dict[str, TensorInfo] = (
+            {} if _logical_infos is None else _logical_infos
+        )
+        self._sorted_names = tuple(sorted((*self._physical_names, *self._logical_map)))
         self._roots = roots
         self._root = root
         self._exposure = exposure
         self._unaccounted = unaccounted
         self._opaque = opaque
-        self._ledger = _ResidentLedger(budget_bytes)
         self._total_params = sum(math.prod(t.shape) for t in tensors.values())
         self._total_nbytes = sum(t.nbytes for t in tensors.values())
-        self._fds = fds
-        self._closed = False
-        self._lock = threading.RLock()
-        self._fd_finalizer = weakref.finalize(self, _close_fds, self._fds)
+        state = _SharedHandleState(fds, budget_bytes) if _state is None else _state
+        self._state = state
+        self._ledger = state.ledger
+        self._fds = state.fds
+        self._lock = state.lock
+
+    @property
+    def _closed(self) -> bool:
+        return self._state.closed
+
+    @property
+    def layouts(self) -> tuple[LayoutSpec, ...]:
+        """Layout adapters attached to this donor handle in registration order."""
+        return self._layouts
 
     @property
     def digest(self) -> str:
@@ -953,6 +1059,31 @@ class Donor:
             )
         return tuple(n for n in self._sorted_names if fnmatch.fnmatchcase(n, pattern))
 
+    def _not_found(self, name: str) -> DonorError:
+        close = difflib.get_close_matches(name, self._sorted_names, n=5, cutoff=0.4)
+        hint = f"did you mean one of {close}?" if close else "call donor.names() to list names"
+        return DonorError(
+            f"tensor {name!r} not found in donor",
+            code="donor.not_found",
+            path=name,
+            hint=hint,
+        )
+
+    def _resolve_name(self, name: str) -> tuple[str, Region | None]:
+        """Resolve a physical or logical tensor name to ``(physical_name, base_region)``."""
+        self._check_open()
+        if type(name) is not str:
+            raise DonorError(
+                f"tensor name must be str, got {type(name).__name__}",
+                code="donor.invalid",
+            )
+        if name in self._tensors:
+            return name, None
+        mapped = self._logical_map.get(name)
+        if mapped is not None:
+            return mapped
+        raise self._not_found(name)
+
     def info(self, name: str) -> TensorInfo:
         """Return the :class:`TensorInfo` descriptor for ``name`` without reading tensor bytes."""
         self._check_open()
@@ -963,15 +1094,123 @@ class Donor:
             )
         info = self._tensors.get(name)
         if info is None:
-            close = difflib.get_close_matches(name, self._sorted_names, n=5, cutoff=0.4)
-            hint = f"did you mean one of {close}?" if close else "call donor.names() to list names"
-            raise DonorError(
-                f"tensor {name!r} not found in donor",
-                code="donor.not_found",
-                path=name,
-                hint=hint,
-            )
+            info = self._logical_infos.get(name)
+        if info is None:
+            raise self._not_found(name)
         return info
+
+    def with_layout(self, *specs: LayoutSpec | str) -> Donor:
+        """Return a layout-wrapped :class:`Donor` view exposing logical names from ``specs``.
+
+        Each entry in ``specs`` may be a :class:`~arah.donor.layout.LayoutSpec` instance or the
+        name of a layout registered via :func:`~arah.donor.layout.register_layout`. Chaining
+        ``d.with_layout(s1).with_layout(s2)`` accumulates all specs cleanly.
+
+        The returned view shares the exact same underlying open file descriptors, resident
+        memory ledger, lock, and open/closed lifecycle with ``self`` (zero files are re-opened
+        and zero fds are duplicated); closing either handle closes the shared underlying handle.
+
+        Raises :class:`~arah.errors.DonorError` (code ``donor.layout``) on shape mismatches,
+        physical-vs-logical name collisions, ambiguous duplicate logical names across specs, or
+        invalid layout objects.
+        """
+        self._check_open()
+        resolved_specs: list[LayoutSpec] = []
+        for s in specs:
+            if type(s) is str:
+                resolved_specs.append(get_layout(s))
+            elif isinstance(s, LayoutSpec):
+                resolved_specs.append(s)
+            else:
+                raise DonorError(
+                    f"with_layout() expects LayoutSpec or registered layout name, "
+                    f"got {type(s).__name__}",
+                    code="donor.layout",
+                )
+
+        combined_specs = self._layouts + tuple(resolved_specs)
+        logical_map: dict[str, tuple[str, Region]] = {}
+        logical_infos: dict[str, TensorInfo] = {}
+
+        for spec in combined_specs:
+            for phys_name in self._physical_names:
+                phys_info = self._tensors[phys_name]
+                exposed = spec.logical_names(phys_name, phys_info)
+                if not isinstance(exposed, tuple) or any(
+                    type(x) is not str or not x for x in exposed
+                ):
+                    raise DonorError(
+                        f"LayoutSpec.logical_names({phys_name!r}) must return a tuple of "
+                        f"non-empty strings, got {exposed!r}",
+                        code="donor.layout",
+                        path=phys_name,
+                    )
+                for log_name in exposed:
+                    if log_name in self._tensors:
+                        raise DonorError(
+                            f"logical name {log_name!r} collides with physical tensor {log_name!r}",
+                            code="donor.layout",
+                            path=log_name,
+                        )
+                    if log_name in logical_map:
+                        raise DonorError(
+                            f"ambiguous duplicate logical name {log_name!r} across layouts",
+                            code="donor.layout",
+                            path=log_name,
+                        )
+                    mapped = spec.region_of(log_name, self._tensors)
+                    if (
+                        mapped is None
+                        or not isinstance(mapped, tuple)
+                        or len(mapped) != 2
+                        or type(mapped[0]) is not str
+                        or not isinstance(mapped[1], Region)
+                    ):
+                        raise DonorError(
+                            f"LayoutSpec.region_of({log_name!r}) returned invalid mapping "
+                            f"{mapped!r}; expected (physical_name, Region)",
+                            code="donor.layout",
+                            path=log_name,
+                        )
+                    mapped_phys, reg = mapped
+                    if mapped_phys != phys_name:
+                        raise DonorError(
+                            f"LayoutSpec.region_of({log_name!r}) mapped to {mapped_phys!r}, "
+                            f"expected {phys_name!r}",
+                            code="donor.layout",
+                            path=log_name,
+                        )
+                    try:
+                        reg.shape(phys_info.shape)
+                    except RegionError as exc:
+                        raise DonorError(
+                            f"layout region for {log_name!r} is invalid for {phys_name!r} "
+                            f"(shape {phys_info.shape}): {exc}",
+                            code="donor.layout",
+                            path=log_name,
+                        ) from None
+                    logical_map[log_name] = (mapped_phys, reg)
+                    logical_infos[log_name] = _derive_logical_info(log_name, phys_info, reg)
+
+        return Donor(
+            digest=self._digest,
+            pinned=self._pinned,
+            fmt=self._format,
+            loader=self._loader,
+            files=self._file_entries,
+            tensors=self._tensors,
+            roots=self._roots,
+            root=self._root,
+            budget_bytes=self._ledger.budget,
+            exposure=self._exposure,
+            unaccounted=self._unaccounted,
+            opaque=self._opaque,
+            fds=self._fds,
+            _state=self._state,
+            _layouts=combined_specs,
+            _logical_map=logical_map,
+            _logical_infos=logical_infos,
+        )
 
     def roots(self) -> dict[str, RootSummary]:
         """Top-level subtrees of the archive with tensor, parameter, and byte counts.
@@ -987,27 +1226,41 @@ class Donor:
             return region
         return Region.parse(region, shape)
 
+    def _resolve_physical_target(
+        self, name: str, region: object
+    ) -> tuple[str, TensorInfo, Region | None]:
+        phys_name, base_reg = self._resolve_name(name)
+        phys_info = self._tensors[phys_name]
+        if base_reg is None:
+            eff_reg = None if region is None else self._resolve_region(region, phys_info.shape)
+        elif region is None:
+            eff_reg = base_reg
+        else:
+            logical_shape = base_reg.shape(phys_info.shape)
+            user_reg = self._resolve_region(region, logical_shape)
+            eff_reg = compose_regions(base_reg, user_reg, phys_info.shape)
+        return phys_name, phys_info, eff_reg
+
     def _view_impl(
         self, name: str, region: object = None, *, cap: int | None = None
     ) -> torch.Tensor:
         with self._lock:
-            info = self.info(name)
+            _phys_name, info, eff_reg = self._resolve_physical_target(name, region)
             entry = self._check_file(info.file)
             itemsize = info.dtype.itemsize
 
-            if region is None:
+            if eff_reg is None:
                 sub_offset = info.offset
                 sub_shape = info.shape
                 sub_stride = info.stride
                 sub_extent = info.extent_bytes
                 fancy_reg: Region | None = None
             else:
-                reg = self._resolve_region(region, info.shape)
-                out_shape = reg.shape(info.shape)
+                out_shape = eff_reg.shape(info.shape)
                 if any(d == 0 for d in out_shape):
                     self._ledger.reserve(0, cap=cap, name=name)
                     return torch.empty(out_shape, dtype=info.dtype, device="cpu")
-                slices = [_axis_as_slice(ax) for ax in reg.axes]
+                slices = [_axis_as_slice(ax) for ax in eff_reg.axes]
                 if all(sl is not None for sl in slices):
                     concrete_slices = [sl for sl in slices if sl is not None]
                     elem_off = sum(
@@ -1021,7 +1274,7 @@ class Donor:
                     sub_extent = _extent_from_shape_stride(sub_shape, sub_stride, itemsize)
                     fancy_reg = None
                 else:
-                    fancy_reg = reg
+                    fancy_reg = eff_reg
                     sub_offset = 0
                     sub_shape = out_shape
                     sub_stride = ()
@@ -1167,10 +1420,9 @@ class Donor:
         the returned tensor (and any subviews of it) are garbage-collected.
         """
         with self._lock:
-            info = self.info(name)
+            _phys_name, info, eff_reg = self._resolve_physical_target(name, region)
             entry = self._check_file(info.file)
-            reg = self._resolve_region(region, info.shape) if region is not None else None
-            return self._extract_region_owned(name=name, info=info, entry=entry, reg=reg)
+            return self._extract_region_owned(name=name, info=info, entry=entry, reg=eff_reg)
 
     def iter_tensors(
         self,
@@ -1328,7 +1580,7 @@ class Donor:
         storage_buckets: dict[
             tuple[int, str, int, tuple[int, ...], tuple[int, ...], torch.dtype], list[str]
         ] = {}
-        for name in self._sorted_names:
+        for name in self._physical_names:
             info = self._tensors[name]
             key = (info.file, info.storage_key, info.offset, info.stride, info.shape, info.dtype)
             storage_buckets.setdefault(key, []).append(name)
@@ -1420,14 +1672,50 @@ class Donor:
             "opaque": list(self._opaque),
         }
 
+    def _tied_partners_of(self, physical: str) -> tuple[str, ...]:
+        """Return sorted physical tensors tied to ``physical`` (shared storage or equal content).
+
+        Only hashes/compares other tensors that share ``(shape, dtype)`` with ``physical``,
+        doing zero tensor I/O when no other storage class has matching ``(shape, dtype)``.
+        """
+        self._check_open()
+        target_info = self._tensors[physical]
+        target_key = (
+            target_info.file,
+            target_info.storage_key,
+            target_info.offset,
+            target_info.stride,
+            target_info.shape,
+            target_info.dtype,
+        )
+        partners: set[str] = set()
+        other_buckets: dict[
+            tuple[int, str, int, tuple[int, ...], tuple[int, ...], torch.dtype], list[str]
+        ] = {}
+        for name in self._physical_names:
+            if name == physical:
+                continue
+            info = self._tensors[name]
+            key = (info.file, info.storage_key, info.offset, info.stride, info.shape, info.dtype)
+            if key == target_key:
+                partners.add(name)
+            elif info.shape == target_info.shape and info.dtype == target_info.dtype:
+                other_buckets.setdefault(key, []).append(name)
+
+        if other_buckets:
+            target_digest = self._stream_tensor_digest(physical)
+            for members in other_buckets.values():
+                rep = members[0]
+                if self._stream_tensor_digest(rep) == target_digest and self._tensors_bytes_equal(
+                    physical, rep
+                ):
+                    partners.update(members)
+
+        return tuple(sorted(partners))
+
     def close(self) -> None:
         """Close all held file descriptors. Idempotent; further reads raise ``donor.closed``."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._fd_finalizer.detach()
-            _close_fds(self._fds)
+        self._state.close()
 
     def __enter__(self) -> Donor:
         self._check_open()
