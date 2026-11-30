@@ -1564,6 +1564,8 @@ def test_interrupted_create_then_plain_and_nested(
         s.create_branch("a/b", c, author="a")
     monkeypatch.undo()
     assert s.branches() == {"main": c}
+    # Taking back the first line of a new reflog removes the file it created.
+    assert not (_log_dir(s) / "a" / "b").is_file()
     s.create_branch("a", c, author="a")
     s.delete_branch("a", expected=c, author="a")
     s.create_branch("a/b", c, author="a")
@@ -1868,7 +1870,7 @@ def test_forked_child_takes_the_lock_on_its_own(tmp_path: Path) -> None:
     assert s.branches()["main"] == c
 
 
-def test_fork_hook_only_after_a_lock() -> None:
+def test_fork_hook_installed_once_by_the_first_store() -> None:
     code = textwrap.dedent(
         """
         import os, sys, tempfile
@@ -1879,14 +1881,16 @@ def test_fork_hook_only_after_a_lock() -> None:
             return real(**kw)
         os.register_at_fork = spy
         import arah, arah.store
+        from arah.store import repo
         from arah.store.repo import Store
         mine = lambda: [c for c in calls
                         if getattr(c.get("after_in_child"), "__module__", "") == "arah.store.repo"]
         assert mine() == [], "import installed a hook"
+        assert len(repo._LIVE) == 0, "import tracked a store"
         d = tempfile.mkdtemp()
         s = Store.init(d)
+        assert len(mine()) == 1, mine()
         s.branches()
-        assert mine() == [], "a read installed a hook"
         with s.locked():
             pass
         with Store.open(d).locked():
@@ -1912,7 +1916,19 @@ WRITE_OPS: dict[str, Callable[[Store, dict[str, str], Path], object]] = {
 }
 
 
-@pytest.mark.parametrize("err", [errno.ENOSPC, errno.EACCES])
+UNKNOWN_ERRNO = 9999  # no name in errno.errorcode
+
+OS_ERRORS = {
+    errno.ENOSPC: ("store.io", "disk is full"),
+    errno.EDQUOT: ("store.io", "disk is full"),
+    errno.EACCES: ("store.permission", "check the permissions"),
+    errno.EPERM: ("store.permission", "check the permissions"),
+    errno.EIO: ("store.io", "EIO"),
+    UNKNOWN_ERRNO: ("store.io", "unknown"),
+}
+
+
+@pytest.mark.parametrize("err", sorted(OS_ERRORS))
 @pytest.mark.parametrize("op", sorted(WRITE_OPS))
 def test_os_errors_become_store_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, err: int
@@ -1926,18 +1942,19 @@ def test_os_errors_become_store_errors(
     before = s.branches()
 
     def fail(*args: Any, **kw: Any) -> Any:
-        raise OSError(err, os.strerror(err))
+        raise OSError(err, "injected failure")
 
+    assert UNKNOWN_ERRNO not in errno.errorcode
     monkeypatch.setattr(os, "replace", fail)
     monkeypatch.setattr(os, "unlink", fail)
     with pytest.raises(StoreError) as ei:
         WRITE_OPS[op](s, ctx, fresh_project)
     monkeypatch.undo()
-    want = "store.io" if err == errno.ENOSPC else "store.permission"
-    assert ei.value.code == want, ei.value
-    if err == errno.ENOSPC:
-        assert "disk is full" in str(ei.value)
+    code, text = OS_ERRORS[err]
+    assert ei.value.code == code, ei.value
+    assert text in str(ei.value), ei.value
     assert isinstance(ei.value.__cause__, OSError)
+    assert ei.value.__cause__.errno == err
     assert s.branches() == before
     assert s.head() == Head("main", b)
 
@@ -1977,3 +1994,411 @@ def test_directory_at_a_json_object_path_is_replaced(tmp_path: Path) -> None:
     (q / "inside").write_text("x")
     with pytest.raises(StoreCorruptError, match="non-empty directory"):
         s.put_json(Changes({}))
+
+
+# --------------------------------------------------------------------------- fix round 4
+
+
+def _valid_line(old: str, new: str) -> bytes:
+    # A line as arah writes it, with escapes and a multi-byte character in both fields.
+    return f"{old} {new} 1700000000000000000 zoë\\\\x\\t\tmsg\\né \\r end\n".encode()
+
+
+@pytest.mark.parametrize(
+    ("branch", "rel", "data"),
+    [
+        ("a", "a/NOTES.txt", b"my notes, no trailing newline"),
+        ("README", "README", b"do not delete"),
+        ("g", "g", b"garbage line\n" + f"{ZERO} {'1' * 64} 1 x\tm\n".encode()),
+        ("h", "h", f"{ZERO} {'1' * 64} 1 x\tm\n".encode() + b"garbage line\n"),
+        ("t", "t", f"{ZERO} {'1' * 64} 1 x\tm\n".encode() + b"not a reflog tail"),
+        ("u", "u", f"{ZERO} {'1' * 64} 1 x\tm\n"[:50].encode()),  # torn, no complete line
+        ("v", "v", f"{ZERO} {ZERO} 1 x\tm\n".encode()),  # new is never all zeros
+        ("w", "w", f"{ZERO} {'1' * 64} 01 x\tm\n".encode()),  # not a canonical time
+        ("x", "x", f"{ZERO} {'1' * 64} 1 x\\q\tm\n".encode()),  # a bad escape
+        ("y", "y", f"{ZERO} {'1' * 64} 1 x\tm\tm\n".encode()),  # a raw tab in the message
+        ("z", "z", b""),
+    ],
+)
+def test_cleanup_never_touches_files_that_are_not_reflogs(
+    tmp_path: Path, branch: str, rel: str, data: bytes
+) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    p = _log_dir(s) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    with pytest.raises(StoreError) as ei:
+        s.create_branch(branch, c, author="a")
+    assert ei.value.code == "store.layout", ei.value
+    assert p.read_bytes() == data
+    assert branch not in s.branches()
+    assert not (_ref_dir(s) / branch).exists()
+
+
+def test_cleanup_removes_valid_orphan_reflogs(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    line = _valid_line(ZERO, c)
+    later = _valid_line(c, c)
+    cases = {
+        "v": line,  # a valid orphan
+        "w": line + later,
+        "x": line + later[:-1],  # a valid torn tail: a whole line without its newline
+        "y": line + later[:131],  # torn inside the time
+        "z": line + later[: later.index(b"\\") + 1],  # torn right after a backslash
+    }
+    for name, data in cases.items():
+        (_log_dir(s) / name).write_bytes(data)
+        s.create_branch(name, c, author="a")
+        log = s.reflog(name, limit=100)
+        assert [e.old for e in log] == [None], (name, log)
+        assert s.branches()[name] == c
+
+
+def test_every_strict_prefix_of_a_valid_line_is_a_torn_tail(tmp_path: Path) -> None:
+    d = tmp_path / "logs"
+    d.mkdir()
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        line = _valid_line(ZERO, "1" * 64)
+        later = _valid_line("1" * 64, "2" * 64)
+        assert later.decode().count("é") == 1  # a cut can split a UTF-8 sequence
+        for k in range(len(later)):  # every strict prefix, the empty one included
+            (d / "log").write_bytes(line + later[:k])
+            assert repo_mod._orphan_reflog(fd, "log"), (k, later[:k])
+        cut = later.index(b"\\") + 1
+        for bad in (
+            b"g",
+            b"0" * 64 + b"x",
+            b" ",
+            line[:64] + b"  ",
+            later[:130] + b"a",
+            later[:cut] + b"\xc3",  # half a character can never finish an escape
+            later[:cut] + b"\xff",  # never UTF-8
+            later[:-1] + b"\t",  # a third field
+        ):
+            (d / "log").write_bytes(line + bad)
+            assert not repo_mod._orphan_reflog(fd, "log"), bad
+        (d / "log").write_bytes(later[:40])  # no complete line
+        assert not repo_mod._orphan_reflog(fd, "log")
+    finally:
+        os.close(fd)
+
+
+FORK_WHILE_HOOK_LOCK_HELD = """
+import os, sys, threading, time, warnings
+warnings.simplefilter("ignore", DeprecationWarning)
+from arah.store import repo
+from arah.store.repo import Store
+
+d, a, b = sys.argv[1:4]
+s = Store.open(d)
+with s.locked():
+    pass
+held, release = threading.Event(), threading.Event()
+
+def hold():
+    with repo._FORK_HOOK:
+        held.set()
+        release.wait(60)
+
+th = threading.Thread(target=hold)
+th.start()
+assert held.wait(30)
+pid = os.fork()
+if pid == 0:
+    code = 1
+    try:
+        t0 = time.monotonic()
+        s.lock_timeout = 2.0
+        with s.locked():
+            pass
+        other = Store.open(d)
+        other.lock_timeout = 2.0
+        other.update_ref("main", b, expected=a, author="child", message="m")
+        assert repo._FORK_HOOK.acquire(timeout=2.0), "the hook lock is still held"
+        code = 0 if time.monotonic() - t0 < 6.0 else 2
+    finally:
+        os._exit(code)
+deadline = time.monotonic() + 30
+while True:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    if time.monotonic() > deadline:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        print("child hung")
+        sys.exit(1)
+    time.sleep(0.01)
+release.set()
+th.join()
+assert Store.open(d).branches()["main"] == b
+print("ok" if os.waitstatus_to_exitcode(status) == 0 else f"child exit {status}")
+"""
+
+FORK_WHILE_INSIDE_ROOTFD = """
+import os, sys, threading, time, warnings
+warnings.simplefilter("ignore", DeprecationWarning)
+from arah.store.repo import Store
+
+d, a, b = sys.argv[1:4]
+s = Store.open(d)
+s.commit(a)
+inside, go = threading.Event(), threading.Event()
+real_open = os.open
+
+def slow_open(path, *args, **kw):
+    if path == "heads" and threading.current_thread().name == "reader":
+        inside.set()
+        go.wait(60)
+    return real_open(path, *args, **kw)
+
+os.open = slow_open
+reader = threading.Thread(target=lambda: s.resolve("main"), name="reader")
+reader.start()
+assert inside.wait(30)
+grabbed, release = threading.Event(), threading.Event()
+
+def grab():  # the instant another thread updates the counters, or the cache
+    with s._state, s._cache_lock:
+        grabbed.set()
+        release.wait(60)
+
+grabber = threading.Thread(target=grab)
+grabber.start()
+assert grabbed.wait(30)
+pid = os.fork()
+if pid == 0:
+    code = 1
+    try:
+        t0 = time.monotonic()
+        s.lock_timeout = 2.0
+        assert s.resolve("main") == a
+        s.commit(b)
+        s.update_ref("main", b, expected=a, author="child", message="m")
+        s.close()
+        assert s._root_fd == -1, "the counter of running operations was inherited"
+        code = 0 if time.monotonic() - t0 < 6.0 else 2
+    finally:
+        os._exit(code)
+deadline = time.monotonic() + 30
+while True:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    if time.monotonic() > deadline:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        print("child hung")
+        sys.exit(1)
+    time.sleep(0.01)
+release.set()
+go.set()
+reader.join()
+grabber.join()
+os.open = real_open
+assert s.branches()["main"] == b
+print("ok" if os.waitstatus_to_exitcode(status) == 0 else f"child exit {status}")
+"""
+
+
+@pytest.mark.parametrize("script", ["hook_lock_held", "inside_rootfd"])
+def test_fork_while_another_thread_holds_a_store_lock(tmp_path: Path, script: str) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    b = make_commit(s, (a,))
+    s.close()
+    code = FORK_WHILE_HOOK_LOCK_HELD if script == "hook_lock_held" else FORK_WHILE_INSIDE_ROOTFD
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "proj"), a, b],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.stdout.strip() == "ok", (out.stdout, out.stderr)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        [0, 2**63],
+        [0, 2**64],
+        [0, 2**62, 2**62],  # the product overflows although no element exists
+        [0, 2**61, 4],  # elements times bytes per element overflows
+        [2**63 - 1, 0, 2],
+    ],
+)
+def test_tensor_blob_with_an_absurd_shape_is_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: list[int]
+) -> None:
+    import json
+
+    s = new_store(tmp_path)
+    oid = s.put_tensor(torch.zeros(0))
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    header = json.dumps(
+        {
+            "__metadata__": _io.ST_METADATA,
+            "tensor": {"dtype": "F32", "shape": shape, "data_offsets": [0, 0]},
+        },
+        separators=(",", ":"),
+    ).encode()
+    p.chmod(0o644)
+    p.write_bytes(len(header).to_bytes(8, "little") + header)
+
+    def no_torch(*a: Any, **k: Any) -> Any:
+        raise AssertionError("a torch call before the shape was checked")
+
+    monkeypatch.setattr(repo_mod.torch, "empty", no_torch)
+    with pytest.raises(StoreCorruptError, match="shape"):
+        s.get_tensor(oid, verify=False)
+
+
+def test_tensor_blob_with_an_unknown_dtype_is_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    s = new_store(tmp_path)
+    oid = s.put_tensor(torch.zeros(0))
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    p.chmod(0o644)
+    for dtype in ("F99", "float32", ""):
+        header = json.dumps(
+            {
+                "__metadata__": _io.ST_METADATA,
+                "tensor": {"dtype": dtype, "shape": [0], "data_offsets": [0, 0]},
+            },
+            separators=(",", ":"),
+        ).encode()
+        p.write_bytes(len(header).to_bytes(8, "little") + header)
+        with monkeypatch.context() as mp:
+            mp.setattr(repo_mod.torch, "empty", lambda *a, **k: pytest.fail("torch called"))
+            with pytest.raises(StoreCorruptError, match="dtype"):
+                s.get_tensor(oid, verify=False)
+
+
+def _swap_at_nth_open(
+    tmp_path: Path,
+    rel: str,
+    nth: int,
+    prepare: Callable[[Store], Any],
+    op: Callable[[Store, Any], Any],
+    unchanged: Callable[[Store, Any], None],
+) -> None:
+    """Swap ``.arah/rel`` for a symlink to an outside copy just before the ``nth`` open of
+    that directory (by name, in its parent) during ``op``: earlier opens of it have
+    succeeded, so only the open site reached at the ``nth`` one guards this swap. ``op``
+    must refuse with StoreCorruptError naming the symlink, leave the outside copy as it was
+    and the real store unchanged (``unchanged``)."""
+    import shutil
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    s = Store.init(project)
+    ctx = prepare(s)
+    target = s.root / rel
+    aside = target.with_name(target.name + "-real")
+    outside = tmp_path / "outside"
+    shutil.copytree(target, outside)
+    before = _files(outside)
+    pst = os.lstat(target.parent)
+    parent = (pst.st_dev, pst.st_ino)
+    fresh = Store.open(project)
+    seen = [0]
+    real_open = os.open
+
+    def hooked(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        if path == target.name and dir_fd is not None:
+            st = os.fstat(dir_fd)
+            if (st.st_dev, st.st_ino) == parent:
+                seen[0] += 1
+                if seen[0] == nth:
+                    target.rename(aside)
+                    target.symlink_to(outside)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "open", hooked)
+        with pytest.raises(StoreCorruptError, match="symlink"):
+            op(fresh, ctx)
+    assert seen[0] == nth, f"{rel} was opened {seen[0]} times, expected {nth}"
+    _restore_dir(target, aside)
+    assert _files(outside) == before, "the outside copy was written"
+    unchanged(Store.open(project), ctx)
+
+
+def test_swap_at_a_later_open_refs(tmp_path: Path) -> None:
+    # update_ref opens refs/heads/team to compare, then again to write the ref.
+    def unchanged(s: Store, c: Any) -> None:
+        assert s.branches()["team/x"] == c["a"]
+        assert len(s.reflog("team/x")) == 1  # the appended line was taken back
+
+    _swap_at_nth_open(
+        tmp_path,
+        "refs/heads/team",
+        2,
+        _team,
+        lambda s, c: s.update_ref("team/x", c["c"], expected=c["a"], author="a", message="m"),
+        unchanged,
+    )
+
+
+def test_swap_at_a_later_open_logs(tmp_path: Path) -> None:
+    # create_branch opens logs/refs/heads/team to clear leftovers, then to append the line.
+    def unchanged(s: Store, c: Any) -> None:
+        assert "team/y" not in s.branches()
+        assert not (_log_dir(s) / "team" / "y").exists()
+        assert len(s.reflog("team/x")) == 1
+
+    _swap_at_nth_open(
+        tmp_path,
+        "logs/refs/heads/team",
+        2,
+        _team,
+        lambda s, c: s.create_branch("team/y", c["a"], author="a"),
+        unchanged,
+    )
+
+
+def test_swap_at_a_later_open_json_objects(tmp_path: Path) -> None:
+    # put_json opens objects/json to look for the object, to clear its slot, then to write.
+    new = Changes({"w": _change()})
+    _swap_at_nth_open(
+        tmp_path,
+        "objects/json",
+        3,
+        _object,
+        lambda s, c: s.put_json(new),
+        lambda s, c: _expect(not s.has_json(new.oid), new.oid),
+    )
+
+
+def test_swap_at_a_later_open_tensor_objects(tmp_path: Path) -> None:
+    # put_tensor opens objects/tensor to check its slot, then to write.
+    t = torch.arange(11.0)
+    oid = arah.digest(t)
+    _swap_at_nth_open(
+        tmp_path,
+        "objects/tensor",
+        2,
+        _object,
+        lambda s, c: s.put_tensor(t),
+        lambda s, c: _expect(not s.has_tensor(oid), oid),
+    )
+
+
+def test_swap_at_a_later_open_tmp(tmp_path: Path) -> None:
+    # put_tensor opens tmp after objects/tensor (its slot): a later open of the operation.
+    t = torch.arange(13.0)
+    oid = arah.digest(t)
+    _swap_at_nth_open(
+        tmp_path,
+        "tmp",
+        1,
+        _object,
+        lambda s, c: s.put_tensor(t),
+        lambda s, c: _expect(not s.has_tensor(oid), oid),
+    )

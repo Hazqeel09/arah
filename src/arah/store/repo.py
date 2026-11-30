@@ -37,12 +37,15 @@ with ``git update-ref`` old-value semantics: the caller names the value it expec
 makes the others give up after :attr:`Store.lock_timeout` seconds (``store.locked``).
 
 **Fork.** A forked child shares its parent's open file descriptions, so it would keep a
-flock its parent holds alive after the parent releases it. The first time a process takes
-a store lock, arah installs one process-level hook, ``os.register_at_fork(after_in_child=
-...)``, that closes in the child the LOCK descriptors the parent's stores held (dropping
-only the child's reference) and marks them not held. Nothing is installed on import, nor
-in a process that never locks a store. The child then waits for the flock like any other
-process.
+flock its parent holds alive after the parent releases it; and only the forking thread
+survives in the child, so a thread lock another thread held at the fork would stay held
+forever. The first :class:`Store` a process creates installs one process-level hook,
+``os.register_at_fork``. In the child it closes the LOCK descriptors the parent's stores
+held or were taking (dropping only the child's reference) and marks them not held, and it
+gives every live store (and the module) fresh thread locks, a running-operation count of
+the forking thread's own operations only, and an empty cache. The child then waits for the
+flock like any other process. Nothing is installed on import, nor in a process that never
+creates a store.
 
 An update appends its reflog line (fsynced) before it renames the ref into place. A
 failure before the rename takes the line back; a failure after it (fsyncing the
@@ -51,7 +54,10 @@ naming the new value. Branch names may be ``/``-separated (``run-7/island-3``); 
 a name cannot be both a branch and a directory of branches. Deleting a branch deletes its
 reflog (as git does). What a crash can leave on a branch's path (empty directories, stray
 ``.tmp-`` ref files, a reflog with no ref) never blocks the name: creating a branch removes
-it under the lock.
+it under the lock. Only what arah itself writes is removed: a reflog counts only if it
+holds at least one complete valid line, only valid lines, and at most a torn last line
+that is a prefix of a valid one. Any other file (notes, an empty file, text without a
+newline) raises ``store.layout`` and is left as it is.
 
 **Platform.** POSIX only: ``fcntl.flock``, ``O_NOFOLLOW``, ``dir_fd`` system calls,
 ``mmap`` and directory fsync. Windows is not supported; importing this module there
@@ -83,6 +89,7 @@ write failed, e.g. disk full), ``store.durability``, ``store.closed``,
 
 from __future__ import annotations
 
+import codecs
 import errno
 import functools
 import json
@@ -216,7 +223,18 @@ _TAIL_BLOCK = 64 * 1024
 _GENESIS_KEYS = frozenset({"created_ns", "id"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _PINS = ("auto", "all")
-_REFLOG_LINE = re.compile(r"([0-9a-f]{64}) ([0-9a-f]{64}) (0|[1-9][0-9]{0,19}) ([^\t]*)\t(.*)")
+# A reflog field as _escape writes it: no tab, newline or carriage return, and a backslash
+# only as the start of one of the four escapes.
+_LOG_FIELD = r"(?:[^\\\t\n\r]|\\[\\ntr])*"
+_REFLOG_LINE = re.compile(
+    rf"([0-9a-f]{{64}}) ([0-9a-f]{{64}}) (0|[1-9][0-9]{{0,19}}) ({_LOG_FIELD})\t({_LOG_FIELD})"
+)
+# What may follow the time and its space in a torn line: part of the author (perhaps ending
+# in half an escape), or the author, the tab and part of the message.
+_LOG_FIELDS_PREFIX = re.compile(rf"{_LOG_FIELD}(?:\\|\t{_LOG_FIELD}\\?)?")
+_HEX_PREFIX = re.compile(r"[0-9a-f]{0,64}")
+_TIME_PREFIX = re.compile(r"0|[1-9][0-9]{0,19}")
+_DIGITS = re.compile(r"[0-9]*")
 _REFS = ("refs", "heads")
 _LOGS = ("logs", "refs", "heads")
 _LAYOUT_ERRORS = (IsADirectoryError, NotADirectoryError, FileExistsError)
@@ -233,28 +251,45 @@ _TMP_REF_RE = re.compile(rf"{_SEGMENT}\.tmp-[0-9a-f]{{16}}")
 # other process. Holds nothing outside a `locked()` block.
 _held = threading.local()
 
-# Stores whose LOCK descriptor this process holds, for the at-fork hook (see the module
-# docstring); the hook is registered once, lazily, on the first lock taken.
+# For the at-fork hook (see the module docstring), registered once, by the first Store
+# created in the process (never on import). _LIVE: every open Store; _LOCKED: the Stores
+# whose LOCK descriptor this process holds (or is taking: tracked before the flock call).
+_LIVE: weakref.WeakSet[Store] = weakref.WeakSet()
 _LOCKED: weakref.WeakSet[Store] = weakref.WeakSet()
 _FORK_HOOK = threading.Lock()
 _fork_hook_installed = False
+_fork_generation = 0  # bumped in the parent before every fork
 
 
-def _close_inherited_locks() -> None:
-    """In a forked child: close the LOCK descriptors inherited from the parent's stores
-    (the parent's flocks stay with the parent) and mark them not held."""
+def _before_fork() -> None:
+    global _fork_generation
+    _fork_generation += 1
+
+
+def _after_fork_in_child() -> None:
+    """In a forked child (only the forking thread survives): make every lock and counter
+    that another thread of the parent may have held at the fork usable again, and close
+    the LOCK descriptors inherited from the parent's stores (the parent's flocks stay with
+    the parent)."""
+    global _FORK_HOOK, _fork_hook_installed
+    _FORK_HOOK = threading.Lock()
+    _fork_hook_installed = True  # this hook ran, so it is registered in the child too
     for s in list(_LOCKED):
         fd, s._lock_fd = s._lock_fd, -1
         if fd >= 0:
             os.close(fd)
     _LOCKED.clear()
+    for s in list(_LIVE):
+        s._after_fork()
 
 
 def _install_fork_hook() -> None:
     global _fork_hook_installed
+    if _fork_hook_installed:  # checked first, so the module lock is taken only until then
+        return
     with _FORK_HOOK:
         if not _fork_hook_installed:
-            os.register_at_fork(after_in_child=_close_inherited_locks)
+            os.register_at_fork(before=_before_fork, after_in_child=_after_fork_in_child)
             _fork_hook_installed = True
 
 
@@ -696,6 +731,21 @@ class Store:
         self._closing = False
         self._inflight = 0
         self._local = threading.local()  # per thread: nesting depth of _rootfd
+        _install_fork_hook()
+        _LIVE.add(self)
+
+    def _after_fork(self) -> None:
+        """In a forked child (from the at-fork hook): fresh locks, and only the forking
+        thread's own running operations counted (the other threads are gone). The cache is
+        dropped: another thread may have been changing it at the fork."""
+        self._state = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
+        self._inflight = getattr(self._local, "depth", 0)
+        if self._closing and self._inflight == 0 and self._root_fd >= 0:
+            fd, self._root_fd = self._root_fd, -1
+            os.close(fd)  # closed meanwhile; only the gone threads were using it
 
     def __repr__(self) -> str:
         return f"Store({str(self._root)!r})"
@@ -995,10 +1045,7 @@ class Store:
                     path=str(self._root / "LOCK"),
                     hint="use the instance that holds the lock",
                 )
-            fd = self._acquire_flock(flock, deadline)
-            self._lock_fd = fd
-            _LOCKED.add(self)
-            _install_fork_hook()
+            self._acquire_flock(flock, deadline)
             held.add(self._key)
             self._lock_depth = 1
             try:
@@ -1013,20 +1060,36 @@ class Store:
         finally:
             thread_lock.release()
 
-    def _acquire_flock(self, flock: ModuleType, deadline: float) -> int:
-        """Open ``LOCK`` and take the flock before ``deadline``; return its descriptor."""
-        try:
-            with self._rootfd() as root:
-                fd = _open_file(root, "LOCK", _RW_CREATE, f"{STORE_DIR}/LOCK")
-        except OSError as e:
-            raise _os_error(e, "open the store lock") from e
-        assert fd is not None  # O_CREAT
+    def _acquire_flock(self, flock: ModuleType, deadline: float) -> None:
+        """Open ``LOCK`` and take the flock before ``deadline``, as ``self._lock_fd``.
+
+        The descriptor is tracked as held (``_lock_fd`` and ``_LOCKED``) before the first
+        flock call, so a fork at any moment after the flock succeeds finds it and the child
+        drops its copy; on failure it is untracked and closed. A fork by another thread
+        between the open and the tracking (the parent's fork generation moved) could leave
+        an untracked copy in a child, which would keep the flock alive: that descriptor is
+        closed unused and the open repeated."""
+        while True:
+            generation = _fork_generation
+            try:
+                with self._rootfd() as root:
+                    fd = _open_file(root, "LOCK", _RW_CREATE, f"{STORE_DIR}/LOCK")
+            except OSError as e:
+                raise _os_error(e, "open the store lock") from e
+            assert fd is not None  # O_CREAT
+            self._lock_fd = fd
+            _LOCKED.add(self)
+            if _fork_generation == generation:
+                break
+            _LOCKED.discard(self)
+            self._lock_fd = -1
+            os.close(fd)
         try:
             delay = 0.001
             while True:
                 try:
                     flock.flock(fd, flock.LOCK_EX | flock.LOCK_NB)
-                    return fd
+                    return
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
                         raise self._locked_error() from None
@@ -1035,7 +1098,10 @@ class Store:
                 except OSError as e:
                     raise _os_error(e, "lock the store") from e
         except BaseException:
-            os.close(fd)
+            _LOCKED.discard(self)
+            own, self._lock_fd = self._lock_fd, -1
+            if own >= 0:
+                os.close(own)
             raise
 
     def _locked_error(self) -> StoreError:
@@ -1852,7 +1918,7 @@ def _append_log(dfd: int, name: str, line: bytes, where: str) -> int:
     except OSError as e:
         if size is not None:
             cut = size
-            _cleanup(e, [lambda: os.ftruncate(fd, cut)])
+            _cleanup(e, [lambda: _truncate_at(dfd, name, cut)])
         raise StoreError(
             f"cannot write {where}: {type(e).__name__}: {e}",
             code="store.io",
@@ -1865,7 +1931,15 @@ def _append_log(dfd: int, name: str, line: bytes, where: str) -> int:
 
 
 def _truncate_at(dfd: int, name: str, size: int) -> None:
-    """Cut reflog ``name`` back to ``size`` bytes (taking back a line), fsynced."""
+    """Cut reflog ``name`` back to ``size`` bytes (taking back a line), fsynced. Cut back
+    to nothing, it is removed: the append that is taken back created it, and an empty file
+    is not a reflog (a later branch of that name would find it in the way)."""
+    if size == 0:
+        mode = _mode(dfd, name)
+        if mode is not None and stat.S_ISREG(mode):
+            _unlink(name, dfd)
+            _fsync_dir(dfd)
+        return
     fd = _open_file(dfd, name, os.O_WRONLY | _SAFE, "a reflog")
     if fd is None:
         return
@@ -1923,10 +1997,62 @@ def _stray_ref_tmp(dfd: int, name: str) -> bool:
     return _TMP_REF_RE.fullmatch(name) is not None
 
 
+def _reflog_line_ok(raw: bytes) -> bool:
+    """Whether ``raw`` (without its newline) is a syntactically valid reflog line, as
+    :meth:`Store.update_ref` writes one."""
+    if len(raw) >= _LINE_MAX:
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    m = _REFLOG_LINE.fullmatch(text)
+    return m is not None and m.group(2) != _ZERO
+
+
+def _reflog_prefix_ok(raw: bytes) -> bool:
+    """Whether ``raw`` is a strict prefix of a syntactically valid reflog line (newline
+    included), as a writer that died mid-append leaves it: it may end inside an id, the
+    time, a field, an escape or a UTF-8 sequence. The empty string is one."""
+    if len(raw) >= _LINE_MAX:
+        return False
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        text = decoder.decode(raw, final=False)
+    except UnicodeDecodeError:
+        return False
+    if decoder.getstate()[0]:
+        # The line was cut inside a multi-byte character: it stands where that character
+        # would (an ordinary character: never hex, a digit, a separator or an escape).
+        text += "é"
+    pos = 0
+    for i in range(2):  # the old and the new id, each followed by a space
+        part = _HEX_PREFIX.match(text, pos)
+        assert part is not None  # {0,64} always matches
+        if part.end() == len(text):
+            return True
+        if part.end() - pos != 64 or text[part.end()] != " ":
+            return False
+        if i == 1 and part.group() == _ZERO:
+            return False
+        pos = part.end() + 1
+    digits = _DIGITS.match(text, pos)
+    assert digits is not None
+    if digits.group() and not _TIME_PREFIX.fullmatch(digits.group()):
+        return False
+    if digits.end() == len(text):
+        return True
+    if not digits.group() or text[digits.end()] != " ":
+        return False
+    return _LOG_FIELDS_PREFIX.fullmatch(text, digits.end() + 1) is not None
+
+
 def _orphan_reflog(dfd: int, name: str) -> bool:
-    """Whether file ``name`` in ``dfd`` is a reflog (no ref exists on this path, the caller
-    checked): a name in the branch-segment grammar, and content that is only reflog lines
-    (an unterminated last line allowed: a torn append). Anything else is never deleted."""
+    """Whether file ``name`` in ``dfd`` is a reflog arah left (no ref exists on this path,
+    the caller checked): a name in the branch-segment grammar, at least one complete valid
+    reflog line, only valid lines, and at most one torn line at the end that is a strict
+    prefix of a valid line (a writer died mid-append). Anything else, including an empty
+    file or text without a newline, is not arah's and is never deleted."""
     if (
         re.fullmatch(_SEGMENT, name) is None
         or name.endswith(".lock")
@@ -1944,15 +2070,8 @@ def _orphan_reflog(dfd: int, name: str) -> bool:
         os.close(fd)
         raise
     data = _read_fd(fd, _SCAN_MAX, name)
-    *lines, _torn = data.split(b"\n")
-    for line in lines:
-        try:
-            text = line.decode("utf-8")
-        except UnicodeDecodeError:
-            return False
-        if _REFLOG_LINE.fullmatch(text) is None:
-            return False
-    return True
+    *lines, torn = data.split(b"\n")
+    return bool(lines) and all(map(_reflog_line_ok, lines)) and _reflog_prefix_ok(torn)
 
 
 def _last_newline_end(fd: int, size: int, where: str) -> int:
@@ -2040,6 +2159,8 @@ def _rmtree(path: Path) -> None:
 
 
 _ST_DTYPE_BY_NAME: dict[str, torch.dtype] = {v: k for k, v in _io.ST_DTYPE.items()}
+_ST_ITEMSIZE: dict[str, int] = {v: k.itemsize for k, v in _io.ST_DTYPE.items()}
+_INT64_LIMIT = 2**63
 
 
 def _read_blob(fd: int, what: str, oid: str) -> torch.Tensor:
@@ -2069,19 +2190,28 @@ def _read_blob(fd: int, what: str, oid: str) -> torch.Tensor:
     entry = h["tensor"]
     if type(entry) is not dict or type(entry.get("dtype")) is not str:
         raise bad("has a malformed tensor entry")
+    # Everything is checked in plain Python before torch sees a dtype or a shape.
     dtype = _ST_DTYPE_BY_NAME.get(entry["dtype"])
+    if dtype is None:
+        raise bad(f"has an unsupported dtype {entry['dtype']!r:.40}")
+    itemsize = _ST_ITEMSIZE[entry["dtype"]]
     shape = entry.get("shape")
     if (
-        dtype is None
-        or type(shape) is not list
+        type(shape) is not list
         or len(shape) > MAX_RANK
-        or any(type(d) is not int or d < 0 for d in shape)
+        or any(type(d) is not int or not 0 <= d < _INT64_LIMIT for d in shape)
     ):
-        raise bad(f"has an unsupported dtype or shape: {entry!r:.160}")
+        raise bad(f"has an invalid shape: {shape!r:.160}")
+    # torch computes strides over every dimension (a zero one included) in int64.
+    extent = itemsize
+    for d in shape:
+        extent *= max(d, 1)
+    if extent >= _INT64_LIMIT:
+        raise bad(f"has a shape {shape!r:.160} too large for any tensor")
     numel = 1
     for d in shape:
         numel *= d
-    nbytes = numel * dtype.itemsize
+    nbytes = numel * itemsize
     if 8 + n + nbytes != size:
         raise bad(f"holds {size - 8 - n} data bytes, but a {dtype} {shape} tensor needs {nbytes}")
     meta = torch.empty(shape, dtype=dtype, device="meta")
