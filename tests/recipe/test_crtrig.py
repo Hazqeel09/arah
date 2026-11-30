@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import random
 import time
+from fractions import Fraction
 
+import mpmath
 import numpy as np
 import pytest
 
@@ -13,13 +15,22 @@ from arah.errors import RecipeError
 from arah.recipe import dft
 from arah.recipe._crtrig import cr_cos_sin, cr_cos_sin_turns
 
-mpmath = pytest.importorskip("mpmath")
-mpmath.mp.dps = 90  # ~300 bits; float64 needs 53
+REF_DPS = 90  # ~300 bits of reference precision; float64 needs 53
+_TINY = mpmath.mpf(2) ** -1022  # smallest normal float64
 
 
-def _cr(v: object) -> float:
-    """Round an mpmath value to the nearest float64 via 70 significant digits."""
-    return float(mpmath.nstr(v, 70))
+def _cr(v: mpmath.mpf) -> float:
+    """Round an mpmath value to the nearest float64 (one rounding, no string path).
+
+    ``float(mpf)`` rounds to nearest at 53 bits; below the normal range that would round
+    twice (to 53 bits, then to the subnormal grid), so tiny values go through the exact
+    rational, which ``float(Fraction)`` rounds correctly.
+    """
+    if abs(v) >= _TINY:
+        return float(v)
+    man, exp = abs(v).man_exp  # man_exp drops the sign
+    q = Fraction(int(man)) * Fraction(2) ** int(exp)
+    return float(-q if v < 0 else q)
 
 
 def _ref_turns(r: int, n: int) -> tuple[float, float]:
@@ -27,13 +38,15 @@ def _ref_turns(r: int, n: int) -> tuple[float, float]:
     if (4 * r) % n == 0:  # quarter turns: exact
         q = 4 * r // n
         return [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][q]
-    a = 2 * mpmath.pi * r / n
-    return _cr(mpmath.cos(a)), _cr(mpmath.sin(a))
+    with mpmath.workdps(REF_DPS):
+        a = 2 * mpmath.pi * r / n
+        return _cr(mpmath.cos(a)), _cr(mpmath.sin(a))
 
 
 def _ref(x: float) -> tuple[float, float]:
-    m = mpmath.mpf(x)  # exact
-    return _cr(mpmath.cos(m)), _cr(mpmath.sin(m))
+    with mpmath.workdps(REF_DPS):
+        m = mpmath.mpf(x)  # exact
+        return _cr(mpmath.cos(m)), _cr(mpmath.sin(m))
 
 
 def test_turns_correctly_rounded() -> None:
@@ -110,4 +123,6 @@ def test_dft_4096_is_fast() -> None:
     _crtrig._cos_sin_reduced_turn.cache_clear()
     t0 = time.perf_counter()
     dft(4096, "real").evaluate((4096, 4096))
-    assert time.perf_counter() - t0 < 2.0
+    # About 0.3 s on a desktop; the bound is generous so slow CI does not flake. It still
+    # catches a regression to per-entry (rather than per-residue) trig, which takes minutes.
+    assert time.perf_counter() - t0 < 10.0

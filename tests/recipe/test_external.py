@@ -260,6 +260,16 @@ def test_from_function_rejects_lambda_and_closure() -> None:
     assert disguised.__closure__ is not None
     with pytest.raises(RecipeError, match="closure"):
         weight_function(disguised)
+    # Any other decorator's wrapper is refused (its body would escape the source hash).
+    wrapped = _funcs.passthrough(_funcs.unregistered)
+    assert wrapped.__qualname__ == "unregistered"  # functools.wraps disguises the name
+    with pytest.raises(RecipeError, match="<locals>"):
+        weight_function(wrapped)
+    # A rewritten __module__ (globals say otherwise) is refused.
+    moved = types.FunctionType(_funcs.unregistered.__code__, _funcs.__dict__, "unregistered")
+    moved.__module__ = "somewhere.else"
+    with pytest.raises(RecipeError, match="__module__ was rewritten"):
+        weight_function(moved)
     ns: dict[str, object] = {"__name__": "__main__"}
     exec("import torch\ndef f(shape):\n    return torch.zeros(shape, dtype=torch.float64)\n", ns)
     with pytest.raises(RecipeError, match="__main__"):
@@ -533,36 +543,41 @@ def test_imported_load_copies_and_digests_once(monkeypatch: pytest.MonkeyPatch) 
     d = to_json(imported(t, "x"))
     calls: list[int] = []
     real_digest = tensor_id.digest
-    real_clone = torch.Tensor.clone
+    real_to = torch.Tensor.to
 
     def counting_digest(x: torch.Tensor) -> str:
         calls.append(0)
         return real_digest(x)
 
-    clones: list[int] = []
+    copies: list[int] = []
 
-    depth = [0]
-
-    def counting_clone(self: torch.Tensor, *a: object, **k: object) -> torch.Tensor:
-        # Count outermost calls only (a torch function mode may re-dispatch to this patch).
-        if depth[0] == 0:
-            clones.append(0)
-        depth[0] += 1
-        try:
-            return real_clone(self, *a, **k)  # type: ignore[arg-type]
-        finally:
-            depth[0] -= 1
+    def counting_to(self: torch.Tensor, *a: object, **k: object) -> torch.Tensor:
+        copies.append(0)
+        return real_to(self, *a, **k)  # type: ignore[call-overload]
 
     monkeypatch.setattr(tensor_id, "digest", counting_digest)
     blob = t.clone()
-    monkeypatch.setattr(torch.Tensor, "clone", counting_clone)
+    monkeypatch.setattr(torch.Tensor, "to", counting_to)  # the stored copy is one .to(copy=True)
     back = from_json(d, resolve_import=lambda k: blob)
     monkeypatch.undo()
     assert len(calls) == 1
-    assert len(clones) == 1
+    assert len(copies) == 1
     assert torch.equal(back.evaluate((4,)), t)
     # A corrupted blob is caught by that single digest, reported at params.digest.
     bad = t.clone()
     bad[0] = 9.0
     with pytest.raises(RecipeError, match=r"params\.digest: .*recipe pins digest"):
         from_json(d, resolve_import=lambda k: bad)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_imported_from_cuda_tensor() -> None:
+    t = torch.tensor([1.0, math.nan, 3.0], dtype=torch.float16, device="cuda")
+    c = imported(t, "gpu")
+    assert c.tensor.device.type == "cpu"
+    assert c.tensor_digest == tensor_id.digest(c.tensor)
+    out = c.evaluate((3,))
+    assert out[1].view(torch.int64).item() == 0x7FF8000000000000
+    back = from_json(to_json(c), resolve_import=lambda k: t)  # a CUDA blob loads too
+    assert back == c

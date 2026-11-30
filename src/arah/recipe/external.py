@@ -173,6 +173,11 @@ def _check_pinnable(fn: object) -> tuple[str, str]:
             f"cannot pin {name}: functions in __main__ are not part of an importable module; "
             "move it into a module"
         )
+    if fn.__globals__.get("__name__") != module:
+        raise RecipeError(
+            f"cannot pin {name}: its __module__ was rewritten (it was defined in module "
+            f"{fn.__globals__.get('__name__')!r}); register the function where it is defined"
+        )
     _check_dotted(module, "module")
     _check_dotted(qualname, "qualname")
     return module, qualname
@@ -221,7 +226,10 @@ class FromFunction(Construction):
     """The tensor returned by a registered user function ``fn(shape, **kwargs)``.
 
     ``fn`` must be decorated with :func:`weight_function` (a plain module-level function:
-    no lambdas, closures, ``__main__`` functions or builtins). ``kwargs`` must be
+    no lambdas, closures, ``__main__`` functions or builtins). Functions wrapped by any other
+    decorator are rejected on purpose: the wrapper's code says ``<locals>`` and it closes over
+    the wrapped function, and the decorator's body would escape the source hash. Put
+    ``@weight_function`` on an undecorated ``def``. ``kwargs`` must be
     canonical-JSON data. ``fn`` must return a float64 CPU tensor of exactly ``shape``
     without grad; it is copied (contiguous) and its NaNs canonicalized.
     JSON: ``{"module", "qualname", "source_sha256", "shape", "kwargs"}``.
@@ -410,7 +418,8 @@ def _stored_copy(tensor: object) -> torch.Tensor:
         raise RecipeError("cannot import a meta tensor: it has no data")
     if tensor.is_quantized:
         raise RecipeError("cannot import a quantized tensor; dequantize it first")
-    t = tensor.detach().cpu().clone(memory_format=torch.contiguous_format)
+    # One copy whatever the device (a CUDA blob is not copied to CPU and then cloned again).
+    t = tensor.detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
     t = t.resolve_conj().resolve_neg()
     tensor_id.dtype_name(t.dtype)  # supported dtypes only
     _check_exact(t, "imported tensor")

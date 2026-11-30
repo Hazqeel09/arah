@@ -56,61 +56,70 @@ def _u(prec: int) -> Decimal:
 
 def _atan_inv(x: int, ctx: Context) -> tuple[Decimal, Decimal]:
     """``atan(1/x)`` for an integer ``x >= 2`` and a bound on its absolute error."""
-    u = _u(ctx.prec)
-    x2 = Decimal(x * x)
-    power = ctx.divide(Decimal(1), Decimal(x))  # 1/x**(2k+1), relative error <= (k+1)u/2
-    total = power
-    k = 0
-    while True:
-        k += 1
-        power = ctx.divide(power, x2)
-        term = ctx.divide(power, Decimal(2 * k + 1))
-        if term < u:
-            break
-        total = ctx.subtract(total, term) if k % 2 else ctx.add(total, term)
-    # Alternating series with decreasing terms: truncation <= first omitted term <= 2*term
-    # (its computed value is within a factor (1 + (k+2)u) of the true one). Term errors sum
-    # to < u (terms are <= x**-(2j+1)); each of the k additions adds <= u/2 (|total| < 1).
-    return total, 2 * term + (k + 2) * u
+    # Plain operators here compute error bounds: round them up, whatever the caller's
+    # context is.
+    with localcontext(_ctx(ctx.prec, ROUND_CEILING)):
+        u = _u(ctx.prec)
+        x2 = Decimal(x * x)
+        power = ctx.divide(Decimal(1), Decimal(x))  # 1/x**(2k+1), relative error <= (k+1)u/2
+        total = power
+        k = 0
+        while True:
+            k += 1
+            power = ctx.divide(power, x2)
+            term = ctx.divide(power, Decimal(2 * k + 1))
+            if term < u:
+                break
+            total = ctx.subtract(total, term) if k % 2 else ctx.add(total, term)
+        # Alternating series with decreasing terms: truncation <= first omitted term <= 2*term
+        # (its computed value is within a factor (1 + (k+2)u) of the true one). Term errors sum
+        # to < u (terms are <= x**-(2j+1)); each of the k additions adds <= u/2 (|total| < 1).
+        return total, 2 * term + (k + 2) * u
 
 
 @lru_cache(maxsize=32)
 def _pi(prec: int) -> tuple[Decimal, Decimal]:
     """``pi`` at ``prec`` digits (Machin: 16 atan(1/5) - 4 atan(1/239)) and its error bound."""
-    ctx = _ctx(prec)
-    a5, e5 = _atan_inv(5, ctx)
-    a239, e239 = _atan_inv(239, ctx)
-    pi = ctx.subtract(ctx.multiply(16, a5), ctx.multiply(4, a239))
-    # Two multiplications and a subtraction with results below 4: each rounds by <= 2u.
-    return pi, 16 * e5 + 4 * e239 + 8 * _u(prec)
+    # Plain operators here compute error bounds: round them up, whatever the caller's
+    # context is.
+    with localcontext(_ctx(prec, ROUND_CEILING)):
+        ctx = _ctx(prec)
+        a5, e5 = _atan_inv(5, ctx)
+        a239, e239 = _atan_inv(239, ctx)
+        pi = ctx.subtract(ctx.multiply(16, a5), ctx.multiply(4, a239))
+        # Two multiplications and a subtraction with results below 4: each rounds by <= 2u.
+        return pi, 16 * e5 + 4 * e239 + 8 * _u(prec)
 
 
 def _taylor(y: Decimal, ctx: Context) -> tuple[Decimal, Decimal, Decimal, Decimal]:
     """``(cos y, sin y)`` for ``0 < y <= 1`` with absolute error bounds (y taken as exact)."""
-    u = _u(ctx.prec)
-    y2 = ctx.multiply(y, y)
-    # sin: terms y**(2k+1)/(2k+1)!, each step one multiply and one divide (plus y2's error):
-    # term k has relative error <= 1.5 k u; sum of those errors < 0.3 y u. Each addition
-    # rounds by <= y u / 2. Truncation <= first omitted term (alternating, decreasing).
-    term, s, k = y, y, 0
-    thr = ctx.multiply(y, u)
-    while True:
-        k += 1
-        term = ctx.divide(ctx.multiply(term, y2), Decimal((2 * k) * (2 * k + 1)))
-        if term < thr:
-            break
-        s = ctx.subtract(s, term) if k % 2 else ctx.add(s, term)
-    es = 2 * term + (3 * k + 4) * y * u
-    # cos: the same analysis with terms y**(2k)/(2k)! <= 1.
-    term, c, k = Decimal(1), Decimal(1), 0
-    while True:
-        k += 1
-        term = ctx.divide(ctx.multiply(term, y2), Decimal((2 * k - 1) * (2 * k)))
-        if term < u:
-            break
-        c = ctx.subtract(c, term) if k % 2 else ctx.add(c, term)
-    ec = 2 * term + (3 * k + 4) * u
-    return c, s, ec, es
+    # Plain operators here compute error bounds: round them up, whatever the caller's
+    # context is.
+    with localcontext(_ctx(ctx.prec, ROUND_CEILING)):
+        u = _u(ctx.prec)
+        y2 = ctx.multiply(y, y)
+        # sin: terms y**(2k+1)/(2k+1)!, each step one multiply and one divide (plus y2's error):
+        # term k has relative error <= 1.5 k u; sum of those errors < 0.3 y u. Each addition
+        # rounds by <= y u / 2. Truncation <= first omitted term (alternating, decreasing).
+        term, s, k = y, y, 0
+        thr = ctx.multiply(y, u)
+        while True:
+            k += 1
+            term = ctx.divide(ctx.multiply(term, y2), Decimal((2 * k) * (2 * k + 1)))
+            if term < thr:
+                break
+            s = ctx.subtract(s, term) if k % 2 else ctx.add(s, term)
+        es = 2 * term + (3 * k + 4) * y * u
+        # cos: the same analysis with terms y**(2k)/(2k)! <= 1.
+        term, c, k = Decimal(1), Decimal(1), 0
+        while True:
+            k += 1
+            term = ctx.divide(ctx.multiply(term, y2), Decimal((2 * k - 1) * (2 * k)))
+            if term < u:
+                break
+            c = ctx.subtract(c, term) if k % 2 else ctx.add(c, term)
+        ec = 2 * term + (3 * k + 4) * u
+        return c, s, ec, es
 
 
 def _round(v: Decimal, e: Decimal, prec: int) -> float | None:

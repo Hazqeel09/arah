@@ -52,8 +52,7 @@ def _bits_for(dtype: torch.dtype) -> int:
 def canonical_nan(dtype: torch.dtype, device: torch.device | str = "cpu") -> torch.Tensor:
     """The canonical NaN of ``dtype`` as a 0-d tensor on ``device`` (built from its bits)."""
     bits = _bits_for(dtype)
-    size = torch.empty((), dtype=dtype).element_size()
-    return torch.tensor(bits, dtype=_INT_OF_SIZE[size], device=device).view(dtype)
+    return torch.tensor(bits, dtype=_INT_OF_SIZE[dtype.itemsize], device=device).view(dtype)
 
 
 def canonicalize_nan(t: torch.Tensor) -> torch.Tensor:

@@ -7,6 +7,10 @@ recipes pin each function's source hash.
 
 from __future__ import annotations
 
+import functools
+from collections.abc import Callable
+from typing import Any
+
 import torch
 
 from arah.recipe import weight_function
@@ -103,3 +107,13 @@ def make_real_closure() -> object:
         return torch.full(shape, value, dtype=torch.float64)
 
     return inner
+
+
+def passthrough(f: Callable[..., Any]) -> Callable[..., Any]:
+    """An ordinary decorator (functools.wraps), to show weight_function refuses its wrapper."""
+
+    @functools.wraps(f)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        return f(*args, **kwargs)
+
+    return wrapper

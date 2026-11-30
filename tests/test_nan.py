@@ -81,10 +81,26 @@ def test_unpinned_floating_dtype_raises(monkeypatch: pytest.MonkeyPatch) -> None
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cuda_cast_nan_differs_and_is_fixed(dtype: torch.dtype) -> None:
-    src = torch.tensor([math.nan], dtype=torch.float64, device="cuda")
+    src = torch.tensor([math.nan, -math.nan], dtype=torch.float64, device="cuda")
     raw = src.to(dtype)
-    assert _bits(raw.cpu()) == [0x7FFF]  # what CUDA's cast produces
-    assert _bits(raw.cpu()) != [CANONICAL_NAN_BITS[dtype]]
+    # Raw CUDA casts are hardware/driver behaviour (0x7FFF on the cards tested); whatever
+    # they give, canonicalize_nan must produce the pinned bits on the device.
     fixed = canonicalize_nan(raw)
     assert fixed.device.type == "cuda"
-    assert _bits(fixed.cpu()) == [CANONICAL_NAN_BITS[dtype]]
+    assert _bits(fixed.cpu()) == [CANONICAL_NAN_BITS[dtype]] * 2
+
+
+_FLOATS = list(CANONICAL_NAN_BITS)
+
+
+@pytest.mark.parametrize("src", _FLOATS, ids=str)
+@pytest.mark.parametrize("dst", _FLOATS, ids=str)
+def test_every_cast_pair_canonicalizes_to_table(src: torch.dtype, dst: torch.dtype) -> None:
+    # NaNs of every sign, made in the source dtype, cast to the destination on CPU.
+    bits = [0x7FF8000000000000, 0x7FF0000000000001, 0x3FE0000000000000]  # NaN, sNaN, 0.5
+    bits += [b - 2**63 for b in bits]  # the same with the sign bit set
+    x = torch.tensor(bits, dtype=torch.int64).view(torch.float64).to(src)
+    out = canonicalize_nan(x.to(dst))
+    nan = out.isnan()
+    assert int(nan.sum()) == 4
+    assert _bits(out[nan]) == [CANONICAL_NAN_BITS[dst]] * 4

@@ -645,9 +645,7 @@ def test_tuple_children_flattened_and_bounded_generically() -> None:
 def test_evaluate_ignores_default_device() -> None:
     c = Add((0.5 * eye(3, 4, 1), literal([[1.0, 2.0, 3.0, 4.0]] * 3), full(1.0), zeros()))
     expected = c.evaluate((3, 4))
-    prev = torch.get_default_device()
-    torch.set_default_device("meta")
-    try:
+    with torch.device("meta"):  # scoped: leaves no function mode behind
         cases = [
             c,
             diag([1.0, 2.0]),
@@ -657,8 +655,6 @@ def test_evaluate_ignores_default_device() -> None:
             full(math.nan, (2,)),
         ]
         outs = [x.evaluate(x.shape((3, 4)) if x is c else x.shape(None)) for x in cases]
-    finally:
-        torch.set_default_device(prev)
     for o in outs:
         assert o.device.type == "cpu"
     assert torch.equal(outs[0], expected)
