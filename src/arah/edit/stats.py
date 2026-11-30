@@ -19,6 +19,12 @@ the non-finite elements are counted instead (``nonfinite_old``, ``nonfinite_new`
 ``nonfinite_introduced``). Repairing a NaN (old non-finite, new finite) is counted as
 changed but is neither "introduced" nor part of ``max_abs_delta``.
 
+**Flush-to-zero.** Every public entry refuses to compute with subnormals flushed to zero
+(:mod:`arah._fpenv`): :func:`delta_stats` and :func:`build_changes` run under ``exact_fp``,
+and the cheap float checks (``DeltaStats``, ``AlarmPolicy``, :func:`modified_change`) probe
+the calling thread. A flushed environment raises ``UnsupportedPlatformError``
+(``fp.flush_to_zero``), never a wrong statistic.
+
 :class:`AlarmPolicy` flags a sparse, high-magnitude edit (see its docstring and the
 backdoor-edit research it follows). :func:`build_changes` packs per-tensor
 :class:`~arah.store.objects.TensorChange` records into the ``Changes`` parts of a commit,
@@ -38,6 +44,7 @@ import torch
 
 from arah import tensor_id
 from arah._canonical import canonical_dumps
+from arah._fpenv import check_gradual_underflow, exact_fp
 from arah.errors import TransactionError
 from arah.store.objects import (
     CHANGES_FORMAT,
@@ -144,6 +151,7 @@ class DeltaStats:
     changed_finite: int
 
     def __post_init__(self) -> None:
+        check_gradual_underflow(pool=False)  # the float checks below must see subnormals
         values: dict[str, int | float] = {}
         for f in fields(self):
             v = getattr(self, f.name)
@@ -363,10 +371,46 @@ def _two_product(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return p, q
 
 
-def _exact_sq(sr: float, er: float, si: float, ei: float) -> Fraction:
-    dr = Fraction(sr) + Fraction(er)
-    di = Fraction(si) + Fraction(ei)
-    return dr * dr + di * di
+def _exact_max_sq(sr: np.ndarray, er: np.ndarray, si: np.ndarray, ei: np.ndarray) -> Fraction:
+    """The exact largest ``(sr + er)**2 + (si + ei)**2`` over the given (finite) rows.
+
+    Every value is ``m * 2**q`` with an integer ``m`` of at most 53 bits (numpy frexp), so
+    all four columns are put on one common exponent ``q0`` (the smallest ``q`` among the
+    non-zero values) as Python integers, ``X = dr*dr + di*di`` is an exact integer times
+    ``2**(2*q0)``, and only the largest is turned into a fraction. This runs in Python per
+    row: about 0.5 us per row (measured), against about 4-24 us with fractions."""
+    mants: list[list[int]] = []
+    exps: list[np.ndarray] = []
+    nonzero: list[np.ndarray] = []
+    for col in (sr, er, si, ei):
+        f, e = np.frexp(col)
+        mants.append(np.ldexp(f, 53).astype(np.int64).tolist())
+        q = e.astype(np.int64) - 53
+        exps.append(q)
+        nonzero.append(q[col != 0])
+    present = [q for q in nonzero if q.size]
+    if not present:
+        return Fraction(0)
+    q0 = int(min(int(q.min()) for q in present))
+    shifts = [(q - q0).clip(min=0).tolist() for q in exps]  # zero values have mantissa 0
+    best = 0
+    for m_sr, s_sr, m_er, s_er, m_si, s_si, m_ei, s_ei in zip(
+        mants[0],
+        shifts[0],
+        mants[1],
+        shifts[1],
+        mants[2],
+        shifts[2],
+        mants[3],
+        shifts[3],
+        strict=True,
+    ):
+        dr = (m_sr << s_sr) + (m_er << s_er)
+        di = (m_si << s_si) + (m_ei << s_ei)
+        x = dr * dr + di * di
+        if x > best:
+            best = x
+    return Fraction(best) * Fraction(2) ** (2 * q0)
 
 
 _SUM2_BOUND = 2.0**-96
@@ -400,7 +444,9 @@ def _complex_max_sq(xo: np.ndarray, xn: np.ndarray) -> Fraction | None:
        4.4), a chain of TwoSums with the errors summed separately, gives an unevaluated
        pair ``(s, sigma)`` with ``|X - (s + sigma)| <= gamma_10 * gamma_11 * sum(|t|)``,
        which is below ``2**-99 * sum(|t|)``. The bound ``B = 2**-96 * sum(|t|) + slack``
-       covers it, the rounding of ``sum(|t|)``, and underflow.
+       covers it, the rounding of ``sum(|t|)``, and underflow. (``sigma`` starts at 0 and
+       the first term seeds ``s``, so the 12 terms take 11 TwoSums whose errors are summed
+       with 10 roundings: hence ``gamma_10 * gamma_11``.)
     5. *Filter that cannot drop the maximum.* Take any ``j`` with the largest ``s``. For an
        element with ``X_i >= X_j``: ``s_i >= s_j / 2`` (both are within a factor
        ``1 +- 2**-90`` of their ``X``), so ``s_i - s_j`` is exact (Sterbenz), and the
@@ -409,8 +455,15 @@ def _complex_max_sq(xo: np.ndarray, xn: np.ndarray) -> Fraction | None:
        failing the test therefore has ``X_i < X_j <= max X``, and the survivors contain
        every maximiser.
     6. *Exact decision.* Survivors (``X`` within about ``2**-95`` of the maximum: in
-       practice equal values, deduplicated with one lexsort) are evaluated exactly as fractions
-       from the unscaled ``sr, er, si, ei``. Their maximum is the exact block maximum.
+       practice equal values, deduplicated with one lexsort) are evaluated exactly as integers
+       on one common exponent (:func:`_exact_max_sq`); their maximum is the exact block
+       maximum.
+
+    **Cost.** Steps 1-5 are vectorised. Step 6 is linear in the distinct survivors, at
+    about 0.5 us each (measured; about 4-24 us each with fractions, as before). Values that
+    differ from the maximum only below about ``2**-95`` relative all survive, for example
+    the differences ``1 + k * 2**-120``: 20,000 of them take about 0.01 s and 200,000 about
+    0.1 s (``test_adversarial_survivors_linear_and_pinned`` pins the survivor count).
 
     A lexicographic sort of non-overlapping expansions (as first proposed) does **not**
     order them exactly. For example, ``(1, 2**-60)`` and ``(1 + 2**-52, 2**-60 - 2**-52)``
@@ -454,15 +507,13 @@ def _complex_max_sq(xo: np.ndarray, xn: np.ndarray) -> Fraction | None:
     j = int(np.argmax(s))
     keep = (s >= s[j] / 2) & ((s - s[j]) + (sigma - sigma[j]) >= -(tol + tol[j] + 2.0**-100 * s[j]))
     cols = (sr[keep], er[keep], si[keep], ei[keep])
-    first = tuple(col[:1] for col in cols)
-    if all(bool((col == f0).all()) for col, f0 in zip(cols, first, strict=True)):
-        return _exact_sq(*(float(f0[0]) for f0 in first))  # all survivors are one value
+    if all(bool((col == col[0]).all()) for col in cols):
+        return _exact_max_sq(*(col[:1] for col in cols))  # all survivors are one value
     order = np.lexsort(cols)
     ordered = [col[order] for col in cols]
     new_row = np.ones(order.size, dtype=bool)
     new_row[1:] = np.any([col[1:] != col[:-1] for col in ordered], axis=0)
-    rows = zip(*(col[new_row].tolist() for col in ordered), strict=True)
-    return max(_exact_sq(*row) for row in rows)
+    return _exact_max_sq(*(col[new_row] for col in ordered))
 
 
 def _float_block(a: np.ndarray, b: np.ndarray, dtype: torch.dtype, size: int, acc: _Acc) -> None:
@@ -528,7 +579,18 @@ def delta_stats(old: torch.Tensor, new: torch.Tensor) -> DeltaStats:
     Raises :class:`~arah.errors.TransactionError` (code ``edit.stats``) for a shape or dtype
     mismatch and :class:`~arah.errors.RecipeError` for a tensor that cannot be read as
     plain bytes (meta, sparse, quantized or a subclass).
+
+    Runs under :func:`arah._fpenv.exact_fp`: with subnormals flushed to zero (FTZ/DAZ, on
+    this thread or torch's worker pool) it raises
+    :class:`~arah.errors.UnsupportedPlatformError` (code ``fp.flush_to_zero``) instead of
+    returning wrong statistics. A caller computing many tensors can wrap its loop in one
+    ``exact_fp`` so the pool is probed once, not per tensor.
     """
+    with exact_fp(user_code=False):
+        return _delta_stats(old, new)
+
+
+def _delta_stats(old: torch.Tensor, new: torch.Tensor) -> DeltaStats:
     if old.shape != new.shape or old.dtype != new.dtype:
         raise _bad(
             f"delta_stats needs equal shapes and dtypes, got {tuple(old.shape)} {old.dtype} "
@@ -617,6 +679,7 @@ class AlarmPolicy:
     magnitude_ratio: float = 8.0
 
     def __post_init__(self) -> None:
+        check_gradual_underflow(pool=False)  # the float checks below must see subnormals
         n = self.max_changed_elements
         if isinstance(n, bool | np.bool_) or not isinstance(n, int | np.integer) or n < 0:
             raise _bad(f"AlarmPolicy.max_changed_elements must be an int >= 0, got {n!r}")
@@ -633,6 +696,7 @@ class AlarmPolicy:
 
     def fires(self, s: DeltaStats) -> bool:
         """Whether the alarm fires for ``s`` (sparse and high, see the class docstring)."""
+        check_gradual_underflow(pool=False)  # DAZ would read a subnormal statistic as 0
         limit = max(self.max_changed_elements, math.floor(self.max_changed_fraction * s.numel))
         sparse = 0 < s.changed <= limit
         high = s.nonfinite_introduced > 0 or s.max_abs_delta > self.magnitude_ratio * s.old_rms
@@ -673,6 +737,7 @@ def modified_change(stats: DeltaStats, *, alarm: bool, overlays: Mapping[str, in
     no alarm) when the value is bit-identical. Raises
     :class:`~arah.errors.TransactionError` for an alarm on an unchanged value.
     """
+    check_gradual_underflow(pool=False)
     if stats.changed == 0:
         if alarm:
             raise _bad("an alarm cannot fire for a tensor whose value did not change")
@@ -712,6 +777,11 @@ def build_changes(
     exists for tests. Raises :class:`~arah.errors.TransactionError` (``edit.stats``) for a
     bad entry, a bad ``max_bytes``, one entry larger than ``max_bytes`` or too many parts.
     """
+    with exact_fp(user_code=False):
+        return _build_changes(tensors, max_bytes)
+
+
+def _build_changes(tensors: Mapping[str, TensorChange], max_bytes: int) -> tuple[Changes, ...]:
     cap = FORMAT_MAX_BYTES[CHANGES_FORMAT]
     base = _EMPTY_BYTES
     if (

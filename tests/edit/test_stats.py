@@ -28,7 +28,7 @@ from arah.edit.stats import (
     enforce_alarms,
     modified_change,
 )
-from arah.errors import RecipeError, TransactionError
+from arah.errors import RecipeError, TransactionError, UnsupportedPlatformError
 from arah.store import objects
 from arah.store.objects import (
     CHANGES_FORMAT,
@@ -808,3 +808,60 @@ def test_complex_uniform_and_far_apart_rotations_are_fast() -> None:
         start = time.perf_counter()
         delta_stats(o, o * rot)
         assert time.perf_counter() - start < 3.0  # generous; about 0.2 s on a desktop CPU
+
+
+# --------------------------------------------------------------------------- fix round 3
+
+
+def test_flush_to_zero_refused_by_every_public_entry() -> None:
+    t = 2.0**-1074
+    old_c = torch.zeros(1, dtype=torch.complex128)
+    new_c = torch.tensor([complex(5 * t, 3 * t)], dtype=torch.complex128)
+    old_r = torch.tensor([0.0, 1.0], dtype=torch.float64)
+    new_r = torch.tensor([3 * t, 1.0], dtype=torch.float64)
+    good = delta_stats(old_r, new_r)
+    assert good.max_abs_delta == 3 * t
+    assert delta_stats(old_c, new_c).max_abs_delta == _ref_complex_max(old_c, new_c)
+    change = modified_change(good, alarm=False, overlays=NO_OVERLAYS)
+    if not torch.set_flush_denormal(True):
+        pytest.skip("this CPU cannot flush denormals")
+    try:
+        calls = [
+            lambda: delta_stats(old_r, new_r),
+            lambda: delta_stats(old_c, new_c),
+            lambda: AlarmPolicy().fires(good),
+            lambda: build_changes({"w": change}),
+            lambda: modified_change(good, alarm=False, overlays=NO_OVERLAYS),
+            lambda: DeltaStats(2, 1, 3 * t, 0.5, 0, 0, 0, 1),
+            lambda: AlarmPolicy(),
+        ]
+        for call in calls:
+            with pytest.raises(UnsupportedPlatformError) as e:
+                call()
+            assert e.value.code == "fp.flush_to_zero"
+    finally:
+        torch.set_flush_denormal(False)
+    assert delta_stats(old_r, new_r) == good
+
+
+def test_adversarial_survivors_linear_and_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Differences 1 + k * 2**-120 all lie within 2**-95 of each other, so every element
+    survives the filter: the exact pass is linear in them, and fast per survivor."""
+    n = 20_000
+    seen: list[int] = []
+    real = stats_mod._exact_max_sq
+
+    def spy(*cols: np.ndarray) -> int:
+        seen.append(len(cols[0]))
+        return real(*cols)
+
+    monkeypatch.setattr(stats_mod, "_exact_max_sq", spy)
+    e = (torch.arange(n, dtype=torch.float64) + 1) * 2.0**-120
+    old = torch.complex(-e, torch.zeros(n, dtype=torch.float64))
+    new = torch.ones(n, dtype=torch.complex128)
+    start = time.perf_counter()
+    s = delta_stats(old, new)
+    elapsed = time.perf_counter() - start
+    assert sum(seen) == n  # every element survives (pinned: the filter cannot separate them)
+    assert s.max_abs_delta == _ref_complex_max(old[-5:], new[-5:])
+    assert elapsed < 2.0, elapsed  # measured about 0.03 s; generous for a loaded host
