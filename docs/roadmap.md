@@ -320,6 +320,33 @@ Licensing is out of scope. The project using arah owns license compliance for it
       - it beats random search on each task;
       - its false-commit rate on null tasks is no higher than the frontier's.
 
+## Cross-cutting: written models must not stay too small
+
+**The failure.** Hand-written models drift toward being tiny, for example a few hundred parameters. Every number an LLM writes costs it attention and tokens. Studies of LLM-written networks find them about 93% zeros and built as small sparse tables ([2611.16981](https://arxiv.org/abs/2611.16981), [2611.22055](https://arxiv.org/abs/2611.22055)). The size then reflects authoring effort, not the task, and capacity quietly caps what the model can learn to do.
+
+**What arah does about it.** Size becomes a deliberate, measured decision.
+
+1. **Authoring cost scales with structure, not size.**
+   - Recipes describe large tensors in a few lines: `kron`, `block`, tiling, `from_function` programs, `imported` and donor slices, and compiled programs (Phase 5).
+   - A 4096×4096 weight costs the author the same as a 4×4 one, so an LLM never has to choose "small" to save effort.
+   - Following [Spec2Weights](https://arxiv.org/abs/2611.34711), authors write programs that build weights, not the weights themselves.
+2. **A capacity check, done by measurement.** `diagnose_capacity(model, practice)` reports whether the model is capacity-limited. It looks at:
+   - practice performance plateauing while edits keep failing in the same layers;
+   - saturated activations, low effective rank, and dead or collapsed units;
+   - every candidate region already being used.
+   
+   The Phase-8 brief surfaces this as an explicit "capacity-limited" flag, with the suggested next actions below.
+3. **Growing without losing what works.** Function-preserving growth (Phase 7) widens or deepens a model while keeping its current behaviour exactly. It uses widen-replicate, identity blocks, masked insertion and residual rotation.
+   - Growth is a normal edit: committed, recorded, and checked by the equivalence contract.
+   - The authoring loop then continues with the added room.
+4. **Inheriting capacity instead of writing it** (Phase 7). Inheritance brings in donor modules, heads or experts, along with the capacity a pretrained model already paid for.
+5. **Sizing is an experiment, not a guess.**
+   - A run can branch into size variants: the incumbent, plus grown width and grown depth.
+   - Each variant gets the same budget, and arah compares them under the same gate and controls.
+   - The brief reports which size won and by how much.
+   - There are no scaling laws for written models yet, so arah measures where the size frontier is, task by task, instead of assuming one.
+6. **Planning ahead.** The preflight planner reports parameters per layer next to the task's input and output dimensions. It warns when a design is narrower than the information it has to carry, for example a hidden width smaller than the number of distinct classes or features it must keep apart.
+
 ---
 
 ## What arah does not claim
