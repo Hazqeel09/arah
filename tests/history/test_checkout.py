@@ -16,13 +16,15 @@ from torch import nn
 import arah
 from arah import _fpenv
 from arah import module as module_mod
-from arah.claims import exact
+from arah.claims import _VERIFIER_TOKEN, Claim, Exactness, Status, exact
 from arah.drift import drift
+from arah.edit.checks import CommitLimits, VerifierResult, VerifyContext
 from arah.edit.tracking import track, tracker_of
 from arah.edit.transaction import edit
 from arah.errors import (
     BudgetError,
     CheckpointBudgetError,
+    RecipeError,
     RollbackError,
     StoreConflictError,
     StoreCorruptError,
@@ -1121,3 +1123,535 @@ def test_checkout_cuda_preserves_device_and_parameter_identity(tmp_path: Path) -
     assert m.a.device.type == "cuda"
     assert {n: id(p) for n, p in m.named_parameters(remove_duplicate=False)} == param_ids
     assert verify_commit(store, rev_id).ok
+
+
+# --------------------------------------------------------------------------- regression tests
+
+
+def test_revert_refuses_uncommitted_drift_and_requires_grad(tmp_path: Path) -> None:
+    """H1: revert() refuses value drift (even on reverted tensors), requires_grad mutations
+    (on reverted or untouched params/buffers), structural drift, unchecked state, and dirty."""
+    store, m, _c0, c1, c2 = _init_linear_history(tmp_path)
+
+    # 1. Value drift on the EXACT tensor that revert(c1) would overwrite ('a').
+    m.a.data[0, 0] = 999.0
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on drifted a", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert m.a[0, 0].item() == 999.0  # untouched
+    assert tracker_of(m).head == c2
+    assert store.branches()["main"] == c2
+    checkout(m, "main", force=True)
+
+    # 2. Value drift on an UNTOUCHED tensor ('b') when reverting c1 ('a').
+    m.b.data[0] = -42.0
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on drifted b", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert m.b[0].item() == -42.0
+    assert m.a[0, 0].item() == 5.0
+    assert tracker_of(m).head == c2
+    checkout(m, "main", force=True)
+
+    # 3. Out-of-band requires_grad mutation on an UNTOUCHED parameter ('c').
+    m.c.requires_grad_(True)
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on untouched c requires_grad", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert m.c.requires_grad is True
+    assert m.a[0, 0].item() == 5.0
+    assert tracker_of(m).head == c2
+    m.c.requires_grad_(False)
+
+    # 4. Out-of-band requires_grad mutation on a floating-point buffer ('scale').
+    m.scale.requires_grad_(True)
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on scale buffer requires_grad", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert m.scale.requires_grad is True
+    assert tracker_of(m).head == c2
+    m.scale.requires_grad_(False)
+
+    # 5. Out-of-band requires_grad mutation on the REVERTED tensor ('a').
+    m.a.requires_grad_(False)
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on reverted a requires_grad", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert m.a.requires_grad is False
+    assert tracker_of(m).head == c2
+    m.a.requires_grad_(True)
+
+    # 6. Out-of-band structural drift (untied alias).
+    orig_head_w = m.head.weight
+    m.head.weight = nn.Parameter(m.lin.weight.detach().clone())
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on untied alias", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert tracker_of(m).head == c2
+    m.head.weight = orig_head_w
+
+    # 7. Out-of-band unchecked plain tensor attribute.
+    m.extra_state = torch.zeros(2)
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on unchecked state", author="alice")
+    assert exc_info.value.code == "edit.out_of_band"
+    assert tracker_of(m).head == c2
+    del m.extra_state
+
+    # 8. Dirty tracker refused cleanly.
+    tracker_of(m).dirty = True
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "should fail on dirty", author="alice")
+    assert exc_info.value.code == "edit.dirty"
+    assert tracker_of(m).head == c2
+    tracker_of(m).dirty = False
+
+    # Clean model now reverts cleanly.
+    rev_id = revert(m, c1, "clean revert of c1", author="alice")
+    assert m.a[0, 0].item() == 1.0
+    assert m.c.requires_grad is False
+    assert m.scale.requires_grad is False
+    assert drift(m) == []
+    assert verify_commit(store, rev_id).ok
+
+
+def test_revert_restores_float_buffer_requires_grad_and_rolls_back(tmp_path: Path) -> None:
+    """H2: revert() restores requires_grad on floating-point buffers atomically (and rolls back
+    buffer requires_grad cleanly on transaction failure)."""
+    store, m, _c0, _c1, _c2 = _init_linear_history(tmp_path)
+    assert m.scale.requires_grad is False
+
+    # Commit 1: flip floating buffer 'scale' requires_grad False -> True and edit its value.
+    m.scale.requires_grad_(True)
+    with edit(m, "enable scale buffer requires_grad", author="alice") as tx_on:
+        tx_on.overlay("scale", (0,), full(2.5), why="bump scale[0]")
+    c_on = tx_on.commit_id
+    assert m.scale.requires_grad is True
+    assert store.flat_tree(store.commit(c_on).tree)["scale"].requires_grad is True
+
+    # Rollback check: failing verifier must roll back BOTH value AND buffer requires_grad!
+    class _FailVerifier:
+        name = "always_fail"
+        version = "1"
+
+        def __call__(self, ctx: VerifyContext) -> VerifierResult:
+            return VerifierResult("fail", ("forced failure",))
+
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c_on, "fail during revert", author="alice", verifiers=(_FailVerifier(),))
+    assert exc_info.value.code == "edit.claims"
+    assert m.scale.requires_grad is True
+    assert m.scale[0].item() == 2.5
+    assert tracker_of(m).head == c_on
+    assert tracker_of(m).dirty is False
+    assert drift(m) == []
+
+    # Rollback check via CommitLimits (after apply): still restores buffer requires_grad!
+    with pytest.raises(TransactionError) as exc_info:
+        revert(
+            m,
+            c_on,
+            "fail on limits",
+            author="alice",
+            limits=CommitLimits(max_changed_tensors=0),
+        )
+    assert exc_info.value.code == "edit.limits"
+    assert m.scale.requires_grad is True
+    assert m.scale[0].item() == 2.5
+    assert drift(m) == []
+
+    # Clean revert: restores live buffer requires_grad AND TreeEntry.requires_grad to False!
+    rev_off = revert(m, c_on, "undo scale buffer rg and overlay", author="alice")
+    assert m.scale.requires_grad is False
+    assert m.scale[0].item() == 0.5
+    assert store.flat_tree(store.commit(rev_off).tree)["scale"].requires_grad is False
+    assert drift(m) == []
+    assert verify_commit(store, rev_off).ok
+
+    # Reverse direction: revert rev_off -> restores buffer requires_grad False -> True!
+    rev_back_on = revert(m, rev_off, "re-apply scale buffer rg", author="alice")
+    assert m.scale.requires_grad is True
+    assert m.scale[0].item() == 2.5
+    assert store.flat_tree(store.commit(rev_back_on).tree)["scale"].requires_grad is True
+    assert drift(m) == []
+    assert verify_commit(store, rev_back_on).ok
+
+
+def test_revert_pinned_and_unpinned_from_function(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H3: revert() to a pinned FromFunction (missing or source-changed) succeeds from the
+    verified pinned blob; missing/tampered blob raises store errors; unpinned missing/changed
+    FromFunction raises RecipeError (not StoreCorruptError)."""
+    store = Store.init(tmp_path)
+    m = FnNet()
+    track(m, store, branch="main")
+    with edit(m, "root with pinned ramp", author="alice") as tx0:
+        pass
+    c0 = tx0.commit_id
+    expected_r = m.r.detach().clone()
+    c0_r_entry = store.flat_tree(store.commit(c0).tree)["r"]
+    c0_r_ro = store.record(c0_r_entry.record)
+    assert c0_r_ro.pin == digest(expected_r)
+
+    # c1 replaces r with an authored recipe (no extra claims so record oid matches c0 on revert).
+    with edit(m, "replace r with full 7", author="alice") as tx1:
+        tx1.replace("r", Recipe.of(full(7.0, (2, 3)), why="flat seven", author="alice"))
+    c1 = tx1.commit_id
+    assert m.r[0, 0].item() == 7.0
+
+    # c2 adds a claim on r as well, to test reverting when withdrawn claims are appended.
+    c_claim = exact("r is 8")
+    with edit(m, "replace r with 8 + claim", author="alice") as tx2:
+        tx2.replace(
+            "r",
+            Recipe.of(full(8.0, (2, 3)), why="flat eight", author="alice"),
+            claims=[c_claim],
+        )
+    c2 = tx2.commit_id
+
+    key = f"{_funcs.__name__}:ramp"
+
+    def forbid_eval(self: ext.FromFunction, shape: tuple[int, ...]) -> torch.Tensor:
+        raise AssertionError("revert must not evaluate a pinned FromFunction")
+
+    # 1. Source-changed FromFunction: revert c1 (on a branch from c1) succeeds from pinned blob!
+    switch(m, "from_c1", create=True, start=c1)
+    changed_sha = hashlib.sha256(b"def ramp(shape, step=1.0): return 999\n").hexdigest()
+    with monkeypatch.context() as mp:
+        mp.setitem(ext._FUNCTIONS, key, (_funcs.constant, changed_sha))
+        mp.setattr(ext.FromFunction, "_evaluate", forbid_eval)
+        rev_changed = revert(m, c1, "restore pinned ramp after source change", author="alice")
+        assert torch.equal(m.r, expected_r)
+        assert drift(m) == []
+        rev_entry = store.flat_tree(store.commit(rev_changed).tree)["r"]
+        # Exact canonical RecordObject.oid preserved!
+        assert rev_entry.record == c0_r_entry.record
+        assert store.record(rev_entry.record).pin == c0_r_ro.pin
+
+    # 2. Unregistered (missing) FromFunction: revert c1 succeeds from pinned blob!
+    switch(m, "from_c1_missing", create=True, start=c1)
+    with monkeypatch.context() as mp:
+        mp.delitem(ext._FUNCTIONS, key)
+        mp.setattr(ext.FromFunction, "_evaluate", forbid_eval)
+        rev_missing = revert(m, c1, "restore pinned ramp while unregistered", author="alice")
+        assert torch.equal(m.r, expected_r)
+        assert drift(m) == []
+        rev_entry = store.flat_tree(store.commit(rev_missing).tree)["r"]
+        assert rev_entry.record == c0_r_entry.record
+        assert store.record(rev_entry.record).pin == c0_r_ro.pin
+
+    # Also test reverting when the reverted commit added a claim (new RecordObject keeps pin).
+    switch(m, "from_c0_claim", create=True, start=c0)
+    with edit(m, "replace r with 9 + claim", author="alice") as tx_cl:
+        tx_cl.replace(
+            "r",
+            Recipe.of(full(9.0, (2, 3)), why="flat nine", author="alice"),
+            claims=[exact("r is 9")],
+        )
+    c_cl = tx_cl.commit_id
+    with monkeypatch.context() as mp:
+        mp.delitem(ext._FUNCTIONS, key)
+        mp.setattr(ext.FromFunction, "_evaluate", forbid_eval)
+        rev_cl = revert(m, c_cl, "restore pinned ramp withdrawing claim", author="alice")
+        assert torch.equal(m.r, expected_r)
+        assert drift(m) == []
+        rev_cl_entry = store.flat_tree(store.commit(rev_cl).tree)["r"]
+        rev_cl_ro = store.record(rev_cl_entry.record)
+        assert rev_cl_ro.pin == c0_r_ro.pin
+        assert any(cl.is_withdrawn and cl.statement == "r is 9" for cl in records(m)["r"].claims)
+
+    # 3. Tampered / missing pinned blob still raises StoreCorruptError / StoreError(not_found)!
+    switch(m, "from_c1_corrupt", create=True, start=c1)
+    assert c0_r_ro.pin is not None
+    blob_path = (
+        store.root / "objects" / "tensor" / c0_r_ro.pin[:2] / f"{c0_r_ro.pin[2:]}.safetensors"
+    )
+    orig_bytes = blob_path.read_bytes()
+    tampered = bytearray(orig_bytes)
+    tampered[-1] ^= 0xFF
+    blob_path.chmod(0o644)
+    blob_path.write_bytes(bytes(tampered))
+    with monkeypatch.context() as mp:
+        mp.delitem(ext._FUNCTIONS, key)
+        with pytest.raises(StoreCorruptError):
+            revert(m, c1, "tampered blob", author="alice")
+        assert m.r[0, 0].item() == 7.0  # untouched
+
+    blob_path.unlink()
+    with monkeypatch.context() as mp:
+        mp.delitem(ext._FUNCTIONS, key)
+        with pytest.raises(StoreError) as exc_info:
+            revert(m, c1, "missing blob", author="alice")
+        assert exc_info.value.code == "store.not_found"
+        assert m.r[0, 0].item() == 7.0
+    blob_path.write_bytes(orig_bytes)
+
+    # 4. Simulated UNPINNED parent record with missing/changed FromFunction -> RecipeError!
+    # (RecordObject enforces pin for computed records in v1, so simulate an unpinned record
+    # via store.record just as future merge commits are simulated via store.commit.)
+    orig_record = store.record
+
+    class _UnpinnedRecordObj:
+        def __init__(self, wrapped: RecordObject) -> None:
+            self.record = wrapped.record
+            self.pin = None
+            self.oid = wrapped.oid
+
+    def unpinned_record(oid: str) -> Any:
+        ro = orig_record(oid)
+        return _UnpinnedRecordObj(ro) if oid == c0_r_entry.record else ro
+
+    switch(m, "unpinned_check", create=True, start=c1)
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "record", unpinned_record)
+        mp.delitem(ext._FUNCTIONS, key)
+        with pytest.raises(RecipeError):
+            revert(m, c1, "unpinned missing fn", author="alice")
+        assert m.r[0, 0].item() == 7.0
+        with pytest.raises(RecipeError):
+            checkout(m, c0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "record", unpinned_record)
+        mp.setitem(ext._FUNCTIONS, key, (_funcs.constant, changed_sha))
+        with pytest.raises(RecipeError):
+            revert(m, c1, "unpinned changed fn", author="alice")
+        with pytest.raises(RecipeError):
+            checkout(m, c0)
+
+    assert c2 != c1
+
+
+def test_revert_preserves_inherited_checked_and_formal_claims(tmp_path: Path) -> None:
+    """M1: revert() does not spuriously withdraw active checked/formal claims carried from the
+    parent commit, while still withdrawing claims added by rev and restoring withdrawn ones."""
+    store, m, _c0, _c1, _c2 = _init_linear_history(tmp_path)
+
+    c_checked = Claim._from_verified(
+        "a diagonal positive",
+        Exactness.exact,
+        Status.checked,
+        [{"verifier": "v", "ok": True}],
+        None,
+        _VERIFIER_TOKEN,
+    )
+    c_formal = Claim._from_verified(
+        "a finite everywhere",
+        Exactness.exact,
+        Status.formal,
+        [{"proof": "lean4"}],
+        None,
+        _VERIFIER_TOKEN,
+    )
+    c_ov_checked = Claim._from_verified(
+        "b[0] was set to 3",
+        Exactness.exact,
+        Status.checked,
+        [{"verifier": "ov_check"}],
+        None,
+        _VERIFIER_TOKEN,
+    )
+
+    # Parent commit p_cid: a carries live checked + formal claims; b carries checked overlay claim.
+    with edit(m, "establish verified claims", author="alice") as tx_p:
+        tx_p.replace("a", records(m)["a"].recipe, claims=[c_checked, c_formal])
+        tx_p.overlay("b", (0,), full(3.0), why="set b0", claims=[c_ov_checked])
+
+    # Commit rev1: edits a (carrying c_checked & c_formal) and adds a new claim; edits b too.
+    c_added_rev1 = exact("a[2,2] equals 4")
+    c_added_checked = Claim._from_verified(
+        "b[2] equals 6",
+        Exactness.exact,
+        Status.checked,
+        [{"verifier": "rev1"}],
+        None,
+        _VERIFIER_TOKEN,
+    )
+    with edit(m, "rev1 edits a and b", author="alice") as tx_r1:
+        tx_r1.overlay("a", (2, 2), full(4.0), why="set a22", claims=[c_added_rev1])
+        tx_r1.overlay("b", (2,), full(6.0), why="set b2", claims=[c_added_checked])
+    c_rev1 = tx_r1.commit_id
+
+    # Revert rev1: inherited checked/formal claims MUST remain active with NO withdrawn copy!
+    rev_id = revert(m, c_rev1, "undo rev1", author="alice")
+    a_claims = records(m)["a"].claims
+    assert c_checked in a_claims
+    assert c_formal in a_claims
+    # No spurious withdrawn copies of inherited claims:
+    assert not any(cl.is_withdrawn and cl.statement == c_checked.statement for cl in a_claims)
+    assert not any(cl.is_withdrawn and cl.statement == c_formal.statement for cl in a_claims)
+    # No duplicate demoted copies of inherited claims:
+    assert sum(1 for cl in a_claims if cl.statement == c_checked.statement) == 1
+    assert sum(1 for cl in a_claims if cl.statement == c_formal.statement) == 1
+    # Claim added by rev1 IS withdrawn cleanly:
+    assert any(cl.is_withdrawn and cl.statement == c_added_rev1.statement for cl in a_claims)
+
+    # Overlay checked claim on b also stays live with no spurious withdrawal; rev1's checked
+    # overlay claim IS withdrawn with withdrawn_from=Status.checked!
+    b_rec = records(m)["b"]
+    b_ov_claims = [cl for ov in b_rec.recipe.overlays for cl in ov.claims]
+    assert c_ov_checked in b_ov_claims
+    assert not any(
+        cl.is_withdrawn and cl.statement == c_ov_checked.statement for cl in b_rec.claims
+    )
+    assert any(
+        cl.is_withdrawn
+        and cl.statement == c_added_checked.statement
+        and cl.withdrawn_from is Status.checked
+        for cl in b_rec.claims
+    )
+    assert drift(m) == []
+    assert verify_commit(store, rev_id).ok
+
+    # Symmetric case: commit rev2 withdraws c_checked -> reverting rev2 restores it active!
+    with edit(m, "rev2 withdraws c_checked", author="alice") as tx_r2:
+        tx_r2.replace(
+            "a",
+            records(m)["a"].recipe,
+            claims=[
+                c_checked.withdraw("dropping check"),
+                c_formal,
+                *(cl for cl in a_claims if cl.is_withdrawn),
+            ],
+        )
+    c_rev2 = tx_r2.commit_id
+    rev2_id = revert(m, c_rev2, "restore c_checked", author="alice")
+    restored_a = records(m)["a"].claims
+    assert any(not cl.is_withdrawn and cl.statement == c_checked.statement for cl in restored_a)
+    assert c_formal in restored_a
+    assert not any(cl.is_withdrawn and cl.statement == c_formal.statement for cl in restored_a)
+    assert verify_commit(store, rev2_id).ok
+
+
+def test_input_validation_revert_switch_and_closed_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: unexpected revert kwargs raise TransactionError(edit.invalid), switch validates
+    author up front for both create=False and create=True with 0 writes, and closed second
+    Store handle to the same path raises StoreError(store.closed)."""
+    store, m, c0, c1, c2 = _init_linear_history(tmp_path)
+    before_a = m.a.detach().clone()
+
+    # 1. Unexpected kwargs to revert() -> TransactionError(edit.invalid), NOT raw TypeError.
+    for bad_kw in ({"checks": "bad"}, {"unknown_opt": 123}):
+        with pytest.raises(TransactionError) as exc_info:
+            revert(m, c1, "undo", author="alice", **bad_kw)
+        assert exc_info.value.code == "edit.invalid"
+        assert torch.equal(m.a, before_a)
+        assert tracker_of(m).head == c2
+
+    # Bad edit() kwarg values also raise TransactionError(edit.invalid) before store/model work.
+    for bad_val in (
+        {"drift_check": "bad"},
+        {"on_alarm": "bad"},
+        {"allow_empty": "yes"},
+        {"verifiers": "bad"},
+    ):
+        with pytest.raises(TransactionError) as exc_info:
+            revert(m, c1, "undo", author="alice", **bad_val)
+        assert exc_info.value.code == "edit.invalid"
+        assert tracker_of(m).head == c2
+
+    with pytest.raises(TransactionError) as exc_info:
+        revert(m, c1, "undo", author="a" * 2000)
+    assert exc_info.value.code == "edit.invalid"
+
+    # 2. switch(..., author=...) validated unconditionally up front (0 writes / 0 mutations).
+    writes = 0
+    orig_write = module_mod._write_values
+
+    def count_writes(t: torch.Tensor, values: torch.Tensor) -> None:
+        nonlocal writes
+        writes += 1
+        orig_write(t, values)
+
+    monkeypatch.setattr(module_mod, "_write_values", count_writes)
+
+    for bad_author in ("", "   ", "a" * 2000, 123):
+        with pytest.raises(StoreError) as exc_info_s:
+            switch(m, "main", create=False, author=bad_author)  # type: ignore[arg-type]
+        assert exc_info_s.value.code == "store.invalid"
+        assert exc_info_s.value.path == "author"
+
+        with pytest.raises(StoreError) as exc_info_s:
+            switch(m, "never_made", create=True, start=c0, author=bad_author)  # type: ignore[arg-type]
+        assert exc_info_s.value.code == "store.invalid"
+        assert exc_info_s.value.path == "author"
+        assert "never_made" not in store.branches()
+
+    assert writes == 0
+    assert torch.equal(m.a, before_a)
+    assert tracker_of(m).head == c2
+    monkeypatch.setattr(module_mod, "_write_values", orig_write)
+
+    # 3. Closed second Store handle to the SAME path raises StoreError(store.closed).
+    second_handle = Store.open(tmp_path)
+    second_handle.close()
+    with pytest.raises(StoreError) as exc_info_c:
+        checkout(m, c0, store=second_handle)
+    assert exc_info_c.value.code == "store.closed"
+    with pytest.raises(StoreError) as exc_info_c:
+        switch(m, "main", store=second_handle)
+    assert exc_info_c.value.code == "store.closed"
+
+
+def test_checkout_unborn_branch_guards(tmp_path: Path) -> None:
+    """L1: unborn-branch checkout(..., force=False) refuses dirty trackers, value drift,
+    uncommitted authored records, and gradient activity; clean unauthored unborn models pass."""
+    store, _m, _c0, _c1, c2 = _init_linear_history(tmp_path)
+
+    # 1. Authored model tracked on unborn branch has uncommitted records -> refused without force.
+    m_auth = TinyNet()
+    track(m_auth, store, branch="unborn_auth")
+    assert tracker_of(m_auth).head is None
+    with pytest.raises(TransactionError) as exc_info:
+        checkout(m_auth, "main", force=False)
+    assert exc_info.value.code == "edit.out_of_band"
+    assert "force=True" in str(exc_info.value)
+    assert checkout(m_auth, "main", force=True) == c2
+    assert drift(m_auth) == []
+
+    # 2. Value drift on unborn branch -> refused without force.
+    m_drift = TinyNet()
+    track(m_drift, store, branch="unborn_drift")
+    m_drift.a.data[0, 0] = 999.0
+    with pytest.raises(TransactionError) as exc_info:
+        checkout(m_drift, "main", force=False)
+    assert exc_info.value.code == "edit.out_of_band"
+    assert checkout(m_drift, "main", force=True) == c2
+    assert m_drift.a[0, 0].item() == 5.0
+
+    # 3. Dirty tracker on unborn branch -> refused with edit.dirty without force.
+    m_dirty = TinyNet()
+    track(m_dirty, store, branch="unborn_dirty")
+    tracker_of(m_dirty).dirty = True
+    with pytest.raises(TransactionError) as exc_info:
+        checkout(m_dirty, "main", force=False)
+    assert exc_info.value.code == "edit.dirty"
+    assert "force=True" in str(exc_info.value)
+    assert checkout(m_dirty, "main", force=True) == c2
+    assert tracker_of(m_dirty).dirty is False
+
+    # 4. Clean unauthored model tracked on unborn branch -> allowed without force=True!
+    def _unauthored_tiny() -> TinyNet:
+        net = TinyNet()
+        for mod in net.modules():
+            mod.__dict__.pop("_arah_records", None)
+        return net
+
+    m_clean = _unauthored_tiny()
+    track(m_clean, store, branch="unborn_clean")
+    assert checkout(m_clean, "main", force=False) == c2
+    assert m_clean.a[0, 0].item() == 5.0
+    assert drift(m_clean) == []
+
+    # 5. Unauthored unborn model with gradient activity -> refused without force=True!
+    m_grad = _unauthored_tiny()
+    track(m_grad, store, branch="unborn_grad")
+    m_grad.a.sum().backward()
+    with pytest.raises(TransactionError) as exc_info:
+        checkout(m_grad, "main", force=False)
+    assert exc_info.value.code == "edit.out_of_band"
+    assert checkout(m_grad, "main", force=True) == c2
+    assert drift(m_grad) == []
