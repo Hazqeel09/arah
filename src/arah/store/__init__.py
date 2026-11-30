@@ -1,5 +1,6 @@
 """The weight store: content-addressed objects, refs and history under ``.arah/``."""
 
+from arah.store.fsck import FsckIssue, FsckReport, fsck
 from arah.store.objects import (
     EMPTY_TREE_OID,
     Changes,
@@ -24,6 +25,8 @@ __all__ = [
     "Changes",
     "CheckResults",
     "Commit",
+    "FsckIssue",
+    "FsckReport",
     "GradientInfo",
     "Harness",
     "Head",
@@ -36,5 +39,6 @@ __all__ = [
     "TreeObject",
     "VerifierOutcome",
     "build_trees",
+    "fsck",
     "parse_object",
 ]

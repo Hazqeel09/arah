@@ -148,6 +148,9 @@ from arah.store.objects import (
 )
 from arah.tensor_id import digest
 
+if TYPE_CHECKING:
+    from arah.store.fsck import FsckReport
+
 try:
     import fcntl
 except ImportError as _e:  # Windows: no flock
@@ -1869,6 +1872,15 @@ class Store:
         from arah.history.blame import blame as _blame
 
         return _blame(self, name, index, rev=rev)
+
+    def fsck(self, *, full: bool = True) -> FsckReport:
+        """Verify this store's integrity without modifying anything on disk.
+
+        See :func:`arah.store.fsck.fsck`.
+        """
+        from arah.store.fsck import fsck as _fsck
+
+        return _fsck(self, full=full)
 
 
 # --------------------------------------------------------------------------- ref helpers
