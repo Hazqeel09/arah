@@ -176,21 +176,23 @@ class RawEntry:
     offset: int | None = None
     declared_size: int | None = None
     write_local: bool = True
+    flags: int = 0
 
 
-def _local(name: bytes, payload: bytes, method: int, crc: int, usize: int) -> bytes:
+def _local(name: bytes, payload: bytes, method: int, crc: int, usize: int, flags: int = 0) -> bytes:
+    descriptor = bool(flags & 0x08)  # sizes follow the data, the header says 0
     return (
         struct.pack(
             "<IHHHHHIIIHH",
             0x04034B50,
             20,
-            0,
+            flags,
             method,
             0,
             0,
             crc,
-            len(payload),
-            usize,
+            0 if descriptor else len(payload),
+            0 if descriptor else usize,
             len(name),
             0,
         )
@@ -199,14 +201,16 @@ def _local(name: bytes, payload: bytes, method: int, crc: int, usize: int) -> by
     )
 
 
-def _central(name: bytes, method: int, crc: int, csize: int, usize: int, off: int) -> bytes:
+def _central(
+    name: bytes, method: int, crc: int, csize: int, usize: int, off: int, flags: int = 0
+) -> bytes:
     return (
         struct.pack(
             "<IHHHHHHIIIHHHHHII",
             0x02014B50,
             20,
             20,
-            0,
+            flags,
             method,
             0,
             0,
@@ -244,10 +248,10 @@ def raw_zip(
         crc = zlib.crc32(e.data)
         off = len(body) if e.offset is None else e.offset
         if e.write_local:
-            body += _local(name, payload, e.method, crc, len(e.data))
+            body += _local(name, payload, e.method, crc, len(e.data), e.flags)
         size = len(payload) if e.declared_size is None else e.declared_size
         usize = len(e.data) if e.declared_size is None else e.declared_size
-        records.append(_central(name, e.method, crc, size, usize, off))
+        records.append(_central(name, e.method, crc, size, usize, off, e.flags))
     cd = b"".join(records)
     count = len(entries) if eocd_count is None else eocd_count
     cd_size = len(cd) if eocd_cd_size is None else eocd_cd_size

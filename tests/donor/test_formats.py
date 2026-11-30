@@ -689,13 +689,17 @@ def test_huge_counts_and_zip_bomb(
     entries = fx.minimal_archive()
     with pytest.raises(UnsafeFormatError, match="central directory"):
         _zip_case(tmp_path, fd_of, entries, eocd_cd_size=2**31)
-    monkeypatch.setattr(_torchzip, "MAX_ENTRIES", 1000)
-    with pytest.raises(UnsafeFormatError, match="65000 entries"):
+    # 65000 entries cannot fit in a directory of 4 records: at least 46 bytes each.
+    with pytest.raises(UnsafeFormatError, match="65000 entries but"):
         _zip_case(tmp_path, fd_of, entries, eocd_count=65000)
-    monkeypatch.setattr(_torchzip, "MAX_ENTRIES", 3)
-    with pytest.raises(UnsafeFormatError, match="entries"):
-        _zip_case(tmp_path, fd_of, entries)
-    monkeypatch.undo()
+    with pytest.raises(UnsafeFormatError, match="4 entries") as ei:
+        _zip_case(tmp_path, fd_of, entries, budget=WalkBudget(max_entries=3))
+    assert ei.value.hint == "if you trust this file, pass WalkBudget(max_entries=4)"
+    with pytest.raises(UnsafeFormatError, match="central directory is") as ei:
+        _zip_case(tmp_path, fd_of, entries, budget=WalkBudget(max_central_directory_bytes=100))
+    assert ei.value.hint is not None
+    assert "WalkBudget(max_central_directory_bytes=" in ei.value.hint
+    assert _zip_case(tmp_path, fd_of, entries, budget=WalkBudget(max_entries=4)).tensors
     # data.pkl deflated: 4 MiB of zeros in a few KiB. A declared size above the pickle
     # limit is refused; a declared size that lies small stops reading at the lie.
     bomb = fx.minimal_archive()
@@ -914,7 +918,11 @@ except DonorError as e:
 except BaseException as e:
     out.update(result="leak", error=type(e).__name__, message=str(e)[:300])
 out["seconds"] = time.perf_counter() - t0
-out["extra_mib"] = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - r0) / 1024
+def hwm_kib():
+    # VmHWM is this image's peak; ru_maxrss would carry the parent's over exec.
+    with open("/proc/self/status") as f:
+        return next(int(x.split()[1]) for x in f if x.startswith("VmHWM:"))
+out["extra_mib"] = (hwm_kib() - r0) / 1024
 print(json.dumps(out))
 """
 
@@ -973,7 +981,7 @@ def test_deep_tensor_paths_charged(tmp_path: Path) -> None:
     fx.raw_zip(p, entries)
     out = _capped("zip", p)
     assert out["result"] == "refused", out
-    assert "tensor paths" in out["message"], out
+    assert "bytes of strings and paths" in out["message"], out
     assert out["extra_mib"] < 768, out
     # A few copies read fine, with every path rendered in full.
     entries[0] = fx.RawEntry("archive/data.pkl", fx.deep_path_pickle(99, 4000, 3))
@@ -1045,7 +1053,7 @@ def test_realistic_checkpoint_fits_well_inside_default_budget(tmp_path: Path) ->
     p = tmp_path / "gpt.ckpt"
     torch.save(ckpt, p)
     d = DEFAULT_BUDGET
-    budget = WalkBudget(max_units=d.max_units // 20, max_bytes=d.max_bytes // 20)
+    budget = WalkBudget(max_units=_pickle.BASE_UNITS // 20, max_bytes=d.max_bytes // 20)
     fd = os.open(p, os.O_RDONLY)
     try:
         arch = read_torch_zip(fd, budget=budget)
@@ -1147,3 +1155,129 @@ def test_safetensors_and_index_json_bounded(tmp_path: Path, fd_of: Any) -> None:
     idx.write_text('{"weight_map": {"a": "m.safetensors"}, "metadata": {"n": 1' + "0" * 5000 + "}}")
     with pytest.raises(DonorError, match="digits"):
         read_index(idx)
+
+
+# --------------------------------------------------------------------------- fix round 2:
+# budgets that fit real donors, bounded decimal text, one meter per archive.
+
+
+def _moe_ckpt(path: Path, layers: int, experts: int) -> int:
+    """A Mixtral/DeepSeek-shaped MoE Lightning checkpoint with Adam state (tiny tensors:
+    the walk's cost depends on structure only). Returns the number of storages."""
+    sd: collections.OrderedDict[str, torch.Tensor] = collections.OrderedDict()
+    sd["model.embed_tokens.weight"] = torch.zeros(1)
+    attn = ("q_proj", "k_proj", "v_proj", "o_proj")
+    for i in range(layers):
+        for n in (*(f"self_attn.{a}" for a in attn), "input_layernorm", "mlp.gate"):
+            sd[f"model.layers.{i}.{n}.weight"] = torch.zeros(1)
+        sd[f"model.layers.{i}.post_attention_layernorm.weight"] = torch.zeros(1)
+        for e in range(experts):
+            for k in ("gate_proj", "up_proj", "down_proj"):
+                sd[f"model.layers.{i}.mlp.experts.{e}.{k}.weight"] = torch.zeros(1)
+    sd["lm_head.weight"] = torch.zeros(1)
+    n = len(sd)
+    state = {
+        i: {"step": torch.tensor(1.0), "exp_avg": torch.zeros(1), "exp_avg_sq": torch.zeros(1)}
+        for i in range(n)
+    }
+    groups = [{"lr": 1e-4, "params": list(range(n))}]
+    torch.save(
+        {"state_dict": sd, "optimizer_states": [{"state": state, "param_groups": groups}]}, path
+    )
+    return 4 * n
+
+
+def test_large_moe_checkpoint_accepted_by_default(tmp_path: Path, fd_of: Any) -> None:
+    """60 layers x 160 experts with Adam state: 116,888 storages (116,894 zip entries),
+    beyond the 8M-unit base; the entry-scaled default reads it."""
+    p = tmp_path / "moe.ckpt"
+    storages = _moe_ckpt(p, 60, 160)
+    assert storages == 116_888
+    arch = read_torch_zip(fd_of(p))
+    assert len(arch.tensors) == storages
+    assert arch.unaccounted == ()
+    # The same file under the bare 8M base is refused, naming the knob and a value that
+    # then works (computed from the measured rate, not guessed).
+    with pytest.raises(UnsafeFormatError) as ei:
+        read_torch_zip(fd_of(p), budget=WalkBudget(max_units=_pickle.BASE_UNITS))
+    assert ei.value.code == "donor.budget"
+    hint = ei.value.hint or ""
+    assert hint.startswith("if you trust this file, pass WalkBudget(max_units=")
+    suggested = int(hint.rsplit("=", 1)[1].rstrip(")").replace("_", ""))
+    assert len(read_torch_zip(fd_of(p), budget=WalkBudget(max_units=suggested)).tensors) == storages
+
+
+def test_budget_suggestions_are_concrete() -> None:
+    data = pickle.dumps(list(range(500)), protocol=2)
+    with pytest.raises(UnsafeFormatError) as ei:
+        walk(data, budget=WalkBudget(max_units=100))
+    hint = ei.value.hint or ""
+    value = int(hint.rsplit("=", 1)[1].rstrip(")").replace("_", ""))
+    assert walk(data, budget=WalkBudget(max_units=value)) == list(range(500))
+    # A pickle that multiplies work through the memo gets no raise-the-budget advice.
+    with pytest.raises(UnsafeFormatError, match="multiplies work") as ei:
+        walk(fx.probe_pickle("odict", 100_000, 1000))
+    assert ei.value.hint is not None
+    assert "do not raise" in ei.value.hint
+
+
+def test_decimal_text_bounded_before_conversion() -> None:
+    assert walk(b"L" + b"9" * 300 + b"L\n.") == int("9" * 300)
+    assert walk(b"I01\n.") is True
+    assert walk(b"I-12\n.") == -12
+    for data in (
+        b"L" + b"9" * 4000 + b"L\n.",
+        b"I" + b"9" * 4000 + b"\n.",
+        b"Np" + b"1" * 400 + b"\n.",
+        b"g" + b"1" * 400 + b"\n.",
+        b"F" + b"1" * 400 + b"\n.",
+        b"I1_000\n.",
+        b"I 12\n.",
+    ):
+        with pytest.raises(UnsafeFormatError):
+            walk(data)
+
+
+def test_decimal_text_refused_fast_with_int_limit_off(tmp_path: Path) -> None:
+    import subprocess
+
+    code = (
+        "import sys, time\n"
+        "sys.set_int_max_str_digits(0)\n"
+        "from arah.donor._pickle import walk_pickle\n"
+        "from arah.errors import DonorError\n"
+        "data = b'L' + b'9' * 20_000_000 + b'L\\n.'\n"
+        "t = time.perf_counter()\n"
+        "try:\n"
+        "    walk_pickle(data, persistent_load=lambda p: p)\n"
+        "    print('accepted')\n"
+        "except DonorError:\n"
+        "    print('refused', time.perf_counter() - t)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    verdict, seconds = proc.stdout.split()
+    assert verdict == "refused"
+    assert float(seconds) < 1.0
+
+
+def test_entry_data_cannot_run_into_the_directory(tmp_path: Path, fd_of: Any) -> None:
+    entries = fx.minimal_archive()
+    # A data-descriptor entry (local sizes 0) whose central size reaches past its data
+    # into the central directory that follows it.
+    entries.append(fx.RawEntry("archive/tail", b"t" * 8, declared_size=8 + 40, flags=0x08))
+    with pytest.raises(UnsafeFormatError, match="runs into the central directory"):
+        _zip_case(tmp_path, fd_of, entries)
+
+
+def test_one_meter_for_every_phase(tmp_path: Path, fd_of: Any) -> None:
+    """data.pkl and constants.pkl share one budget: each alone fits, together they don't."""
+    half = b"\x80\x02](" + b"N" * 3000 + b"e."  # about 9000 units each, tree pass included
+    entries = fx.minimal_archive()
+    entries.append(fx.RawEntry("archive/constants.pkl", half))
+    budget = WalkBudget(max_units=12_000)
+    walk(half, budget=budget)
+    with pytest.raises(UnsafeFormatError, match="work units"):
+        _zip_case(tmp_path, fd_of, entries, budget=budget)

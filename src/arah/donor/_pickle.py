@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import codecs
 import enum
+import io
 import pickletools
 import struct
 from collections import OrderedDict
@@ -103,33 +104,60 @@ HINT = (
 )
 
 
+BASE_UNITS = 8_000_000
+"""The work-unit limit before scaling by the archive's entry count."""
+UNITS_PER_ENTRY = 100
+"""Work units allowed per zip entry a torch archive declares (about one entry per
+storage). Measured with one meter across every phase of a read (both pickle walks and
+the tree passes) on six checkpoint structures from a 586-entry GPT state dict to a
+60-layer, 160-expert MoE with Adam state (116,894 entries): 77.3 to 78.5 units per
+entry. 100 leaves 27% margin."""
+UNITS_PER_PICKLE_BYTE = 1.0
+"""Work units per ``data.pkl`` byte, for suggesting a budget when one runs out: the same
+measurements gave 0.70 to 0.92 (suggestions add a further 25%)."""
+BYTES_PER_PICKLE_BYTE = 0.7
+"""Bytes (strings, rendered paths) per ``data.pkl`` byte, for suggestions: measured 0.56
+to 0.64."""
+
+
+def _round_up(n: float) -> int:
+    """``n`` rounded up to two significant digits, for suggested budget values."""
+    n = max(1, int(n + 0.999999))
+    scale = 10 ** max(0, len(str(n)) - 2)
+    return int(-(-n // scale) * scale)
+
+
 @dataclass(frozen=True)
 class WalkBudget:
-    """The resources one pickle walk may use; pass a larger one explicitly to read a file
-    you trust to be bigger.
+    """The resources one donor read may use; pass a larger one explicitly to read a file
+    you trust to be bigger. One budget covers every phase of one archive (``data.pkl``,
+    ``constants.pkl`` and the tree passes share one meter).
 
-    The defaults are sized against measured checkpoint structures (the charge depends on
-    the number of tensors and keys, not on their sizes; measured with
-    :func:`~arah.donor._torchzip.read_torch_zip`, the most any one phase needed):
+    ``max_units=None`` (the default) means ``max(BASE_UNITS, UNITS_PER_ENTRY x entries)``
+    for a torch archive declaring ``entries`` zip entries, and ``BASE_UNITS`` for a bare
+    pickle: the budget scales with what the archive declares up front, and a hostile
+    pickle cannot raise the entry count without also growing the file (each entry costs
+    at least 46 bytes of central directory and 30 of local header).
 
-    * a 500M-parameter GPT-style state dict (48 layers, 586 storages, 63 KiB
-      ``data.pkl``): 44 thousand units, 19 KiB of bytes (180x headroom);
-    * the same model as a Lightning checkpoint with Adam state (2,329 storages, 196 KiB):
-      179 thousand units, 85 KiB (45x);
-    * a 7B-parameter 32-layer model with Adam state: 120 thousand units, 57 KiB (67x);
-    * a 200-layer model with Adam state (9,625 storages, 817 KiB): 739 thousand units,
-      357 KiB (11x).
+    Measured charge, one meter per read (structure only; tensor sizes do not matter):
 
-    Allocations are charged by size (about 64 bytes per unit), so on hostile input the
-    walker's own peak memory stays near 500 MiB at the default limits (measured: at most
-    372 MiB over seven worst-case opcode patterns, each under 8 s).
+    * 500M-parameter GPT-style state dict (48 layers, 586 entries): 45 thousand units;
+    * the same with Adam state (2,329 entries): 183 thousand;
+    * a 200-layer model with Adam state (9,625 entries): 755 thousand;
+    * a 60-layer, 160-expert MoE with Adam state (116,894 entries): 9.18 million, over
+      ``BASE_UNITS``; the entry-scaled default (11.7 million) accepts it.
+
+    Allocations are charged by size (about 64 bytes per unit), so the walker's own peak
+    memory is about ``64 x max_units`` bytes on hostile input: near 500 MiB at
+    ``BASE_UNITS`` (measured at most 372 MiB over seven worst-case opcode patterns, each
+    under 8 s), growing with the declared entry count for bigger archives.
     """
 
     max_pickle_bytes: int = 64 * 1024 * 1024
     """Largest pickle accepted (``data.pkl`` holds structure only)."""
-    max_units: int = 8_000_000
+    max_units: int | None = None
     """Work units: opcodes, container slots, memo entries, call arguments (charged per
-    call), ``BUILD`` state entries and tree nodes visited."""
+    call), ``BUILD`` state entries and tree nodes visited. ``None``: scaled by entries."""
     max_bytes: int = 128 * 1024 * 1024
     """Bytes materialised: string and bytes payloads, builder outputs, rendered paths."""
     max_memo: int = 1_000_000
@@ -140,12 +168,26 @@ class WalkBudget:
     """Most characters in one dict key or set member (all its strings together)."""
     max_int_bits: int = MAX_INT_BITS
     """Largest integer, in bits, any number opcode may push."""
+    max_entries: int = 2_097_152
+    """Most zip entries in a torch archive. A Kimi-K2-shaped checkpoint with Adam state
+    has about 281 thousand; this allows 2M (7x)."""
+    max_central_directory_bytes: int = 256 * 1024 * 1024
+    """Largest zip central directory. torch writes about 70 bytes per entry; 2M entries
+    with 128-byte records fit."""
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
             v = getattr(self, name)
+            if name == "max_units" and v is None:
+                continue
             if type(v) is not int or v < 1:
                 raise DonorError(f"WalkBudget.{name} must be a positive int, got {v!r}")
+
+    def units_for(self, entries: int) -> int:
+        """The work-unit limit for an archive declaring ``entries`` zip entries."""
+        if self.max_units is not None:
+            return self.max_units
+        return max(BASE_UNITS, UNITS_PER_ENTRY * entries)
 
 
 DEFAULT_BUDGET = WalkBudget()
@@ -183,31 +225,45 @@ _W_ODICT_ENTRY = 3  # an OrderedDict entry also holds a linked-list node
 class _Meter:
     """Charges work units and bytes against a :class:`WalkBudget`."""
 
-    __slots__ = ("budget", "bytes", "units")
+    __slots__ = ("budget", "bytes", "max_units", "pickle_bytes", "units")
 
-    def __init__(self, budget: WalkBudget) -> None:
+    def __init__(self, budget: WalkBudget, entries: int = 0) -> None:
         self.budget = budget
+        self.max_units = budget.units_for(entries)
         self.units = 0
         self.bytes = 0
+        self.pickle_bytes = 0
 
     def work(self, n: int) -> None:
         self.units += n
-        if self.units > self.budget.max_units:
-            raise UnsafeFormatError(
-                f"the pickle needs more than {self.budget.max_units} work units (opcodes, "
-                "container elements, call arguments, tree nodes)",
-                code="donor.budget",
-                hint="if you trust this file, pass a larger WalkBudget(max_units=...)",
-            )
+        if self.units > self.max_units:
+            raise self._over("units", self.max_units, UNITS_PER_PICKLE_BYTE)
 
     def data(self, n: int) -> None:
         self.bytes += n
         if self.bytes > self.budget.max_bytes:
-            raise UnsafeFormatError(
-                f"the pickle materialises more than {self.budget.max_bytes} bytes of strings",
+            raise self._over("bytes", self.budget.max_bytes, BYTES_PER_PICKLE_BYTE)
+
+    def _over(self, what: str, limit: int, rate: float) -> UnsafeFormatError:
+        # What a real checkpoint with this much pickle needs, from the measured rate.
+        need = _round_up(max(rate * self.pickle_bytes * 1.25, 1))
+        noun = "work units (opcodes, container elements, call arguments, tree nodes)"
+        if what == "bytes":
+            noun = "bytes of strings and paths"
+        message = f"the donor read needs more than {limit} {noun}"
+        if need > limit:
+            return UnsafeFormatError(
+                f"{message}; real checkpoints with {self.pickle_bytes} bytes of pickle need "
+                f"up to {need}",
                 code="donor.budget",
-                hint="if you trust this file, pass a larger WalkBudget(max_bytes=...)",
+                hint=f"if you trust this file, pass WalkBudget(max_{what}={need:_})",
             )
+        return UnsafeFormatError(
+            f"{message}, more than real checkpoints with {self.pickle_bytes} bytes of pickle "
+            f"need (up to {need}, measured): the pickle multiplies work, as hostile files do",
+            code="donor.budget",
+            hint="do not raise the budget for this file unless you know why it is so costly",
+        )
 
     def value(self, v: object) -> None:
         """Charge one argument: its slot, plus its shallow size (elements or bytes)."""
@@ -546,14 +602,14 @@ def _members(args: tuple[Any, ...], what: str) -> list[Any]:
 class _Machine:
     """The interpreter state: the stack, the ``MARK`` metastack, the memo and the meter."""
 
-    def __init__(self, persistent_load: Callable[[object], object], budget: WalkBudget) -> None:
+    def __init__(self, persistent_load: Callable[[object], object], meter: _Meter) -> None:
         self.stack: list[Any] = []
         self.marks: list[list[Any]] = []
         self.memo: dict[int, Any] = {}
         self.proto = 0
         self.persistent_load = persistent_load
-        self.budget = budget
-        self.meter = _Meter(budget)
+        self.budget = meter.budget
+        self.meter = meter
 
     # ----------------------------------------------------------------- stack and memo
 
@@ -863,16 +919,65 @@ class _Machine:
             raise _unsafe(f"the pickle opcode {name} is not read by arah")
 
 
+MAX_DECIMAL_CHARS = 320
+"""Longest decimal text a protocol-0 number opcode (``INT``, ``LONG``, ``PUT``, ``GET``)
+or ``FLOAT`` may carry: a 1024-bit integer has 309 digits. The length is checked before
+any conversion, so ``sys.int_max_str_digits`` (which a process may turn off) is never
+relied on, and a huge digit string costs only its scan."""
+
+_CODE2OP = {op.code.encode("latin-1"): op for op in pickletools.opcodes}
+_DECIMAL_ARGS = (pickletools.decimalnl_short, pickletools.decimalnl_long)
+
+
+def _decimal_line(f: io.BytesIO, name: str) -> bytes:
+    line = f.readline(MAX_DECIMAL_CHARS + 2)
+    if not line.endswith(b"\n"):
+        raise _unsafe(
+            f"the {name} opcode's number is longer than {MAX_DECIMAL_CHARS} characters "
+            "or not newline-terminated"
+        )
+    return line[:-1]
+
+
+def _decimal(f: io.BytesIO, name: str, long: bool) -> int | bool:
+    s = _decimal_line(f, name)
+    if long and s.endswith(b"L"):
+        s = s[:-1]
+    if not long and s in (b"00", b"01"):
+        return s == b"01"  # protocol 0's INT spelling of False/True
+    body = s[1:] if s[:1] in (b"-", b"+") else s
+    if not body or not body.isdigit():
+        raise _unsafe(f"the {name} opcode's argument {show(s)} is not a decimal integer")
+    return int(s)
+
+
 def _ops(data: bytes) -> Iterator[tuple[str, Any, int]]:
-    it = pickletools.genops(data)
+    """The opcodes of ``data`` as (name, argument, position), parsed with pickletools'
+    argument readers except for decimal-text numbers, which are length-checked first."""
+    f = io.BytesIO(data)
     while True:
+        pos = f.tell()
+        code = f.read(1)
+        if not code:
+            raise _unsafe("the pickle ends without STOP")
+        op = _CODE2OP.get(code)
+        if op is None:
+            raise _unsafe(f"the pickle has an unknown opcode {code!r} at byte {pos}")
+        arg: Any
         try:
-            op, arg, pos = next(it)
-        except StopIteration:
-            return
+            if op.arg is None:
+                arg = None
+            elif op.arg in _DECIMAL_ARGS:
+                arg = _decimal(f, op.name, op.arg is pickletools.decimalnl_long)
+            elif op.arg is pickletools.floatnl:
+                arg = float(_decimal_line(f, op.name))
+            else:
+                arg = op.arg.reader(f)
         except (ValueError, OverflowError, EOFError, struct.error, UnicodeError) as exc:
-            raise _unsafe(f"the pickle is malformed: {str(exc)[:200]}") from None
-        yield op.name, arg, pos if pos is not None else 0
+            raise _unsafe(f"the pickle is malformed at byte {pos}: {str(exc)[:200]}") from None
+        yield op.name, arg, pos
+        if op.name == "STOP":
+            return
 
 
 def walk_pickle(
@@ -880,6 +985,7 @@ def walk_pickle(
     *,
     persistent_load: Callable[[object], object],
     budget: WalkBudget = DEFAULT_BUDGET,
+    _meter: _Meter | None = None,
 ) -> object:
     """Interpret the pickle ``data`` without executing it and return the object tree.
 
@@ -888,15 +994,19 @@ def walk_pickle(
     tensor builders require a :class:`StorageRef` there. ``budget`` bounds the work and
     memory (see :class:`WalkBudget`). Refusals raise
     :class:`~arah.errors.UnsafeFormatError` (code ``donor.unsafe_format``, or
-    ``donor.budget`` when a budget runs out); see the module docstring.
+    ``donor.budget`` when a budget runs out); see the module docstring. (``_meter`` lets
+    an archive reader charge every phase of one file to one meter.)
     """
     if type(data) is not bytes:
         raise TypeError(f"walk_pickle needs bytes, got {type(data).__name__}")
-    if len(data) > budget.max_pickle_bytes:
+    meter = _Meter(budget) if _meter is None else _meter
+    if len(data) > meter.budget.max_pickle_bytes:
         raise _unsafe(
-            f"the pickle is {len(data)} bytes, more than the {budget.max_pickle_bytes} read"
+            f"the pickle is {len(data)} bytes, more than the {meter.budget.max_pickle_bytes} "
+            f"read; if you trust this file, pass WalkBudget(max_pickle_bytes={len(data):_})"
         )
-    m = _Machine(persistent_load, budget)
+    meter.pickle_bytes += len(data)
+    m = _Machine(persistent_load, meter)
     for name, arg, pos in _ops(data):
         m.meter.work(1)
         if name in _REFUSED:

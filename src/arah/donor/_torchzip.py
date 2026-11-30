@@ -9,8 +9,9 @@ and, for TorchScript, ``constants.pkl``, ``constants/<key>`` and ``code/``. This
   before every end record (``_EndRecData`` always calls ``_EndRecData64``) and then reads
   central-directory records ``while total < size_cd``, building a ``ZipInfo`` for each
   whatever the entry count says; a check made outside it can therefore disagree with
-  what it parses. Here the one parser enforces :data:`MAX_ENTRIES` and
-  :data:`MAX_CENTRAL_DIRECTORY_BYTES` from the end record (zip64 included) before
+  what it parses. Here the one parser enforces ``WalkBudget.max_entries`` and
+  ``max_central_directory_bytes`` (and at most one entry per 46 directory bytes) from the
+  end record (zip64 included) before
   reading the directory, requires the zip64 and classic end records to agree, and reads
   exactly the declared number of records, which must fill the declared size;
 * checks every entry's name (one prefix, no ``..``, no absolute or backslash names, no
@@ -39,12 +40,12 @@ from typing import Any, Literal
 from arah.donor import _pickle
 from arah.donor._pickle import (
     DEFAULT_BUDGET,
+    Opaque,
+    OpaqueObject,
     StorageRef,
     StorageTag,
     TensorRef,
     WalkBudget,
-    iter_tree,
-    opaque_names,
     render_path,
     show,
 )
@@ -52,17 +53,11 @@ from arah.donor._safetensors import TensorInfo, pread_exact
 from arah.errors import DonorError, UnsafeFormatError
 
 __all__ = [
-    "MAX_CENTRAL_DIRECTORY_BYTES",
-    "MAX_ENTRIES",
     "StorageInfo",
     "TorchArchive",
     "read_torch_zip",
 ]
 
-MAX_ENTRIES: int = 262_144
-"""Most zip entries accepted (a torch file has one per storage, plus a few)."""
-MAX_CENTRAL_DIRECTORY_BYTES: int = 64 * 1024 * 1024
-"""Largest zip central directory accepted."""
 
 CONVERT_HINT = (
     "convert it in a sandbox with a trusted torch>=2.6 (torch.load(weights_only=True), "
@@ -154,7 +149,7 @@ def _not_zip(fd: int, size: int) -> UnsafeFormatError:
 # --------------------------------------------------------------------------- directory
 
 
-def _end_record(fd: int, size: int) -> tuple[int, int, int]:
+def _end_record(fd: int, size: int, budget: WalkBudget) -> tuple[int, int, int]:
     """Find and check the end records; return (entry count, directory size, offset)."""
     tail_len = min(size, 22 + 65535)
     tail = pread_exact(fd, tail_len, size - tail_len, "the zip end record")
@@ -204,17 +199,30 @@ def _end_record(fd: int, size: int) -> tuple[int, int, int]:
         raise _unsafe("the zip spans several disks")
     if n_disk != count:
         raise _invalid("the zip end record has two different entry counts")
-    max_entries = MAX_ENTRIES
-    if count > max_entries:
-        raise _unsafe(f"the zip claims {count} entries, more than the {max_entries} read")
-    max_cd = MAX_CENTRAL_DIRECTORY_BYTES
-    if cd_size > max_cd or cd_off + cd_size != cd_end:
+    if cd_off + cd_size != cd_end:
         raise _unsafe(
             f"the zip central directory claims {cd_size} bytes at {cd_off}; it must end at "
-            f"the end record ({cd_end}) and be at most {max_cd} bytes"
+            f"the end record ({cd_end})"
         )
-    if cd_size < 46 * count:
-        raise _invalid(f"the zip central directory is too small for {count} entries")
+    # Every central record is at least 46 bytes: a larger count is a lie.
+    if count > cd_size // 46:
+        raise _unsafe(
+            f"the zip claims {count} entries but its {cd_size}-byte central directory holds "
+            f"at most {cd_size // 46}"
+        )
+    if count > budget.max_entries:
+        raise _unsafe(
+            f"the zip has {count} entries, more than the {budget.max_entries} read",
+            hint=f"if you trust this file, pass WalkBudget(max_entries={count:_})",
+        )
+    if cd_size > budget.max_central_directory_bytes:
+        raise _unsafe(
+            f"the zip central directory is {cd_size} bytes, more than the "
+            f"{budget.max_central_directory_bytes} read",
+            hint=(
+                f"if you trust this file, pass WalkBudget(max_central_directory_bytes={cd_size:_})"
+            ),
+        )
     return count, cd_size, cd_off
 
 
@@ -243,8 +251,9 @@ def _zip64_extra(extra: bytes, usize: int, csize: int, off: int) -> tuple[int, i
     return usize, csize, off
 
 
-def _directory(fd: int, size: int) -> list[_Entry]:
-    count, cd_size, cd_off = _end_record(fd, size)
+def _directory(fd: int, size: int, budget: WalkBudget) -> tuple[list[_Entry], int]:
+    """The central directory records and the offset where the directory starts."""
+    count, cd_size, cd_off = _end_record(fd, size, budget)
     cd = pread_exact(fd, cd_size, cd_off, "the zip central directory")
     entries: list[_Entry] = []
     pos = 0
@@ -272,7 +281,7 @@ def _directory(fd: int, size: int) -> list[_Entry]:
         raise _invalid(
             f"the zip central directory holds {cd_size - pos} bytes beyond its {count} records"
         )
-    return entries
+    return entries, cd_off
 
 
 def _check_name(name: str) -> None:
@@ -364,7 +373,8 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
     if size < 4 or pread_exact(fd, 4, 0, "the file start") != b"PK\x03\x04":
         raise _not_zip(fd, size)
     by_name: dict[str, _Entry] = {}
-    for e in _directory(fd, size):
+    entries, cd_start = _directory(fd, size, budget)
+    for e in entries:
         _check_name(e.name)
         if e.name in by_name:
             raise _unsafe(f"the zip lists {show(e.name)} twice")
@@ -391,6 +401,13 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
     for (_, end_a, a), (start_b, _, b) in itertools.pairwise(spans):
         if start_b < end_a:
             raise _unsafe(f"the zip entries {show(a)} and {show(b)} overlap")
+    for _, end, name in spans:
+        if end > cd_start:
+            raise _unsafe(
+                f"the zip entry {show(name)} runs into the central directory or end records"
+            )
+    # One meter for every phase of this archive; its work limit scales with the entries.
+    meter = _pickle._Meter(budget, entries=len(by_name))
     storage_entries: list[str] = []
     for name, e in by_name.items():
         rel = name[len(prefix) :]
@@ -458,7 +475,7 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
     roots = _pickle.walk_pickle(
         _read_member(fd, by_name[f"{prefix}data.pkl"], limit),
         persistent_load=loader("data/"),
-        budget=budget,
+        _meter=meter,
     )
     constants: object = None
     const_entry = by_name.get(f"{prefix}constants.pkl")
@@ -466,23 +483,21 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
         constants = _pickle.walk_pickle(
             _read_member(fd, const_entry, limit),
             persistent_load=loader("constants/"),
-            budget=budget,
+            _meter=meter,
         )
     tensors: dict[str, TensorInfo] = {}
-    path_bytes = 0
+    names: set[str] = set()
     for root, base in ((roots, ""), (constants, "<constants>")):
-        for path, node in iter_tree(root, budget):
+        for path, node in _pickle._iter_tree(root, meter):
+            if isinstance(node, Opaque):
+                names.add(node.qualname)
+            elif isinstance(node, OpaqueObject):
+                names.add(node.name.removesuffix("()"))
             if not isinstance(node, TensorRef):
                 continue
             rel = render_path(path)
             full = f"{base}.{rel}" if base and rel else (base or rel)
-            path_bytes += len(full)
-            if path_bytes > budget.max_bytes:
-                raise UnsafeFormatError(
-                    f"the tensor paths take more than {budget.max_bytes} bytes",
-                    code="donor.budget",
-                    hint="if you trust this file, pass a larger WalkBudget(max_bytes=...)",
-                )
+            meter.data(len(full))  # rendered tensor paths count as materialised bytes
             if full in tensors:
                 raise DonorError(
                     f"two tensors have the path {show(full)} (a key contains '.')",
@@ -502,7 +517,7 @@ def read_torch_zip(fd: int, *, file: int = 0, budget: WalkBudget = DEFAULT_BUDGE
                 storage_key=node.storage.key,
                 extent_bytes=node.extent_bytes,
             )
-    opaque = tuple(sorted(set(opaque_names(roots, budget)) | set(opaque_names(constants, budget))))
+    opaque = tuple(sorted(names))
     viewed = {t.storage_key for t in tensors.values()}
     unaccounted = tuple(
         sorted(
