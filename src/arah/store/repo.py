@@ -34,8 +34,14 @@ with ``git update-ref`` old-value semantics: the caller names the value it expec
 (``None``: the branch must not exist) and a different current value raises
 :class:`~arah.errors.StoreConflictError`. The kernel drops a flock when its holder dies
 (even by SIGKILL), so a crashed process never leaves the store locked; a holder that hangs
-makes the others give up after :attr:`Store.lock_timeout` seconds (``store.locked``). A
-forked child never inherits its parent's hold: it waits for the flock like any other
+makes the others give up after :attr:`Store.lock_timeout` seconds (``store.locked``).
+
+**Fork.** A forked child shares its parent's open file descriptions, so it would keep a
+flock its parent holds alive after the parent releases it. The first time a process takes
+a store lock, arah installs one process-level hook, ``os.register_at_fork(after_in_child=
+...)``, that closes in the child the LOCK descriptors the parent's stores held (dropping
+only the child's reference) and marks them not held. Nothing is installed on import, nor
+in a process that never locks a store. The child then waits for the flock like any other
 process.
 
 An update appends its reflog line (fsynced) before it renames the ref into place. A
@@ -48,7 +54,7 @@ reflog (as git does). What a crash can leave on a branch's path (empty directori
 it under the lock.
 
 **Platform.** POSIX only: ``fcntl.flock``, ``O_NOFOLLOW``, ``dir_fd`` system calls,
-``/dev/fd`` and directory fsync. Windows is not supported; importing this module there
+``mmap`` and directory fsync. Windows is not supported; importing this module there
 raises :class:`~arah.errors.UnsupportedPlatformError`.
 
 * NFS: ``flock`` over NFS is emulated with byte-range locks on Linux and may not work on
@@ -78,19 +84,25 @@ write failed, e.g. disk full), ``store.durability``, ``store.closed``,
 from __future__ import annotations
 
 import errno
+import functools
+import json
+import mmap
 import os
 import re
 import secrets
 import stat
+import struct
 import threading
 import time
+import warnings
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, ParamSpec, TypeVar
 
 import torch
 
@@ -107,6 +119,7 @@ from arah.errors import (
 )
 from arah.module import WeightRecord
 from arah.recipe import ImportCache, registered_kinds
+from arah.recipe.base import MAX_RANK
 from arah.store.objects import (
     FORMAT_MAX_BYTES,
     OBJECT_MAX_BYTES,
@@ -209,13 +222,40 @@ _LOGS = ("logs", "refs", "heads")
 _LAYOUT_ERRORS = (IsADirectoryError, NotADirectoryError, FileExistsError)
 
 _T = TypeVar("_T", RecordObject, TreeObject, Commit, Changes)
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_TMP_REF_RE = re.compile(rf"{_SEGMENT}\.tmp-[0-9a-f]{{16}}")
 
 # Per thread and per process: the store roots (st_dev, st_ino) whose flock this thread
 # holds, through any Store instance. Lets a second instance in the same thread fail at once
 # instead of waiting for a lock its own thread holds. Keyed by pid, so a forked child (which
 # copies the thread's state) ignores its parent's entries and waits for the flock like any
-# other process. Holds nothing outside a `locked()` block; no at-fork hooks.
+# other process. Holds nothing outside a `locked()` block.
 _held = threading.local()
+
+# Stores whose LOCK descriptor this process holds, for the at-fork hook (see the module
+# docstring); the hook is registered once, lazily, on the first lock taken.
+_LOCKED: weakref.WeakSet[Store] = weakref.WeakSet()
+_FORK_HOOK = threading.Lock()
+_fork_hook_installed = False
+
+
+def _close_inherited_locks() -> None:
+    """In a forked child: close the LOCK descriptors inherited from the parent's stores
+    (the parent's flocks stay with the parent) and mark them not held."""
+    for s in list(_LOCKED):
+        fd, s._lock_fd = s._lock_fd, -1
+        if fd >= 0:
+            os.close(fd)
+    _LOCKED.clear()
+
+
+def _install_fork_hook() -> None:
+    global _fork_hook_installed
+    with _FORK_HOOK:
+        if not _fork_hook_installed:
+            os.register_at_fork(after_in_child=_close_inherited_locks)
+            _fork_hook_installed = True
 
 
 def _held_keys() -> set[tuple[int, int]]:
@@ -251,6 +291,65 @@ def _layout(message: str, path: str | None = None) -> StoreError:
         path=path,
         hint="a leftover file or directory is in the way; run fsck, or remove it by hand",
     )
+
+
+def _os_error(e: OSError, action: str) -> StoreError:
+    """The store error for an operating-system error while doing ``action``."""
+    name = errno.errorcode.get(e.errno or 0, "unknown")
+    if e.errno in (errno.ENOSPC, errno.EDQUOT):
+        return StoreError(
+            f"cannot {action}: {name}: {e}",
+            code="store.io",
+            hint="the disk is full (or the quota is used up); free space, then retry",
+        )
+    if e.errno in (errno.EACCES, errno.EPERM):
+        return StoreError(
+            f"cannot {action}: {name}: {e}",
+            code="store.permission",
+            hint="check the permissions of the store's files and directories",
+        )
+    return StoreError(
+        f"cannot {action}: {name}: {e}",
+        code="store.io",
+        hint="the operating system refused the operation; check the disk, then run fsck",
+    )
+
+
+def _maps_os_errors(action: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Decorate a public store operation so that no raw OSError escapes it (see
+    :func:`_os_error`); the OSError stays attached as the cause."""
+
+    def decorate(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        @functools.wraps(fn)
+        def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            try:
+                return fn(*args, **kwargs)
+            except OSError as e:
+                raise _os_error(e, action) from e
+
+        return wrapper
+
+    return decorate
+
+
+def _operation(action: str) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
+    """Decorate a public :class:`Store` method: it holds the root descriptor for its whole
+    run (so a concurrent :meth:`Store.close` waits for it instead of breaking it halfway),
+    and no raw OSError escapes it (see :func:`_os_error`)."""
+
+    def decorate(fn: Callable[_P, _R]) -> Callable[_P, _R]:
+        mapped = _maps_os_errors(action)(fn)
+
+        @functools.wraps(fn)
+        def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            store = args[0]
+            assert isinstance(store, Store)
+            with store._rootfd():
+                return mapped(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
 
 
 def _fail_corrupt_at(oid: str) -> _io.Fail:
@@ -591,14 +690,29 @@ class Store:
         self._cache_lock = threading.Lock()
         self._thread_lock = threading.RLock()
         self._lock_depth = 0
+        self._lock_fd = -1
         self._pid = os.getpid()
+        self._state = threading.Lock()  # guards _root_fd, _closing and _inflight
+        self._closing = False
+        self._inflight = 0
+        self._local = threading.local()  # per thread: nesting depth of _rootfd
 
     def __repr__(self) -> str:
         return f"Store({str(self._root)!r})"
 
+    @_maps_os_errors("close the store")
     def close(self) -> None:
-        """Release the descriptor of ``.arah``; the instance cannot be used afterwards."""
-        fd, self._root_fd = self._root_fd, -1
+        """Release the descriptor of ``.arah``; the instance cannot be used afterwards
+        (``store.closed``). Safe while other threads use the instance: operations already
+        running finish, and the last of them releases the descriptor, so no operation ever
+        uses a closed (or reused) descriptor number."""
+        with self._state:
+            if self._closing:
+                return
+            self._closing = True
+            if self._inflight:
+                return  # the last running operation closes it
+            fd, self._root_fd = self._root_fd, -1
         if fd >= 0:
             os.close(fd)
 
@@ -609,17 +723,58 @@ class Store:
         self.close()
 
     def __del__(self) -> None:
-        if getattr(self, "_root_fd", -1) >= 0:
+        if getattr(self, "_root_fd", -1) >= 0 and hasattr(self, "_state"):
             self.close()
 
-    def _fd(self) -> int:
-        if self._root_fd < 0:
-            raise StoreError(f"{self!r} is closed", code="store.closed", hint="open it again")
-        return self._root_fd
+    @_operation("copy the store")
+    def __copy__(self) -> Store:
+        """An independent instance on a duplicate of the root descriptor (its own cache
+        and lock state); closing either never affects the other."""
+        with self._rootfd() as fd:
+            dup = os.dup(fd)
+        other = type(self)(self._root, dup, self._genesis, self._pin)
+        other.lock_timeout = self.lock_timeout
+        return other
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Store:
+        """Same as :meth:`__copy__` (a store has no state worth deep-copying)."""
+        return self.__copy__()
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        raise StoreError(
+            f"{self!r} cannot be pickled or sent to another process: it holds an open "
+            "descriptor of the store",
+            code="store.invalid",
+            hint="open the store in the child by path (Store.open(project_dir))",
+        )
+
+    @contextmanager
+    def _rootfd(self) -> Iterator[int]:
+        """The root descriptor, kept open (not closed by :meth:`close`) for the block."""
+        depth = getattr(self._local, "depth", 0)
+        with self._state:
+            # A step of an operation already running in this thread may still finish.
+            if (self._closing and depth == 0) or self._root_fd < 0:
+                raise StoreError(f"{self!r} is closed", code="store.closed", hint="open it again")
+            self._inflight += 1
+            fd = self._root_fd
+        self._local.depth = depth + 1
+        try:
+            yield fd
+        finally:
+            self._local.depth = depth
+            with self._state:
+                self._inflight -= 1
+                last = self._closing and self._inflight == 0 and self._root_fd >= 0
+                if last:
+                    self._root_fd = -1
+            if last:
+                os.close(fd)
 
     # ----------------------------------------------------------------- construction
 
     @classmethod
+    @_maps_os_errors("create the store")
     def init(
         cls,
         project_dir: str | os.PathLike[str],
@@ -690,6 +845,7 @@ class Store:
         return cls(target, _open_root(target), genesis, pin)
 
     @classmethod
+    @_maps_os_errors("open the store")
     def open(cls, project_dir: str | os.PathLike[str]) -> Store:
         """Open the store at ``<project_dir>/.arah``. Its ``format`` must be
         ``arah-store-v1`` (a newer one raises ``store.unsupported_format``)."""
@@ -703,6 +859,7 @@ class Store:
             raise
 
     @classmethod
+    @_maps_os_errors("find the store")
     def discover(cls, start: str | os.PathLike[str] = ".") -> Store:
         """Open the store of the nearest directory, from ``start`` up to the file system
         root, that holds ``.arah``."""
@@ -740,19 +897,20 @@ class Store:
         """Descriptors ``[root, root/p0, root/p0/p1, ...]`` of directory ``.arah/parts``,
         each opened relative to the one before (see :func:`_open_dir`); None when a
         directory is missing (or a file is in the way) and ``create`` is false. All but the
-        root are closed when the block ends."""
-        fds = [self._fd()]
-        try:
-            for i, name in enumerate(parts):
-                where = f"{STORE_DIR}/{'/'.join(parts[: i + 1])}"
-                fd = _open_dir(fds[-1], name, where, create=create)
-                if fd is None:
-                    break
-                fds.append(fd)
-            yield fds if len(fds) == len(parts) + 1 else None
-        finally:
-            for fd in fds[1:]:
-                os.close(fd)
+        root are closed when the block ends; the root stays open for it."""
+        with self._rootfd() as root:
+            fds = [root]
+            try:
+                for i, name in enumerate(parts):
+                    where = f"{STORE_DIR}/{'/'.join(parts[: i + 1])}"
+                    fd = _open_dir(fds[-1], name, where, create=create)
+                    if fd is None:
+                        break
+                    fds.append(fd)
+                yield fds if len(fds) == len(parts) + 1 else None
+            finally:
+                for fd in fds[1:]:
+                    os.close(fd)
 
     def _read_at(
         self,
@@ -777,6 +935,24 @@ class Store:
             mode = _mode(fds[-1], name)
             return mode is not None and stat.S_ISREG(mode)
 
+    def _object_slot(self, parts: Sequence[str], name: str, oid: str) -> os.stat_result | None:
+        """The stat of object file ``name`` (symlinks not followed), None if absent. An
+        empty directory there is removed (then None); a non-empty one is corruption."""
+        with self._at(parts, create=False) as fds:
+            if fds is None:
+                return None
+            try:
+                st = os.stat(name, dir_fd=fds[-1], follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISDIR(st.st_mode):
+                return st
+            try:
+                os.rmdir(name, dir_fd=fds[-1])
+            except OSError:
+                raise _corrupt(f"object {oid} is a non-empty directory", oid) from None
+            return None
+
     # ----------------------------------------------------------------- lock
 
     @contextmanager
@@ -786,9 +962,11 @@ class Store:
         Re-entrant within a thread on one instance. Other threads of this instance wait on
         a thread lock, other processes on the flock, both within one :attr:`lock_timeout`
         deadline (then ``store.locked``). A second instance of the same store in the same
-        thread raises ``store.locked`` at once (waiting would never end). A forked child
-        does not inherit a hold: it waits for the flock like any other process. The kernel
-        releases the flock when the holder exits or is killed.
+        thread raises ``store.locked`` at once (waiting would never end). The kernel
+        releases the flock when the holder exits or is killed. A child forked inside the
+        block does not keep the lock: the at-fork hook (see the module docstring) closes
+        the child's copy of the descriptor, and the child waits for the flock like any
+        other process.
         """
         flock = _require_posix("lock the store")
         deadline = time.monotonic() + self.lock_timeout
@@ -797,10 +975,11 @@ class Store:
             self._thread_lock = threading.RLock()
             self._lock_depth = 0
             self._pid = pid
-        if not self._thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        thread_lock = self._thread_lock
+        if not thread_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise self._locked_error()
         try:
-            if self._lock_depth > 0:
+            if self._lock_depth > 0 and self._lock_fd >= 0:
                 self._lock_depth += 1
                 try:
                     yield
@@ -816,30 +995,48 @@ class Store:
                     path=str(self._root / "LOCK"),
                     hint="use the instance that holds the lock",
                 )
-            fd = _open_file(self._fd(), "LOCK", _RW_CREATE, f"{STORE_DIR}/LOCK")
-            assert fd is not None  # O_CREAT
+            fd = self._acquire_flock(flock, deadline)
+            self._lock_fd = fd
+            _LOCKED.add(self)
+            _install_fork_hook()
+            held.add(self._key)
+            self._lock_depth = 1
             try:
-                delay = 0.001
-                while True:
-                    try:
-                        flock.flock(fd, flock.LOCK_EX | flock.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise self._locked_error() from None
-                        time.sleep(delay)
-                        delay = min(delay * 2, 0.05)
-                held.add(self._key)
-                self._lock_depth = 1
-                try:
-                    yield
-                finally:
-                    self._lock_depth = 0
-                    held.discard(self._key)
+                yield
             finally:
-                os.close(fd)  # closing the only descriptor releases the flock
+                self._lock_depth = 0
+                held.discard(self._key)
+                _LOCKED.discard(self)
+                fd, self._lock_fd = self._lock_fd, -1
+                if fd >= 0:  # -1 in a child whose at-fork hook already closed it
+                    os.close(fd)  # closing the only descriptor releases the flock
         finally:
-            self._thread_lock.release()
+            thread_lock.release()
+
+    def _acquire_flock(self, flock: ModuleType, deadline: float) -> int:
+        """Open ``LOCK`` and take the flock before ``deadline``; return its descriptor."""
+        try:
+            with self._rootfd() as root:
+                fd = _open_file(root, "LOCK", _RW_CREATE, f"{STORE_DIR}/LOCK")
+        except OSError as e:
+            raise _os_error(e, "open the store lock") from e
+        assert fd is not None  # O_CREAT
+        try:
+            delay = 0.001
+            while True:
+                try:
+                    flock.flock(fd, flock.LOCK_EX | flock.LOCK_NB)
+                    return fd
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise self._locked_error() from None
+                    time.sleep(delay)
+                    delay = min(delay * 2, 0.05)
+                except OSError as e:
+                    raise _os_error(e, "lock the store") from e
+        except BaseException:
+            os.close(fd)
+            raise
 
     def _locked_error(self) -> StoreError:
         return StoreError(
@@ -878,6 +1075,7 @@ class Store:
                 raise
             _fsync_dir(dir_fd)
 
+    @_operation("write an object")
     def put_json(self, obj: StoreObject) -> str:
         """Store ``obj`` (a record, tree, commit or changes object) and return its id.
 
@@ -905,16 +1103,19 @@ class Store:
         except StoreCorruptError:
             intact = False  # replaced below (the rename replaces a symlink, not its target)
         if not intact:
+            self._object_slot(parts, name, oid)  # an empty directory there is removed
             self._install(parts, name, lambda n, op: _io.write_bytes(Path(n), data, op))
         self._remember(oid, parsed, len(data))
         return oid
 
+    @_operation("look up an object")
     def has_json(self, oid: str) -> bool:
         """Whether a JSON object file ``oid`` exists (its content is not checked; a
         symlinked directory on the way is corruption)."""
         _check_oid(oid)
         return self._regular_at(*self._json_loc(oid))
 
+    @_operation("read an object")
     def get_json(self, oid: str) -> StoreObject:
         """The object ``oid``, parsed and verified (the sha256 of its bytes is ``oid``).
 
@@ -963,6 +1164,7 @@ class Store:
 
     # ----------------------------------------------------------------- tensors
 
+    @_operation("write a tensor")
     def put_tensor(self, t: torch.Tensor) -> str:
         """Store tensor ``t`` (any device; written chunk by chunk) and return its id,
         :func:`arah.digest` of ``t``.
@@ -980,40 +1182,31 @@ class Store:
         header, _ = _io.st_header(entries, _io.fail_store)
         size = 8 + len(header) + t.numel() * t.element_size()
         parts, name = self._tensor_loc(oid)
-        with self._at(parts, create=False) as fds:
-            if fds is not None:
-                try:
-                    st = os.stat(name, dir_fd=fds[-1], follow_symlinks=False)
-                except FileNotFoundError:
-                    pass
-                else:
-                    if stat.S_ISREG(st.st_mode) and st.st_size == size:
-                        return oid
-                    if stat.S_ISDIR(st.st_mode):
-                        try:
-                            os.rmdir(name, dir_fd=fds[-1])
-                        except OSError:
-                            raise _corrupt(
-                                f"tensor object {oid} is a non-empty directory", oid
-                            ) from None
+        st = self._object_slot(parts, name, oid)  # an empty directory there is removed
+        if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == size:
+            return oid
         self._install(
             parts, name, lambda n, op: _io.write_safetensors(Path(n), entries, _io.fail_store, op)
         )
         return oid
 
+    @_operation("look up a tensor")
     def has_tensor(self, oid: str) -> bool:
         """Whether tensor blob ``oid`` exists (its content is not checked; a symlinked
         directory on the way is corruption)."""
         _check_oid(oid)
         return self._regular_at(*self._tensor_loc(oid))
 
+    @_operation("read a tensor")
     def get_tensor(self, oid: str, *, verify: bool = True) -> torch.Tensor:
         """Tensor blob ``oid``, on the CPU.
 
-        The file must hold exactly one tensor, key ``"tensor"``, with arah's safetensors
-        metadata; with ``verify`` (the default) its digest must be ``oid``. A missing blob
-        raises ``store.not_found``, a damaged one (or a symlink or special file on its
-        path) :class:`StoreCorruptError`.
+        Read through the checked descriptor itself (``pread`` and ``mmap``, never by path).
+        The file must be exactly what :meth:`put_tensor` writes: one tensor, key
+        ``"tensor"``, arah's safetensors metadata, the canonical header for its dtype and
+        shape, and the data filling the rest of the file. With ``verify`` (the default) its
+        digest must be ``oid``. A missing blob raises ``store.not_found``, a damaged one (or
+        a symlink or special file on its path) :class:`StoreCorruptError`.
         """
         _check_oid(oid)
         if type(verify) is not bool:
@@ -1024,20 +1217,12 @@ class Store:
             fd = None if fds is None else _open_file(fds[-1], name, _READ, what, oid)
         if fd is None:
             raise _not_found(f"{what} is not in the store", oid)
-        fail = _fail_corrupt_at(oid)
         try:
-            # safetensors opens by path: /dev/fd/N is exactly the file this fd checked.
-            with _io.open_safetensors(Path(f"/dev/fd/{fd}"), what, fail) as f:
-                keys = list(f.keys())
-                if keys != ["tensor"]:
-                    raise fail("", f"must hold exactly the key 'tensor', got {keys[:8]}")
-                if f.metadata() != _io.ST_METADATA:
-                    raise fail("", f"has metadata {f.metadata()!r:.120}, not {_io.ST_METADATA}")
-                t = _io.get_tensor(f, "tensor", what, fail)
+            t = _read_blob(fd, what, oid)
         finally:
             os.close(fd)
         if verify and digest(t) != oid:
-            raise fail("", "its value's digest is not its id (the blob is damaged)")
+            raise _corrupt(f"{what}: its value's digest is not its id (the blob is damaged)", oid)
         return t
 
     # ----------------------------------------------------------------- refs and HEAD
@@ -1055,7 +1240,8 @@ class Store:
 
     def _read_head(self) -> tuple[str | None, str | None]:
         """(branch, detached commit): exactly one is set."""
-        data = _read_root_file(self._fd(), "HEAD", "HEAD")
+        with self._rootfd() as root:
+            data = _read_root_file(root, "HEAD", "HEAD")
         if data is None:
             raise _corrupt(f"{self._root} has no HEAD file")
         text = data.decode("utf-8", errors="replace")
@@ -1071,6 +1257,7 @@ class Store:
                 return None, body
         raise _corrupt(f"HEAD must be 'ref: refs/heads/<branch>' or a commit id, got {text[:80]!r}")
 
+    @_operation("read HEAD")
     def head(self) -> Head:
         """Where HEAD points (see :class:`Head`)."""
         branch, detached = self._read_head()
@@ -1078,6 +1265,7 @@ class Store:
             return Head(None, detached)
         return Head(branch, self._read_ref(branch))
 
+    @_operation("move HEAD")
     def set_head(self, target: str) -> None:
         """Point HEAD at branch ``target``, or detach it at commit id ``target`` (a full
         64-hex id of an existing commit). A branch must exist, except HEAD's own branch
@@ -1098,9 +1286,9 @@ class Store:
                     branch,
                     hint="create it with create_branch first",
                 )
-            root = self._fd()
-            _replace_at(root, "HEAD", text.encode("utf-8"))
-            _after_move(f"HEAD DID move to {text.strip()!r}", lambda: _fsync_dir(root))
+            with self._rootfd() as root:
+                _replace_at(root, "HEAD", text.encode("utf-8"))
+                _after_move(f"HEAD DID move to {text.strip()!r}", lambda: _fsync_dir(root))
 
     def _all_branches(self) -> list[str]:
         """Every branch name with a ref file (nested directories walked through
@@ -1141,6 +1329,7 @@ class Store:
             walk(fds[-1], "")
         return out
 
+    @_operation("list branches")
     def branches(self) -> dict[str, str | None]:
         """Every branch and its commit, sorted by name; HEAD's branch is listed with None
         while it is unborn."""
@@ -1181,11 +1370,11 @@ class Store:
             if p.casefold() in branch_keys:
                 raise _bad_name(name, f"would sit inside branch {p!r} (as in git)")
         segs = name.split("/")
-        self._clear_leftovers(_REFS, segs, lambda n: ".tmp-" in n)
-        self._clear_leftovers(_LOGS, segs, lambda n: True)
+        self._clear_leftovers(_REFS, segs, _stray_ref_tmp)
+        self._clear_leftovers(_LOGS, segs, _orphan_reflog)
 
     def _clear_leftovers(
-        self, base: tuple[str, ...], segs: list[str], removable: Callable[[str], bool]
+        self, base: tuple[str, ...], segs: list[str], removable: Callable[[int, str], bool]
     ) -> None:
         """Remove crash leftovers on the path of branch ``segs`` under ``base``: a
         ``removable`` file at a prefix or at the name, and the subtree at the name when it
@@ -1202,7 +1391,7 @@ class Store:
                     mode = _mode(dfd, seg)
                     if mode is None:
                         return
-                    if stat.S_ISREG(mode) and removable(seg):
+                    if stat.S_ISREG(mode) and removable(dfd, seg):
                         _unlink(seg, dfd)
                         _fsync_dir(dfd)
                         return
@@ -1223,6 +1412,7 @@ class Store:
                 for fd in opened:
                     os.close(fd)
 
+    @_operation("update a branch")
     def update_ref(
         self, branch: str, new: str, *, expected: str | None, author: str, message: str
     ) -> None:
@@ -1290,6 +1480,7 @@ class Store:
             )
         return current
 
+    @_operation("create a branch")
     def create_branch(self, name: str, start: str | None = None, *, author: str) -> str:
         """Create branch ``name`` at revision ``start`` (HEAD's commit when None) and return
         its commit; an existing branch raises :class:`~arah.errors.StoreConflictError`."""
@@ -1305,6 +1496,7 @@ class Store:
         )
         return oid
 
+    @_operation("delete a branch")
     def delete_branch(self, name: str, *, expected: str, author: str) -> None:
         """Delete branch ``name`` if it is at ``expected`` (compare-and-swap), with its
         reflog (as git does), and prune the directories that leaves empty. HEAD's own
@@ -1346,6 +1538,7 @@ class Store:
 
                 _after_move(f"branch {name!r} WAS deleted (it was {expected})", finish)
 
+    @_operation("read a reflog")
     def reflog(self, branch: str, limit: int = 50) -> list[RefLogEntry]:
         """The last ``limit`` (at most :data:`REFLOG_MAX_LIMIT`) updates of ``branch``,
         newest first (empty if it has none). Reads only the end of the log: at most
@@ -1386,6 +1579,7 @@ class Store:
 
     # ----------------------------------------------------------------- revisions
 
+    @_operation("resolve a revision")
     def resolve(self, rev: str) -> str:
         """The commit id ``rev`` names: ``HEAD``, a branch, a full id, a unique id prefix of
         at least 7 hex digits, each optionally followed by ``~N`` steps (``~`` alone is
@@ -1475,30 +1669,35 @@ class Store:
 
     # ----------------------------------------------------------------- history
 
+    @_operation("read a commit")
     def commit(self, oid: str) -> Commit:
         """Commit ``oid`` (``store.wrong_type`` if ``oid`` is another kind of object)."""
         c = self._get_json(oid, Commit)
         assert isinstance(c, Commit)
         return c
 
+    @_operation("read a record")
     def record(self, oid: str) -> RecordObject:
         """Record object ``oid``."""
         r = self._get_json(oid, RecordObject)
         assert isinstance(r, RecordObject)
         return r
 
+    @_operation("read a tree")
     def tree(self, oid: str) -> TreeObject:
         """Tree object ``oid``."""
         t = self._get_json(oid, TreeObject)
         assert isinstance(t, TreeObject)
         return t
 
+    @_operation("read a changes object")
     def changes(self, oid: str) -> Changes:
         """Changes object ``oid``."""
         c = self._get_json(oid, Changes)
         assert isinstance(c, Changes)
         return c
 
+    @_operation("read a tree")
     def flat_tree(self, tree_oid: str) -> dict[str, TreeEntry]:
         """Every tensor under tree ``tree_oid``: ``{dotted name: TreeEntry}``, sorted."""
         out: dict[str, TreeEntry] = {}
@@ -1518,6 +1717,7 @@ class Store:
         (keep one per load: it holds every blob it has seen)."""
         return ImportCache(self.get_tensor)
 
+    @_operation("load a record")
     def load_record(self, oid: str, cache: ImportCache) -> WeightRecord:
         """The :class:`~arah.WeightRecord` of record object ``oid``; imported tensors come
         from ``cache`` (see :meth:`import_cache`).
@@ -1689,7 +1889,7 @@ def _prune(fds: list[int], parts: Sequence[str], keep: int) -> None:
         _fsync_dir(fds[i])
 
 
-def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[str], bool]) -> None:
+def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[int, str], bool]) -> None:
     """Remove directory ``name`` in ``dfd`` with its subdirectories and ``removable`` files;
     any other entry raises ``store.layout`` (a symlink: corruption)."""
     sub = _open_dir(dfd, name, where, create=False)
@@ -1707,7 +1907,7 @@ def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[str], boo
                 raise _corrupt(f"{w} is a symlink; arah never follows one")
             if is_dir:
                 _remove_tree(sub, ename, w, removable)
-            elif is_file and removable(ename):
+            elif is_file and removable(sub, ename):
                 _unlink(ename, sub)
             else:
                 raise _layout(f"{w} is in the way of the new branch", w)
@@ -1716,6 +1916,43 @@ def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[str], boo
         os.close(sub)
     os.rmdir(name, dir_fd=dfd)
     _fsync_dir(dfd)
+
+
+def _stray_ref_tmp(dfd: int, name: str) -> bool:
+    """A temporary ref file a crashed writer left: exactly ``<segment>.tmp-<16 hex>``."""
+    return _TMP_REF_RE.fullmatch(name) is not None
+
+
+def _orphan_reflog(dfd: int, name: str) -> bool:
+    """Whether file ``name`` in ``dfd`` is a reflog (no ref exists on this path, the caller
+    checked): a name in the branch-segment grammar, and content that is only reflog lines
+    (an unterminated last line allowed: a torn append). Anything else is never deleted."""
+    if (
+        re.fullmatch(_SEGMENT, name) is None
+        or name.endswith(".lock")
+        or ".." in name
+        or ".tmp-" in name
+    ):
+        return False
+    fd = _open_file(dfd, name, _READ, name)
+    if fd is None:
+        return False
+    try:
+        if os.fstat(fd).st_size > _SCAN_MAX:
+            return False
+    except BaseException:
+        os.close(fd)
+        raise
+    data = _read_fd(fd, _SCAN_MAX, name)
+    *lines, _torn = data.split(b"\n")
+    for line in lines:
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        if _REFLOG_LINE.fullmatch(text) is None:
+            return False
+    return True
 
 
 def _last_newline_end(fd: int, size: int, where: str) -> int:
@@ -1800,3 +2037,67 @@ def _rmtree(path: Path) -> None:
         for n in dirnames:
             os.rmdir(os.path.join(dirpath, n))
     os.rmdir(path)
+
+
+_ST_DTYPE_BY_NAME: dict[str, torch.dtype] = {v: k for k, v in _io.ST_DTYPE.items()}
+
+
+def _read_blob(fd: int, what: str, oid: str) -> torch.Tensor:
+    """The tensor in tensor blob ``fd`` (a regular file), read with ``pread`` and ``mmap``.
+    Anything but the exact layout :func:`_io.write_safetensors` produces is corruption."""
+
+    def bad(message: str) -> StoreCorruptError:
+        return _corrupt(f"{what}: {message}", oid)
+
+    size = os.fstat(fd).st_size
+    if size < 8:
+        raise bad(f"is {size} bytes, shorter than a safetensors header")
+    (n,) = struct.unpack("<Q", os.pread(fd, 8, 0))
+    if n > _io.ST_MAX_HEADER_BYTES or 8 + n > size:
+        raise bad(f"declares a {n}-byte header in a {size}-byte file")
+    raw = os.pread(fd, n, 8)
+    if len(raw) != n:
+        raise bad("changed size while it was read")
+    try:
+        h = json.loads(raw)
+    except ValueError as e:  # includes UnicodeDecodeError
+        raise bad(f"has a header that is not JSON: {e}") from None
+    if type(h) is not dict or set(h) != {"__metadata__", "tensor"}:
+        raise bad("must hold exactly the key 'tensor' and arah's metadata")
+    if h["__metadata__"] != _io.ST_METADATA:
+        raise bad(f"has metadata {h['__metadata__']!r:.120}, not {_io.ST_METADATA}")
+    entry = h["tensor"]
+    if type(entry) is not dict or type(entry.get("dtype")) is not str:
+        raise bad("has a malformed tensor entry")
+    dtype = _ST_DTYPE_BY_NAME.get(entry["dtype"])
+    shape = entry.get("shape")
+    if (
+        dtype is None
+        or type(shape) is not list
+        or len(shape) > MAX_RANK
+        or any(type(d) is not int or d < 0 for d in shape)
+    ):
+        raise bad(f"has an unsupported dtype or shape: {entry!r:.160}")
+    numel = 1
+    for d in shape:
+        numel *= d
+    nbytes = numel * dtype.itemsize
+    if 8 + n + nbytes != size:
+        raise bad(f"holds {size - 8 - n} data bytes, but a {dtype} {shape} tensor needs {nbytes}")
+    meta = torch.empty(shape, dtype=dtype, device="meta")
+    canonical, _ = _io.st_header([("tensor", lambda: meta, "")], _io.fail_store)
+    if raw != canonical:
+        raise bad("has a header that is not in arah's canonical form")
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype)
+    mm = mmap.mmap(fd, 0, prot=mmap.PROT_READ)
+    try:
+        with warnings.catch_warnings():
+            # The map is read-only; the bytes are copied out at once.
+            warnings.filterwarnings("ignore", message=".*not writable.*", category=UserWarning)
+            view = torch.frombuffer(mm, dtype=torch.uint8, count=nbytes, offset=8 + n)
+        data = view.clone()
+        del view
+    finally:
+        mm.close()
+    return data.view(dtype).reshape(shape)

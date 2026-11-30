@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -364,9 +364,9 @@ def test_put_is_idempotent_and_atomic(tmp_path: Path, monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(repo_mod.os, "replace", boom)
     u = torch.zeros(7)
-    with pytest.raises(OSError, match="disk on fire"):
+    with pytest.raises(StoreError, match="disk on fire"):
         s.put_tensor(u)
-    with pytest.raises(OSError, match="disk on fire"):
+    with pytest.raises(StoreError, match="disk on fire"):
         s.put_json(TreeObject({}))
     objects = [f for f in (s.root / "objects").rglob("*") if f.is_file()]
     assert objects == [p]
@@ -453,7 +453,7 @@ def test_update_ref_failure_after_log_append_rolls_log_back(
         raise OSError("rename failed")
 
     monkeypatch.setattr(repo_mod.os, "replace", boom)
-    with pytest.raises(OSError, match="rename failed"):
+    with pytest.raises(StoreError, match="rename failed"):
         s.update_ref("main", c, expected=b, author="a", message="m")
     monkeypatch.undo()
     assert log.read_bytes() == before
@@ -827,7 +827,7 @@ def test_processes_racing_on_one_ref(tmp_path: Path) -> None:
 def test_no_global_side_effects() -> None:
     code = (
         "import sys, threading, signal, os; before = (threading.active_count(), "
-        "signal.getsignal(signal.SIGTERM)); import arah.store.repo; "
+        "signal.getsignal(signal.SIGTERM)); import arah, arah.store, arah.store.repo; "
         "assert (threading.active_count(), signal.getsignal(signal.SIGTERM)) == before; "
         "print('ok')"
     )
@@ -1259,53 +1259,205 @@ def _change() -> Any:
     )
 
 
-@pytest.mark.parametrize("k", range(1, 9))
-def test_directory_swapped_for_symlink_mid_operation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, k: int
+SWAP_STEPS = range(1, 16)
+
+
+def _files(d: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+def _swap_race(
+    tmp_path: Path,
+    rel: str,
+    prepare: Callable[[Store], Any],
+    tamper: Callable[[Path, Any], None],
+    op: Callable[[Store, Any], Any],
+    check: Callable[[Store, Any, Any], None],
+    *,
+    readonly: bool = False,
 ) -> None:
-    """A directory is swapped for a symlink to an outside copy (holding a different valid
-    ref) just before the k-th os.open of the operation: arah reads and writes only inside
-    the store, or refuses."""
-    s = new_store(tmp_path)
+    """For every k, swap ``.arah/rel`` for a symlink to a tampered outside copy just before
+    the k-th os.open of ``op``. Following the link must be detectable (``tamper``), so the
+    only acceptable outcomes are: ``op`` works on the real store (``check``), or it refuses
+    with StoreCorruptError naming the symlink. The outside copy never changes."""
+    for k in SWAP_STEPS:
+        base = tmp_path / f"k{k}"
+        base.mkdir()
+        project = base / "proj"
+        project.mkdir()
+        s = Store.init(project)
+        ctx = prepare(s)
+        target = s.root / rel
+        outside = base / "outside"
+        import shutil
+
+        shutil.copytree(target, outside)
+        tamper(outside, ctx)
+        if readonly:
+            outside.chmod(0o555)
+        before = _files(outside)
+        fresh = Store.open(project)
+
+        def hooked(
+            path: Any,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+            _k: int = k,
+            _t: Path = target,
+            _o: Path = outside,
+            _calls: list[int] = [0],  # noqa: B006 (one counter per k)
+            _open: Callable[..., int] = os.open,
+        ) -> int:
+            _calls[0] += 1
+            if _calls[0] == _k:
+                _t.rename(_t.with_name(_t.name + "-real"))
+                _t.symlink_to(_o)
+            return _open(path, flags, mode, dir_fd=dir_fd)
+
+        result: Any = None
+        error: BaseException | None = None
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, "open", hooked)
+            try:
+                result = op(fresh, ctx)
+            except StoreError as e:
+                error = e
+        if target.is_symlink():
+            _restore_dir(target, target.with_name(target.name + "-real"))
+        if readonly:
+            outside.chmod(0o755)
+        assert _files(outside) == before, f"k={k}: the outside copy was written"
+        if error is not None:
+            assert isinstance(error, StoreCorruptError), f"k={k}: {error!r}"
+            assert "symlink" in str(error), f"k={k}: {error}"
+        else:
+            check(fresh, ctx, result)
+        fresh.close()
+        s.close()
+
+
+def _team(s: Store) -> dict[str, str]:
     a, b = chain(s, 2)
     s.create_branch("team/x", a, author="a")
-    c = make_commit(s, (a,))
-    team = s.root / "refs" / "heads" / "team"
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "x").write_bytes(f"{b}\n".encode())
-    snapshot = sorted(p.read_bytes() for p in outside.rglob("*") if p.is_file())
+    return {"a": a, "b": b, "c": make_commit(s, (a,))}
 
-    real_open = os.open
-    calls = [0]
 
-    def hooked(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
-        calls[0] += 1
-        if calls[0] == k:
-            team.rename(team.with_name("team-real"))
-            team.symlink_to(outside)
-        return real_open(path, flags, mode, dir_fd=dir_fd)
+def test_swap_race_refs_read(tmp_path: Path) -> None:
+    _swap_race(
+        tmp_path,
+        "refs/heads/team",
+        _team,
+        lambda out, c: (out / "x").write_text(f"{c['b']}\n"),  # following reads b
+        lambda s, c: s.resolve("team/x"),
+        lambda s, c, got: _expect(got == c["a"], got),
+    )
 
-    monkeypatch.setattr(os, "open", hooked)
-    try:
-        got = s.resolve("team/x")
-    except StoreCorruptError:
-        got = None
-    assert got in (a, None)
-    calls[0] = -(10**9)  # no second swap
-    monkeypatch.undo()
-    if team.is_symlink():
-        _restore_dir(team, team.with_name("team-real"))
 
-    calls[0] = 0
-    monkeypatch.setattr(os, "open", hooked)
-    with suppress(StoreError):
-        s.update_ref("team/x", c, expected=a, author="a", message="race")
-    monkeypatch.undo()
-    assert sorted(p.read_bytes() for p in outside.rglob("*") if p.is_file()) == snapshot
-    if team.is_symlink():
-        _restore_dir(team, team.with_name("team-real"))
-    assert s.branches()["team/x"] in (a, c)
+def test_swap_race_refs_update(tmp_path: Path) -> None:
+    _swap_race(
+        tmp_path,
+        "refs/heads/team",
+        _team,
+        lambda out, c: None,  # the copy holds the expected value: following would succeed
+        lambda s, c: s.update_ref("team/x", c["c"], expected=c["a"], author="a", message="m"),
+        lambda s, c, _: _expect(s.branches()["team/x"] == c["c"], s.branches()),
+    )
+
+
+def _tamper_log(out: Path, c: Any) -> None:
+    p = out / "x"
+    p.write_bytes(p.read_bytes().replace(b"branch: created", b"TAMPERED"))
+
+
+def test_swap_race_logs_update(tmp_path: Path) -> None:
+    _swap_race(
+        tmp_path,
+        "logs/refs/heads/team",
+        _team,
+        _tamper_log,
+        lambda s, c: s.update_ref("team/x", c["c"], expected=c["a"], author="a", message="m"),
+        lambda s, c, _: _expect(len(s.reflog("team/x")) == 2, s.reflog("team/x")),
+    )
+
+
+def test_swap_race_logs_read(tmp_path: Path) -> None:
+    _swap_race(
+        tmp_path,
+        "logs/refs/heads/team",
+        _team,
+        _tamper_log,
+        lambda s, c: s.reflog("team/x"),
+        lambda s, c, log: _expect(all("TAMPERED" not in e.message for e in log), log),
+    )
+
+
+def _object(s: Store) -> dict[str, str]:
+    (a,) = chain(s, 1)
+    t = torch.arange(7.0)
+    return {"a": a, "t": s.put_tensor(t)}
+
+
+def _flip_all(out: Path, c: Any) -> None:
+    for p in out.rglob("*"):
+        if p.is_file():
+            p.chmod(0o644)
+            data = bytearray(p.read_bytes())
+            data[-2] ^= 0x01
+            p.write_bytes(bytes(data))
+
+
+def test_swap_race_objects_read(tmp_path: Path) -> None:
+    # A tampered copy fails its digest check, which never mentions a symlink.
+    _swap_race(
+        tmp_path,
+        "objects/json",
+        _object,
+        _flip_all,
+        lambda s, c: s.commit(c["a"]).oid,
+        lambda s, c, got: _expect(got == c["a"], got),
+    )
+
+
+def test_swap_race_tensor_read(tmp_path: Path) -> None:
+    _swap_race(
+        tmp_path,
+        "objects/tensor",
+        _object,
+        _flip_all,
+        lambda s, c: s.get_tensor(c["t"]),
+        lambda s, c, got: _expect(torch.equal(got, torch.arange(7.0)), got),
+    )
+
+
+def test_swap_race_objects_write(tmp_path: Path) -> None:
+    new = Changes({"w": _change()})
+    _swap_race(
+        tmp_path,
+        "objects/json",
+        _object,
+        lambda out, c: None,
+        lambda s, c: s.put_json(new),
+        lambda s, c, _: _expect(Store.open(s.root.parent).has_json(new.oid), new.oid),
+    )
+
+
+def test_swap_race_tmp_write(tmp_path: Path) -> None:
+    # A read-only outside tmp: following it fails with a permission error, not a refusal.
+    _swap_race(
+        tmp_path,
+        "tmp",
+        _object,
+        lambda out, c: None,
+        lambda s, c: s.put_tensor(torch.arange(9.0)),
+        lambda s, c, oid: _expect(torch.equal(s.get_tensor(oid), torch.arange(9.0)), oid),
+        readonly=True,
+    )
+
+
+def _expect(ok: bool, got: object) -> None:
+    assert ok, got
 
 
 def _ref_dir(s: Store) -> Path:
@@ -1519,10 +1671,12 @@ def test_cleanup_failure_never_replaces_the_original_error(
 
     monkeypatch.setattr(repo_mod.os, "replace", replace_fails)
     monkeypatch.setattr(repo_mod, "_truncate_at", undo_fails)
-    with pytest.raises(OSError, match="replace failed") as ei:
+    with pytest.raises(StoreError, match="replace failed") as ei:
         s.update_ref("main", c, expected=b, author="a", message="m")
     monkeypatch.undo()
-    assert any("truncate failed" in n for n in ei.value.__notes__)
+    assert ei.value.code == "store.io"
+    assert isinstance(ei.value.__cause__, OSError)
+    assert any("truncate failed" in n for n in ei.value.__cause__.__notes__)
     assert s.branches()["main"] == b
 
 
@@ -1533,3 +1687,293 @@ def test_closed_store_refuses(tmp_path: Path) -> None:
         s.head()
     assert ei.value.code == "store.closed"
     assert a
+
+
+# --------------------------------------------------------------------------- fix round 3
+
+
+def test_tensor_reads_every_dtype_without_dev_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    tensors = [torch.arange(6).reshape(2, 3).to(dt) for dt in _io.ST_DTYPE]
+    tensors += [
+        torch.zeros(0, 3),
+        torch.zeros(4, 0, dtype=torch.int64),
+        torch.tensor(2.5, dtype=torch.float64),  # rank 0
+        torch.tensor([True, False, True]),
+    ]
+    oids = [s.put_tensor(t) for t in tensors]
+    real_open = os.open
+
+    def no_dev_fd(path: Any, *a: Any, **k: Any) -> int:
+        assert not str(path).startswith("/dev/fd"), path
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(os, "open", no_dev_fd)
+    for t, oid in zip(tensors, oids, strict=True):
+        got = s.get_tensor(oid)
+        assert got.dtype == t.dtype
+        assert got.shape == t.shape
+        assert arah.digest(got) == oid
+
+
+def test_tensor_blob_damage_is_corruption(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    t = torch.arange(20.0)
+    oid = s.put_tensor(t)
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    good = p.read_bytes()
+    p.chmod(0o644)
+    hlen = int.from_bytes(good[:8], "little")
+    cases = {
+        "truncated": good[:-4],
+        "longer": good + b"\0\0\0\0",
+        "short": good[:5],
+        "huge_header_len": (2**40).to_bytes(8, "little") + good[8:],
+        "header_not_json": good[:8] + b"[" + good[9 : 8 + hlen] + good[8 + hlen :],
+        "header_spaces_moved": good[:8]
+        + good[8 : 8 + hlen].replace(b"{", b" {", 1)[:hlen]
+        + good[8 + hlen :],
+    }
+    for name, data in cases.items():
+        p.write_bytes(data)
+        with pytest.raises(StoreCorruptError):
+            s.get_tensor(oid, verify=False)
+        assert name
+    p.write_bytes(good)
+    assert torch.equal(s.get_tensor(oid), t)
+
+
+def test_copies_are_independent_and_pickling_refused(tmp_path: Path) -> None:
+    import copy
+    import gc
+    import pickle
+
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    for c in (copy.copy(s), copy.deepcopy(s)):
+        assert c is not s
+        assert c.branches() == s.branches()
+        assert c._root_fd != s._root_fd
+        del c
+    gc.collect()
+    assert s.branches() == {"main": a}
+    c = copy.copy(s)
+    c.close()
+    assert s.head().commit == a  # closing a copy never closes the original's descriptor
+    with pytest.raises(StoreError, match="open the store in the child by path"):
+        pickle.dumps(s)
+
+
+def test_close_during_an_operation_in_another_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    fresh = Store.open(tmp_path / "proj")
+    root_fd = fresh._root_fd
+    inside, go = threading.Event(), threading.Event()
+    real_open = os.open
+    out: list[object] = []
+
+    def slow_open(path: Any, *args: Any, **kw: Any) -> int:
+        if path == "heads" and not inside.is_set():
+            inside.set()
+            assert go.wait(30)
+        return real_open(path, *args, **kw)
+
+    def reader() -> None:
+        try:
+            out.append(fresh.resolve("main"))
+        except BaseException as e:  # reported to the main thread
+            out.append(e)
+
+    monkeypatch.setattr(os, "open", slow_open)
+    th = threading.Thread(target=reader)
+    th.start()
+    assert inside.wait(30)
+    fresh.close()  # returns at once; the running operation keeps the descriptor
+    os.fstat(root_fd)  # still open
+    go.set()
+    th.join(30)
+    monkeypatch.undo()
+    assert out == [a]
+    assert fresh._root_fd == -1  # released by the last running operation
+    with pytest.raises(StoreError) as ei:
+        fresh.head()
+    assert ei.value.code == "store.closed"
+
+
+SLEEPER_STATUS = "ready"
+
+
+def test_forked_child_does_not_keep_the_parents_lock(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+    r, w = os.pipe()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=FORK_WARNING, category=DeprecationWarning)
+        with s.locked():
+            pid = os.fork()
+            if pid == 0:  # pragma: no cover - the child sleeps while the parent works
+                os.write(w, b"x")
+                time.sleep(30)
+                os._exit(0)
+    try:
+        assert os.read(r, 1) == b"x"
+        s.lock_timeout = 5.0
+        t0 = time.monotonic()
+        s.update_ref("main", c, expected=b, author="parent", message="m")
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        os.close(r)
+        os.close(w)
+    assert s.branches()["main"] == c
+    assert a
+
+
+def test_forked_child_takes_the_lock_on_its_own(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    _a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+    go = tmp_path / "go"
+
+    def child() -> int:
+        deadline = time.monotonic() + 30
+        while not go.exists():
+            if time.monotonic() > deadline:
+                return 3
+            time.sleep(0.01)
+        s.lock_timeout = 10.0
+        s.update_ref("main", c, expected=b, author="child", message="m")
+        return 0
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=FORK_WARNING, category=DeprecationWarning)
+        with s.locked():
+            pid = os.fork()
+            if pid == 0:  # pragma: no cover - runs in the child
+                code = 1
+                try:
+                    code = child()
+                finally:
+                    os._exit(code)
+    go.touch()
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert s.branches()["main"] == c
+
+
+def test_fork_hook_only_after_a_lock() -> None:
+    code = textwrap.dedent(
+        """
+        import os, sys, tempfile
+        calls = []
+        real = os.register_at_fork
+        def spy(**kw):
+            calls.append(kw)
+            return real(**kw)
+        os.register_at_fork = spy
+        import arah, arah.store
+        from arah.store.repo import Store
+        mine = lambda: [c for c in calls
+                        if getattr(c.get("after_in_child"), "__module__", "") == "arah.store.repo"]
+        assert mine() == [], "import installed a hook"
+        d = tempfile.mkdtemp()
+        s = Store.init(d)
+        s.branches()
+        assert mine() == [], "a read installed a hook"
+        with s.locked():
+            pass
+        with Store.open(d).locked():
+            pass
+        assert len(mine()) == 1, mine()
+        print("ok")
+        """
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip() == "ok", out.stderr
+
+
+WRITE_OPS: dict[str, Callable[[Store, dict[str, str], Path], object]] = {
+    "put_json": lambda s, c, p: s.put_json(Changes({"w": _change()})),
+    "put_tensor": lambda s, c, p: s.put_tensor(torch.arange(3.0)),
+    "set_head": lambda s, c, p: s.set_head(c["b"]),
+    "update_ref": lambda s, c, p: s.update_ref(
+        "main", c["c"], expected=c["b"], author="a", message="m"
+    ),
+    "create_branch": lambda s, c, p: s.create_branch("dev", c["a"], author="a"),
+    "delete_branch": lambda s, c, p: s.delete_branch("old", expected=c["a"], author="a"),
+    "init": lambda s, c, p: Store.init(p),
+}
+
+
+@pytest.mark.parametrize("err", [errno.ENOSPC, errno.EACCES])
+@pytest.mark.parametrize("op", sorted(WRITE_OPS))
+def test_os_errors_become_store_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, err: int
+) -> None:
+    s = new_store(tmp_path)
+    a, b = chain(s, 2)
+    s.create_branch("old", a, author="a")
+    ctx = {"a": a, "b": b, "c": make_commit(s, (b,))}
+    fresh_project = tmp_path / "fresh"
+    fresh_project.mkdir()
+    before = s.branches()
+
+    def fail(*args: Any, **kw: Any) -> Any:
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(os, "replace", fail)
+    monkeypatch.setattr(os, "unlink", fail)
+    with pytest.raises(StoreError) as ei:
+        WRITE_OPS[op](s, ctx, fresh_project)
+    monkeypatch.undo()
+    want = "store.io" if err == errno.ENOSPC else "store.permission"
+    assert ei.value.code == want, ei.value
+    if err == errno.ENOSPC:
+        assert "disk is full" in str(ei.value)
+    assert isinstance(ei.value.__cause__, OSError)
+    assert s.branches() == before
+    assert s.head() == Head("main", b)
+
+
+def test_cleanup_never_deletes_what_it_does_not_recognise(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (c,) = chain(s, 1)
+    keep = {
+        _log_dir(s) / "a" / "NOTES.txt": b"my notes\n",
+        _log_dir(s) / "a" / "x.lock": f"{ZERO} {c} 1 x\tm\n".encode(),
+        _ref_dir(s) / "a" / "backup.tmp-keep": f"{c}\n".encode(),
+    }
+    for path, data in keep.items():
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+        with pytest.raises(StoreError) as ei:
+            s.create_branch("a", c, author="a")
+        assert ei.value.code == "store.layout", ei.value
+        assert path.read_bytes() == data
+        path.unlink()
+    # recognised leftovers are removed
+    (_ref_dir(s) / "a" / "b.tmp-0123456789abcdef").write_text(f"{c}\n")
+    (_log_dir(s) / "a" / "b").write_text(f"{ZERO} {c} 1 x\tm\n")
+    s.create_branch("a", c, author="a")
+    assert s.branches()["a"] == c
+
+
+def test_directory_at_a_json_object_path_is_replaced(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    obj = Changes({"w": _change()})
+    p = _json_path(s, obj.oid)
+    p.mkdir(parents=True)
+    assert s.put_json(obj) == obj.oid
+    assert p.read_bytes() == obj.to_bytes()
+    q = _json_path(s, Changes({}).oid)
+    q.mkdir(parents=True)
+    (q / "inside").write_text("x")
+    with pytest.raises(StoreCorruptError, match="non-empty directory"):
+        s.put_json(Changes({}))
