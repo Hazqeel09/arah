@@ -266,3 +266,35 @@ def test_authoring_errors_carry_codes() -> None:
     with pytest.raises(AuthoringError) as info:
         m.w = nn.Parameter(torch.zeros(3, 3))
     assert (info.value.code, info.value.path) == ("authoring.overwrite", "w")
+
+
+def test_budget_paths_and_more_codes(tmp_path: object) -> None:
+    from pathlib import Path
+
+    from arah.errors import BudgetError
+    from arah.recipe import EvalBudget
+
+    m = Net()
+    with pytest.raises(BudgetError) as binfo:
+        arah.cast(m, torch.float16, budget=EvalBudget(peak_bytes=1))
+    assert binfo.value.path == "records['w'].recipe"
+    with pytest.raises(AuthoringError) as ainfo:
+        weight(Recipe.of(eye(2), why="w", author="a"), dtype=torch.float64)
+    assert (ainfo.value.code, ainfo.value.path) == ("authoring.conflict", "dtype")
+    with pytest.raises(AuthoringError) as ainfo:
+        weight(Recipe.of(eye(2), why="w", author="a"), shape=(3, 3))
+    assert (ainfo.value.code, ainfo.value.path) == ("authoring.conflict", "shape")
+    root = Path(str(tmp_path))
+    arah.save(Net(), root / "c")
+
+    class Other(arah.Module):
+        pass
+
+    with pytest.raises(CheckpointError) as cinfo:
+        arah.load(Other(), root / "c")
+    assert (cinfo.value.code, cinfo.value.path) == ("checkpoint.mismatch", "model_class")
+    stale = Net()
+    del stale._parameters["w"]
+    with pytest.raises(CheckpointError) as cinfo:
+        arah.load(stale, root / "c")
+    assert cinfo.value.code in ("checkpoint.mismatch", "checkpoint.stale_records")

@@ -25,8 +25,8 @@ from arah.checkpoint import FORMAT, Manifest, VerifyReport, load, save, verify
 from arah.claims import Claim, Status, exact
 from arah.errors import ArahError, CheckpointError, DriftError
 from arah.module import Basis, author, buffer, records, weight
+from arah.recipe import Recipe, eye, from_function, full, imported, literal, zeros
 from arah.recipe import external as ext
-from arah.recipe import eye, from_function, full, imported, literal, zeros
 from arah.tensor_id import digest
 from recipe import _funcs
 
@@ -1270,9 +1270,11 @@ class Wide(arah.Module):
 def test_crafted_manifest_over_budget_refused_before_any_evaluation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import arah.recipe.cost as cost_mod
     from arah.recipe import Add, Construction, EvalBudget
     from arah.recipe.base import to_json
 
+    monkeypatch.setattr(cost_mod, "DEFAULT_OPS_FLOOR", 0)  # the per-record ops limit itself
     man = save(Wide(), tmp_path / "c")
     d = man.to_json()
     # 60 zero terms: the same values, but ~60 passes over 262144 elements
@@ -1288,7 +1290,7 @@ def test_crafted_manifest_over_budget_refused_before_any_evaluation(
     m = Wide()
     monkeypatch.setattr(Construction, "evaluate", counting)
     before = _state(m)
-    with pytest.raises(arah.errors.BudgetError, match="element operations") as info:
+    with pytest.raises(arah.errors.CheckpointBudgetError, match="element operations") as info:
         load(m, tmp_path / "c")
     assert info.value.path == "records['w'].recipe"
     assert evaluated == []
@@ -1296,8 +1298,10 @@ def test_crafted_manifest_over_budget_refused_before_any_evaluation(
     load(m, tmp_path / "c", budget=EvalBudget.unlimited())  # deliberate: allowed
     assert evaluated
     evaluated.clear()
-    with pytest.raises(arah.errors.BudgetError):
+    with pytest.raises(CheckpointError) as vinfo:  # either handler catches it
         verify(m)
+    assert isinstance(vinfo.value, arah.errors.BudgetError)
+    assert vinfo.value.path == "records['w'].recipe"
     assert evaluated == []
     assert verify(m, budget=EvalBudget.unlimited()).ok
 
@@ -1314,6 +1318,9 @@ def test_load_checks_every_budget_before_any_rebuild(
             self.a = weight(zeros(), why="zeros", author="a", shape=(512, 512))
             self.b = weight(zeros(), why="zeros", author="a", shape=(512, 512))
 
+    import arah.recipe.cost as cost_mod
+
+    monkeypatch.setattr(cost_mod, "DEFAULT_OPS_FLOOR", 0)
     man = save(Two(), tmp_path / "c")
     d = man.to_json()
     d["records"]["b"]["recipe"]["base"] = to_json(Add(tuple(zeros() for _ in range(60))))
@@ -1409,3 +1416,59 @@ def test_manifest_record_kind_must_match_schema(tmp_path: Path) -> None:
         Manifest.from_json(d)
     assert info.value.code == "checkpoint.invalid"
     assert info.value.path == "records['w'].kind"
+
+
+def test_aggregate_ops_cap_refuses_many_records_before_any_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each record is within its own limit, but together they exceed the aggregate cap."""
+    import arah.recipe.cost as cost_mod
+    from arah.recipe import Add, Construction, EvalBudget
+    from arah.recipe.base import to_json
+
+    class Many(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for i in range(8):
+                setattr(self, f"w{i}", weight(zeros(), why="z", author="a", shape=(256, 256)))
+
+    man = save(Many(), tmp_path / "c")
+    d = man.to_json()
+    for i in range(8):
+        d["records"][f"w{i}"]["recipe"]["base"] = to_json(Add(tuple(zeros() for _ in range(40))))
+    _write_manifest(tmp_path / "c", d)
+    per_record = Recipe.from_json(d["records"]["w0"]["recipe"]).cost().element_ops
+    # stand-in floor so the test stays small: one record fits, eight do not
+    monkeypatch.setattr(cost_mod, "AGGREGATE_OPS_FLOOR", 4 * per_record)
+    m = Many()
+    evaluated: list[str] = []
+    real = Construction.evaluate
+    monkeypatch.setattr(
+        Construction, "evaluate", lambda self, s: evaluated.append(self.kind) or real(self, s)
+    )
+    with pytest.raises(arah.errors.CheckpointBudgetError, match="aggregate limit") as info:
+        load(m, tmp_path / "c")
+    assert info.value.path == "records"
+    assert isinstance(info.value, arah.errors.BudgetError)
+    assert evaluated == []
+    load(m, tmp_path / "c", budget=EvalBudget(element_ops=10**12))  # explicit per-record limit
+    evaluated.clear()
+    with pytest.raises(arah.errors.BudgetError, match="aggregate limit"):
+        verify(m)
+    assert evaluated == []
+
+
+def test_import_cache_hit_returns_a_private_clone() -> None:
+    from arah.recipe import ImportCache
+
+    blob = torch.arange(4.0)
+    cache = ImportCache(lambda dg: blob.clone())
+    d = imported(blob, "x").params()["digest"]
+    rec = Recipe.of(imported(blob, "x"), why="w", author="a")
+    first = Recipe.from_json(rec.to_json(), resolve_import=cache)
+    got = cache(d)
+    got.add_(100)  # a caller corrupting what it was handed
+    second = Recipe.from_json(rec.to_json(), resolve_import=cache)
+    assert torch.equal(first.materialize(), blob)
+    assert torch.equal(second.materialize(), blob)
+    assert first.base._stored().data_ptr() == second.base._stored().data_ptr()

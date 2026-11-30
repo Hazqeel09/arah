@@ -187,5 +187,5 @@ def cast_exact(t64: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     dtype_name(dtype)  # unsupported dtypes raise
     if dtype.is_complex:
         raise RecipeError(f"cast_exact cannot cast real values to complex dtype {dtype}")
-    with exact_fp():
+    with exact_fp(user_code=False):
         return cast(t64.detach(), dtype, copy=True)

@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import arah
+import arah.recipe.cost as cost_mod
 from arah.errors import BudgetError, RecipeError
 from arah.recipe import (
     Add,
@@ -193,8 +194,9 @@ def test_eval_types_validate() -> None:
         EvalCost(True, 0)  # bool is not an int count
     with pytest.raises(BudgetError):
         EvalBudget(peak_bytes=1.5)  # type: ignore[arg-type]
-    assert EvalBudget().limits(10) == (4 * 8 * 10 + 256 * 2**20, 64 * 10 + 1_000_000)
-    assert EvalBudget(peak_bytes=5).limits(10) == (5, 64 * 10 + 1_000_000)
+    assert EvalBudget().limits(10) == (4 * 8 * 10 + 256 * 2**20, 10**10)
+    assert EvalBudget().limits(10**9)[1] == 64 * 10**9 + 1_000_000
+    assert EvalBudget(peak_bytes=5).limits(10) == (5, 10**10)
     assert EvalBudget.unlimited().limits(10) == (2**63 - 1, 2**63 - 1)
 
 
@@ -206,6 +208,7 @@ def _heavy_sum(terms: int) -> Construction:
 
 
 def test_default_budget_refuses_before_evaluating(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cost_mod, "DEFAULT_OPS_FLOOR", 0)  # exercise the ops limit itself
     r = Recipe.of(_heavy_sum(60), why="x", author="y", dtype=torch.float32, shape=(512, 512))
     calls: list[object] = []
     real = type(zeros())._evaluate
@@ -249,10 +252,12 @@ def test_legit_recipes_pass_the_default_budget() -> None:
         r.materialize()
 
 
-def test_authoring_takes_a_budget() -> None:
+def test_authoring_takes_a_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cost_mod, "DEFAULT_OPS_FLOOR", 0)
     m = arah.Module()
-    with pytest.raises(BudgetError):
+    with pytest.raises(BudgetError) as info:
         m.w = arah.weight(_heavy_sum(60), why="x", shape=(512, 512))
+    assert info.value.path == "records['w'].recipe"
     assert "w" not in arah.records(m)
     m.w = arah.weight(_heavy_sum(60), why="x", shape=(512, 512), budget=EvalBudget.unlimited())
     assert "w" in arah.records(m)
@@ -293,3 +298,55 @@ def test_chunked_cast_refusal_names_the_first_element(monkeypatch: pytest.Monkey
     with pytest.raises(RecipeError, match=r"element \(1, 1\).*would overflow"):
         _cast.cast_exact(y, torch.float16)
     assert _cast.cast_exact(torch.tensor(3.0, dtype=F64), torch.int8).shape == ()
+
+
+# --------------------------------------------------------------------------- ruled default
+
+
+def test_ordinary_heavy_recipes_pass_the_default_budget() -> None:
+    """The re-review's examples: wide sums and many full-tensor add overlays are ordinary
+    work (hundreds of millions of cheap ops) and pass the default budget."""
+    d = 1000
+    big_sum = Recipe.of(
+        sum((full(float(i), (d, d)) for i in range(100)), zeros((d, d))), why="x", author="y"
+    )
+    assert big_sum.cost().element_ops > 64 * d * d + 1_000_000  # the old default refused it
+    big_sum.check_budget()
+    assert big_sum.materialize()[0, 0].item() == float(sum(range(100)))
+    edits = Recipe.of(zeros(), why="x", author="y", shape=(d, d)).with_overlays(
+        Overlay(Region.parse(..., (d, d)), full(1.0), "bump", "z", op="add") for _ in range(100)
+    )
+    edits.check_budget()
+    assert bool((edits.materialize() == 100.0).all())
+    scaled = Recipe.of(
+        sum((float(i) * eye(d) for i in range(10)), zeros((d, d))), why="x", author="y"
+    )
+    scaled.check_budget()
+    m = arah.Module()
+    m.w = arah.weight(Add(tuple(full(1.0) for _ in range(40))), why="x", shape=(300_000,))
+    assert m.w[0].item() == 40.0
+
+
+def test_add_falls_back_to_written_order_when_a_cost_raises() -> None:
+    from dataclasses import dataclass
+    from typing import Any, ClassVar
+
+    @dataclass(frozen=True, eq=False)
+    class Flaky(Construction):
+        kind: ClassVar[str] = "flaky_cost_probe"
+
+        def _shape(self, expected: tuple[int, ...] | None) -> tuple[int, ...] | None:
+            return expected
+
+        def _evaluate(self, shape: tuple[int, ...]) -> torch.Tensor:
+            return torch.full(shape, 2.0, dtype=F64)
+
+        def params(self) -> dict[str, Any]:
+            return {}
+
+        def _cost(self, shape: tuple[int, ...]) -> EvalCost:
+            raise ZeroDivisionError("a user's estimate is broken")
+
+    c = Add((full(1.0), Flaky(), full(3.0)))
+    assert c._first_term((2,)) == 0  # written order
+    assert torch.equal(c.evaluate((2,)), torch.full((2,), 6.0, dtype=F64))

@@ -509,7 +509,9 @@ class Recipe(_CanonicalEq):
             block = o.region.shape(shape)
             bn = math.prod(block)
             oc = o.construction._node_cost(block)
-            scratch = 8 * bn * (len(shape) + 2)  # broadcast indices, region read and result
+            # region read and result, plus broadcast index tensors unless every axis is a slice
+            index_axes = 0 if all(isinstance(ax, Slice) for ax in o.region.axes) else len(shape)
+            scratch = 8 * bn * (index_axes + 2)
             peak = max(peak, b + oc.peak_bytes + scratch)
             ops += oc.element_ops + 3 * bn
         if self.spec.dtype == torch.float64:
@@ -540,7 +542,7 @@ class Recipe(_CanonicalEq):
         (:mod:`arah._fpenv`).
         """
         self.check_budget(budget)
-        with exact_fp():  # one FTZ probe on entry and one on exit for the whole recipe
+        with exact_fp(user_code="user_code" in self.flags):  # one probe pair per recipe
             out = self._materialize()
         out.requires_grad_(False)
         return out

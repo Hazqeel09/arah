@@ -519,7 +519,7 @@ class Construction(ABC):
                 "construction with an intrinsic shape"
             )
         s = self.shape(shape)
-        with exact_fp():  # probes FTZ on the outermost evaluate only, entry and exit
+        with exact_fp(user_code=self.contains_user_code):  # outermost evaluate only
             out = self._evaluate(s)
         if not (
             isinstance(out, torch.Tensor)
@@ -896,6 +896,11 @@ class Add(Construction):
     the same left-to-right order); any other Add term stays nested, because
     ``a + (b + c)`` rounds differently. All terms must have the same shape.
     Repeated ``+`` and ``sum()`` extend the leading Add incrementally (no re-walk).
+
+    Evaluation keeps one accumulator and evaluates the term with the largest estimated
+    peak first (only terms 0 and 1 may swap, which IEEE addition allows bit for bit), so
+    nested sums need O(1) buffers. If a user-registered kind's ``_cost`` raises, the
+    terms are evaluated in written order instead; the value is the same either way.
     """
 
     kind: ClassVar[str] = "add"
@@ -948,13 +953,22 @@ class Add(Construction):
         h = max(range(len(costs)), key=lambda i: (costs[i].peak_bytes, -i))
         return h, costs
 
+    def _first_term(self, shape: Shape) -> int:
+        """The term to evaluate first: the heaviest by estimated peak, or term 0 (written
+        order) when a user-registered kind's ``_cost`` raises. The order only affects
+        memory, never the value, so a broken estimate must not fail an evaluation."""
+        try:
+            return self._heaviest(shape)[0]
+        except Exception:  # user code in a registered kind; the value does not depend on it
+            return 0
+
     def _evaluate(self, shape: Shape) -> torch.Tensor:
         # Memory: one owned float64 accumulator, added into in place. The term with the
         # largest estimated peak is evaluated first, while nothing else is held, so nested
         # sums (a + (b + (c + ...))) need O(1) buffers whatever their depth. The rounding is
         # still ((t0 + t1) + t2) + ...: only the first two terms can swap, and IEEE 754
         # addition is commutative bit for bit (NaN payloads are canonicalized afterwards).
-        h, _ = self._heaviest(shape)
+        h = self._first_term(shape)
         heavy: torch.Tensor | None = None
         if h <= 1:
             acc = self.terms[h].evaluate(shape).clone()  # evaluate may share storage

@@ -12,9 +12,14 @@ therefore checks both the calling thread (a one-element product) and the pool (a
 ``torch.get_num_threads() * 65536`` subnormals, large enough that every pool thread computes
 a share; about a millisecond).
 
+The pool probe costs about a millisecond (more with more threads), so authoring weight by
+weight pays it per weight; to write many weights, use the batch form of
+:func:`arah.author`, which probes once for the whole batch.
+
 :func:`exact_fp` guards a computation: it probes once on entry to the *outermost* guarded
-call and once on its successful exit (so a user callback that enables FTZ mid-way is still
-caught), and not at all in nested calls. Nesting is tracked with a ``ContextVar``.
+call and once on its successful exit, and not at all in nested calls (nesting is tracked
+with a ``ContextVar``). The exit probe re-checks the pool only when user code ran, so a
+weight function that enables FTZ mid-way is still caught.
 """
 
 from __future__ import annotations
@@ -59,9 +64,12 @@ def gradual_underflow() -> bool:
     return _thread_ok() and _pool_ok()
 
 
-def check_gradual_underflow() -> None:
-    """Raise :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed."""
-    if gradual_underflow():
+def check_gradual_underflow(*, pool: bool = True) -> None:
+    """Raise :class:`~arah.errors.UnsupportedPlatformError` if subnormals are flushed.
+
+    ``pool=False`` checks the calling thread only (the cheap probe).
+    """
+    if gradual_underflow() if pool else _thread_ok():
         return
     if not _thread_ok():
         raise UnsupportedPlatformError(
@@ -84,8 +92,15 @@ def check_gradual_underflow() -> None:
 
 
 @contextmanager
-def exact_fp() -> Iterator[None]:
-    """Guard an exact computation (probe on outermost entry and on its successful exit)."""
+def exact_fp(*, user_code: bool = True) -> Iterator[None]:
+    """Guard an exact computation: probe on the outermost entry and on its successful exit.
+
+    The entry probe checks the calling thread and the worker pool. The exit probe always
+    checks the calling thread; it re-checks the pool only when ``user_code`` is True (the
+    guarded work may run user functions). Pool threads keep the mode they were created
+    with and run only torch kernels, so without user code nothing in between can change
+    them. No verdict is ever cached across calls: every outermost guard probes afresh.
+    """
     depth = _DEPTH.get()
     if depth == 0:
         check_gradual_underflow()
@@ -95,4 +110,4 @@ def exact_fp() -> Iterator[None]:
     finally:
         _DEPTH.reset(token)
     if depth == 0:
-        check_gradual_underflow()
+        check_gradual_underflow(pool=user_code)

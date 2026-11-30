@@ -63,6 +63,7 @@ import functools
 import glob
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -90,8 +91,10 @@ from arah._util import HEX64_RE
 from arah.drift import _live, _record_sites, drift
 from arah.errors import (
     ArahError,
+    BudgetError,
     CanonicalFormError,
     CanonicalTypeError,
+    CheckpointBudgetError,
     CheckpointError,
     DriftError,
 )
@@ -110,6 +113,7 @@ from arah.module import (
 )
 from arah.recipe import EvalBudget, FromFunction, ImportCache, Imported, Recipe
 from arah.recipe.base import MAX_RANK
+from arah.recipe.cost import aggregate_ops_limit
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
 __all__ = [
@@ -953,7 +957,9 @@ def _compare_schema(saved: dict[str, dict[str, Any]], live: dict[str, dict[str, 
         raise CheckpointError(
             "the model's tensors differ from the checkpoint's: only in the checkpoint "
             f"{sorted(set(saved) - set(live))}, only in the model "
-            f"{sorted(set(live) - set(saved))} (tied tensors are named by their first name)"
+            f"{sorted(set(live) - set(saved))} (tied tensors are named by their first name)",
+            code="checkpoint.mismatch",
+            path="parameter_schema",
         )
     for name, m in live.items():  # model order
         s = saved[name]
@@ -974,12 +980,16 @@ def _compare_schema(saved: dict[str, dict[str, Any]], live: dict[str, dict[str, 
         if s["shape"] != m["shape"]:
             raise CheckpointError(
                 f"{name!r}: shape differs: checkpoint {tuple(s['shape'])}, model "
-                f"{tuple(m['shape'])}"
+                f"{tuple(m['shape'])}",
+                code="checkpoint.mismatch",
+                path=name,
             )
         if set(s["aliases"]) != set(m["aliases"]):
             raise CheckpointError(
                 f"{name!r}: tied aliases differ: checkpoint {sorted(s['aliases'])}, model "
-                f"{sorted(m['aliases'])}; tie the model's tensors as the checkpoint does"
+                f"{sorted(m['aliases'])}; tie the model's tensors as the checkpoint does",
+                code="checkpoint.mismatch",
+                path=name,
             )
 
 
@@ -1066,9 +1076,12 @@ def load(
 
     Every recipe is parsed and its static cost checked against ``budget`` (the default
     :class:`~arah.recipe.EvalBudget` per record when None) before any is rebuilt; an
-    excessive one raises :class:`~arah.errors.BudgetError` (its ``path`` names the
-    record) and nothing is evaluated. Recipes that share an imported blob share one copy
-    of it (:class:`~arah.recipe.ImportCache`).
+    excessive one raises :class:`~arah.errors.CheckpointBudgetError` (both a
+    ``CheckpointError`` and a ``BudgetError``; its ``path`` names the record, such as
+    ``records['w'].recipe``), and so does a set of records whose summed operations exceed
+    the aggregate cap (:func:`arah.recipe.cost.aggregate_ops_limit`), unless ``budget`` sets
+    ``element_ops``. Nothing is evaluated then. Recipes that share an imported blob share
+    one copy of it (:class:`~arah.recipe.ImportCache`).
     """
     model = _unwrap(model)
     root = _checkpoint_dir(path)
@@ -1079,7 +1092,9 @@ def load(
         if manifest.model_class != have:
             raise CheckpointError(
                 f"the checkpoint holds a {manifest.model_class} but the model class is {have}; "
-                "load it into an instance of the class that saved it"
+                "load it into an instance of the class that saved it",
+                code="checkpoint.mismatch",
+                path="model_class",
             )
         named = frozenset(
             n for k, e in manifest.parameter_schema.items() for n in (k, *e["aliases"])
@@ -1093,7 +1108,9 @@ def load(
             raise CheckpointError(
                 f"the model has records for tensors that no longer exist: {stale} (deleted, "
                 "set to None, or re-registered as another kind). Re-create and re-author them "
-                "with arah.author, or `del` them on their arah.Module, before loading"
+                "with arah.author, or `del` them on their arah.Module, before loading",
+                code="checkpoint.stale_records",
+                path=stale[0],
             )
         _check_user_code(manifest.user_code)
         sha = _file_sha256(root / WEIGHTS_FILE)
@@ -1119,6 +1136,32 @@ def load(
     except OSError as exc:
         raise CheckpointError(f"cannot read the checkpoint at {root}: {exc}") from exc
     return manifest
+
+
+def _check_budgets(items: list[tuple[str, Recipe]], budget: EvalBudget | None) -> None:
+    """Check every record's budget, then (with the default ops limit) the summed ops of
+    all of them, before anything is evaluated; raise :class:`CheckpointBudgetError`."""
+    total_ops = total_numel = 0
+    for path, recipe in items:
+        try:
+            recipe.check_budget(budget, what=path)
+        except BudgetError as e:
+            raise CheckpointBudgetError(e.args[0], code=e.code, path=e.path, hint=e.hint) from None
+        total_ops += recipe.cost().element_ops
+        total_numel += math.prod(recipe.spec.shape)
+    if budget is not None and budget.element_ops is not None:
+        return  # an explicit per-record ops limit replaces the aggregate default
+    cap = aggregate_ops_limit(total_numel)
+    if total_ops > cap:
+        raise CheckpointBudgetError(
+            f"the {len(items)} records would take {total_ops:,} element operations in all, more "
+            f"than the aggregate limit {cap:,} for {total_numel:,} elements; nothing was evaluated",
+            code="budget.exceeded",
+            path="records",
+            hint="if the checkpoint is trusted, pass "
+            "budget=arah.recipe.EvalBudget(element_ops=...)"
+            " (a per-record limit, which replaces the aggregate cap) or EvalBudget.unlimited()",
+        )
 
 
 def _check_records(
@@ -1198,9 +1241,8 @@ def _check_records(
             "user_code",
             f"lists {list(manifest.user_code)} but the recipes use {sorted(functions)}",
         )
-    for name, p in plans:  # every budget before any rebuild
-        p.recipe.check_budget(budget, what=f"records[{name!r}].recipe")
-    with exact_fp():  # one FTZ probe on entry and one on exit for every rebuild
+    _check_budgets([(f"records[{name!r}].recipe", p.recipe) for name, p in plans], budget)
+    with exact_fp(user_code=any("user_code" in p.recipe.flags for _, p in plans)):
         for name, p in plans:
             expected = manifest.records[name]["value_digest"]
             try:
@@ -1261,15 +1303,15 @@ def verify(model: nn.Module, *, budget: EvalBudget | None = None) -> VerifyRepor
     recipe. It mutates nothing (not even drift baselines). Memory: one rebuilt tensor at a
     time. Every record's static cost is checked against ``budget`` (the default
     :class:`~arah.recipe.EvalBudget` when None) before any recipe is rebuilt; an excessive
-    one raises :class:`~arah.errors.BudgetError`.
+    one, or a summed total over the aggregate cap, raises
+    :class:`~arah.errors.CheckpointBudgetError`.
     """
     sites = list(_record_sites(model))
-    for name, _, _, rec in sites:
-        rec.recipe.check_budget(budget, what=f"record {name!r}")
+    _check_budgets([(f"records[{name!r}].recipe", rec.recipe) for name, _, _, rec in sites], budget)
     mismatched: list[str] = []
     not_portable: list[str] = []
     notes: dict[str, str] = {}
-    with exact_fp():  # one FTZ probe on entry and one on exit for every rebuild
+    with exact_fp(user_code=any("user_code" in rec.recipe.flags for _, _, _, rec in sites)):
         for name, owner, local, rec in sites:
             recipe = rec.recipe
             if not recipe.portable and name not in not_portable:

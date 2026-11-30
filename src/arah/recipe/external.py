@@ -455,10 +455,11 @@ class ImportCache:
         self._canonical: dict[str, torch.Tensor] = {}
 
     def __call__(self, digest: str) -> torch.Tensor:
-        """Resolve ``digest`` (the shared canonical copy when one exists, else the resolver's
-        tensor)."""
+        """Resolve ``digest``: a clone of the shared canonical copy when one exists (the
+        shared copy stays private, so a caller cannot corrupt it), else the resolver's
+        tensor."""
         hit = self._canonical.get(digest)
-        return hit if hit is not None else self._resolver(digest)
+        return hit.clone() if hit is not None else self._resolver(digest)
 
     def __len__(self) -> int:
         """Number of distinct blobs held."""

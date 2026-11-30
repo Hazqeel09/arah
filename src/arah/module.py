@@ -168,11 +168,15 @@ def _build(
         if dtype is not None and dtype != source.spec.dtype:
             raise AuthoringError(
                 f"the Recipe has dtype {source.spec.dtype}; got dtype={dtype}. Change it with "
-                "dataclasses.replace(recipe, spec=TensorSpec(shape, dtype))"
+                "dataclasses.replace(recipe, spec=TensorSpec(shape, dtype))",
+                code="authoring.conflict",
+                path="dtype",
             )
         if shape is not None and tuple(shape) != source.spec.shape:
             raise AuthoringError(
-                f"the Recipe has shape {source.spec.shape}; got shape={tuple(shape)}"
+                f"the Recipe has shape {source.spec.shape}; got shape={tuple(shape)}",
+                code="authoring.conflict",
+                path="shape",
             )
         recipe = source
     elif isinstance(source, Construction):
@@ -797,6 +801,7 @@ def author(
         )
     index = _slot_index(module)
     plans: list[_Plan] = []
+    names: list[str] = []
     seen: dict[int, str] = {}
     for n, d in entries:
         if not isinstance(n, str):
@@ -810,9 +815,11 @@ def author(
             )
         seen[id(p.t)] = n
         plans.append(p)
-    for p in plans:  # every budget before any evaluation
-        p.recipe.check_budget(p.budget, what=f"{p.local!r}")
-    with exact_fp():  # one FTZ probe on entry and one on exit for the whole batch
+        names.append(n)
+    for n, p in zip(names, plans, strict=True):  # every budget before any evaluation
+        p.recipe.check_budget(p.budget, what=f"records[{n!r}].recipe")
+    user = any("user_code" in p.recipe.flags for p in plans)
+    with exact_fp(user_code=user):  # one FTZ probe on entry and one on exit for the batch
         for p in plans:  # may raise (a value the dtype cannot hold): still nothing written
             p.values = p.recipe.materialize(budget=p.budget)
     for p in plans:
@@ -899,6 +906,7 @@ class Module(nn.Module):
             raise AuthoringError(
                 f"cannot declare {name!r} before Module.__init__ ran; call super().__init__() first"
             )
+        decl.recipe.check_budget(decl.budget, what=f"records[{name!r}].recipe")
         values = decl.recipe.materialize(budget=decl.budget)
         value_digest = digest(values)
         # Free the name the way nn.Module does for a new parameter (drop any old parameter,

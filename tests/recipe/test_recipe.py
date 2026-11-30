@@ -839,15 +839,20 @@ def _enables_ftz(shape: tuple[int, ...]) -> torch.Tensor:
     return torch.zeros(shape, dtype=torch.float64)
 
 
-def _count_probes(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    calls = [0]
-    real = _fpenv.gradual_underflow
+def _count_probes(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    calls = {"thread": 0, "pool": 0}
+    real_thread, real_pool = _fpenv._thread_ok, _fpenv._pool_ok
 
-    def counted() -> bool:
-        calls[0] += 1
-        return real()
+    def thread() -> bool:
+        calls["thread"] += 1
+        return real_thread()
 
-    monkeypatch.setattr(_fpenv, "gradual_underflow", counted)
+    def pool() -> bool:
+        calls["pool"] += 1
+        return real_pool()
+
+    monkeypatch.setattr(_fpenv, "_thread_ok", thread)
+    monkeypatch.setattr(_fpenv, "_pool_ok", pool)
     return calls
 
 
@@ -866,20 +871,33 @@ def test_ftz_enabled_by_weight_function_caught_on_exit() -> None:
 
 
 def test_nested_evaluate_probes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outermost entry probes thread and pool; exit probes the thread, and the pool again
+    only when user code ran. Nested evaluations never probe; nothing is cached."""
     calls = _count_probes(monkeypatch)
     big = Add(tuple(full(float(i)) for i in range(1000)))
     out = big.evaluate((3,))
     assert out[0].item() == sum(range(1000))
-    assert calls[0] == 2  # outermost entry and exit only
-    calls[0] = 0
+    assert calls == {"thread": 2, "pool": 1}
+    big.evaluate((3,))
+    assert calls == {"thread": 4, "pool": 2}  # every call probes afresh
+    calls.update(thread=0, pool=0)
     r = rec(
         (4, 4), base=big, overlays=[ov(i, (4, 4), Add((full(1.0), eye(1, 4)))) for i in range(4)]
     )
     r.materialize()
-    assert calls[0] == 2
-    calls[0] = 0
+    assert calls == {"thread": 2, "pool": 1}
+    calls.update(thread=0, pool=0)
     cast_exact(torch.zeros(3, dtype=F64), torch.bfloat16)
-    assert calls[0] == 2
+    assert calls == {"thread": 2, "pool": 1}
+    calls.update(thread=0, pool=0)
+    from_function(_funcs_ramp(), (3,)).evaluate((3,))
+    assert calls == {"thread": 2, "pool": 2}  # user code: the exit re-checks the pool
+
+
+def _funcs_ramp() -> Any:
+    from ._funcs import ramp
+
+    return ramp
 
 
 def test_usage_errors_are_not_platform_errors() -> None:

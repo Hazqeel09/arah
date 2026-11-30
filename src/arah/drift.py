@@ -170,6 +170,7 @@ def cast(model: nn.Module, dtype: torch.dtype, *, budget: EvalBudget | None = No
         elif t.dtype == rec.recipe.spec.dtype:
             ok = digest(t) == rec.value_digest
         else:  # reproduce the plain conversion (module.half(), .to(dtype)) on its device
+            rec.recipe.check_budget(budget, what=f"records[{name!r}].recipe")
             converted = rec.recipe.materialize(budget=budget).to(device=t.device, dtype=t.dtype)
             ok = digest(t) == digest(converted)
         if not ok and name not in drifted:
@@ -182,14 +183,25 @@ def cast(model: nn.Module, dtype: torch.dtype, *, budget: EvalBudget | None = No
             hint="re-author them (arah.author) or inspect them with arah.drift_report first",
         )
     plan: list[tuple[nn.Module, str, WeightRecord, Recipe, torch.Tensor, torch.Tensor]] = []
-    with exact_fp():  # one FTZ probe on entry and one on exit for the whole cast
-        for _, owner, local, rec in sites:
-            if not rec.recipe.spec.dtype.is_floating_point:
-                continue
+    targets = [
+        (
+            name,
+            owner,
+            local,
+            rec,
+            replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype)),
+        )
+        for name, owner, local, rec in sites
+        if rec.recipe.spec.dtype.is_floating_point
+    ]
+    for name, _, _, _, recipe in targets:  # every budget before any evaluation
+        recipe.check_budget(budget, what=f"records[{name!r}].recipe")
+    user = any("user_code" in recipe.flags for *_, recipe in targets)
+    with exact_fp(user_code=user):  # one FTZ probe on entry and one on exit for the cast
+        for _, owner, local, rec, recipe in targets:
             t = _live(owner, local, rec)
             if t is None:  # unreachable: a missing tensor raised DriftError above
                 raise DriftError(f"{local!r} disappeared during cast")
-            recipe = replace(rec.recipe, spec=TensorSpec(rec.recipe.spec.shape, dtype))
             plan.append((owner, local, rec, recipe, t, recipe.materialize(budget=budget)))
     replaced: dict[int, torch.Tensor] = {}
     for owner, local, rec, recipe, t, values in plan:

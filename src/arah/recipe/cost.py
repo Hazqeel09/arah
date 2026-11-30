@@ -20,7 +20,9 @@ allocator's own overhead.
 estimate against the budget before evaluating anything and raise
 :class:`~arah.errors.BudgetError` when it is exceeded. The default budget is relative to the
 recipe's output: ``peak_bytes <= 4 * output_float64_bytes + 256 MiB`` and
-``element_ops <= 64 * numel + 1_000_000``.
+``element_ops <= max(64 * numel + 1_000_000, 1e10)``. Memory is the hard limit; the ops
+limit only stops runaway work (1e10 elementwise passes are seconds). :func:`arah.load` and
+:func:`arah.verify` also cap the summed ops of all records (:func:`aggregate_ops_limit`).
 """
 
 from __future__ import annotations
@@ -31,12 +33,16 @@ from dataclasses import dataclass
 from arah.errors import BudgetError
 
 __all__ = [
+    "AGGREGATE_OPS_FLOOR",
+    "AGGREGATE_OPS_PER_ELEMENT",
+    "DEFAULT_OPS_FLOOR",
     "DEFAULT_OPS_PER_ELEMENT",
     "DEFAULT_OPS_SLACK",
     "DEFAULT_PEAK_FACTOR",
     "DEFAULT_PEAK_SLACK_BYTES",
     "EvalBudget",
     "EvalCost",
+    "aggregate_ops_limit",
 ]
 
 DEFAULT_PEAK_FACTOR = 4
@@ -47,6 +53,14 @@ DEFAULT_OPS_PER_ELEMENT = 64
 """Default ``element_ops`` limit: this many operations per output element, plus slack."""
 DEFAULT_OPS_SLACK = 1_000_000
 """Default ``element_ops`` slack."""
+DEFAULT_OPS_FLOOR = 10**10
+"""The default ``element_ops`` limit is never below this (elementwise passes are cheap:
+about 1e10 of them is seconds of work, not a memory risk)."""
+AGGREGATE_OPS_PER_ELEMENT = 64
+"""Aggregate cap of :func:`arah.load` / :func:`arah.verify` with the default budget: this many
+operations per element over all records, plus the floor below."""
+AGGREGATE_OPS_FLOOR = 10**11
+"""The aggregate cap is never below this."""
 
 _MAX = 2**63 - 1
 
@@ -86,9 +100,9 @@ class EvalBudget:
     """Limits for one evaluation. A field left ``None`` takes its default for the output.
 
     The defaults are ``peak_bytes = 4 * 8 * numel + 256 MiB`` and
-    ``element_ops = 64 * numel + 1_000_000``, where ``numel`` is the element count of the
-    recipe's output (see :meth:`limits`). Pass explicit ints to raise (or lower) a limit,
-    or :meth:`unlimited` to disable both.
+    ``element_ops = max(64 * numel + 1_000_000, 1e10)``, where ``numel`` is the element
+    count of the recipe's output (see :meth:`limits`). Pass explicit ints to raise (or
+    lower) a limit, or :meth:`unlimited` to disable both.
     """
 
     peak_bytes: int | None = None
@@ -115,7 +129,7 @@ class EvalBudget:
         ops = (
             self.element_ops
             if self.element_ops is not None
-            else DEFAULT_OPS_PER_ELEMENT * numel + DEFAULT_OPS_SLACK
+            else max(DEFAULT_OPS_PER_ELEMENT * numel + DEFAULT_OPS_SLACK, DEFAULT_OPS_FLOOR)
         )
         return peak, ops
 
@@ -140,3 +154,11 @@ class EvalBudget:
                 f"element_ops={max(cost.element_ops, ops)}) (or EvalBudget.unlimited()) to "
                 "materialize, weight/buffer, load or verify; otherwise simplify the recipe",
             )
+
+
+def aggregate_ops_limit(total_numel: int) -> int:
+    """The cap on the summed ``element_ops`` of every record that :func:`arah.load` or
+    :func:`arah.verify` rebuilds under the default budget:
+    ``max(64 * total_numel, 1e11)``, so many records within their own limits cannot add up
+    to an unbounded amount of work."""
+    return max(AGGREGATE_OPS_PER_ELEMENT * total_numel, AGGREGATE_OPS_FLOOR)

@@ -81,3 +81,9 @@ class CanonicalFormError(ArahError, ValueError):
 
 class CanonicalTypeError(ArahError, TypeError):
     """An object of an unsupported type was passed to the canonical JSON codec."""
+
+
+class CheckpointBudgetError(CheckpointError, BudgetError):
+    """A checkpoint's recipes would exceed their evaluation budget (raised by
+    :func:`arah.load` and :func:`arah.verify` before anything is evaluated). It is both a
+    :class:`CheckpointError` and a :class:`BudgetError`, so either handler catches it."""
