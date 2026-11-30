@@ -1,17 +1,17 @@
 {
-  "bytes": 95880,
+  "bytes": 97391,
   "copy": {
     "callout": [
       "why: features 4\u20135 now read 0\u20131",
       "author: claude"
     ],
     "headline": [
-      "Write AI weights.",
-      "Don't train them."
+      "Create AI with LLMs.",
+      "Zero training needed."
     ],
     "support": [
-      "A PyTorch toolkit for building and editing",
-      "models with LLMs, line by line."
+      "A PyTorch toolkit for writing and editing",
+      "model weights, line by line."
     ],
     "wordmark": "arah"
   },
@@ -24,12 +24,12 @@
     },
     "renderer": {
       "path": "scripts/render_banner.py",
-      "sha256": "41c89a430a555b6b25de49543ce4a9f7a8899bb19ae7234a9c51ff102c09fe4a"
+      "sha256": "357cf56bb4fcfad673c587e57f8a138521a50ec4c94013c7f0bd9f1f4fb5fc3d"
     }
   },
   "output": "assets/brand/arah-social.png",
   "pillow": "13.0.0",
-  "sha256": "d00b93c53247a30902ee85a95a80d128b1decfacad9ee4fd03c6536054de6de8",
+  "sha256": "62b29f845ff74e5b02c3a3c9af10d28216b055ec1a2b720831a7810cbef73da8",
   "supersample": 3,
   "width": 1280
 }

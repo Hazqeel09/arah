@@ -48,8 +48,8 @@ SUPERSAMPLE: Final = 3
 
 # All copy lives here, so the manifest records exactly what was rendered.
 WORDMARK: Final = "arah"
-HEADLINE: Final = ("Write AI weights.", "Don't train them.")
-SUPPORT: Final = ("A PyTorch toolkit for building and editing", "models with LLMs, line by line.")
+HEADLINE: Final = ("Create AI with LLMs.", "Zero training needed.")
+SUPPORT: Final = ("A PyTorch toolkit for writing and editing", "model weights, line by line.")
 CALLOUT: Final = ("why: features 4\u20135 now read 0\u20131", "author: claude")
 
 # Palette: warm paper, near-black ink, one deep accent. Every text colour meets WCAG AA on PAPER.
@@ -113,7 +113,7 @@ def _figure(draw: ImageDraw.ImageDraw) -> None:
     cell = 52
     gap = 8
     size = n * cell + (n - 1) * gap
-    x0, y0 = 760, 150
+    x0, y0 = 816, 150
     edit = (4, 0, 5, 1)  # rows 4..5, cols 0..1: the authored overlay region
     r0, c0, r1, c1 = edit
     for r in range(n):
@@ -162,7 +162,7 @@ def _text(draw: ImageDraw.ImageDraw) -> None:
     _mark(draw, left, 62, 34)
     draw.text((_s(left + 48), _s(91)), WORDMARK, font=_font(34, 650), fill=INK, anchor="ls")
 
-    head = _font(68, 640)
+    head = _font(62, 640)
     draw.text((_s(left), _s(286)), HEADLINE[0], font=head, fill=INK, anchor="ls")
     draw.text((_s(left), _s(370)), HEADLINE[1], font=head, fill=ACCENT, anchor="ls")
 
