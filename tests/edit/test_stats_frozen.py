@@ -142,3 +142,22 @@ def test_wide_stats_equal_fraction_reference(data: st.DataObject, dtype: torch.d
         assert s.old_rms == _sqrt_fraction(ms)
     else:
         assert s.old_rms == 0.0
+
+
+def test_delta_stats_twosum_intermediate_overflow() -> None:
+    """Near +-F64_MAX where Knuth TwoSum's intermediate bv = hi - a overflows while hi is
+    finite, delta_stats stays exact for both real float64 and complex128."""
+    fmax = 1.7976931348623157e308
+    u = 2.0**970
+    a = torch.tensor([-3.0 * u, 1.0], dtype=torch.float64)
+    b = torch.tensor([-fmax, 0.0], dtype=torch.float64)
+    for old, new in ((b, a), (a, b), (-b, -a), (-a, -b)):
+        s = delta_stats(old, new)
+        want = frozen_delta_stats(old, new)
+        assert s.max_abs_delta == want[2]
+    ca = torch.tensor([complex(1.0, 0.0), complex(-3.0 * u, 0.0)], dtype=torch.complex128)
+    cb = torch.tensor([complex(0.0, 0.0), complex(-fmax, 0.0)], dtype=torch.complex128)
+    exact_delta = _sqrt_fraction((Fraction(-3.0 * u) - Fraction(-fmax)) ** 2)
+    for old, new in ((cb, ca), (ca, cb)):
+        s = delta_stats(old, new)
+        assert s.max_abs_delta == exact_delta

@@ -75,9 +75,32 @@ def test_max_abs_diff_float64_overflow_is_exact() -> None:
     got = exact_max_abs_diff(a, b)
     assert got.to_fraction() == 2 * Fraction(F64_MAX)
     assert got.round_nearest() == math.inf
-    c = torch.tensor([F64_MAX, TINY], dtype=torch.float64)
-    d = torch.tensor([-TINY, -F64_MAX], dtype=torch.float64)  # two overflows, unequal by 0
-    assert exact_max_abs_diff(c, d).to_fraction() == Fraction(F64_MAX) + Fraction(TINY)
+    # Multiple distinct overflowing differences in _overflow_max
+    c = torch.tensor([F64_MAX, F64_MAX], dtype=torch.float64)
+    d = torch.tensor([-(2.0**970), -(2.0**971)], dtype=torch.float64)
+    assert exact_max_abs_diff(c, d).to_fraction() == Fraction(F64_MAX) + Fraction(2.0**971)
+    # Near-F64_MAX finite difference where Knuth TwoSum's intermediate bv = hi - a overflows
+    u = 2.0**970
+    for xa, xb in (
+        (-3.0 * u, -F64_MAX),
+        (3.0 * u, F64_MAX),
+        (-F64_MAX, -3.0 * u),
+        (F64_MAX, 3.0 * u),
+    ):
+        ta = torch.tensor([xa, 1.0], dtype=torch.float64)
+        tb = torch.tensor([xb, 0.0], dtype=torch.float64)
+        assert exact_max_abs_diff(ta, tb).to_fraction() == abs(Fraction(xa) - Fraction(xb))
+        hi, lo = _exact.exact_diff(ta, tb)
+        assert Fraction(float(hi[0])) + Fraction(float(lo[0])) == Fraction(xa) - Fraction(xb)
+    # Paired with an even larger finite difference (hi = F64_MAX)
+    ta2 = torch.tensor([-3.0 * u, F64_MAX], dtype=torch.float64)
+    tb2 = torch.tensor([-F64_MAX, 0.0], dtype=torch.float64)
+    assert exact_max_abs_diff(ta2, tb2).to_fraction() == Fraction(F64_MAX)
+    # Complex variant of the TwoSum intermediate overflow band
+    ca = torch.tensor([complex(1.0, 0.0), complex(-3.0 * u, 0.0)], dtype=torch.complex128)
+    cb = torch.tensor([complex(0.0, 0.0), complex(-F64_MAX, 0.0)], dtype=torch.complex128)
+    assert exact_max_abs_diff(ca, cb, squared=True) == _complex_ref(ca, cb)
+    assert exact_max_abs_diff(cb, ca, squared=True) == _complex_ref(cb, ca)
 
 
 INT_CASES = [
@@ -329,3 +352,13 @@ def test_cuda_max_diff_and_sum_sq_equal_cpu() -> None:
     )
     for t in (a, a.float(), z, ints, a.to(torch.bfloat16)):
         assert exact_sum_sq(t.cuda(), nonfinite="exclude") == exact_sum_sq(t, nonfinite="exclude")
+    # Knuth TwoSum intermediate overflow on CUDA (real and complex)
+    u = 2.0**970
+    ta = torch.tensor([-3.0 * u, 1.0], dtype=torch.float64)
+    tb = torch.tensor([-F64_MAX, 0.0], dtype=torch.float64)
+    assert exact_max_abs_diff(ta.cuda(), tb.cuda()) == exact_max_abs_diff(ta, tb)
+    ca = torch.tensor([complex(1.0, 0.0), complex(-3.0 * u, 0.0)], dtype=torch.complex128)
+    cb = torch.tensor([complex(0.0, 0.0), complex(-F64_MAX, 0.0)], dtype=torch.complex128)
+    assert exact_max_abs_diff(ca.cuda(), cb.cuda(), squared=True) == exact_max_abs_diff(
+        ca, cb, squared=True
+    )

@@ -33,11 +33,12 @@ the tensor's own strides: a non-contiguous tensor is never copied whole.
 
 Rounding a :class:`Dyadic` (and its square root) to float64 is done in integer arithmetic
 and assembled from bits, so it is independent of the floating-point environment too.
-:func:`exact_diff` and :func:`exact_diff_norms` use float operations (an exact upcast,
-TwoSum); on CPU they run under :func:`arah._fpenv.exact_fp`, which refuses to compute with
-subnormals flushed. :func:`matmul_exact` uses float64 GEMMs on integers only, which no
-flush mode can change, after :func:`arah._fpenv.check_dgemm` has verified that the DGEMM is
-IEEE (cuBLAS can silently emulate it).
+:func:`exact_diff`, :func:`exact_diff_norms`, :class:`ExactMaxAbsDiff` (for real and
+complex floats), and complex :func:`exact_max_abs` use float operations (an exact upcast,
+TwoSum, Dekker/Sum2 filtering); on CPU they run under :func:`arah._fpenv.exact_fp`, which
+refuses to compute with subnormals flushed. :func:`matmul_exact` uses float64 GEMMs on
+integers only, which no flush mode can change, after :func:`arah._fpenv.check_dgemm` has
+verified that the DGEMM is IEEE (cuBLAS can silently emulate it).
 
 Non-finite values (NaN, infinities) are refused by default with a
 :class:`~arah.errors.CompressionError` (code ``compress.nonfinite``) naming the first
@@ -676,29 +677,6 @@ def _int64_view(x: torch.Tensor) -> tuple[torch.Tensor, bool]:
     return x.to(torch.int64), False
 
 
-def _int_sum_digits(v: torch.Tensor, unsigned: bool) -> list[torch.Tensor]:
-    """Base-``2**18`` digits of int64 values (``v = sum_k d_k 2**(18 k)``); the top digit is
-    signed for signed values (arithmetic shift), unsigned for uint64 bits."""
-    top = v >> (3 * _DIGIT_BITS)
-    return [
-        v & _DIGIT_MASK,
-        (v >> _DIGIT_BITS) & _DIGIT_MASK,
-        (v >> (2 * _DIGIT_BITS)) & _DIGIT_MASK,
-        top & 0x3FF if unsigned else top,
-    ]
-
-
-def _int_magnitude_limbs(v: torch.Tensor, unsigned: bool) -> list[torch.Tensor]:
-    """18-bit limbs of ``|v|`` (below ``2**64``; ``|int64 min|`` included, via its bits)."""
-    mag = v if unsigned else torch.where(v < 0, -v, v)  # -(-2**63) wraps to the bits of 2**63
-    return [
-        mag & _DIGIT_MASK,
-        (mag >> _DIGIT_BITS) & _DIGIT_MASK,
-        (mag >> (2 * _DIGIT_BITS)) & _DIGIT_MASK,
-        (mag >> (3 * _DIGIT_BITS)) & 0x3FF,
-    ]
-
-
 def _product_digits(
     x: Sequence[torch.Tensor], y: Sequence[torch.Tensor] | None
 ) -> list[torch.Tensor]:
@@ -738,13 +716,6 @@ def _place(f: torch.Tensor, neg: torch.Tensor | None) -> tuple[torch.Tensor, tor
     if neg is not None:
         scale = torch.where(neg, -scale, scale)
     return q, scale
-
-
-def _const_place(f: int, like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    q, r = divmod(f, _DIGIT_BITS)
-    return torch.full_like(like, q, dtype=torch.int64), torch.full_like(
-        like, 1 << r, dtype=torch.int64
-    )
 
 
 class _Accumulator:
@@ -1064,10 +1035,9 @@ class ExactSumSq(_Streaming):
         # significand bits, two for float32, three for float64), its square as per-position
         # sums of limb products (each below 2**38), in bin F with weight 2**(2F)
         n_limbs = -(-(_FLOAT_FORMATS[dtype][3] + 1) // _SQ_LIMB_BITS)
+        mask = (1 << _SQ_LIMB_BITS) - 1
         limbs = [
-            (m >> (_SQ_LIMB_BITS * i)) & _DIGIT_MASK
-            if i < n_limbs - 1
-            else m >> (_SQ_LIMB_BITS * i)
+            (m >> (_SQ_LIMB_BITS * i)) & mask if i < n_limbs - 1 else m >> (_SQ_LIMB_BITS * i)
             for i in range(n_limbs)
         ]
         positions = _square_positions(limbs)
@@ -1178,9 +1148,9 @@ def exact_max_abs(
     Real floats compare their sign-cleared bit patterns, whose integer order is the order of
     magnitudes, so no float comparison (and no flush mode) is involved. A complex ``|z|`` is
     generally irrational, so complex tensors need ``squared=True``: the exact
-    ``max(re**2 + im**2)``, found by exact digit sums over the provable contenders (those
-    whose larger part is at least ``max / sqrt(2)``); take its root with
-    :meth:`Dyadic.sqrt`. With ``nonfinite="exclude"`` returns ``(value, n_excluded)``.
+    ``max(re**2 + im**2)``, found by the Dekker/Sum2 filter and exact integer evaluation of
+    :func:`_complex_max_sq` (running under :func:`arah._fpenv.exact_fp` on CPU); take its
+    root with :meth:`Dyadic.sqrt`. With ``nonfinite="exclude"`` returns ``(value, n_excluded)``.
     """
     nonfinite = _check_nonfinite(nonfinite)
     x = _check_tensor(t, "exact_max_abs")
@@ -1413,7 +1383,9 @@ def _complex_max_sq(x: torch.Tensor, y: torch.Tensor | None) -> Dyadic:
             y64 = y.to(torch.float64)
             sr, er = _two_diff(x64[:, 0], y64[:, 0])
             si, ei = _two_diff(x64[:, 1], y64[:, 1])
-            if not bool((sr.isfinite() & si.isfinite()).all()):  # step 1: halve on overflow
+            if not bool(
+                (sr.isfinite() & si.isfinite() & er.isfinite() & ei.isfinite()).all()
+            ):  # step 1: halve on overflow
                 sr, er = _two_diff(x64[:, 0] * 0.5, y64[:, 0] * 0.5)
                 si, ei = _two_diff(x64[:, 1] * 0.5, y64[:, 1] * 0.5)
         keep = _sum2_contenders(sr, er, si, ei).nonzero().view(-1)
@@ -1682,12 +1654,26 @@ def exact_max_abs_diff(
 
 def _two_diff(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """TwoSum of ``a + (-b)``: ``hi = fl(a - b)`` and ``lo = (a - b) - hi`` exactly (Knuth;
-    needs round to nearest and gradual underflow, and no overflow, which callers check)."""
+    needs round to nearest and gradual underflow, and no overflow of ``hi``, which callers
+    check).
+
+    Near ``+-F64_MAX`` Knuth's intermediate ``bv = hi - a`` can overflow even when ``hi`` is
+    finite (e.g. ``a = -3 * 2**970``, ``b = -F64_MAX``), yielding ``lo = NaN`` (Boldo &
+    Melquiond 2008). Whenever ``hi`` is finite yet ``lo`` is not, both inputs are finite and
+    Dekker's FastTwoSum ordered by magnitude (``small - (hi - big)``) recovers the exact
+    finite ``lo`` without overflow.
+    """
     nb = -b
     hi = a + nb
     bv = hi - a
     av = hi - bv
     lo = (a - av) + (nb - bv)
+    if not bool(lo.isfinite().all()):
+        bad = hi.isfinite() & ~lo.isfinite()
+        if bool(bad.any()):
+            big = torch.where(a.abs() >= nb.abs(), a, nb)
+            small = torch.where(a.abs() >= nb.abs(), nb, a)
+            lo = torch.where(bad, small - (hi - big), lo)
     return hi, lo
 
 
