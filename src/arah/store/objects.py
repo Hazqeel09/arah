@@ -57,6 +57,7 @@ from arah import _io
 from arah._canonical import canonical_dumps, canonical_loads
 from arah._util import HEX64_RE, MAX_DIM
 from arah.basis import Basis, text_problem
+from arah.claims import Exactness, Status
 from arah.errors import ArahError, StoreCorruptError, StoreError
 from arah.module import Kind, Origin, check_record_json
 from arah.recipe.base import MAX_DEPTH, MAX_RANK
@@ -153,6 +154,12 @@ _STATUSES = ("pass", "fail", "inconclusive", "error", "skipped")
 _VERIFIER_KINDS = ("structural", "sampled", "exhaustive", "bound_verified", "model_checked")
 _CHANGE_KINDS = ("added", "modified", "deleted", "record_only")
 _OVERLAY_KEYS = frozenset({"kept", "added", "removed"})
+_CLAIM_STATUSES: tuple[str, ...] = tuple(s.value for s in Status)
+_CLAIM_ENUMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("status", _CLAIM_STATUSES),
+    ("withdrawn_from", _CLAIM_STATUSES),
+    ("exactness", tuple(e.value for e in Exactness)),
+)
 
 
 # --------------------------------------------------------------------------- errors
@@ -470,6 +477,12 @@ class RecordObject(_Content):
         for key, options in (("kind", _KINDS), ("origin", _ORIGINS), ("basis", _BASES)):
             if isinstance(rec.get(key), str):
                 _choice(rec[key], options, f"record.{key}")
+        claims = rec.get("claims")
+        for i, c in enumerate(claims if isinstance(claims, list) else ()):
+            # A claim status or exactness this arah does not know was written by a newer one.
+            for key, options in _CLAIM_ENUMS:
+                if isinstance(c, dict) and isinstance(c.get(key), str):
+                    _choice(c[key], options, f"record.claims[{i}].{key}")
         try:
             check_record_json(rec)
         except ArahError as e:

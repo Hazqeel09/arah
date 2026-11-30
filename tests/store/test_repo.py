@@ -1,0 +1,827 @@
+"""The store repository: content-addressed objects, CAS refs under flock, HEAD and reflog."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from typing import Any
+
+import pytest
+import safetensors.torch
+import torch
+
+import arah
+from arah import _io, records, weight
+from arah._canonical import canonical_dumps, canonical_loads
+from arah.claims import exact
+from arah.errors import (
+    StoreConflictError,
+    StoreCorruptError,
+    StoreError,
+    UnsupportedPlatformError,
+)
+from arah.recipe import eye, imported
+from arah.store import repo as repo_mod
+from arah.store.objects import (
+    EMPTY_TREE_OID,
+    FORMAT_MAX_BYTES,
+    UNSUPPORTED_FORMAT,
+    Changes,
+    CheckResults,
+    Commit,
+    GradientInfo,
+    Harness,
+    RecordObject,
+    TreeEntry,
+    TreeObject,
+    build_trees,
+)
+from arah.store.repo import BRANCH_RE, Head, RefLogEntry, Store
+
+ZERO = "0" * 64
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def new_store(tmp_path: Path, **kw: Any) -> Store:
+    project = tmp_path / "proj"
+    project.mkdir()
+    return Store.init(project, **kw)
+
+
+def make_commit(store: Store, parents: tuple[str, ...] = (), why: str = "edit") -> str:
+    store.put_json(TreeObject({}))
+    changes = store.put_json(Changes({}))
+    c = Commit(
+        parents,
+        EMPTY_TREE_OID,
+        "pkg.mod:Net",
+        why,
+        None,
+        "a",
+        1_700_000_000_000_000_000,
+        _io.environment(),
+        store.genesis,
+        GradientInfo("unknown", 0, (), 0, None, True),
+        Harness(),
+        CheckResults(True, "full", (), (), "record"),
+        changes,
+        (),
+        {},
+    )
+    return store.put_json(c)
+
+
+def chain(store: Store, n: int, branch: str = "main") -> list[str]:
+    """n commits on ``branch`` (first parents), oldest first."""
+    ids: list[str] = []
+    for i in range(n):
+        oid = make_commit(store, tuple(ids[-1:]), why=f"edit {i}")
+        store.update_ref(branch, oid, expected=ids[-1] if ids else None, author="a", message="m")
+        ids.append(oid)
+    return ids
+
+
+class Net(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(eye(3), why="identity", author="a", claims=[exact("is I")])
+
+
+def _json_path(store: Store, oid: str) -> Path:
+    return store.root / "objects" / "json" / oid[:2] / oid[2:]
+
+
+def _forge(store: Store, d: dict[str, Any]) -> str:
+    """Write arbitrary canonical JSON as an object file, bypassing put_json's checks."""
+
+    data = canonical_dumps(d).encode("utf-8")
+    oid = hashlib.sha256(data).hexdigest()
+    p = _json_path(store, oid)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return oid
+
+
+def _child(code: str, *args: str) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent(code), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+# --------------------------------------------------------------------------- init/open
+
+
+def test_init_open_discover(tmp_path: Path) -> None:
+    s = new_store(tmp_path, initial_branch="trunk", pin="all")
+    project = tmp_path / "proj"
+    assert s.root == project / ".arah"
+    assert (s.root / "format").read_bytes() == b"arah-store-v1\n"
+    assert (s.root / "HEAD").read_bytes() == b"ref: refs/heads/trunk\n"
+    assert len(s.genesis) == 32
+    assert s.pin == "all"
+    assert s.head() == Head("trunk", None)
+    assert s.branches() == {"trunk": None}
+
+    o = Store.open(project)
+    assert (o.root, o.genesis, o.pin) == (s.root, s.genesis, "all")
+    deep = project / "a" / "b"
+    deep.mkdir(parents=True)
+    assert Store.discover(deep).genesis == s.genesis
+    assert Store.discover(project).genesis == s.genesis
+    assert not list((tmp_path).glob(".arah*"))
+    assert len(list(project.iterdir())) == 2
+
+    with pytest.raises(StoreError) as ei:
+        Store.discover(tmp_path)
+    assert ei.value.code == "store.not_found"
+    with pytest.raises(StoreError) as ei:
+        Store.open(tmp_path)
+    assert ei.value.code == "store.not_found"
+    with pytest.raises(StoreError) as ei:
+        Store.init(tmp_path / "missing")
+    assert ei.value.code == "store.invalid"
+    with pytest.raises(StoreError):
+        Store.init(tmp_path, pin="some")  # type: ignore[arg-type]
+    with pytest.raises(StoreError):
+        Store.init(tmp_path, initial_branch="bad..name")
+    assert not (tmp_path / ".arah").exists()
+
+
+def test_init_refuses_existing_and_symlink(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    with pytest.raises(StoreError) as ei:
+        Store.init(tmp_path / "proj")
+    assert ei.value.code == "store.exists"
+    assert Store.open(tmp_path / "proj").genesis == s.genesis  # untouched
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".arah").symlink_to(s.root)
+    with pytest.raises(StoreError) as ei:
+        Store.init(other)
+    assert ei.value.code == "store.exists"
+    with pytest.raises(StoreError, match="symlink"):
+        Store.open(other)
+    with pytest.raises(StoreError, match="symlink"):
+        Store.discover(other)
+
+    dangling = tmp_path / "dangling"
+    dangling.mkdir()
+    (dangling / ".arah").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(StoreError):
+        Store.init(dangling)
+    assert not (tmp_path / "nowhere").exists()
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / ".arah").write_text("x")
+    with pytest.raises(StoreError):
+        Store.init(plain)
+
+
+def test_open_checks_format(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    project = tmp_path / "proj"
+    (s.root / "format").write_bytes(b"arah-store-v2\n")
+    with pytest.raises(StoreError) as ei:
+        Store.open(project)
+    assert ei.value.code == UNSUPPORTED_FORMAT
+    assert "upgrade arah" in str(ei.value)
+    (s.root / "format").write_bytes(b"garbage")
+    with pytest.raises(StoreCorruptError):
+        Store.open(project)
+    (s.root / "format").unlink()
+    with pytest.raises(StoreCorruptError):
+        Store.open(project)
+    (s.root / "format").write_bytes(b"arah-store-v1\n")
+    (s.root / "genesis").write_text('{"created_ns":1,"id":"xyz"}')
+    with pytest.raises(StoreCorruptError):
+        Store.open(project)
+
+
+# --------------------------------------------------------------------------- objects
+
+
+def test_put_get_json_round_trip_and_has(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    ro = RecordObject(records(Net())["w"].to_json(), None)
+    assert not s.has_json(ro.oid)
+    oid = s.put_json(ro)
+    assert oid == ro.oid
+    assert s.has_json(oid)
+    assert _json_path(s, oid).read_bytes() == ro.to_bytes()
+    assert s.put_json(ro) == oid  # idempotent
+    assert s.get_json(oid) == ro
+    assert Store.open(tmp_path / "proj").get_json(oid) == ro  # fresh cache, from disk
+    assert s.record(oid) == ro
+    with pytest.raises(StoreError) as ei:
+        s.commit(oid)
+    assert ei.value.code == "store.wrong_type"
+    with pytest.raises(StoreError) as ei:
+        s.get_json("f" * 64)
+    assert ei.value.code == "store.not_found"
+    with pytest.raises(StoreError) as ei:
+        s.get_json("nothex")
+    assert ei.value.code == "store.invalid"
+    with pytest.raises(StoreError):
+        s.put_json({"format": "arah-tree-v1", "entries": {}})  # type: ignore[arg-type]
+    assert list((s.root / "tmp").iterdir()) == []
+
+
+def test_put_json_round_trips_through_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    tree = TreeObject({})
+    calls: list[str] = []
+    real = repo_mod.parse_object
+
+    def spy(data: bytes, oid: str) -> Any:
+        calls.append(oid)
+        return real(data, oid)
+
+    monkeypatch.setattr(repo_mod, "parse_object", spy)
+    s.put_json(tree)
+    assert calls == [tree.oid]
+
+    def refuse(data: bytes, oid: str) -> Any:
+        raise StoreCorruptError("cannot read back", path=oid)
+
+    monkeypatch.setattr(repo_mod, "parse_object", refuse)
+    changes = Changes({})
+    with pytest.raises(StoreError):
+        s.put_json(changes)
+    assert not s.has_json(changes.oid)
+
+
+def test_get_json_verifies_content_and_size(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    good = s.put_json(TreeObject({}))
+    other = TreeObject({"w": TreeEntry("1" * 64, "parameter", (2,), "float32", (), True)})
+    bad = other.oid
+    p = _json_path(s, bad)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(_json_path(s, good).read_bytes())  # right file, wrong name
+    with pytest.raises(StoreCorruptError) as ei:
+        s.get_json(bad)
+    assert ei.value.path == bad
+
+    # An oversized file is refused from its size alone, never read.
+    c = make_commit(s)
+    s2 = Store.open(tmp_path / "proj")
+    _json_path(s2, c).chmod(0o644)
+    os.truncate(_json_path(s2, c), FORMAT_MAX_BYTES["arah-commit-v1"] + 1)
+    reads: list[int] = []
+    real_read = os.read
+
+    def counting_read(fd: int, n: int) -> bytes:
+        reads.append(n)
+        return real_read(fd, n)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(repo_mod.os, "read", counting_read)
+        with pytest.raises(StoreCorruptError, match="bytes"):
+            s2.commit(c)
+    assert reads == []
+
+    link = _json_path(s, "ab" * 32)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(_json_path(s, good))
+    with pytest.raises(StoreCorruptError):
+        s.get_json("ab" * 32)
+
+
+def test_unknown_claim_status_reads_as_unsupported(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    rec = RecordObject(records(Net())["w"].to_json(), None).to_json()
+    claim = rec["record"]["claims"][0]
+    oid = _forge(s, {**rec, "record": {**rec["record"], "claims": [{**claim, "status": "x"}]}})
+    with pytest.raises(StoreError) as ei:
+        s.get_json(oid)
+    assert not isinstance(ei.value, StoreCorruptError)
+    assert ei.value.code == UNSUPPORTED_FORMAT
+
+
+def test_json_cache_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert repo_mod.CACHE_MAX_ENTRIES == 4096
+    monkeypatch.setattr(repo_mod, "CACHE_MAX_ENTRIES", 3)
+    s = new_store(tmp_path)
+    ids = [make_commit(s, why=f"c{i}") for i in range(6)]
+    assert len(s._cache) <= 3
+    for oid in ids:
+        assert s.commit(oid).oid == oid
+        assert len(s._cache) <= 3
+    monkeypatch.setattr(repo_mod, "CACHE_MAX_BYTES", 10)
+    s2 = Store.open(tmp_path / "proj")
+    s2.commit(ids[0])
+    assert len(s2._cache) == 0  # bigger than the whole byte budget: never cached
+
+
+def test_tensor_blob_id_is_digest_and_readable_by_safetensors(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    t = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()  # non-contiguous
+    oid = s.put_tensor(t)
+    assert oid == arah.digest(t)
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    loaded = safetensors.torch.load_file(p)
+    assert list(loaded) == ["tensor"]
+    assert torch.equal(loaded["tensor"], t)
+    got = s.get_tensor(oid)
+    assert got.device.type == "cpu"
+    assert torch.equal(got, t)
+    assert arah.digest(got) == oid
+    assert s.has_tensor(oid)
+    for dt in (torch.bfloat16, torch.int8, torch.bool, torch.float64):
+        u = torch.ones(5, dtype=dt)
+        assert arah.digest(s.get_tensor(s.put_tensor(u))) == arah.digest(u)
+    with pytest.raises(StoreError) as ei:
+        s.get_tensor("e" * 64)
+    assert ei.value.code == "store.not_found"
+
+
+def test_put_is_idempotent_and_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = new_store(tmp_path)
+    t = torch.randn(4, 4, generator=torch.Generator().manual_seed(0))
+    oid = s.put_tensor(t)
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    before = (p.stat().st_ino, p.stat().st_mtime_ns)
+    assert s.put_tensor(t.clone()) == oid
+    assert (p.stat().st_ino, p.stat().st_mtime_ns) == before
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(repo_mod.os, "replace", boom)
+    u = torch.zeros(7)
+    with pytest.raises(OSError, match="disk on fire"):
+        s.put_tensor(u)
+    with pytest.raises(OSError, match="disk on fire"):
+        s.put_json(TreeObject({}))
+    objects = [f for f in (s.root / "objects").rglob("*") if f.is_file()]
+    assert objects == [p]
+    assert list((s.root / "tmp").iterdir()) == []
+
+
+def test_get_tensor_detects_corruption(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    t = torch.arange(16, dtype=torch.float32)
+    oid = s.put_tensor(t)
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    data = bytearray(p.read_bytes())
+    data[-5] ^= 0x40
+    p.chmod(0o644)
+    p.write_bytes(bytes(data))
+    with pytest.raises(StoreCorruptError) as ei:
+        s.get_tensor(oid)
+    assert ei.value.path == oid
+    assert not torch.equal(s.get_tensor(oid, verify=False), t)
+
+    # Layout: a second key, or foreign metadata, is not an arah blob.
+    p.unlink()
+    safetensors.torch.save_file({"tensor": t, "extra": t.clone()}, p, metadata={"format": "pt"})
+    with pytest.raises(StoreCorruptError):
+        s.get_tensor(oid, verify=False)
+    p.unlink()
+    safetensors.torch.save_file({"tensor": t}, p, metadata={"format": "np"})
+    with pytest.raises(StoreCorruptError):
+        s.get_tensor(oid, verify=False)
+    p.write_bytes(b"not safetensors")
+    with pytest.raises(StoreCorruptError):
+        s.get_tensor(oid)
+
+
+# --------------------------------------------------------------------------- refs
+
+
+def test_update_ref_cas(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    a = make_commit(s, why="a")
+    b = make_commit(s, (a,), why="b")
+    c = make_commit(s, (a,), why="c")
+    s.update_ref("main", a, expected=None, author="ann", message="first")
+    s.update_ref("main", b, expected=a, author="ann", message="second")
+    ref = s.root / "refs" / "heads" / "main"
+    log = s.root / "logs" / "refs" / "heads" / "main"
+    before = (ref.read_bytes(), log.read_bytes())
+
+    with pytest.raises(StoreConflictError) as ei:
+        s.update_ref("main", c, expected=a, author="bob", message="stale")
+    assert ei.value.path == "main"
+    assert a in str(ei.value)
+    assert b in str(ei.value)
+    assert ei.value.hint
+    with pytest.raises(StoreConflictError):
+        s.update_ref("main", c, expected=None, author="bob", message="create again")
+    with pytest.raises(StoreConflictError):
+        s.update_ref("other", c, expected=a, author="bob", message="missing")
+    assert (ref.read_bytes(), log.read_bytes()) == before
+    assert not (s.root / "refs" / "heads" / "other").exists()
+
+    # new must be an existing commit
+    tree = s.put_json(TreeObject({}))
+    for bad in (tree, "d" * 64):
+        with pytest.raises(StoreError):
+            s.update_ref("main", bad, expected=b, author="bob", message="bad")
+    assert (ref.read_bytes(), log.read_bytes()) == before
+    assert ref.read_bytes() == f"{b}\n".encode()
+    assert s.branches() == {"main": b}
+    assert [e.new for e in s.reflog("main")] == [b, a]
+    assert [f.name for f in (s.root / "refs" / "heads").iterdir()] == ["main"]
+
+
+def test_update_ref_failure_after_log_append_rolls_log_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = new_store(tmp_path)
+    _a, b = chain(s, 2)
+    c = make_commit(s, (b,))
+    log = s.root / "logs" / "refs" / "heads" / "main"
+    before = log.read_bytes()
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(repo_mod.os, "replace", boom)
+    with pytest.raises(OSError, match="rename failed"):
+        s.update_ref("main", c, expected=b, author="a", message="m")
+    monkeypatch.undo()
+    assert log.read_bytes() == before
+    assert s.branches()["main"] == b
+    assert sorted(f.name for f in (s.root / "refs" / "heads").iterdir()) == ["main"]
+
+
+def test_reflog_entries_escaping_and_limit(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    ids = chain(s, 5)
+    d = make_commit(s, (ids[-1],))
+    s.update_ref("main", d, expected=ids[-1], author="a\tb", message="line1\nline2\\ \t end")
+    log = s.reflog("main")
+    assert len(log) == 6
+    assert log[0] == RefLogEntry(ids[-1], d, log[0].time_ns, "a\tb", "line1\nline2\\ \t end")
+    assert log[-1].old is None
+    assert log[-1].new == ids[0]
+    assert [e.new for e in s.reflog("main", limit=2)] == [d, ids[-1]]
+    assert s.reflog("nope") == []
+    lines = (s.root / "logs" / "refs" / "heads" / "main").read_bytes().split(b"\n")
+    assert len(lines) == 7
+    assert lines[-1] == b""
+    assert lines[0].startswith(f"{ZERO} {ids[0]} ".encode())
+
+    # A torn final line (a writer killed mid-append) is not an entry, and the next writer
+    # drops it before appending.
+    path = s.root / "logs" / "refs" / "heads" / "main"
+    with open(path, "ab") as f:
+        f.write(b"deadbeef partial")
+    assert len(s.reflog("main", limit=100)) == 6
+    e = make_commit(s, (d,))
+    s.update_ref("main", e, expected=d, author="a", message="after torn")
+    assert len(s.reflog("main", limit=100)) == 7
+    assert b"partial" not in path.read_bytes()
+    with pytest.raises(StoreError):
+        s.reflog("main", limit=0)
+
+
+def test_create_branch_refuses_existing(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    with pytest.raises(StoreError) as ei:
+        s.create_branch("dev", None, author="a")  # HEAD is unborn
+    assert ei.value.code == "store.unborn"
+    a, b = chain(s, 2)
+    s.create_branch("dev", None, author="a")
+    assert s.branches() == {"dev": b, "main": b}
+    s.create_branch("old", a, author="a")
+    assert s.branches()["old"] == a
+    with pytest.raises(StoreConflictError):
+        s.create_branch("dev", a, author="a")
+    assert s.branches()["dev"] == b
+    assert s.reflog("old")[0].message.startswith("branch: created from")
+
+    with pytest.raises(StoreConflictError):
+        s.delete_branch("dev", expected=a, author="a")
+    with pytest.raises(StoreError) as ei:
+        s.delete_branch("main", expected=b, author="a")
+    assert ei.value.code == "store.head"
+    s.delete_branch("dev", expected=b, author="a")
+    assert "dev" not in s.branches()
+    assert s.reflog("dev")[0] == RefLogEntry(
+        b, None, s.reflog("dev")[0].time_ns, "a", "branch: deleted"
+    )
+    with pytest.raises(StoreConflictError):
+        s.delete_branch("dev", expected=b, author="a")
+
+
+def test_branch_name_grammar(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    ok = ("dev", "feature-1", "v1.2", "A_b", "x" * 100, "release.2026_11")
+    bad = (
+        "",
+        ".hidden",
+        "-dash",
+        "a..b",
+        "x.lock",
+        "a/b",
+        "a b",
+        "x" * 101,
+        "HEAD",
+        "a~1",
+        "abcdef1",  # looks like an id prefix
+        "a" * 64,
+        "w.tmp-12",
+        "é",
+        5,
+    )
+    for name in ok:
+        assert BRANCH_RE.fullmatch(name)
+        s.create_branch(name, a, author="a")
+    for name in bad:
+        with pytest.raises(StoreError) as ei:
+            s.create_branch(name, a, author="a")  # type: ignore[arg-type]
+        assert ei.value.code == "store.invalid_name", name
+    assert set(s.branches()) == {"main", *ok}
+
+
+def test_resolve_prefix_ambiguity_and_tilde(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    ids = chain(s, 4)
+    assert s.resolve("HEAD") == ids[3]
+    assert s.resolve("main") == ids[3]
+    assert s.resolve("main~1") == ids[2]
+    assert s.resolve("HEAD~") == ids[2]
+    assert s.resolve("HEAD~2") == ids[1]
+    assert s.resolve("HEAD~1~2") == ids[0]
+    assert s.resolve(f"{ids[3]}~3") == ids[0]
+    assert s.resolve(ids[1]) == ids[1]
+    assert s.resolve(ids[1][:7]) == ids[1]
+    assert s.resolve(ids[1][:20]) == ids[1]
+    for rev in ("HEAD~4", "main~9"):
+        with pytest.raises(StoreError) as ei:
+            s.resolve(rev)
+        assert ei.value.code == "store.bad_revision"
+    for rev in ("nope", ids[1][:6], "", "HEAD~x", "main~-1", "f" * 64):
+        with pytest.raises(StoreError) as ei:
+            s.resolve(rev)
+        assert ei.value.code in ("store.bad_revision", "store.not_found", "store.invalid")
+
+    # A non-commit object resolves to an error, not to a tree.
+    tree = s.put_json(TreeObject({}))
+    with pytest.raises(StoreError) as ei:
+        s.resolve(tree)
+    assert ei.value.code == "store.wrong_type"
+
+    # Two objects sharing a 7-character prefix: forge one with a chosen file name.
+    target = ids[2]
+    twin = _json_path(s, target[:7] + "0" * 57)
+    if twin.name == target[2:]:
+        twin = _json_path(s, target[:7] + "1" * 57)
+    twin.write_bytes(b"{}")
+    with pytest.raises(StoreError) as ei:
+        s.resolve(target[:7])
+    assert ei.value.code == "store.ambiguous"
+    assert s.resolve(target[:40]) == target
+
+    (tmp_path / "proj" / "sub").mkdir()
+    unborn = Store.init(tmp_path / "proj" / "sub")
+    with pytest.raises(StoreError) as ei:
+        unborn.resolve("HEAD")
+    assert ei.value.code == "store.unborn"
+
+
+def test_head_symbolic_and_detached(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    s.set_head("main")  # HEAD may name its own unborn branch
+    with pytest.raises(StoreError) as ei:
+        s.set_head("dev")
+    assert ei.value.code == "store.not_found"
+    a, b = chain(s, 2)
+    assert s.head() == Head("main", b)
+    s.create_branch("dev", a, author="x")
+    s.set_head("dev")
+    assert s.head() == Head("dev", a)
+    assert (s.root / "HEAD").read_bytes() == b"ref: refs/heads/dev\n"
+    s.set_head(b)
+    assert s.head() == Head(None, b)
+    assert (s.root / "HEAD").read_bytes() == f"{b}\n".encode()
+    assert s.resolve("HEAD~1") == a
+    with pytest.raises(StoreError):
+        s.set_head("f" * 64)
+    with pytest.raises(StoreError):
+        s.set_head(s.put_json(TreeObject({})))
+    assert s.head() == Head(None, b)
+    s.delete_branch("main", expected=b, author="x")  # HEAD is detached: allowed
+    (s.root / "HEAD").write_bytes(b"ref: refs/heads/../../x\n")
+    with pytest.raises(StoreCorruptError):
+        s.head()
+    (s.root / "HEAD").write_bytes(b"ref: refs/heads/dev\n")
+    assert s.head() == Head("dev", a)
+
+
+def test_corrupt_ref_file(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (_a,) = chain(s, 1)
+    ref = s.root / "refs" / "heads" / "main"
+    ref.write_bytes(b"zz\n")
+    with pytest.raises(StoreCorruptError):
+        s.branches()
+    ref.unlink()
+    ref.symlink_to(s.root / "format")
+    with pytest.raises(StoreCorruptError):
+        s.head()
+
+
+# --------------------------------------------------------------------------- history
+
+
+def test_flat_tree_record_and_load_record(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+
+    class M(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = Net()
+            self.b = weight(imported(torch.arange(4.0), "file x"), why="import", author="a")
+
+    recs = records(M())
+    flat: dict[str, TreeEntry] = {}
+    for name, rec in recs.items():
+        pin = None
+        if rec.origin != "authored":
+            pin = s.put_tensor(torch.arange(4.0))
+        ro = RecordObject(rec.to_json(), pin)
+        s.put_json(ro)
+        flat[name] = TreeEntry(
+            ro.oid, rec.kind, (4,) if name == "b" else (3, 3), "float32", (), True
+        )
+
+    root, trees = build_trees(flat)
+    for t in trees:
+        s.put_json(t)
+    assert s.flat_tree(root) == flat
+    s.put_json(TreeObject({}))
+    assert s.flat_tree(EMPTY_TREE_OID) == {}
+
+    cache = s.import_cache()
+    for name, e in flat.items():
+        assert s.load_record(e.record, cache) == recs[name]
+    assert len(cache) == 1
+
+    # A missing imported blob surfaces as the store's error, not a recipe error.
+    blob = s.root / "objects" / "tensor" / recs["b"].value_digest[:2]
+    for f in blob.iterdir():
+        f.unlink()
+    with pytest.raises(StoreError) as ei:
+        s.load_record(flat["b"].record, s.import_cache())
+    assert ei.value.code == "store.not_found"
+
+    # An unknown construction kind (a newer arah) is unsupported, not corrupt.
+    rj = recs["a.w"].to_json()
+    rj["recipe"] = canonical_dumps(rj["recipe"]).replace('"eye"', '"rank_one"')
+
+    rj["recipe"] = canonical_loads(rj["recipe"])
+    oid = _forge(s, {"format": "arah-record-v1", "pin": None, "record": rj})
+    with pytest.raises(StoreError) as ei:
+        s.load_record(oid, s.import_cache())
+    assert ei.value.code == UNSUPPORTED_FORMAT
+
+
+# --------------------------------------------------------------------------- platform/locks
+
+
+def test_writes_refused_without_fcntl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    (tmp_path / "proj" / "x").mkdir()
+    monkeypatch.setattr(repo_mod, "_fcntl", None)
+    for write in (
+        lambda: s.update_ref("main", a, expected=a, author="a", message="m"),
+        lambda: s.set_head(a),
+        lambda: s.put_tensor(torch.ones(1)),
+        lambda: s.put_json(TreeObject({})),
+        lambda: Store.init(tmp_path / "proj" / "x"),
+    ):
+        with pytest.raises(UnsupportedPlatformError, match="POSIX"):
+            write()
+    assert s.branches() == {"main": a}  # reads still work
+
+
+def test_lock_times_out_while_held(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    other = Store.open(tmp_path / "proj")
+    other.lock_timeout = 0.1
+    with s.locked(), s.locked():  # re-entrant in one thread
+        with pytest.raises(StoreError) as ei:
+            other.update_ref("main", a, expected=a, author="a", message="m")
+        assert ei.value.code == "store.locked"
+    other.update_ref("main", a, expected=a, author="a", message="m")
+
+
+HOLD = """
+import os, sys, time
+from arah.store.repo import Store
+s = Store.open(sys.argv[1])
+with s.locked():
+    print("held", flush=True)
+    if sys.argv[2] == "exit":
+        os._exit(0)
+    time.sleep(600)
+"""
+
+
+@pytest.mark.parametrize("death", ["exit", "sigkill"])
+def test_lock_released_when_holder_dies(tmp_path: Path, death: str) -> None:
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    b = make_commit(s, (a,))
+    proc = _child(HOLD, str(tmp_path / "proj"), death)
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "held", proc.stderr.read() if proc.stderr else ""
+        if death == "sigkill":
+            fd = os.open(s.root / "LOCK", os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            s.lock_timeout = 0.2
+            with pytest.raises(StoreError) as ei:
+                s.update_ref("main", b, expected=a, author="a", message="blocked")
+            assert ei.value.code == "store.locked"
+            proc.send_signal(signal.SIGKILL)
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    s.lock_timeout = 30.0
+    s.update_ref("main", b, expected=a, author="a", message="after death")
+    assert s.branches()["main"] == b
+
+
+RACE = """
+import os, sys, time
+from arah.errors import StoreConflictError
+from arah.store.repo import Store
+root, go, base, mine = sys.argv[1:5]
+s = Store.open(root)
+print("ready", flush=True)
+while not os.path.exists(go):
+    time.sleep(0.001)
+try:
+    s.update_ref("main", mine, expected=base, author=mine[:8], message="race")
+except StoreConflictError as e:
+    print("conflict", e.code, flush=True)
+else:
+    print("won", flush=True)
+"""
+
+
+def test_processes_racing_on_one_ref(tmp_path: Path) -> None:
+    s = new_store(tmp_path)
+    (base,) = chain(s, 1)
+    mine = [make_commit(s, (base,), why=f"racer {i}") for i in range(4)]
+    go = tmp_path / "go"
+    procs = [_child(RACE, str(tmp_path / "proj"), str(go), base, m) for m in mine]
+    try:
+        for p in procs:
+            assert p.stdout is not None
+            assert p.stdout.readline().strip() == "ready"
+        go.touch()
+        outs = [p.communicate(timeout=120) for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    results = [o.strip() for o, _ in outs]
+    assert all(p.returncode == 0 for p in procs), [e for _, e in outs]
+    winners = [m for m, r in zip(mine, results, strict=True) if r == "won"]
+    assert len(winners) == 1, results
+    assert sorted(r for r in results if r != "won") == ["conflict store.conflict"] * 3
+    assert s.branches()["main"] == winners[0]
+    log = s.reflog("main")
+    assert [(e.old, e.new) for e in log] == [(base, winners[0]), (None, base)]
+    assert sorted(f.name for f in (s.root / "refs" / "heads").iterdir()) == ["main"]
+
+
+def test_no_global_side_effects() -> None:
+    code = (
+        "import sys, threading, signal, os; before = (threading.active_count(), "
+        "signal.getsignal(signal.SIGTERM)); import arah.store.repo; "
+        "assert (threading.active_count(), signal.getsignal(signal.SIGTERM)) == before; "
+        "print('ok')"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip() == "ok", out.stderr

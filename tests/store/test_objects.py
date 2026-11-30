@@ -853,6 +853,7 @@ def test_unsupported_formats_and_enum_values() -> None:
 
     c = commit().to_json()
     rec = RecordObject(record_json(), None).to_json()
+    claim = rec["record"]["claims"][0]
     tree = TreeObject({"w": entry()}).to_json()
     tensor = tree["entries"]["w"]["tensor"]
     ch = Changes({"w": modified()}).to_json()
@@ -864,6 +865,8 @@ def test_unsupported_formats_and_enum_values() -> None:
         {**c, "checks": {**c["checks"], "verifiers": [{**v, "status": "timeout"}]}},
         {**rec, "record": {**rec["record"], "origin": "fitted"}},
         {**rec, "record": {**rec["record"], "kind": "state"}},
+        {**rec, "record": {**rec["record"], "claims": [{**claim, "status": "audited"}]}},
+        {**rec, "record": {**rec["record"], "claims": [{**claim, "exactness": "bounded"}]}},
         {**tree, "entries": {"w": {"tensor": {**tensor, "dtype": "float4_e2m1"}}}},
         {**tree, "entries": {"w": {"tensor": {**tensor, "kind": "state"}}}},
         {**ch, "tensors": {"w": {**ch["tensors"]["w"], "change": "renamed"}}},
