@@ -120,10 +120,10 @@ __all__ = [
 # Lazy PEP 562 exports so importing `arah.donor.lazy` (e.g. during `import arah` to
 # register the `imported_lazy` construction kind) does not eagerly import `arah.donor.handle`
 # or execute POSIX-only open-flag probes on non-POSIX platforms.
-_EXPORTS: dict[str, tuple[str, str]] = {
+_EXPORTS: dict[str, tuple[str, str | None]] = {
     "WalkBudget": ("arah.donor._pickle", "WalkBudget"),
     "TensorInfo": ("arah.donor._safetensors", "TensorInfo"),
-    "convert": ("arah.donor.convert", "convert"),
+    "convert": ("arah.donor.convert", None),
     "AliasGroup": ("arah.donor.handle", "AliasGroup"),
     "AliasKind": ("arah.donor.handle", "AliasKind"),
     "AliasReport": ("arah.donor.handle", "AliasReport"),
@@ -139,7 +139,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SpectrumKind": ("arah.donor.inspect", "SpectrumKind"),
     "UnitStats": ("arah.donor.inspect", "UnitStats"),
     "UnitSummary": ("arah.donor.inspect", "UnitSummary"),
-    "inspect": ("arah.donor.inspect", "inspect"),
+    "inspect": ("arah.donor.inspect", None),
     "BlockScaledLayout": ("arah.donor.layout", "BlockScaledLayout"),
     "FusedQKVLayout": ("arah.donor.layout", "FusedQKVLayout"),
     "GateUpGLULayout": ("arah.donor.layout", "GateUpGLULayout"),
@@ -169,7 +169,8 @@ def __getattr__(name: str) -> Any:
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
-    value = getattr(importlib.import_module(mod_name), attr_name)
+    mod = importlib.import_module(mod_name)
+    value = mod if attr_name is None else getattr(mod, attr_name)
     globals()[name] = value
     return value
 

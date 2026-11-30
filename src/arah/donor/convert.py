@@ -21,6 +21,7 @@ import os
 import secrets
 import stat
 import sys
+import types
 from pathlib import Path
 from typing import Any, Literal
 
@@ -543,3 +544,22 @@ def convert(
         raise
     finally:
         os.close(dir_fd)
+
+
+class _CallableConvertModule(types.ModuleType):
+    """Module subclass making ``arah.donor.convert(...)`` callable while staying a real module."""
+
+    __wrapped__ = convert
+
+    def __call__(
+        self,
+        src: Donor,
+        dest: str | os.PathLike[str],
+        *,
+        to: Literal["safetensors"] = "safetensors",
+        root: str | None = None,
+    ) -> Path:
+        return convert(src, dest, to=to, root=root)
+
+
+sys.modules[__name__].__class__ = _CallableConvertModule

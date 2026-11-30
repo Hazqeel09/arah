@@ -40,6 +40,7 @@ import hashlib
 import math
 import re
 import sys
+import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -1810,3 +1811,24 @@ def inspect(
         omitted_units=omitted_units,
         labels=record_labels,
     )
+
+
+class _CallableInspectModule(types.ModuleType):
+    """Module subclass making ``arah.donor.inspect(...)`` callable while staying a real module."""
+
+    __wrapped__ = inspect
+
+    def __call__(
+        self,
+        donor: Donor,
+        *,
+        units: Sequence[str] | None = None,
+        spectrum: SpectrumKind = "topk",
+        k: int = 16,
+        seed: int,
+        max_rows: int = 200,
+    ) -> InspectionRecord:
+        return inspect(donor, units=units, spectrum=spectrum, k=k, seed=seed, max_rows=max_rows)
+
+
+sys.modules[__name__].__class__ = _CallableInspectModule
