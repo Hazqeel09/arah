@@ -5,6 +5,8 @@ Public entry points:
 * :func:`open`: open a safetensors file, sharded safetensors index/sequence, torch zip
   checkpoint, or TorchScript archive as a lazy, digest-pinned, memory-budgeted
   :class:`Donor` handle.
+* :func:`convert`: stream a :class:`Donor` handle to a safetensors file with a canonical
+  JSON sidecar (``arah-convert-v1``).
 * :class:`Donor`, :class:`DonorExposure`, :class:`RootSummary`, :class:`AliasGroup`,
   :class:`AliasReport`, :class:`TensorInfo`, :class:`WalkBudget`.
 * Layout adapters and edit reach: :class:`LayoutSpec`, :class:`ReachSet`,
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 from arah.donor._pickle import WalkBudget
 from arah.donor._safetensors import TensorInfo
+from arah.donor.convert import convert
 from arah.donor.handle import (
     AliasGroup,
     AliasKind,
@@ -76,6 +79,7 @@ __all__ = [
     "TiedLayout",
     "WalkBudget",
     "block_scaled",
+    "convert",
     "fused_qkv",
     "gate_up_glu",
     "get_layout",

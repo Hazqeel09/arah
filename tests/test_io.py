@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import errno
 import functools
+import os
 from pathlib import Path
 
 import pytest
@@ -109,3 +111,124 @@ def test_error_codes_and_hierarchy() -> None:
     assert RollbackError("x").code == "edit.rollback"
     assert TransactionError("x", code="edit.drift").code == "edit.drift"
     assert ArahError("x").code is None
+
+
+def test_st_header_rejects_reserved_metadata_and_lone_surrogates() -> None:
+    """st_header rejects '__metadata__' and lone-surrogate keys before calling getters."""
+    called = 0
+
+    def fail_if_called() -> torch.Tensor:
+        nonlocal called
+        called += 1
+        return torch.zeros(2)
+
+    for bad_key in ("__metadata__", "\ud800", "a.\udc80.b"):
+        with pytest.raises(CheckpointError) as ci:
+            _io.st_header([(bad_key, fail_if_called, None)])
+        assert ci.value.code == "checkpoint.invalid"
+        assert ci.value.path == repr(bad_key)
+
+        with pytest.raises(StoreError) as si:
+            _io.st_header([(bad_key, fail_if_called, None)], _io.fail_store)
+        assert si.value.code == "store.error"
+        assert si.value.path == repr(bad_key)
+
+    assert called == 0
+
+
+def test_write_safetensors_meta_single_pass_byte_identical(tmp_path: Path) -> None:
+    """Supplying meta=(dtype, shape) calls each getter exactly once and stays byte-identical."""
+    tensors = {f"t_{str(d).split('.')[-1]}": _sample(d) for d in _io.ST_DTYPE}
+    calls: dict[str, int] = {k: 0 for k in tensors}
+
+    def get_tensor(name: str, tensor: torch.Tensor) -> torch.Tensor:
+        calls[name] += 1
+        return tensor
+
+    entries = [(k, functools.partial(get_tensor, k, t), None) for k, t in tensors.items()]
+    meta = {k: (t.dtype, tuple(t.shape)) for k, t in tensors.items()}
+
+    out_meta = tmp_path / "with_meta.safetensors"
+    out_ref = tmp_path / "ref.safetensors"
+    sha = _io.write_safetensors(out_meta, entries, meta=meta)
+    save_file(tensors, str(out_ref), metadata=_io.ST_METADATA)
+
+    assert out_meta.read_bytes() == out_ref.read_bytes()
+    assert sha == _io.file_sha256(out_meta)
+    assert all(count == 1 for count in calls.values())
+
+
+def test_write_safetensors_expected_none_rejects_mutating_getter(tmp_path: Path) -> None:
+    """With expected=None, write_safetensors verifies (dtype, shape) stability vs header."""
+    # Case 1: shape mutates between header pass and data pass (meta=None).
+    shape_calls = 0
+
+    def mutating_shape() -> torch.Tensor:
+        nonlocal shape_calls
+        shape_calls += 1
+        if shape_calls == 1:
+            return torch.zeros((2, 3), dtype=torch.float32)
+        return torch.zeros((3, 2), dtype=torch.float32)
+
+    with pytest.raises(CheckpointError, match="changed while"):
+        _io.write_safetensors(tmp_path / "mut_shape.st", [("w", mutating_shape, None)])
+    assert shape_calls == 2
+
+    # Case 2: dtype mutates between header pass and data pass (meta=None).
+    dtype_calls = 0
+
+    def mutating_dtype() -> torch.Tensor:
+        nonlocal dtype_calls
+        dtype_calls += 1
+        if dtype_calls == 1:
+            return torch.zeros((2, 3), dtype=torch.float32)
+        return torch.zeros((2, 3), dtype=torch.float16)
+
+    with pytest.raises(StoreError, match="changed while"):
+        _io.write_safetensors(
+            tmp_path / "mut_dtype.st", [("w", mutating_dtype, None)], _io.fail_store
+        )
+    assert dtype_calls == 2
+
+    # Case 3: single-pass meta disagrees with yielded tensor's shape/dtype.
+    with pytest.raises(CheckpointError, match="changed while"):
+        _io.write_safetensors(
+            tmp_path / "meta_mismatch.st",
+            [("w", lambda: torch.zeros((2, 4), dtype=torch.float32), None)],
+            meta={"w": (torch.float32, (2, 3))},
+        )
+
+
+def test_file_sha256_opener_dir_fd_nofollow(tmp_path: Path) -> None:
+    """file_sha256 supports opener= for dir_fd + O_NOFOLLOW pinning across directory renames."""
+    work_dir = tmp_path / "orig_dir"
+    work_dir.mkdir()
+    target = work_dir / "blob.bin"
+    target.write_bytes(b"pinned-content-12345")
+    expected = _io.file_sha256(target)
+
+    link = work_dir / "link.bin"
+    os.symlink(target, link)
+
+    dir_fd = os.open(work_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+
+        def opener(name: str, flags: int) -> int:
+            return os.open(
+                os.path.basename(name),
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+
+        # Symlink refused with ELOOP via O_NOFOLLOW.
+        with pytest.raises(OSError, match="Too many levels of symbolic links") as ei:
+            _io.file_sha256(link, opener=opener)
+        assert ei.value.errno == errno.ELOOP
+
+        # Rename the parent directory while dir_fd is held; file_sha256 still hashes via dir_fd.
+        renamed = tmp_path / "moved_dir"
+        work_dir.rename(renamed)
+        assert not target.exists()
+        assert _io.file_sha256(target, opener=opener) == expected
+    finally:
+        os.close(dir_fd)

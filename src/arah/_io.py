@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import struct
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,7 @@ __all__ = [
     "ST_METADATA",
     "ST_ORDER",
     "Entry",
+    "TensorMeta",
     "check_name",
     "check_schema_entry",
     "environment",
@@ -115,8 +117,11 @@ ST_ERRORS: tuple[type[BaseException], ...] = (
     TypeError,
 )
 
-Entry = tuple[str, Callable[[], torch.Tensor], str]
-"""A tensor to write: (key, getter, expected digest)."""
+Entry = tuple[str, Callable[[], torch.Tensor], str | None]
+"""A tensor to write: (key, getter, expected digest or None to skip digest check)."""
+
+TensorMeta = tuple[torch.dtype, tuple[int, ...]]
+"""Known ``(dtype, shape)`` metadata for an entry, allowing single-pass safetensors writes."""
 
 Fail = Callable[[str, str], ArahError]
 """Builds the error to raise for a problem: ``fail(where, message)``."""
@@ -292,30 +297,56 @@ def environment() -> dict[str, str]:
 # --------------------------------------------------------------------------- file I/O
 
 
-def st_header(entries: list[Entry], fail: Fail = fail_checkpoint) -> tuple[bytes, list[Entry]]:
-    """The safetensors header and the entries in data order.
-
-    Data order is itemsize descending (so every tensor starts at a multiple of its itemsize:
-    a hard requirement for zero-copy readers), then ``save_file``'s dtype rank, then key.
-    The header lists ``__metadata__`` then the tensors in data order and is space-padded to
-    a multiple of 8 bytes. For tested safetensors versions the file is byte-identical to
-    ``safetensors.torch.save_file(tensors, path, metadata)``.
-
-    Each getter is called once here (only dtype and shape are read); the writer calls it
-    again when it streams the bytes, so no tensor is held across the whole save.
-    A header over :data:`ST_MAX_HEADER_BYTES` raises ``fail('', message)``.
-    """
-    typed: list[tuple[tuple[int, int, str], Entry, str, list[int], int]] = []
+def _build_st_header(
+    entries: list[Entry],
+    fail: Fail = fail_checkpoint,
+    *,
+    meta: Mapping[str, TensorMeta] | None = None,
+) -> tuple[bytes, list[tuple[Entry, torch.dtype, tuple[int, ...]]]]:
+    """Build the safetensors header bytes and return ``(header_bytes, ordered)`` where each item
+    of ``ordered`` is ``(entry, dtype, shape)`` matching what was encoded in the header."""
+    typed: list[tuple[tuple[int, int, str], Entry, torch.dtype, tuple[int, ...], str, int]] = []
+    seen: set[str] = set()
     for e in entries:
-        t = e[1]()
-        st = st_dtype(t.dtype, repr(e[0]), fail)
-        n = t.numel() * t.element_size()
-        typed.append(((-t.element_size(), _ST_RANK[st], e[0]), e, st, list(t.shape), n))
-        del t
+        key = e[0]
+        if key == "__metadata__":
+            raise fail(
+                repr(key),
+                "tensor name '__metadata__' is reserved by the safetensors header format",
+            )
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError:
+            raise fail(
+                repr(key),
+                "tensor name contains a lone surrogate and cannot be encoded as UTF-8",
+            ) from None
+        if key in seen:
+            raise fail(repr(key), "duplicate tensor name in safetensors header")
+        seen.add(key)
+        if meta is not None and key in meta:
+            dtype, raw_shape = meta[key]
+            shape = tuple(raw_shape)
+            if any(type(d) is not int or d < 0 for d in shape):
+                raise fail(repr(key), f"invalid tensor shape {raw_shape!r}")
+            st = st_dtype(dtype, repr(key), fail)
+            itemsize = dtype.itemsize
+            n = math.prod(shape) * itemsize
+        else:
+            t = e[1]()
+            try:
+                dtype = t.dtype
+                shape = tuple(t.shape)
+                st = st_dtype(dtype, repr(key), fail)
+                itemsize = t.element_size()
+                n = t.numel() * itemsize
+            finally:
+                del t
+        typed.append(((-itemsize, _ST_RANK[st], key), e, dtype, shape, st, n))
     typed.sort(key=lambda x: x[0])
     parts = [f'"__metadata__":{json.dumps(ST_METADATA, separators=(",", ":"))}']
     offset = 0
-    for (_, _, key), _, st, shape, n in typed:
+    for (_, _, key), _, _, shape, st, n in typed:
         dims = ",".join(str(d) for d in shape)
         parts.append(
             f'{json.dumps(key)}:{{"dtype":"{st}","shape":[{dims}],'
@@ -331,20 +362,52 @@ def st_header(entries: list[Entry], fail: Fail = fail_checkpoint) -> tuple[bytes
             f"{ST_MAX_HEADER_BYTES} safetensors readers accept; the model has too many tensors "
             "(or too long names) for one file",
         )
-    return hb, [x[1] for x in typed]
+    return hb, [(x[1], x[2], x[3]) for x in typed]
+
+
+def st_header(
+    entries: list[Entry],
+    fail: Fail = fail_checkpoint,
+    *,
+    meta: Mapping[str, TensorMeta] | None = None,
+) -> tuple[bytes, list[Entry]]:
+    """The safetensors header and the entries in data order.
+
+    Data order is itemsize descending (so every tensor starts at a multiple of its itemsize:
+    a hard requirement for zero-copy readers), then ``save_file``'s dtype rank, then key.
+    The header lists ``__metadata__`` then the tensors in data order and is space-padded to
+    a multiple of 8 bytes. For tested safetensors versions the file is byte-identical to
+    ``safetensors.torch.save_file(tensors, path, metadata)``.
+
+    When ``meta`` supplies ``(dtype, shape)`` for an entry's key, its getter is not called
+    during header construction. Otherwise each getter is called once here (only dtype and shape
+    are read); the writer calls it again when it streams the bytes, so no tensor is held across
+    the whole save. A header over :data:`ST_MAX_HEADER_BYTES` raises ``fail('', message)``.
+    """
+    hb, ordered = _build_st_header(entries, fail, meta=meta)
+    return hb, [e for e, _, _ in ordered]
 
 
 def write_safetensors(
-    path: Path, entries: list[Entry], fail: Fail = fail_checkpoint, opener: Opener | None = None
+    path: Path,
+    entries: list[Entry],
+    fail: Fail = fail_checkpoint,
+    opener: Opener | None = None,
+    *,
+    meta: Mapping[str, TensorMeta] | None = None,
 ) -> str:
     """Write a safetensors file tensor by tensor; return the sha256 of the whole file.
 
     ``opener`` is passed to :func:`open` (the store opens relative to a directory fd).
+    When ``meta`` supplies ``(dtype, shape)`` for an entry's key, the header is built from
+    ``meta`` so the entry's getter is called only once during the data pass.
 
     Refuses an existing ``path`` (opened ``"xb"``). Problems (an oversize header, a tensor
-    whose digest changed while writing) raise ``fail('', message)``.
+    whose digest, dtype, or shape changed while writing) raise ``fail('', message)``. When an
+    entry's expected digest is ``None``, the per-tensor digest re-check is skipped, while
+    ``(dtype, shape)`` stability against the header is always verified.
     """
-    hb, entries = st_header(entries, fail)
+    hb, ordered = _build_st_header(entries, fail, meta=meta)
     h = hashlib.sha256()
     with open(path, "xb", opener=opener) as f:
 
@@ -354,16 +417,29 @@ def write_safetensors(
 
         put(struct.pack("<Q", len(hb)))
         put(hb)
-        for key, get, expected in entries:
+        for (key, get, expected), header_dtype, header_shape in ordered:
             t = get()
-            if digest(t) != expected:
-                raise fail(
-                    "",
-                    f"{key!r} changed while it was being saved (its digest no longer matches "
-                    "its record); save again once nothing writes to the model",
-                )
-            for chunk in tensor_id.byte_chunks(t):
-                put(chunk)
+            try:
+                if t.dtype != header_dtype or tuple(t.shape) != header_shape:
+                    raise fail(
+                        "",
+                        f"{key!r} changed while it was being saved (header recorded "
+                        f"dtype={header_dtype}, shape={header_shape}; got "
+                        f"dtype={t.dtype}, shape={tuple(t.shape)})",
+                    )
+                if expected is not None and digest(t) != expected:
+                    raise fail(
+                        "",
+                        f"{key!r} changed while it was being saved (its digest no longer matches "
+                        "its record); save again once nothing writes to the model",
+                    )
+                for chunk in tensor_id.byte_chunks(t):
+                    try:
+                        put(chunk)
+                    finally:
+                        del chunk
+            finally:
+                del t
         f.flush()
         os.fsync(f.fileno())
     return h.hexdigest()
@@ -387,12 +463,16 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def file_sha256(path: Path) -> str:
-    """The sha256 of a file, read in 1 MiB pieces."""
+def file_sha256(path: Path, *, opener: Opener | None = None) -> str:
+    """The sha256 of a file, read in 1 MiB pieces.
+
+    ``opener`` is passed to :func:`open` (for example, to pin opens to a directory fd with
+    ``O_NOFOLLOW``).
+    """
     h = hashlib.sha256()
     buf = bytearray(HASH_BUFFER)
     view = memoryview(buf)
-    with open(path, "rb") as f:
+    with open(path, "rb", opener=opener) as f:
         while n := f.readinto(view):
             h.update(view[:n])
     return h.hexdigest()
