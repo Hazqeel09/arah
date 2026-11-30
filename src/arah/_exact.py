@@ -90,6 +90,7 @@ __all__ = [
     "MATMUL_MAX_INNER",
     "MATMUL_TILE",
     "Dyadic",
+    "ExactMaxAbsDiff",
     "ExactNorms",
     "ExactSum",
     "ExactSumSq",
@@ -97,6 +98,7 @@ __all__ = [
     "exact_diff",
     "exact_diff_norms",
     "exact_max_abs",
+    "exact_max_abs_diff",
     "exact_sum",
     "exact_sum_sq",
     "matmul_exact",
@@ -839,51 +841,139 @@ def _fp_guard(device: torch.device) -> contextlib.AbstractContextManager[None]:
 # Streaming accumulators and whole-tensor reductions
 
 
-class _Streaming:
-    """Shared state of :class:`ExactSum` and :class:`ExactSumSq`."""
+@dataclass
+class _Bins:
+    """Exact partial sums in int64 bins on one device (the streaming sums' fast path).
 
-    _positions: int
+    Bin ``(k, e)`` of ``bins`` (shape ``positions x nbins``) holds a sum whose weight is
+    ``2**(k * k_bits + e * e_scale + offset)`` relative to the owner's ``exp2``: ``k`` is a
+    limb (or product position) and ``e`` the grid index ``F`` of the value's exponent (one bin
+    when ``e_scale`` is 0). Every added term is below ``2**term_bits`` in magnitude, so ``n``
+    terms keep every bin below ``n * 2**term_bits``; the owner folds the bins into a Python
+    integer before that could exceed ``2**62``.
+    """
+
+    bins: torch.Tensor
+    k_bits: int
+    e_scale: int
+    offset: int
+    term_bits: int
+    pending: int = 0
+
+
+_SUM_LIMB_BITS = 27  # ExactSum: float significands (< 2**53) as two signed 27-bit limbs
+_INT_SUM_BITS = 32  # ExactSum: int64 values as a low 32-bit half and a (signed) high half
+_SQ_LIMB_BITS = 18  # ExactSumSq: float significands as 18-bit limbs (products < 2**36)
+_SQ_TERM_BITS = 38  # ... and every per-position sum of limb products below 2**38
+_INT_SQ_LIMB_BITS = 16  # ExactSumSq: |int| (< 2**64) as 16-bit limbs (products < 2**32)
+_INT_SQ_TERM_BITS = 35  # ... per-position sums of at most four doubled products < 2**35
+_GRID = 2046  # grid indices F of every float format (0 <= F <= 2045)
+
+
+def _square_positions(limbs: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    """Per-position sums of the limb products of ``X**2`` (no carry): position ``k`` is
+    ``sum(x_i * x_j for i + j == k)``, so ``X**2 = sum_k pos_k * 2**(k * limb_bits)``."""
+    n = len(limbs)
+    out: list[torch.Tensor] = []
+    for k in range(2 * n - 1):
+        s: torch.Tensor | None = None
+        for i in range(max(0, k - n + 1), k // 2 + 1):
+            j = k - i
+            term = limbs[i] * limbs[i] if i == j else (limbs[i] * limbs[j]) << 1
+            s = term if s is None else s + term
+        assert s is not None
+        out.append(s)
+    return out
+
+
+class _Streaming:
+    """Shared state of :class:`ExactSum` and :class:`ExactSumSq`.
+
+    Values are summed in :class:`_Bins`: floats per (limb, exponent) bin with
+    ``scatter_add_``, integers per limb; integer addition is associative, so the bins are the
+    same on CPU and CUDA whatever the order of the (atomic) additions. The bins are folded
+    into one Python integer (a multiple of ``2**exp2``) before any could exceed ``2**62``,
+    and when a result is read.
+    """
+
     _exp2: int
     _name: str
 
     def __init__(self, *, nonfinite: NonFinite = "refuse") -> None:
         self._nonfinite = _check_nonfinite(nonfinite)
-        self._acc: _Accumulator | None = None
+        self._device: torch.device | None = None
+        self._bins: dict[tuple[str, int], _Bins] = {}
+        self._total = 0
         self.excluded = 0
         """Non-finite elements left out so far (always 0 with ``nonfinite="refuse"``)."""
         self.count = 0
         """Elements added so far (excluded ones included)."""
 
-    def _accumulator(self, device: torch.device) -> _Accumulator:
-        if self._acc is None:
-            self._acc = _Accumulator(1, self._positions, self._exp2, device)
-        elif self._acc.acc.device != device:
+    def _claim_device(self, device: torch.device) -> None:
+        if self._device is None:
+            self._device = device
+        elif self._device != device:
             raise _err(
-                f"{self._name}: chunks must stay on one device (started on "
-                f"{self._acc.acc.device}, got {device})",
+                f"{self._name}: chunks must stay on one device (started on {self._device}, "
+                f"got {device})",
                 "compress.input",
             )
-        return self._acc
+
+    def _get_bins(
+        self, key: tuple[str, int], shape: tuple[int, int], layout: tuple[int, int, int, int]
+    ) -> _Bins:
+        b = self._bins.get(key)
+        if b is None:
+            assert self._device is not None
+            bins = torch.zeros(shape, dtype=torch.int64, device=self._device)
+            b = self._bins[key] = _Bins(bins, *layout)
+        return b
+
+    def _reserve(self, b: _Bins, n: int) -> None:
+        """Make room for ``n`` more terms (``n`` is at most a chunk, ``2**24``)."""
+        limit = min(_MAX_TERMS, 1 << (62 - b.term_bits))
+        if b.pending and b.pending + n > limit:
+            self._fold(b)
+        b.pending += n
+
+    def _fold(self, b: _Bins) -> None:
+        nz = b.bins.nonzero()
+        if nz.numel():
+            values = b.bins[nz[:, 0], nz[:, 1]].tolist()
+            for (k, e), v in zip(nz.tolist(), values, strict=True):
+                self._total += v << (k * b.k_bits + e * b.e_scale + b.offset)
+            b.bins.zero_()
+        b.pending = 0
+
+    def _scatter(self, b: _Bins, values: Sequence[torch.Tensor], index: torch.Tensor) -> None:
+        self._reserve(b, index.numel())
+        for k, v in enumerate(values):
+            b.bins[k].scatter_add_(0, index, v)
+
+    def _sum_into(self, b: _Bins, values: Sequence[torch.Tensor], n: int) -> None:
+        self._reserve(b, n)
+        for k, v in enumerate(values):
+            b.bins[k, 0] += v.sum()
 
     def add(self, chunk: torch.Tensor) -> None:
         """Add every element of ``chunk`` (any shape and strides, on CPU or CUDA)."""
         x = self._check(chunk)
-        acc = self._accumulator(x.device)
+        self._claim_device(x.device)
         shape, step = tuple(x.shape), _chunk_elements()
         if x.is_complex():
             flat = torch.view_as_real(x)
             n = flat.numel()
             for lo in range(0, n, _pair_step()):
                 piece = _flat_range(flat, lo, min(n, lo + _pair_step()))
-                self._add_complex(acc, piece, lo // 2, shape)
+                self._add_complex(piece, lo // 2, shape)
         else:
             n = x.numel()
             for lo in range(0, n, step):
                 piece = _flat_range(x, lo, min(n, lo + step))
                 if x.dtype in _FLOAT_FORMATS:
-                    self._add_float(acc, piece, lo, shape)
+                    self._add_float(piece, lo, shape)
                 else:
-                    self._add_int(acc, piece)
+                    self._add_int(piece)
         self.count += x.numel()
 
     def _check(self, chunk: object) -> torch.Tensor:
@@ -898,22 +988,20 @@ class _Streaming:
         self.excluded += excluded
         return neg, m, f
 
-    def _add_complex(
-        self, acc: _Accumulator, piece: torch.Tensor, lo: int, shape: tuple[int, ...]
-    ) -> None:
+    def _add_complex(self, piece: torch.Tensor, lo: int, shape: tuple[int, ...]) -> None:
         raise NotImplementedError
 
-    def _add_float(
-        self, acc: _Accumulator, piece: torch.Tensor, lo: int, shape: tuple[int, ...]
-    ) -> None:
+    def _add_float(self, piece: torch.Tensor, lo: int, shape: tuple[int, ...]) -> None:
         raise NotImplementedError
 
-    def _add_int(self, acc: _Accumulator, piece: torch.Tensor) -> None:
+    def _add_int(self, piece: torch.Tensor) -> None:
         raise NotImplementedError
 
     def result(self) -> Dyadic:
         """The exact total so far (zero when nothing was added)."""
-        return _ZERO if self._acc is None else self._acc.results()[0]
+        for b in self._bins.values():
+            self._fold(b)
+        return Dyadic(self._total, self._exp2)
 
 
 class ExactSum(_Streaming):
@@ -925,7 +1013,6 @@ class ExactSum(_Streaming):
     :attr:`excluded`; by default they are refused (``compress.nonfinite``).
     """
 
-    _positions = _SINGLE_POSITIONS
     _exp2 = _SINGLE_EXP
     _name = "ExactSum"
 
@@ -940,38 +1027,59 @@ class ExactSum(_Streaming):
             )
         return x
 
-    def _add_float(
-        self, acc: _Accumulator, piece: torch.Tensor, lo: int, shape: tuple[int, ...]
-    ) -> None:
+    def _add_float(self, piece: torch.Tensor, lo: int, shape: tuple[int, ...]) -> None:
+        # x = +-M * 2**(F - 1074): the signed significand, as one or two 27-bit limbs (the
+        # low one in [0, 2**27), the high one signed), lands in bin F
         neg, m, f = self._decode_piece(piece, lo, shape)
-        acc.add(_float_limbs(m), _place(f, neg), None)
+        sm = torch.where(neg, -m, m)
+        if _FLOAT_FORMATS[piece.dtype][3] < _SUM_LIMB_BITS:
+            limbs = [sm]
+        else:
+            limbs = [sm & ((1 << _SUM_LIMB_BITS) - 1), sm >> _SUM_LIMB_BITS]
+        layout = (_SUM_LIMB_BITS, 1, 0, _SUM_LIMB_BITS)
+        b = self._get_bins(("float", len(limbs)), (len(limbs), _GRID), layout)
+        self._scatter(b, limbs, f)
 
-    def _add_int(self, acc: _Accumulator, piece: torch.Tensor) -> None:
+    def _add_int(self, piece: torch.Tensor) -> None:
         v, unsigned = _int64_view(piece)
-        acc.add(_int_sum_digits(v, unsigned), _const_place(_INT_F, v), None)
+        mask = (1 << _INT_SUM_BITS) - 1
+        high = (v >> _INT_SUM_BITS) & mask if unsigned else v >> _INT_SUM_BITS
+        b = self._get_bins(("int", 2), (2, 1), (_INT_SUM_BITS, 0, _INT_F, _INT_SUM_BITS))
+        self._sum_into(b, [v & mask, high], v.numel())
 
 
 class ExactSumSq(_Streaming):
     """Exact streaming sum of squares (``|z|**2`` for complex): ``.add(chunk)``, then
     ``.result() -> Dyadic``. Accepts float, complex, integer and bool chunks; squares come
     from limb products, so no square is ever rounded (an RMS is then
-    ``sqrt_ratio(result, count)``). Non-finite handling as in :class:`ExactSum` (a complex
-    element counts once when either part is non-finite).
+    ``sqrt_ratio(result, count - excluded)``). Non-finite handling as in :class:`ExactSum`
+    (a complex element counts once when either part is non-finite).
     """
 
-    _positions = _PRODUCT_POSITIONS
     _exp2 = _PRODUCT_EXP
     _name = "ExactSumSq"
 
-    def _add_float(
-        self, acc: _Accumulator, piece: torch.Tensor, lo: int, shape: tuple[int, ...]
-    ) -> None:
-        _, m, f = self._decode_piece(piece, lo, shape)
-        acc.add(_product_digits(_float_limbs(m), None), _place(2 * f, None), None)
+    def _add_squares(self, m: torch.Tensor, f: torch.Tensor, dtype: torch.dtype) -> None:
+        # x**2 = M**2 * 2**(2F - 2148): M as 18-bit limbs (one for formats of at most 18
+        # significand bits, two for float32, three for float64), its square as per-position
+        # sums of limb products (each below 2**38), in bin F with weight 2**(2F)
+        n_limbs = -(-(_FLOAT_FORMATS[dtype][3] + 1) // _SQ_LIMB_BITS)
+        limbs = [
+            (m >> (_SQ_LIMB_BITS * i)) & _DIGIT_MASK
+            if i < n_limbs - 1
+            else m >> (_SQ_LIMB_BITS * i)
+            for i in range(n_limbs)
+        ]
+        positions = _square_positions(limbs)
+        layout = (_SQ_LIMB_BITS, 2, 0, _SQ_TERM_BITS)
+        b = self._get_bins(("float", n_limbs), (len(positions), _GRID), layout)
+        self._scatter(b, positions, f)
 
-    def _add_complex(
-        self, acc: _Accumulator, piece: torch.Tensor, lo: int, shape: tuple[int, ...]
-    ) -> None:
+    def _add_float(self, piece: torch.Tensor, lo: int, shape: tuple[int, ...]) -> None:
+        _, m, f = self._decode_piece(piece, lo, shape)
+        self._add_squares(m, f, piece.dtype)
+
+    def _add_complex(self, piece: torch.Tensor, lo: int, shape: tuple[int, ...]) -> None:
         bits = _float_bits(piece)
         bad = _nonfinite_mask(bits, piece.dtype).view(-1, 2).any(dim=1)
         if self._nonfinite == "refuse":
@@ -987,12 +1095,20 @@ class ExactSumSq(_Streaming):
                 self.excluded += n_bad
                 bits = bits.masked_fill(bad.repeat_interleave(2), 0)
         _, m, f = _decode_bits(bits, piece.dtype)
-        acc.add(_product_digits(_float_limbs(m), None), _place(2 * f, None), None)
+        self._add_squares(m, f, piece.dtype)
 
-    def _add_int(self, acc: _Accumulator, piece: torch.Tensor) -> None:
+    def _add_int(self, piece: torch.Tensor) -> None:
+        # |v| < 2**64 as 16-bit limbs (as many as the dtype is wide); the per-position sums
+        # of limb products are summed whole, at the integer exponent 0
         v, unsigned = _int64_view(piece)
-        digits = _product_digits(_int_magnitude_limbs(v, unsigned), None)
-        acc.add(digits, _const_place(2 * _INT_F, v), None)
+        mag = v if unsigned else torch.where(v < 0, -v, v)  # -(-2**63) wraps to 2**63's bits
+        n_limbs = max(1, piece.element_size() // 2)
+        mask = (1 << _INT_SQ_LIMB_BITS) - 1
+        limbs = [(mag >> (_INT_SQ_LIMB_BITS * i)) & mask for i in range(n_limbs)]
+        positions = _square_positions(limbs)
+        layout = (_INT_SQ_LIMB_BITS, 0, 2 * _INT_F, _INT_SQ_TERM_BITS)
+        b = self._get_bins(("int", n_limbs), (len(positions), 1), layout)
+        self._sum_into(b, positions, v.numel())
 
 
 def _with_excluded(acc: _Streaming, nonfinite: NonFinite) -> Dyadic | tuple[Dyadic, int]:
@@ -1078,7 +1194,7 @@ def exact_max_abs(
     shape = tuple(x.shape)
     excluded = 0
     if x.is_complex():
-        best, excluded = _complex_max_sq(x, nonfinite, _pair_step())
+        best, excluded = _complex_rows_max(torch.view_as_real(x), nonfinite, _pair_step())
         return (best, excluded) if nonfinite == "exclude" else best
     n = x.numel()
     top: int | None = None
@@ -1115,74 +1231,449 @@ def exact_max_abs(
     return (best, excluded) if nonfinite == "exclude" else best
 
 
-def _complex_max_sq(x: torch.Tensor, nonfinite: NonFinite, step: int) -> tuple[Dyadic, int]:
-    """Exact ``max |z|**2`` of a complex tensor (see :func:`exact_max_abs`)."""
-    real = torch.view_as_real(x)
-    part = real.dtype
-    width = _FLOAT_FORMATS[part][1]
-    shape = tuple(x.shape)
+def _complex_rows_max(real: torch.Tensor, nonfinite: NonFinite, step: int) -> tuple[Dyadic, int]:
+    """Exact ``max |z|**2`` of a complex tensor given as its ``view_as_real``."""
+    shape = tuple(real.shape[:-1])
     n = real.numel()
-
-    def parts(lo: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """(element magnitude bits of both parts as (k, 2), element-level non-finite mask)."""
+    best, excluded = _ZERO, 0
+    for lo in range(0, n, step):
         piece = _flat_range(real, lo, min(n, lo + step))
-        bits = _float_bits(piece)
-        bad = _nonfinite_mask(bits, part).view(-1, 2).any(dim=1)
+        rows = piece.view(-1, 2)
+        bad = _nonfinite_mask(_float_bits(piece), piece.dtype).view(-1, 2).any(dim=1)
         if nonfinite == "refuse":
             _refuse_nonfinite(
                 bad,
-                torch.view_as_complex(piece.view(-1, 2)),
-                lambda i: _unravel(lo // 2 + i, shape),
+                torch.view_as_complex(rows),
+                _flat_locate(lo // 2, shape),
                 "exact_max_abs",
             )
-        return bits.view(-1, 2).masked_fill(bad.unsqueeze(1), 0), bad
-
-    # pass 1: the largest part magnitude M (exact, from bits)
-    top = 0
-    excluded = 0
-    for lo in range(0, n, step):
-        bits, bad = parts(lo)
-        excluded += int(bad.sum())
-        if bits.numel():
-            top = max(top, int(_magnitude_bits(bits, width).max()))
-    if top == 0:
-        return _ZERO, excluded
-    big = _decode_scalar_bits(top, part)
-    # contenders: max(|re|, |im|) >= M / sqrt(2); others have |z|**2 < 2 (M/sqrt 2)**2 = M**2
-    # <= max |z|**2. A threshold rounded down keeps every contender.
-    threshold = _largest_bits_at_most(big.to_fraction() ** 2 / 2, part)
-    best = _ZERO
-    for lo in range(0, n, step):
-        bits, _ = parts(lo)
-        mag = _magnitude_bits(bits, width)
-        keep = (mag.max(dim=1).values >= threshold).nonzero().view(-1)
-        for c0 in range(0, keep.numel(), GROUP_LIMIT):
-            sel = mag[keep[c0 : c0 + GROUP_LIMIT]]
-            acc = _Accumulator(sel.shape[0], _PRODUCT_POSITIONS, _PRODUCT_EXP, x.device)
-            group = torch.arange(sel.shape[0], device=x.device)
-            for k in range(2):
-                _, m, f = _decode_bits(sel[:, k], part)
-                acc.add(_product_digits(_float_limbs(m), None), _place(2 * f, None), group)
-            best = max(best, acc.max_result())
+        else:
+            n_bad = int(bad.sum())
+            if n_bad:
+                excluded += n_bad
+                rows = rows[~bad]
+        best = max(best, _complex_max_sq(rows, None))
     return best, excluded
 
 
-def _largest_bits_at_most(sq_bound: Fraction, dtype: torch.dtype) -> int:
-    """The largest non-negative bit pattern of ``dtype`` whose value ``v`` has
-    ``v**2 <= sq_bound`` (binary search over the monotone magnitude bits)."""
-    width = _FLOAT_FORMATS[dtype][1]
-    lo, hi = 0, (1 << (width - 1)) - 1  # value(lo) = 0 qualifies
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _nonfinite_mask(torch.tensor([mid]), dtype).item():
-            hi = mid - 1
-            continue
-        v = _decode_scalar_bits(mid, dtype).to_fraction()
-        if v * v <= sq_bound:
-            lo = mid
+# --------------------------------------------------------------------------------------
+# Exact maxima of differences, and the filtered exact complex maximum
+
+
+def _two_sum(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``a + b == s + e`` exactly (Knuth's TwoSum), unless ``s`` overflows."""
+    s = a + b
+    bv = s - a
+    av = s - bv
+    e = (a - av) + (b - bv)
+    return s, e
+
+
+_SPLITTER = float(2**27 + 1)
+
+
+def _two_product(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``x * y == p + q`` exactly (Dekker's TwoProduct with Veltkamp's split), provided
+    nothing underflows or overflows (here ``|x|, |y| < 2`` and the caller accounts for
+    underflow)."""
+    c = _SPLITTER * x
+    xh = c - (c - x)
+    xl = x - xh
+    c = _SPLITTER * y
+    yh = c - (c - y)
+    yl = y - yh
+    p = x * y
+    q = ((xh * yh - p) + xh * yl + xl * yh) + xl * yl
+    return p, q
+
+
+_SUM2_BOUND = 2.0**-96
+"""Relative bound on Sum2's error over the 12 product terms (gamma_10 * gamma_11 < 2**-99,
+with margin for the rounding of the absolute sum and of the comparison itself)."""
+
+_UNDERFLOW_SLACK = 2.0**-1000
+"""Absolute bound, in block-scaled units, on everything underflow can perturb: scaled
+inputs, Dekker error terms and Sum2 partial errors (each below a few times 2**-1074)."""
+
+
+def _scale_pow2(v: torch.Tensor, k: int) -> torch.Tensor:
+    """``v * 2**k`` in two exact steps (``2**k`` alone may not be a float64); exact except
+    where a result falls below ``2**-1022``."""
+    k1 = k // 2
+    return v * 2.0**k1 * 2.0 ** (k - k1)
+
+
+def _sum2_contenders(
+    sr: torch.Tensor, er: torch.Tensor, si: torch.Tensor, ei: torch.Tensor
+) -> torch.Tensor:
+    """Mask of the rows that may hold the largest ``X = (sr + er)**2 + (si + ei)**2``; every
+    maximiser is kept (steps 2-5 of :func:`_complex_max_sq`). Call under :func:`_fp_guard`."""
+    top = float(torch.maximum(sr.abs().max(), si.abs().max()))
+    if top == 0.0:  # sr == si == 0 implies er == ei == 0: every X is 0
+        keep = torch.zeros(sr.shape, dtype=torch.bool, device=sr.device)
+        keep[0] = True
+        return keep
+    k = -math.frexp(top)[1]
+    a, b = _scale_pow2(sr, k), _scale_pow2(er, k)
+    c, d = _scale_pow2(si, k), _scale_pow2(ei, k)
+    terms = (
+        *_two_product(a, a),
+        *_two_product(2 * a, b),
+        *_two_product(b, b),
+        *_two_product(c, c),
+        *_two_product(2 * c, d),
+        *_two_product(d, d),
+    )
+    s = terms[0]
+    sigma = torch.zeros_like(s)
+    mag = s.abs()
+    for t in terms[1:]:
+        s, e = _two_sum(s, t)
+        sigma = sigma + e
+        mag = mag + t.abs()
+    tol = _SUM2_BOUND * mag + _UNDERFLOW_SLACK
+    j = int(torch.argmax(s))
+    sj, sigj, tolj = s[j], sigma[j], tol[j]
+    return (s >= sj / 2) & ((s - sj) + (sigma - sigj) >= -(tol + tolj + 2.0**-100 * sj))
+
+
+def _complex_max_sq(x: torch.Tensor, y: torch.Tensor | None) -> Dyadic:
+    """The exact largest ``|x - y|**2`` over finite complex rows (``x``, ``y``: ``(k, 2)``
+    tensors of one float dtype holding (re, im); ``y`` None means zero), vectorised, with
+    exact integer arithmetic only for the provable contenders.
+
+    **Method and proof.**
+
+    1. *Exact differences.* The rows are upcast to float64 (exact). TwoSum gives
+       ``x.re - y.re == sr + er`` exactly (likewise ``si + ei``) whenever ``sr`` is finite
+       (Knuth; Shewchuk 1997, Theorem 7; exact also under gradual underflow). If a difference
+       overflows (only possible for float64 parts), the filter runs on the halved inputs
+       instead: halving is exact except for inputs below ``2**-1021``, which move by at most
+       ``2**-1075``, so each computed difference is within ``2**-1074`` of half the true one.
+       In the block-scaled units of step 2 (the scale is at most ``2**-1021`` then), that
+       perturbation is far below :data:`_UNDERFLOW_SLACK`, so steps 2-5 still keep every
+       maximiser of the true ``X`` (halving all rows scales every ``X`` by the same 1/4).
+    2. *Exact scaling.* All four arrays are multiplied by ``2**-E``, with ``E`` the binary
+       exponent of the block's largest ``|sr|, |si|``, so every scaled value is below 1.
+       Scaling by a power of two is exact except where a result falls below 2**-1022.
+    3. *Exact products.* With ``a, b, c, d`` the scaled ``sr, er, si, ei``,
+       ``X = a*a + (2a)*b + b*b + c*c + (2c)*d + d*d``. Dekker's TwoProduct (Dekker 1971;
+       Shewchuk 1997, Theorem 18) writes each product exactly as two doubles. It needs no
+       overflow (all factors are below 2) and no underflow, so ``X`` is the exact sum of 12
+       doubles up to an absolute error below :data:`_UNDERFLOW_SLACK`.
+    4. *Tight enclosure.* Sum2 (Ogita, Rump and Oishi 2005, Proposition 4.5 and Lemma
+       4.4), a chain of TwoSums with the errors summed separately, gives an unevaluated
+       pair ``(s, sigma)`` with ``|X - (s + sigma)| <= gamma_10 * gamma_11 * sum(|t|)``,
+       which is below ``2**-99 * sum(|t|)``. The bound ``B = 2**-96 * sum(|t|) + slack``
+       covers it, the rounding of ``sum(|t|)``, and underflow. (``sigma`` starts at 0 and
+       the first term seeds ``s``, so the 12 terms take 11 TwoSums whose errors are summed
+       with 10 roundings: hence ``gamma_10 * gamma_11``.)
+    5. *Filter that cannot drop the maximum.* Take any ``j`` with the largest ``s``. For an
+       element with ``X_i >= X_j``: ``s_i >= s_j / 2`` (both are within a factor
+       ``1 +- 2**-90`` of their ``X``), so ``s_i - s_j`` is exact (Sterbenz), and the
+       computed ``(s_i - s_j) + (sigma_i - sigma_j)`` is at least ``-(B_i + B_j)`` minus its
+       own rounding (below ``2**-100 * s_j``, folded into the tolerance). Every element
+       failing the test therefore has ``X_i < X_j <= max X``, and the survivors contain
+       every maximiser.
+    6. *Exact decision.* Survivors (``X`` within about ``2**-95`` of the maximum: in
+       practice equal values, deduplicated by their bit patterns) are decoded from their
+       **original bits** and evaluated exactly as integers on one common exponent
+       (:func:`_exact_max_sq`); their maximum is the exact maximum. Nothing in this step
+       depends on the float operations above, so the filter only has to be a correct
+       filter.
+
+    Every step is an IEEE operation or integer arithmetic, so CPU and CUDA give the same
+    survivors (and in any case the same exact maximum). CPU float work runs under
+    :func:`arah._fpenv.exact_fp`.
+
+    **Cost.** Steps 1-5 are vectorised. Step 6 is linear in the distinct survivors, at about
+    0.5-1 us each. Values that differ from the maximum only below about ``2**-95`` relative
+    all survive, for example the differences ``1 + k * 2**-120``: 20,000 of them take about
+    0.02 s (``test_complex_survivors_linear_and_pinned`` pins the survivor count).
+
+    A lexicographic sort of non-overlapping expansions does **not** order them exactly: for
+    example, ``(1, 2**-60)`` and ``(1 + 2**-52, 2**-60 - 2**-52)`` are both non-overlapping
+    and have the same value, yet compare unequal. So the enclosure above, whose proof only
+    needs Sterbenz and the Sum2 bound, is used instead.
+
+    Verification: the TwoSum, Sterbenz and scaling facts were re-derived here. The
+    TwoProduct (Dekker 1971, Shewchuk 1997 Thm. 18) and Sum2 (Ogita-Rump-Oishi 2005) bounds
+    are cited from those papers and not re-proved. All of them are exercised against exact
+    ``Fraction`` references in the tests: phase rotations, parts 600 orders of magnitude
+    apart, exact ties ``x**2 + y**2 = N``, subnormal differences and overflowing ones.
+    """
+    if x.shape[0] == 0:
+        return _ZERO
+    with _fp_guard(x.device):
+        x64 = x.to(torch.float64)
+        if y is None:
+            sr, si = x64[:, 0], x64[:, 1]
+            er = ei = torch.zeros_like(sr)
         else:
-            hi = mid - 1
-    return lo
+            y64 = y.to(torch.float64)
+            sr, er = _two_diff(x64[:, 0], y64[:, 0])
+            si, ei = _two_diff(x64[:, 1], y64[:, 1])
+            if not bool((sr.isfinite() & si.isfinite()).all()):  # step 1: halve on overflow
+                sr, er = _two_diff(x64[:, 0] * 0.5, y64[:, 0] * 0.5)
+                si, ei = _two_diff(x64[:, 1] * 0.5, y64[:, 1] * 0.5)
+        keep = _sum2_contenders(sr, er, si, ei).nonzero().view(-1)
+    xs = _float_bits(x[keep])
+    ys = torch.zeros_like(xs) if y is None else _float_bits(y[keep])
+    rows = torch.stack([xs[:, 0], ys[:, 0], xs[:, 1], ys[:, 1]], dim=1)
+    return _exact_max_sq(torch.unique(rows, dim=0), x.dtype)
+
+
+def _exact_max_sq(rows: torch.Tensor, dtype: torch.dtype) -> Dyadic:
+    """The exact largest ``(xr - yr)**2 + (xi - yi)**2`` over ``rows``, a ``(k, 4)`` tensor of
+    the bit patterns of ``(xr, yr, xi, yi)`` in float format ``dtype`` (all finite).
+
+    Every value is ``+-M * 2**(F - 1074)`` with integer ``M`` and grid index ``F``, so all
+    four columns are put on one common exponent (the smallest ``F`` among non-zero values)
+    as Python integers, and ``X`` is an exact integer times a power of two. About 0.5-1 us
+    per row."""
+    signed: list[list[int]] = []
+    grids: list[torch.Tensor] = []
+    for c in range(4):
+        neg, m, f = _decode_bits(rows[:, c], dtype)
+        signed.append(torch.where(neg, -m, m).tolist())
+        grids.append(torch.where(m != 0, f, _GRID))
+    f_all = torch.stack(grids)
+    q0 = int(f_all.min())
+    if q0 == _GRID:
+        return _ZERO
+    shifts = [(g - q0).tolist() for g in grids]  # zero values get any shift
+    best = 0
+    for a, sa, b, sb, c, sc, d, sd in zip(
+        signed[0],
+        shifts[0],
+        signed[1],
+        shifts[1],
+        signed[2],
+        shifts[2],
+        signed[3],
+        shifts[3],
+        strict=True,
+    ):
+        dr = (a << sa) - (b << sb)
+        di = (c << sc) - (d << sd)
+        v = dr * dr + di * di
+        if v > best:
+            best = v
+    return Dyadic(best, 2 * (q0 + _SINGLE_EXP))
+
+
+def _overflow_max(x: torch.Tensor, y: torch.Tensor, neg: torch.Tensor) -> Dyadic:
+    """Exact ``max |x - y|`` over float elements whose float64 difference overflows (sign of
+    ``x - y`` given by ``neg``): each ``+-(x - y)`` is summed exactly as one group of two
+    terms, decoded from the bits."""
+    best = _ZERO
+    for c0 in range(0, x.numel(), GROUP_LIMIT):
+        sx, sy, sn = (t[c0 : c0 + GROUP_LIMIT] for t in (x, y, neg))
+        acc = _Accumulator(sx.numel(), _SINGLE_POSITIONS, _SINGLE_EXP, x.device)
+        group = torch.arange(sx.numel(), device=x.device)
+        nx, mx, fx = _decode_bits(_float_bits(sx), x.dtype)
+        ny, my, fy = _decode_bits(_float_bits(sy), y.dtype)
+        acc.add(_float_limbs(mx), _place(fx, nx ^ sn), group)
+        acc.add(_float_limbs(my), _place(fy, ~(ny ^ sn)), group)
+        best = max(best, acc.max_result())
+    return best
+
+
+def _int_max_abs_diff(x: torch.Tensor, y: torch.Tensor) -> int:
+    """Exact ``max |x - y|`` (below ``2**64``) of integer or bool pieces, never overflowing:
+    64-bit values are split into 32-bit halves, so ``x - y = dh * 2**32 + dl`` with both
+    parts small, then made non-negative with ``0 <= dl < 2**32`` and compared as pairs."""
+    if x.numel() == 0:
+        return 0
+    if x.element_size() < 8:
+        return int((x.to(torch.int64) - y.to(torch.int64)).abs().max())
+    vx, unsigned = _int64_view(x)
+    vy, _ = _int64_view(y)
+    mask = (1 << 32) - 1
+
+    def halves(v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return ((v >> 32) & mask if unsigned else v >> 32), v & mask
+
+    xh, xl = halves(vx)
+    yh, yl = halves(vy)
+    dh, dl = xh - yh, xl - yl  # |dh| <= 2**32, |dl| < 2**32
+    neg = (dh < 0) | ((dh == 0) & (dl < 0))
+    dh, dl = torch.where(neg, -dh, dh), torch.where(neg, -dl, dl)
+    borrow = (dl < 0).to(torch.int64)
+    dh, dl = dh - borrow, dl + (borrow << 32)
+    top = dh.max()
+    return (int(top) << 32) + int(dl[dh == top].max())
+
+
+class ExactMaxAbsDiff:
+    """Exact streaming ``max |a - b|`` over pairs of chunks: ``m = ExactMaxAbsDiff();
+    m.add(a, b); ...; m.result() -> Dyadic``.
+
+    ``a`` and ``b`` have one dtype and shape and live on one device (any strides; CPU or
+    CUDA, bit-identical results). Real floats of any supported format: the maximum is
+    attained where the float64 difference is largest (rounding is monotonic), and is exact
+    there by TwoSum (an overflowing float64 difference is summed exactly from the bits).
+    Integers and bool: exact at every width, ``uint64`` and ``int64`` extremes included.
+    Complex: ``|a - b|`` is generally irrational, so complex chunks need ``squared=True``
+    and give the exact ``max |a - b|**2`` (see :func:`_complex_max_sq`); take its root with
+    :meth:`Dyadic.sqrt`. ``squared=True`` on real chunks gives the square of the maximum.
+
+    An element counts when it is finite on both sides. By default a NaN or infinity in either
+    tensor is refused (``compress.nonfinite``, naming the element); with
+    ``nonfinite="exclude"`` such elements are left out and counted in :attr:`excluded`.
+    Float work runs under :func:`arah._fpenv.exact_fp` on CPU.
+    """
+
+    _name = "ExactMaxAbsDiff"
+
+    def __init__(self, *, squared: bool = False, nonfinite: NonFinite = "refuse") -> None:
+        if not isinstance(squared, bool):
+            raise _err(f"squared must be a bool, got {squared!r:.80}", "compress.input")
+        self._squared = squared
+        self._nonfinite = _check_nonfinite(nonfinite)
+        self._device: torch.device | None = None
+        self._complex: bool | None = None
+        self._best = _ZERO
+        self.excluded = 0
+        """Elements left out so far because either side is non-finite."""
+        self.count = 0
+        """Elements added so far (excluded ones included)."""
+
+    def add(self, a: torch.Tensor, b: torch.Tensor) -> None:
+        """Add the element pairs of ``a`` and ``b``."""
+        x, y = self._check_pair(a, b)
+        shape, n = tuple(x.shape), x.numel()
+        if x.is_complex():
+            rx, ry = torch.view_as_real(x), torch.view_as_real(y)
+            step = _pair_step()
+            for lo in range(0, 2 * n, step):
+                hi = min(2 * n, lo + step)
+                self._complex_piece(_flat_range(rx, lo, hi), _flat_range(ry, lo, hi), lo, shape)
+        else:
+            step = _chunk_elements()
+            for lo in range(0, n, step):
+                px, py = (
+                    _flat_range(x, lo, min(n, lo + step)),
+                    _flat_range(y, lo, min(n, lo + step)),
+                )
+                if x.dtype in _FLOAT_FORMATS:
+                    self._real_piece(px, py, lo, shape)
+                else:
+                    self._best = max(self._best, Dyadic(_int_max_abs_diff(px, py), 0))
+        self.count += n
+
+    def _check_pair(self, a: object, b: object) -> tuple[torch.Tensor, torch.Tensor]:
+        what = f"{self._name}.add"
+        x, y = _check_tensor(a, f"{what} (a)"), _check_tensor(b, f"{what} (b)")
+        if x.dtype != y.dtype or x.shape != y.shape:
+            raise _err(
+                f"{what} needs equal dtypes and shapes, got a {x.dtype} {tuple(x.shape)} and "
+                f"b {y.dtype} {tuple(y.shape)}",
+                "compress.input",
+            )
+        if x.device != y.device or (self._device is not None and x.device != self._device):
+            raise _err(
+                f"{what}: both tensors, and every chunk, must stay on one device (got "
+                f"{x.device} and {y.device}"
+                + (f", started on {self._device})" if self._device is not None else ")"),
+                "compress.input",
+            )
+        if x.is_complex() and not self._squared:
+            raise _err(
+                f"{what}: a complex difference needs squared=True (|a - b| is not dyadic)",
+                "compress.input",
+                "use ExactMaxAbsDiff(squared=True) and take .sqrt(mode) of the result",
+            )
+        if self._complex is not None and self._complex != x.is_complex():
+            raise _err(f"{what}: do not mix complex and real chunks", "compress.input")
+        self._device, self._complex = x.device, x.is_complex()
+        return x, y
+
+    def _bad(
+        self,
+        masks: tuple[torch.Tensor, torch.Tensor],
+        pieces: tuple[torch.Tensor, torch.Tensor],
+        locate: _Locate,
+    ) -> torch.Tensor | None:
+        """Refuse a non-finite element, or count the excluded ones and return the mask of the
+        elements to keep (None: keep all)."""
+        if self._nonfinite == "refuse":
+            for mask, piece, side in zip(masks, pieces, ("a", "b"), strict=True):
+                _refuse_nonfinite(mask, piece, locate, f"{self._name} ({side})")
+            return None
+        bad = masks[0] | masks[1]
+        n_bad = int(bad.sum())
+        if not n_bad:
+            return None
+        self.excluded += n_bad
+        return ~bad
+
+    def _real_piece(
+        self, px: torch.Tensor, py: torch.Tensor, lo: int, shape: tuple[int, ...]
+    ) -> None:
+        masks = (
+            _nonfinite_mask(_float_bits(px), px.dtype),
+            _nonfinite_mask(_float_bits(py), py.dtype),
+        )
+        keep = self._bad(masks, (px, py), _flat_locate(lo, shape))
+        if keep is not None:
+            px, py = px[keep], py[keep]
+        if px.numel() == 0:
+            return
+        with _fp_guard(px.device):
+            hi, lo_ = _two_diff(px.to(torch.float64), py.to(torch.float64))
+            over = hi.isinf()
+            if bool(over.any()):  # an overflowing difference exceeds every other one
+                cand = _overflow_max(px[over], py[over], hi[over] < 0)
+            else:
+                cand = _max_abs_piece(hi, lo_)
+        self._best = max(self._best, cand)
+
+    def _complex_piece(
+        self, px: torch.Tensor, py: torch.Tensor, lo: int, shape: tuple[int, ...]
+    ) -> None:
+        rx, ry = px.view(-1, 2), py.view(-1, 2)
+        masks = (
+            _nonfinite_mask(_float_bits(px), px.dtype).view(-1, 2).any(dim=1),
+            _nonfinite_mask(_float_bits(py), py.dtype).view(-1, 2).any(dim=1),
+        )
+        cx, cy = torch.view_as_complex(rx), torch.view_as_complex(ry)
+        keep = self._bad(masks, (cx, cy), _flat_locate(lo // 2, shape))
+        if keep is not None:
+            rx, ry = rx[keep], ry[keep]
+        self._best = max(self._best, _complex_max_sq(rx, ry))
+
+    def result(self) -> Dyadic:
+        """The exact maximum so far (``max |a - b|``, or its square with ``squared=True``;
+        zero when nothing was added)."""
+        if self._squared and not self._complex:
+            return self._best * self._best
+        return self._best
+
+
+@overload
+def exact_max_abs_diff(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    squared: bool = False,
+    nonfinite: Literal["refuse"] = "refuse",
+) -> Dyadic: ...
+@overload
+def exact_max_abs_diff(
+    a: torch.Tensor, b: torch.Tensor, *, squared: bool = False, nonfinite: Literal["exclude"]
+) -> tuple[Dyadic, int]: ...
+def exact_max_abs_diff(
+    a: torch.Tensor, b: torch.Tensor, *, squared: bool = False, nonfinite: NonFinite = "refuse"
+) -> Dyadic | tuple[Dyadic, int]:
+    """The exact ``max |a - b|`` (``max |a - b|**2`` with ``squared=True``, required for
+    complex) over the elements finite on both sides; see :class:`ExactMaxAbsDiff`. With
+    ``nonfinite="exclude"`` returns ``(value, n_excluded)``."""
+    acc = ExactMaxAbsDiff(squared=squared, nonfinite=nonfinite)
+    acc._name = "exact_max_abs_diff"
+    acc.add(a, b)
+    result = acc.result()
+    return (result, acc.excluded) if nonfinite == "exclude" else result
 
 
 # --------------------------------------------------------------------------------------
