@@ -50,8 +50,16 @@ git history.
    serializable *recipe* built from a small algebra of named constructions (identity,
    one-hot, rotation, block, Kronecker, DFT, `from_function`, a short literal, …).
    This is the authoring surface for LLMs: they write small structured statements,
-   never thousand-number dumps. 2026 weight-space-programming work found that LLMs
-   lose count writing long matrices.
+   never thousand-number dumps. This matches how LLMs actually write weights:
+   LLM-written networks are about 93% zeros, and most of the remaining values are
+   small integers or powers of two ([arXiv 2611.16981](https://arxiv.org/abs/2611.16981)).
+   Given a free choice, LLMs build sparse associative tables
+   ([arXiv 2611.22055](https://arxiv.org/abs/2611.22055)). Having the LLM write a
+   program that builds the weights makes exactness certifiable
+   ([Spec2Weights, arXiv 2611.34711](https://arxiv.org/abs/2611.34711)).
+   *Correction, 2026-11-30:* an earlier draft claimed that LLMs "lose count writing
+   long matrices". No primary source we checked supports that claim, so it has been
+   removed.
 3. **Region-level provenance.** A parameter is a base construction plus ordered
    overlays on sub-regions (rows, columns, slices, masks). Each overlay carries an
    author, a reason and claims. `blame(param, index)` answers "which edit set this
@@ -223,13 +231,21 @@ Settled by the author unless marked *owner*.
    - Constructions are evaluated on CPU in float64, using only exact elementwise
      and indexing ops (no reductions that depend on BLAS), then cast to the target
      dtype.
-   - The hash is taken of the cast bytes. That makes rebuild bit-identical across
-     machines and devices. Forward-pass kernels are not covered by this guarantee
-     and are not claimed to be.
-   - `from_function` records the function's qualified name and a hash of its
-     source text. Rebuild imports the function from the user's installed code and
-     refuses if the hash differs. Code is never stored in, or executed from, the
-     ledger.
+   - The hash is taken of the cast bytes.
+   - *Revised 2026-11-30, after the research review.* Float64 `sin`/`cos` in NumPy and
+     PyTorch depend on the CPU: NumPy has used SVML on AVX-512 since 1.22, and PyTorch
+     disclaims cross-platform reproducibility. Exact elementwise constructions are
+     therefore bit-identical everywhere. Transcendental constructions (`givens`,
+     `dft`) compute each distinct cos/sin value in pure Python, correctly rounded to
+     float64 with exact decimal arithmetic, and so are bit-identical everywhere too.
+   - `from_function` (`user_code`) carries no cross-machine guarantee, and the tool
+     reports it as such.
+   - Forward-pass kernels are not covered by any of these guarantees, and none is
+     claimed for them.
+   - `from_function` records the function's qualified name and a hash of its source
+     text. Only functions that the user's own code has registered with
+     `@weight_function` can be resolved. Loading never imports a module named in a
+     file, and code is never stored in, or executed from, the ledger.
    - Overlays apply in order, later ones winning. Overlap is legal, and `diff` and
      `blame` report what is shadowed.
 3. **Drift detection** uses each parameter's autograd version counter and
