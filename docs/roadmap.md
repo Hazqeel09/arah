@@ -258,14 +258,15 @@ Each component consumes what earlier components produce. Read top to bottom, thi
    - Information budgets are matched by default. Each arm's inputs are converted from the same parsed source, which is better than common practice in the literature (was Phase 7.8).
    - **Composite comparisons cannot credit one factor** (case-study lesson 4; Phases 3 and 8). `arah.compare(..., factors=[...])` refuses to attribute a result to a single factor when the arms differ in several. It suggests the factorial or ablation arms that would.
 10. **Protected metric names.** Established metric names can only be written by registered computations, so an internal score cannot be published under a well-known metric's name. Calibration is a separate, labeled empirical post-processor with its own dataset hash.
-11. **Pipeline roles.** Generator, reranker, judge and reporter are recorded separately, so a reranker's quality is never credited to the generator. The tool also detects when a model appears in its own evaluation path.
+11. **Pipeline roles.** Generator, reranker, judge and reporter are recorded separately, so a reranker's quality is never credited to the generator. Whenever a pipeline selects among K generated candidates, arah reports **both** the **generator solvability rate** (share of cases where `oracle@K` meets the bar) and the **conditional selector capture** on solvable cases, so the LLM immediately knows whether to improve the generator or the selector instead of tuning a saturated selector. The tool also detects when a model appears in its own evaluation path.
 12. **Stochastic discipline.** Declared seed sources, per-stage seeds, an execution-environment record, and independence or ESS accounting for ensembles.
-13. **Three data tiers** (was Phase 8.3).
+13. **Four isolated data tiers** (was Phase 8.3).
     - **Practice** gives rich feedback.
     - **Gate** gives a decision plus a coarse bucket ([REUSE](https://arxiv.org/abs/2609.33180); [one-bit feedback](https://arxiv.org/abs/2606.11045)).
-    - **Holdout** is sealed and shows only pass/fail markers.
+    - **Calibration** is a separate unseen split reserved exclusively for post-hoc confidence/temperature calibration, never mixed with selection or holdout.
+    - **Holdout** is sealed, audited for zero cross-split similarity violations (and strictly post-cutoff for any inherited donor where temporal cutoffs apply), evaluated strictly once after checkpoint freeze, and shows only pass/fail markers against immutable pre-registered gates (failed gates stay recorded verbatim).
 
-    The model never sees gate items or holdout data.
+    The model never sees gate, calibration or holdout data during authoring.
 14. **Honest panel statistics** (case-study lesson 5; Phases 3 and 8). Every panel mean comes with:
     - per-item deltas and sign counts;
     - a `mean_driven_by` field;
@@ -368,7 +369,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
    - `convert(src, to="safetensors")` streams the conversion and records the source digest.
    - Inside a recipe, `slice_of(imported_lazy(donor, unit), region)` rebuilds transplanted weights from the pinned donor, and blame points into the donor.
    - Each donor records what it claims about its training data, with `donor_exposed="unknown"` as the default; EVAL.15 uses this for donor-aware holdouts (case-study lesson 7).
-2. **Inspection built for an LLM reader** (7a). `inspect(donor, units=…)` returns a compact, bounded summary of each module: shapes, norms, spectra (power-law α, stable and effective rank), outlier channels, and the same statistics for an entry-shuffled baseline. Everything is labelled *descriptive*, and none of it can back a capability claim.
+2. **Inspection built for an LLM reader** (7a). `inspect(donor, units=…)` returns a compact, bounded summary of each module: shapes, norms, spectra (power-law α, stable and effective rank), outlier channels, the same statistics for an entry-shuffled baseline, and **which intermediate internal representations** (1D embeddings, 2D attention/pair maps, intermediate hidden states) the donor exposes—because a smaller donor exposing structured intermediate maps often beats a much larger donor exposing only final embeddings. Everything is labelled *descriptive*, and none of it can back a capability claim.
 3. **Selection records with mandatory controls** (7b).
    - `select(candidates, signal=…, rule=…, controls=…)` produces a `SelectionRecord` holding:
      - the donor digest and the unit grammar;
@@ -398,11 +399,12 @@ Each comes as a one-off script. None records which donor weights were used, why,
 
    Initialization-only methods (weight selection, depth up-scaling, Learngene) carry no function claim. CAP uses these transforms to grow a model that is too small.
 6. **Compression as recipe steps with exact error** (7a).
-   - The weight-level error is computed **exactly**, since stored floats are dyadic rationals: Frobenius, max, ‖·‖₁ and ‖·‖∞. The spectral norm gets the rigorous upper bound √(‖ΔW‖₁‖ΔW‖∞).
-   - Methods fall into three classes, which are recorded:
+   - The weight-level error is computed **exactly**, since stored floats are dyadic rationals: Frobenius, max, ‖·‖₁ and ‖·‖∞. The spectral norm gets the rigorous upper bound `min(√(‖ΔW‖₁‖ΔW‖∞), ‖ΔW‖_F)`.
+   - Formats span native `BF16`/`FP16`, per-channel INT8, group-wise symmetric INT8 (`group=64`), group-wise INT4, low-rank and exact `Keep`/`Drop`/`AliasOf`. Methods fall into three classes, which are recorded:
      - closed-form: SVD, round-to-nearest, magnitude;
      - calibrated: Wanda, ASVD, SVD-LLM, SliceGPT;
      - fitted: GPTQ, AWQ, SpinQuant. Fitted results are pinned by hash, because BLAS and LAPACK fits are not bit-reproducible.
+   - **Causal sensitivity and measured kernel latency, not weight error alone.** Per-tensor weight error can misidentify which module drives end-to-end drift (deep sequential residual trunks compound small per-layer errors across hundreds of blocks while noise-tolerant heads absorb much larger errors), and unfused dequantization or dynamic activation quantization can be slower per step than native BF16 Tensor Cores. Format selection therefore combines **leave-one-module-restored causal sensitivity** with **measured per-layer latency on the target hardware** (TGT), never assuming smaller bytes imply faster inference.
    - Function error is empirical and must be measured on probes **disjoint from the calibration set**.
    - **Partition certificates for donor compilers** (case-study lesson 1). A compression or deduplication result carries a certificate, not a ratio:
      - aliases found by content hash, not by hard-coded name patterns;
@@ -433,7 +435,8 @@ Each comes as a one-off script. None records which donor weights were used, why,
     - trainable regions;
     - data and teacher-cache hashes;
     - optimizer configuration, steps and seeds;
-    - hardware.
+    - hardware;
+    - a **mandatory ground-truth-only control arm** at matched budget, because noisy teacher pseudo-labels can actively degrade global generalization relative to clean targets.
 
     A distilled model can never be presented as written.
 
@@ -500,9 +503,8 @@ Licensing is out of scope. The project using arah owns license compliance for it
    - Feedback gets a fixed share of each epoch's forward passes, for example 25%. The preflight planner reports how many units and constants that share can decide.
    - Feedback runs on *practice* data only, split into a finding half and a confirming half. The gate and the sealed holdout never feed findings.
 9. **Measured by arah-bench.** See BENCH.2.
-10. **Reach tracing** (case-study lesson 6). `arah.trace_reach(model, inputs)` sorts written weights into *reached*, *diagnostic-only* and *never read*.
+10. **Reach tracing and causal component pruning** (case-study lesson 6). `arah.trace_reach(model, inputs)` sorts written weights into *reached*, *read-without-effect* (diagnostic-only) and *never read*. Paired with leave-one-component-out causal ablation on practice data, arah classifies every authored or formally verified component into four states: `retained_active`, `optional_diagnostic`, `pruned_harmful` (measured negative effect) and `pruned_unreached`. Formally verified mathematics is never exempt from end-to-end causal ablation.
     - CLAIM.3 refuses claims that cite unreached recipes.
-    - In the case study, this check would have reduced a "14 verified circuits" claim to the 4 that actually affect predictions.
     - It is also capacity feedback for CAP. *Beyond current practice.*
 
 Efficiency findings join the same brief from TGT, and architecture-level findings from ARCH.4.
@@ -548,7 +550,11 @@ Efficiency findings join the same brief from TGT, and architecture-level finding
    - There are no scaling laws for written models yet, so arah measures where the size frontier is, task by task, instead of assuming one.
 6. **Planning ahead.** The preflight planner reports parameters per layer next to the task's input and output dimensions. It warns when a design is narrower than the information it has to carry, for example a hidden width smaller than the number of distinct classes or features it must keep apart.
 
-7. **Data-limited is its own verdict, distinct from underfitting.** When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*. Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger, . **Certified capacity verdicts** (Lean-verified in `../solved` entries 37–39). Each verdict comes with a certificate, not a heuristic:
+7. **Four distinct generalization diagnoses: underfit, capacity-limited, data-limited, and representation/inductive-bias-limited.**
+   - When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*.
+   - When scaling practice data across nested sample sizes collapses the practice–gate gap while unseen performance remains flat, `diagnose_capacity` falsifies "needs more data" and reports *representation/inductive-bias-limited*, directing the loop to change donor representations (INH) or architecture (ARCH) instead of scaling parameters blindly.
+   - Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger.
+8. **Certified capacity verdicts** (Lean-verified in `../solved` entries 37–39). Each verdict comes with a certificate, not a heuristic:
    - *underfit*: a large ridge excess over the ridge optimum;
    - *capacity-limited*: the ridge optimum, or the Eckart–Young rank floor of the layer's best low-rank fit, stays high;
    - *data-limited*: a large leave-one-out gap, or effective degrees of freedom df(λ) high against n_eff.
@@ -589,6 +595,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - A predicted latency never becomes an efficiency *claim*. Only a measured one does.
 3. **Profiles map back to the model, not just to kernels.**
    - Per-operator timings, from Kineto or from ETDump nodes, are attributed to arah regions, recipes and ArchSpec blocks.
+   - Peak memory is decomposed into **weight memory vs per-stage activation memory**, flagging live buffers retained across pipeline stages so the brief can suggest stage-boundary eviction or sparse attention when activations dominate compressed weights.
    - The brief can then say: "on `rpi5-int8`, block 7's FFN is 42% of p95 latency and memory-bound (roofline); Amdahl ceiling 1.7×; suggested ops: `drop_ffn_units`, `quantize`, `moefy_ffn`".
    - Roofline classification marks each hotspot compute-bound or memory-bound, because the right fix differs.
 4. **Efficiency is a gated objective, per target.**
@@ -623,6 +630,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - **Epoch.** An epoch is one synchronous generation with a fixed resource quantum, measured by default in tokens, because proposals vary 16k–39k tokens each ([2610.23977](https://arxiv.org/abs/2610.23977)).
    - **Per-epoch cycle.** Each epoch runs: deterministic brief → K proposals → cascade → gate → commit → ledger compaction → curves → stopping check.
    - **Decision points.** All decisions happen at epoch boundaries, so optional stopping stays valid.
+   - **Phased objective and constraint schedules.** Runs support staged phases (e.g. coarse structure before tightening stiff physical or safety penalties) so stiff constraints at initialization do not cause destabilizing early rejections; every phase transition is recorded in HIST.
 2. **A structured action interface where breaking the rules is impossible by construction.**
    - **Actions.** The typed actions are `inspect` (bounded, paginated views), `probe` (the only way to run a forward pass, metered), `propose` (small value-relative overlays with a reason and expected effect), `submit`, `note` and `finish` (`done | no_fix_found | impossible`).
    - **Validation.** Each action is checked before it runs. Bad actions get a fix-it error saying what to do next.
@@ -731,6 +739,7 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
    - A **Pareto archive** over quality, measured p50/p95 latency, peak memory and parameters.
    - A commit must extend the front **and** beat a matched random ArchOp, under an anytime-valid gate.
    - Novelty is judged by mechanism signature, and there is **no LLM judge in fitness**.
+   - **Matched-capacity architecture shootouts.** Candidate architectures are compared at strictly matched parameter count, matched donor representations, matched data and matched compute budget so true inductive-bias gains are never confounded with size or data.
    - The model is evaluated at its real size, not a proxy, because weights are inherited. That removes the proxy-to-scale instability ASI-Arch showed.
 6. **Accountability.**
    - Lineage is a DAG of ArchSpec digests (HIST).
