@@ -189,8 +189,13 @@ def test_gate_pass_synthetic() -> None:
     assert roundtripped == report
     assert canonical_dumps(report.to_json()) == raw
 
-    # held-out exposure label also passes.
-    res_held = replace(results, additions=_additions(exposure_label="held-out"))
+    # held-out exposure label passes when non-empty evidence is provided.
+    res_held = replace(
+        results,
+        additions=_additions(
+            exposure_label="held-out", exposure_evidence="split-manifest:sha256:01"
+        ),
+    )
     assert evaluate(res_held, baseline).overall == "strictly-better"
 
 
@@ -392,6 +397,7 @@ def test_gate_remeasured_comparator_checked() -> None:
     # 3. Comparator remeasured via BaselineRecord.remeasured_absolutes: pass and fail.
     base_abs_pass = _baseline(
         remeasured_absolutes=RemeasuredAbsolutes(
+            workload_digest=_WORKLOAD_A,
             disk_mb=400.0,
             weight_vram_mb=400.0,
             peak_vram_mb=750.0,
@@ -404,6 +410,7 @@ def test_gate_remeasured_comparator_checked() -> None:
 
     base_abs_fail = _baseline(
         remeasured_absolutes=RemeasuredAbsolutes(
+            workload_digest=_WORKLOAD_A,
             disk_mb=300.0,  # smaller than arah's 350.0 MB -> fail
             weight_vram_mb=400.0,
             peak_vram_mb=750.0,
@@ -822,3 +829,437 @@ def test_probe_page_cache_and_cpu_json(tmp_path: Path) -> None:
     assert custom_res.cached_kb_before is None
     assert custom_res.cached_kb_after is None
     assert calls == ["load", "work:loaded", "work:loaded", "work:loaded"]
+
+
+# --------------------------------------------------------------------------- fix round 1 tests
+
+
+def _test_callable_loader(spec: ArmSpec) -> str:
+    return f"loaded:{spec.arm_name}"
+
+
+def _test_callable_workload(loaded: Any, spec: ArmSpec) -> str:
+    return f"ran:{loaded}:{spec.seed}"
+
+
+def test_gate_held_out_exposure_evidence() -> None:
+    results = _passing_results()
+    baseline = _baseline()
+
+    # held-out without evidence FAILS addition.exposure_label.
+    res_no_ev = replace(
+        results,
+        additions=_additions(exposure_label="held-out", exposure_evidence=None),
+    )
+    rep_no_ev = evaluate(res_no_ev, baseline)
+    assert rep_no_ev.overall == "fail"
+    assert {c.name: c for c in rep_no_ev.checks}["addition.exposure_label"].status == "fail"
+
+    # held-out with empty or whitespace-only evidence FAILS addition.exposure_label.
+    for blank in ("", "   ", "\t\n "):
+        res_blank = replace(
+            results,
+            additions=_additions(exposure_label="held-out", exposure_evidence=blank),
+        )
+        rep_blank = evaluate(res_blank, baseline)
+        assert rep_blank.overall == "fail"
+        assert {c.name: c for c in rep_blank.checks}["addition.exposure_label"].status == "fail"
+
+    # held-out with non-empty evidence PASSES.
+    ev = "held-out-split-manifest:sha256:deadbeef"
+    res_with_ev = replace(
+        results,
+        additions=_additions(exposure_label="held-out", exposure_evidence=ev),
+    )
+    rep_with_ev = evaluate(res_with_ev, baseline)
+    assert rep_with_ev.overall == "strictly-better"
+    assert {c.name: c for c in rep_with_ev.checks}["addition.exposure_label"].status == "pass"
+
+    # fresh-to-author without evidence PASSES.
+    res_fresh = replace(
+        results,
+        additions=_additions(exposure_label="fresh-to-author", exposure_evidence=None),
+    )
+    assert evaluate(res_fresh, baseline).overall == "strictly-better"
+
+    # Strict validation & JSON round-trip for exposure_evidence.
+    assert RequiredAdditions.from_json(res_with_ev.additions.to_json()) == res_with_ev.additions
+    assert RequiredAdditions.from_json(res_fresh.additions.to_json()) == res_fresh.additions
+    for bad_ev in (123, True, ["ev"], {"k": "v"}):
+        with pytest.raises(GateError):
+            _additions(exposure_evidence=bad_ev)
+        bad_dict = {**res_fresh.additions.to_json(), "exposure_evidence": bad_ev}
+        with pytest.raises(GateError):
+            RequiredAdditions.from_json(bad_dict)
+
+
+def test_gate_remeasured_absolutes_workload_digest_parity() -> None:
+    results = _passing_results()
+    mismatched_base = _baseline(
+        remeasured_absolutes=RemeasuredAbsolutes(
+            workload_digest=_WORKLOAD_B,
+            disk_mb=400.0,
+            weight_vram_mb=400.0,
+            peak_vram_mb=750.0,
+            load_s=2.0,
+        )
+    )
+    with pytest.raises(CompositeComparisonError) as exc_info:
+        evaluate(results, mismatched_base)
+    assert exc_info.value.code == "bench.composite"
+
+    # Strict 64-hex validation on RemeasuredAbsolutes.workload_digest.
+    for bad_digest in ("", "short", "A" * 64, "g" * 64, 123, None):
+        with pytest.raises(GateError):
+            RemeasuredAbsolutes(
+                workload_digest=bad_digest,  # type: ignore[arg-type]
+                disk_mb=400.0,
+                weight_vram_mb=400.0,
+                peak_vram_mb=750.0,
+                load_s=2.0,
+            )
+
+    # Round-trip includes workload_digest.
+    ra = RemeasuredAbsolutes(
+        workload_digest=_WORKLOAD_A,
+        disk_mb=400.0,
+        weight_vram_mb=400.0,
+        peak_vram_mb=750.0,
+        load_s=2.0,
+    )
+    assert RemeasuredAbsolutes.from_json(ra.to_json()) == ra
+
+
+def test_gate_zero_noise_exact_percentage_ties() -> None:
+    """All 99 integer percentages (1%..99% with donor=1000.0) must pass exact zero-noise ties."""
+    base_results = _passing_results()
+    for pct in range(1, 100):
+        arah_disk = float(1000 - 10 * pct)
+        res = replace(
+            base_results,
+            arah_candidate=replace(
+                base_results.arah_candidate,
+                disk_mb=(arah_disk,) * 5,
+            ),
+        )
+        base = _baseline(disk_reduction_pct=float(pct))
+        rep = evaluate(res, base)
+        chk = {c.name: c for c in rep.checks}["reduction.disk_pct"]
+        assert chk.status == "pass", f"exact {pct}% tie falsely failed: {chk}"
+        assert chk.margin == 0.0
+        assert chk.noise_mad == 0.0
+        assert rep.overall == "strictly-better"
+
+
+def test_fifo_nonblocking_rejected_no_hang(tmp_path: Path) -> None:
+    fifo = tmp_path / "trap.safetensors"
+    os.mkfifo(fifo)
+
+    # find_donor.sniff_format and hash_file_nofollow reject without hanging.
+    with pytest.raises(DonorError) as exc_sniff:
+        sniff_format(fifo)
+    assert exc_sniff.value.code == "donor.unsafe_format"
+
+    with pytest.raises(DonorError) as exc_hash:
+        find_donor.hash_file_nofollow(fifo)
+    assert exc_hash.value.code == "donor.unsafe_format"
+
+    with pytest.raises(DonorError) as exc_open:
+        find_donor._nofollow_opener(str(fifo), os.O_RDONLY)
+    assert exc_open.value.code == "donor.unsafe_format"
+
+    # probe.drop_page_cache and _default_load reject FIFOs without hanging.
+    with pytest.raises(ProbeError) as exc_drop:
+        probe.drop_page_cache([fifo])
+    assert exc_drop.value.code == "bench.probe.invalid"
+
+    spec_rb = ArmSpec(
+        arm_name="fifo_rb",
+        files=(str(fifo),),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="read_bytes",
+    )
+    with pytest.raises(ProbeError) as exc_rb:
+        probe._default_load(spec_rb, [fifo])
+    assert exc_rb.value.code == "bench.probe.invalid"
+
+    spec_st = ArmSpec(
+        arm_name="fifo_st",
+        files=(str(fifo),),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="safetensors",
+    )
+    with pytest.raises(ProbeError) as exc_st:
+        probe._default_load(spec_st, [fifo])
+    assert exc_st.value.code == "bench.probe.invalid"
+
+
+def test_malformed_inputs_raise_domain_errors_not_type_error() -> None:
+    # 1. CheckResult.from_json with unhashable status=[]
+    valid_chk = CheckResult(
+        name="reduction.disk_pct",
+        status="pass",
+        margin=1.0,
+        noise_mad=0.0,
+        margin_in_mad=None,
+        detail="ok",
+    ).to_json()
+    with pytest.raises(GateError):
+        CheckResult.from_json({**valid_chk, "status": []})
+
+    # 2 & 3. GateReport.from_json with unhashable overall=[] / comparator_status={}
+    valid_rep = evaluate(_passing_results(), _baseline()).to_json()
+    with pytest.raises(GateError):
+        GateReport.from_json({**valid_rep, "overall": []})
+    with pytest.raises(GateError):
+        GateReport.from_json({**valid_rep, "comparator_status": {}})
+
+    # 4. median_and_mad with non-sequence / str / bytes
+    for bad_seq in (None, 123, "123", b"123"):
+        with pytest.raises(GateError):
+            median_and_mad(bad_seq)  # type: ignore[arg-type]
+
+    # 5. run_probe with non-mapping / non-ArmSpec
+    for bad_spec in (123, None, ["not", "a", "mapping"]):
+        with pytest.raises(ProbeError):
+            run_probe(bad_spec)  # type: ignore[arg-type]
+
+    # Also ArmSpec.from_json with unhashable mode/device
+    valid_arm = ArmSpec(
+        arm_name="arm",
+        files=(),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="noop",
+    ).to_json()
+    with pytest.raises(ProbeError):
+        ArmSpec.from_json({**valid_arm, "mode": []})
+    with pytest.raises(ProbeError):
+        ArmSpec.from_json({**valid_arm, "device": {}})
+
+
+def test_gate_extreme_floats_no_zero_div_or_inf() -> None:
+    base_res = _passing_results()
+    base = _baseline()
+
+    # 1. Very small values (1e-200) whose square would underflow IEEE-754 float64 to 0.0.
+    tiny_res = replace(
+        base_res,
+        donor_fp32=replace(
+            base_res.donor_fp32,
+            disk_mb=(1e-200, 1.01e-200, 0.99e-200, 1.01e-200, 0.99e-200),
+            load_s=(4e-200, 4.01e-200, 3.99e-200, 4.01e-200, 3.99e-200),
+        ),
+        arah_candidate=replace(
+            base_res.arah_candidate,
+            disk_mb=(3e-201, 3e-201, 3e-201, 3e-201, 3e-201),  # 70% > 60%
+            load_s=(1.5e-200, 1.505e-200, 1.495e-200, 1.5e-200, 1.5e-200),  # 2.67x > 2.0x
+        ),
+    )
+    rep_tiny = evaluate(tiny_res, base)
+    assert rep_tiny.overall == "strictly-better"
+    by_name = {c.name: c for c in rep_tiny.checks}
+    assert by_name["reduction.disk_pct"].status == "pass"
+    assert by_name["reduction.cold_load_speedup"].status == "pass"
+
+    # 2. Subnormal noise_mad (1e-318) or 1e-120 with huge margin (1e200): ratio overflows float
+    # and must become None cleanly without raising OverflowError or GateError.
+    for noise_val in (1e-318, 1e-120):
+        huge_comp = RemeasuredAbsolutes(
+            workload_digest=_WORKLOAD_A,
+            disk_mb=2e200,
+            weight_vram_mb=400.0,
+            peak_vram_mb=750.0,
+            load_s=2.0,
+        )
+        # Candidate disk_mb has median=1e200 and exact MAD=noise_val -> margin = 1e200.
+        # Wait: 1e200 + 1e-318 == 1e200 in float64, so use candidate near 0 with comparator=1e200!
+        cand_tiny = replace(
+            base_res.arah_candidate,
+            disk_mb=(
+                2.0 * noise_val,
+                noise_val,
+                2.0 * noise_val,
+                3.0 * noise_val,
+                3.0 * noise_val,
+            ),
+        )
+        donor_huge = replace(
+            base_res.donor_fp32,
+            disk_mb=(1e200,) * 5,
+        )
+        res_huge = replace(base_res, donor_fp32=donor_huge, arah_candidate=cand_tiny)
+        rep_huge = evaluate(res_huge, _baseline(remeasured_absolutes=huge_comp))
+        assert rep_huge.overall == "strictly-better"
+        rem_chk = {c.name: c for c in rep_huge.checks}["remeasured.disk_mb"]
+        assert rem_chk.status == "pass"
+        assert rem_chk.margin_in_mad is None  # overflowed float range -> None, never inf
+        # Canonical JSON serialization succeeds (no inf/nan).
+        assert GateReport.from_canonical_json(rep_huge.to_canonical_json()) == rep_huge
+
+    # 3. Direct check for negative huge margin over subnormal noise -> fail, margin_in_mad=None.
+    neg_chk = gate._check_positive_margin(
+        name="test.neg_overflow",
+        margin_f=gate.Fraction(-1e200),
+        noise_t1=gate.Fraction(1e-318),
+        noise_t2=gate.Fraction(0),
+        min_mad_margin=2.0,
+        detail_prefix="extreme",
+    )
+    assert neg_chk.status == "fail"
+    assert neg_chk.margin_in_mad is None
+
+
+def test_probe_callable_mode_opt_in_and_module_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec_test_mod = ArmSpec(
+        arm_name="callable_test",
+        files=(),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="callable",
+        warmup_runs=1,
+        seed=42,
+        loader="tests.benchmarks.test_gate_logic:_test_callable_loader",
+        workload="tests.benchmarks.test_gate_logic:_test_callable_workload",
+    )
+
+    # 1. Refused by default in Python API.
+    with pytest.raises(ProbeError) as exc_dis:
+        run_probe(spec_test_mod)
+    assert exc_dis.value.code == "bench.probe.callable_disabled"
+
+    # 2. Refused by default in CLI.
+    out_dis = io.StringIO()
+    err_dis = io.StringIO()
+    rc_dis = probe.main(["--arm", spec_test_mod.to_canonical_json()], out=out_dis, err=err_dis)
+    assert rc_dis == 2
+    assert "callable" in err_dis.getvalue().lower()
+
+    # 3. Even with allow_callable=True, disallowed modules (e.g. os:getcwd) are refused by default.
+    spec_evil = ArmSpec(
+        arm_name="callable_os",
+        files=(),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="callable",
+        loader="os:getcwd",
+        workload="os:getcwd",
+    )
+    with pytest.raises(ProbeError) as exc_mod:
+        run_probe(spec_evil, allow_callable=True)
+    assert exc_mod.value.code == "bench.probe.import"
+
+    out_evil = io.StringIO()
+    err_evil = io.StringIO()
+    rc_evil = probe.main(
+        ["--arm", spec_evil.to_canonical_json(), "--allow-callable"],
+        out=out_evil,
+        err=err_evil,
+    )
+    assert rc_evil == 2
+    assert "allowed_modules" in err_evil.getvalue()
+
+    # 4. Succeeds in Python with explicit opt-in and allowed_modules.
+    ok_res = run_probe(
+        spec_test_mod,
+        allow_callable=True,
+        allowed_modules=("tests.benchmarks.",),
+    )
+    assert ok_res.arm_name == "callable_test"
+
+    # 5. Succeeds via CLI --allow-callable for a target inside DEFAULT_ALLOWED_MODULES.
+    monkeypatch.setattr(probe, "_cli_test_loader", _test_callable_loader, raising=False)
+    monkeypatch.setattr(probe, "_cli_test_workload", _test_callable_workload, raising=False)
+    spec_allowed = ArmSpec(
+        arm_name="callable_cli_ok",
+        files=(),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="callable",
+        loader="benchmarks.inh7a.probe:_cli_test_loader",
+        workload="benchmarks.inh7a.probe:_cli_test_workload",
+    )
+    out_ok = io.StringIO()
+    err_ok = io.StringIO()
+    rc_ok = probe.main(
+        ["--arm", spec_allowed.to_canonical_json(), "--allow-callable"],
+        out=out_ok,
+        err=err_ok,
+    )
+    assert rc_ok == 0, f"stderr={err_ok.getvalue()!r}"
+    assert ProbeResult.from_canonical_json(out_ok.getvalue().strip()).arm_name == "callable_cli_ok"
+
+
+def test_cli_invalid_utf8_and_oserror_clean_exit(tmp_path: Path) -> None:
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe")
+
+    valid_res = tmp_path / "results.json"
+    valid_base = tmp_path / "baseline.json"
+    valid_res.write_text(_passing_results().to_canonical_json(), encoding="utf-8")
+    valid_base.write_text(_baseline().to_canonical_json(), encoding="utf-8")
+
+    # gate.py CLI with invalid UTF-8 results file
+    out1, err1 = io.StringIO(), io.StringIO()
+    rc1 = gate.main(["--results", str(bad_utf8), "--baseline", str(valid_base)], out=out1, err=err1)
+    assert rc1 == 3
+    assert err1.getvalue().startswith("error:")
+
+    # gate.py CLI with invalid UTF-8 baseline file
+    out2, err2 = io.StringIO(), io.StringIO()
+    rc2 = gate.main(["--results", str(valid_res), "--baseline", str(bad_utf8)], out=out2, err=err2)
+    assert rc2 == 3
+    assert err2.getvalue().startswith("error:")
+
+    # probe.py CLI with invalid UTF-8 --arm file
+    out3, err3 = io.StringIO(), io.StringIO()
+    rc3 = probe.main(["--arm", str(bad_utf8)], out=out3, err=err3)
+    assert rc3 == 2
+    assert err3.getvalue().startswith("error:")
+
+    # probe._default_load mode="read_bytes" converts OSError to ProbeError
+    missing = tmp_path / "does_not_exist.bin"
+    spec_missing = ArmSpec(
+        arm_name="missing_rb",
+        files=(str(missing),),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="read_bytes",
+    )
+    with pytest.raises(ProbeError) as exc_io:
+        probe._default_load(spec_missing, [missing])
+    assert exc_io.value.code == "bench.probe.io"
+
+
+def test_probe_safetensors_shard_key_no_collision(tmp_path: Path) -> None:
+    dir_a = tmp_path / "shard_a"
+    dir_b = tmp_path / "shard_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    shard_a = dir_a / "model.safetensors"
+    shard_b = dir_b / "model.safetensors"
+
+    t_a = torch.full((4,), 1.0, dtype=torch.float32)
+    t_b = torch.full((4,), 2.0, dtype=torch.float32)
+    write_safetensors(shard_a, [("w", lambda: t_a, tensor_digest(t_a))])
+    write_safetensors(shard_b, [("w", lambda: t_b, tensor_digest(t_b))])
+
+    spec = ArmSpec(
+        arm_name="two_shards",
+        files=(str(shard_a), str(shard_b)),
+        workload_digest=_WORKLOAD_A,
+        device="cpu",
+        mode="safetensors",
+        warmup_runs=1,
+    )
+    loaded = probe._default_load(spec, [shard_a, shard_b])
+    assert set(loaded) == {"0:model.safetensors:w", "1:model.safetensors:w"}
+    assert torch.equal(loaded["0:model.safetensors:w"], t_a)
+    assert torch.equal(loaded["1:model.safetensors:w"], t_b)
+
+    res = run_probe(spec)
+    assert res.disk_bytes == shard_a.stat().st_size + shard_b.stat().st_size

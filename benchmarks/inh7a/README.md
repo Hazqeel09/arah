@@ -12,7 +12,7 @@ and benchmark outputs go to git-ignored `benchmarks/out/`.
 Run all Python commands under the project virtual environment with a systemd memory cap:
 
 ```bash
-systemd-run --user --scope -q --slice=claude-agents.slice -p MemoryMax=5G \
+systemd-run --user --scope -q -p MemoryMax=5G \
   .venv/bin/python <script-or-module> ...
 ```
 
@@ -36,7 +36,7 @@ record = BaselineRecord(
     int8_tensor_count=16,
     total_tensor_count=24,
     alias_count=2,
-    remeasured_absolutes=None,  # or RemeasuredAbsolutes(disk_mb=..., ...)
+    remeasured_absolutes=None,  # or RemeasuredAbsolutes(workload_digest=..., disk_mb=..., ...)
 )
 Path("benchmarks/inh7a/baseline.local.json").write_text(
     record.to_canonical_json() + "\n",
@@ -50,9 +50,9 @@ Fields:
 - `cold_load_speedup`: recorded `donor_load_s / compressed_load_s` ratio (`> 0.0`).
 - `raw_param_count`, `int8_param_count`, `int8_tensor_count`, `total_tensor_count`,
   `alias_count`: recorded partition and deduplication counts.
-- `remeasured_absolutes`: `null`, or an object with `disk_mb`, `weight_vram_mb`,
-  `peak_vram_mb`, `load_s` (omit when supplying a full `comparator_remeasured` arm in
-  `BenchmarkResults`).
+- `remeasured_absolutes`: `null`, or an object with `workload_digest` (64-char lowercase hex,
+  checked for exact parity with the run's arms), `disk_mb`, `weight_vram_mb`, `peak_vram_mb`,
+  and `load_s` (omit when supplying a full `comparator_remeasured` arm in `BenchmarkResults`).
 
 ## 2. Donor Discovery (`find_donor.py`)
 
@@ -72,7 +72,8 @@ and prints at most 20 tab-separated lines (`path\tsize\tformat`) sorted by `(-si
   --hash
 ```
 
-Format sniffing strictly obeys the 8-byte read budget (`buffering=0`, `O_NOFOLLOW`):
+Format sniffing strictly obeys the 8-byte read budget (`buffering=0`, `O_NOFOLLOW | O_NONBLOCK`,
+followed immediately by `fstat` regular-file verification so FIFOs/devices cannot hang):
 - `zip`: starts with `PK\x03\x04`.
 - `safetensors`: `.safetensors` suffix whose 8-byte little-endian `uint64` header length `L`
   satisfies `2 <= L <= min(100_000_000, file_size - 8)`.
@@ -87,10 +88,33 @@ Runs in a fresh isolated interpreter (`python -I`) to measure one benchmark arm:
 ```
 
 `--arm` accepts either a path to a canonical JSON `ArmSpec` file or an inline canonical JSON
-string. Execution order:
-1. `lstat` all regular arm files (refusing symlinks) and sum `disk_bytes` (`disk_mb = disk_bytes / 1e6`).
-2. Record `/proc/meminfo` `Cached` kB, drop arm files from page cache via
-   `os.posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`, and record `Cached` kB again.
+string. Required `ArmSpec` keys (exact key set):
+- `arm_name`: non-empty trimmed arm identifier string.
+- `files`: list of paths to regular arm files (symlinks, FIFOs, and non-regular files are refused).
+- `workload_digest`: workload digest string identifying the pinned workload.
+- `device`: `"cpu"` or `"cuda"` (no silent fallback when CUDA is unavailable).
+- `mode`: one of:
+  - `"noop"`: no-op load; runs a deterministic synthetic tensor workload.
+  - `"read_bytes"`: streams all arm files in 16 MiB chunks (`O_NOFOLLOW | O_NONBLOCK` + `fstat`).
+  - `"safetensors"`: loads all tensors from each safetensors shard (keyed by
+    `"<shard_index>:<basename>:<tensor_key>"` so same-named shards in different directories do not
+    collide) and sums them in the workload.
+  - `"callable"`: imports and invokes `loader` (`module.path:attr`) and `workload`
+    (`module.path:attr`). **Disabled by default** as a security boundary; requires explicit
+    `--allow-callable` on the CLI or `allow_callable=True` in Python, and restricts imports to
+    `DEFAULT_ALLOWED_MODULES = ("arah.", "benchmarks.inh7a.")` unless explicitly overridden via
+    `allowed_modules` in Python. Only pass `--allow-callable` for trusted arm specs.
+- `warmup_runs`: non-negative integer count of warmup executions before measurement.
+- `seed`: non-negative integer RNG seed.
+- `loader`: `"module.path:attr"` target string when `mode="callable"`, otherwise `null`.
+- `workload`: `"module.path:attr"` target string when `mode="callable"`, otherwise `null`.
+
+Execution order:
+1. `lstat` all regular arm files (refusing symlinks and non-regular files) and sum `disk_bytes`
+   (`disk_mb = disk_bytes / 1e6`).
+2. Record `/proc/meminfo` `Cached` kB, open each file with `O_NOFOLLOW | O_NONBLOCK`, verify
+   `S_ISREG(fstat(fd))`, drop from page cache via `os.posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)`,
+   and record `Cached` kB again.
 3. Time load (`perf_counter` + `torch.cuda.synchronize` when `device="cuda"`) and measure
    `weight_vram_mb` (`torch.cuda.memory_allocated() / 1e6`, `0.0` on CPU).
 4. Execute `warmup_runs`, reset peak CUDA stats, execute the workload, and measure
@@ -109,23 +133,25 @@ Evaluates canonical JSON `BenchmarkResults` against `baseline.local.json`:
 
 Gate checks:
 - **(f) Workload parity**: every present arm (`donor_fp32`, `arah_replica`,
-  `arah_candidate`, and optional `comparator_remeasured` / `arah_random`) must share the
-  exact same `workload_digest`; any mismatch raises `CompositeComparisonError`
-  (`code="bench.composite"`).
+  `arah_candidate`, optional `comparator_remeasured` / `arah_random`, and optional
+  `baseline.remeasured_absolutes`) must share the exact same 64-hex `workload_digest`; any
+  mismatch raises `CompositeComparisonError` (`code="bench.composite"`).
 - **(a) Reductions vs `donor_fp32`**: disk %, weight VRAM %, peak VRAM %, and cold load
-  speedup computed from exact medians and quadrature-propagated MADs (default `>= 5`
-  repeats). Negative margin is `fail`; non-negative margin `< 2 MAD` when noise `> 0` is
-  `inconclusive`; zero-noise non-negative margin is an exact `pass`.
+  speedup computed in exact rational (`Fraction`) arithmetic from medians and
+  quadrature-propagated MADs (default `>= 5` repeats). Negative margin is `fail`; non-negative
+  margin `< 2 MAD` when noise `> 0` is `inconclusive`; zero-noise non-negative margin is an
+  exact `pass`.
 - **(b) Optional re-measured comparator**: when `comparator_remeasured` (or
   `baseline.remeasured_absolutes`) is present, checks `arah <= comparator` on all four
-  absolutes with the same MAD rule. Otherwise `comparator_status` is `"not-remeasured"`.
+  absolutes with the same exact MAD rule. Otherwise `comparator_status` is `"not-remeasured"`.
 - **(c) Fidelity vs `arah_replica`**: non-negative margin is `pass`; negative margin
   strictly within `(-2 MAD, 0)` is `inconclusive`; negative margin at or beyond `-2 MAD`
   (or any deterministic drop at zero noise) is `fail`.
 - **(d) Required arah additions**: verifies exact partition, zero unaccounted parameters,
   exact errors, selection record with oracle and matched random arms, reach report,
   `training_free_verdict == "no-training-observed"`, acceptable exposure label
-  (`"fresh-to-author"` or `"held-out"`), and recorded Pareto config or replica fallback.
+  (`"fresh-to-author"`, or `"held-out"` with non-empty non-whitespace `exposure_evidence`),
+  and recorded Pareto config or replica fallback.
 
 Overall verdict and CLI exit codes:
 - `0`: `"strictly-better"` (every check is `"pass"`)

@@ -40,6 +40,7 @@ from typing import Any, Literal, TextIO
 import numpy as np
 
 from arah._canonical import canonical_dumps, canonical_loads
+from arah._util import HEX64_RE
 from arah.errors import ArahError, CanonicalFormError, CanonicalTypeError
 
 __all__ = [
@@ -77,7 +78,9 @@ _CHECK_STATUSES = frozenset({"pass", "fail", "inconclusive"})
 _OVERALL_VERDICTS = frozenset({"strictly-better", "fail", "inconclusive"})
 _COMPARATOR_STATUSES = frozenset({"remeasured", "not-remeasured"})
 
-_REMEASURED_KEYS = frozenset({"disk_mb", "weight_vram_mb", "peak_vram_mb", "load_s"})
+_REMEASURED_KEYS = frozenset(
+    {"workload_digest", "disk_mb", "weight_vram_mb", "peak_vram_mb", "load_s"}
+)
 _BASELINE_KEYS = frozenset(
     {
         "disk_reduction_pct",
@@ -115,6 +118,7 @@ _ADDITIONS_KEYS = frozenset(
         "has_reach_report",
         "training_free_verdict",
         "exposure_label",
+        "exposure_evidence",
         "pareto_or_replica_recorded",
     }
 )
@@ -212,6 +216,15 @@ def _check_nonempty_str(val: object, where: str) -> str:
     return val
 
 
+def _check_hex64(val: object, where: str) -> str:
+    if type(val) is not str or not HEX64_RE.fullmatch(val):
+        raise GateError(
+            f"{where}: must be a 64-character lowercase hex digest, got {val!r}",
+            path=where,
+        )
+    return val
+
+
 def _coerce_float_tuple(
     vals: object,
     where: str,
@@ -256,12 +269,14 @@ def _coerce_float_tuple(
 class RemeasuredAbsolutes:
     """Optional single-point comparator absolutes stored inside ``BaselineRecord``."""
 
+    workload_digest: str
     disk_mb: float
     weight_vram_mb: float
     peak_vram_mb: float
     load_s: float
 
     def __post_init__(self) -> None:
+        _check_hex64(self.workload_digest, "remeasured.workload_digest")
         object.__setattr__(self, "disk_mb", _coerce_pos_float(self.disk_mb, "remeasured.disk_mb"))
         object.__setattr__(
             self,
@@ -277,6 +292,7 @@ class RemeasuredAbsolutes:
 
     def to_json(self) -> dict[str, Any]:
         return {
+            "workload_digest": self.workload_digest,
             "disk_mb": self.disk_mb,
             "weight_vram_mb": self.weight_vram_mb,
             "peak_vram_mb": self.peak_vram_mb,
@@ -287,6 +303,7 @@ class RemeasuredAbsolutes:
     def from_json(cls, d: object) -> RemeasuredAbsolutes:
         m = _exact_keys(d, _REMEASURED_KEYS, "remeasured_absolutes")
         return cls(
+            workload_digest=_check_hex64(m["workload_digest"], "remeasured.workload_digest"),
             disk_mb=_coerce_pos_float(m["disk_mb"], "remeasured.disk_mb", strict_json=True),
             weight_vram_mb=_coerce_nonneg_float(
                 m["weight_vram_mb"], "remeasured.weight_vram_mb", strict_json=True
@@ -447,8 +464,8 @@ class ArmMeasurement:
 
     def __post_init__(self) -> None:
         _check_nonempty_str(self.arm_name, "arm.arm_name")
-        _check_nonempty_str(self.workload_digest, "arm.workload_digest")
-        _check_nonempty_str(self.config_digest, "arm.config_digest")
+        _check_hex64(self.workload_digest, "arm.workload_digest")
+        _check_hex64(self.config_digest, "arm.config_digest")
         object.__setattr__(
             self, "disk_mb", _coerce_float_tuple(self.disk_mb, "arm.disk_mb", positive=True)
         )
@@ -484,8 +501,8 @@ class ArmMeasurement:
         m = _exact_keys(d, _ARM_KEYS, "arm")
         return cls(
             arm_name=_check_nonempty_str(m["arm_name"], "arm.arm_name"),
-            workload_digest=_check_nonempty_str(m["workload_digest"], "arm.workload_digest"),
-            config_digest=_check_nonempty_str(m["config_digest"], "arm.config_digest"),
+            workload_digest=_check_hex64(m["workload_digest"], "arm.workload_digest"),
+            config_digest=_check_hex64(m["config_digest"], "arm.config_digest"),
             disk_mb=_coerce_float_tuple(
                 m["disk_mb"], "arm.disk_mb", positive=True, strict_json=True
             ),
@@ -514,6 +531,7 @@ class RequiredAdditions:
     training_free_verdict: str
     exposure_label: str
     pareto_or_replica_recorded: bool
+    exposure_evidence: str | None = None
 
     def __post_init__(self) -> None:
         for b_field in (
@@ -533,6 +551,11 @@ class RequiredAdditions:
         )
         _check_nonempty_str(self.training_free_verdict, "additions.training_free_verdict")
         _check_nonempty_str(self.exposure_label, "additions.exposure_label")
+        if self.exposure_evidence is not None and type(self.exposure_evidence) is not str:
+            raise GateError(
+                f"additions.exposure_evidence: must be str or None, got {self.exposure_evidence!r}",
+                path="additions.exposure_evidence",
+            )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -545,12 +568,19 @@ class RequiredAdditions:
             "has_reach_report": self.has_reach_report,
             "training_free_verdict": self.training_free_verdict,
             "exposure_label": self.exposure_label,
+            "exposure_evidence": self.exposure_evidence,
             "pareto_or_replica_recorded": self.pareto_or_replica_recorded,
         }
 
     @classmethod
     def from_json(cls, d: object) -> RequiredAdditions:
         m = _exact_keys(d, _ADDITIONS_KEYS, "additions")
+        raw_ev = m["exposure_evidence"]
+        if raw_ev is not None and type(raw_ev) is not str:
+            raise GateError(
+                f"additions.exposure_evidence: must be str or None, got {raw_ev!r}",
+                path="additions.exposure_evidence",
+            )
         return cls(
             partition_exact=_check_bool(m["partition_exact"], "additions.partition_exact"),
             unaccounted_count=_coerce_nonneg_int(
@@ -570,6 +600,7 @@ class RequiredAdditions:
             pareto_or_replica_recorded=_check_bool(
                 m["pareto_or_replica_recorded"], "additions.pareto_or_replica_recorded"
             ),
+            exposure_evidence=raw_ev,
         )
 
 
@@ -667,7 +698,7 @@ class CheckResult:
 
     def __post_init__(self) -> None:
         _check_nonempty_str(self.name, "check.name")
-        if self.status not in _CHECK_STATUSES:
+        if type(self.status) is not str or self.status not in _CHECK_STATUSES:
             raise GateError(
                 f"check.status must be one of {sorted(_CHECK_STATUSES)}, got {self.status!r}",
                 path="check.status",
@@ -731,7 +762,7 @@ class GateReport:
     min_repeats: int
 
     def __post_init__(self) -> None:
-        if self.overall not in _OVERALL_VERDICTS:
+        if type(self.overall) is not str or self.overall not in _OVERALL_VERDICTS:
             raise GateError(
                 f"report.overall must be one of {sorted(_OVERALL_VERDICTS)}, got {self.overall!r}",
                 path="report.overall",
@@ -747,8 +778,11 @@ class GateReport:
                     f"report.checks[{i}] must be CheckResult, got {type(c).__name__}",
                     path=f"report.checks[{i}]",
                 )
-        _check_nonempty_str(self.workload_digest, "report.workload_digest")
-        if self.comparator_status not in _COMPARATOR_STATUSES:
+        _check_hex64(self.workload_digest, "report.workload_digest")
+        if (
+            type(self.comparator_status) is not str
+            or self.comparator_status not in _COMPARATOR_STATUSES
+        ):
             raise GateError(
                 f"report.comparator_status must be one of {sorted(_COMPARATOR_STATUSES)}, "
                 f"got {self.comparator_status!r}",
@@ -786,7 +820,7 @@ class GateReport:
         return cls(
             overall=m["overall"],
             checks=tuple(CheckResult.from_json(c) for c in raw_checks),
-            workload_digest=_check_nonempty_str(m["workload_digest"], "report.workload_digest"),
+            workload_digest=_check_hex64(m["workload_digest"], "report.workload_digest"),
             comparator_status=m["comparator_status"],
             min_mad_margin=_coerce_pos_float(
                 m["min_mad_margin"], "report.min_mad_margin", strict_json=True
@@ -819,12 +853,56 @@ def _exact_median_fraction(sorted_vals: Sequence[Fraction]) -> Fraction:
     return (sorted_vals[mid - 1] + sorted_vals[mid]) / 2
 
 
-def median_and_mad(values: Sequence[float]) -> tuple[float, float]:
-    """Compute exact median and median absolute deviation ``median(|x_i - median(x)|)``.
+def _fraction_to_finite_float(val: Fraction) -> float | None:
+    try:
+        out = float(val)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
 
-    Uses exact rational arithmetic (:class:`fractions.Fraction`) so deviations and medians
-    suffer no cancellation or overflow. Requires at least one finite float.
-    """
+
+def _fmt_fraction(val: Fraction, fmt: str = ".4f") -> str:
+    f = _fraction_to_finite_float(val)
+    if f is not None:
+        return format(f, fmt)
+    sign = "-" if val < 0 else ""
+    return f"{sign}>1e308"
+
+
+def _quadrature_display(
+    margin_f: Fraction,
+    noise_t1: Fraction,
+    noise_t2: Fraction,
+) -> tuple[Fraction, float | None, float | None, float | None]:
+    """Return ``(noise_sq, margin_disp, noise_disp, ratio_disp)`` without float overflow."""
+    noise_sq = noise_t1 * noise_t1 + noise_t2 * noise_t2
+    margin_disp = _fraction_to_finite_float(margin_f)
+    if noise_sq == 0:
+        return noise_sq, margin_disp, 0.0, None
+    scale = noise_t1 if noise_t1 >= noise_t2 else noise_t2
+    h = math.hypot(float(noise_t1 / scale), float(noise_t2 / scale))
+    scale_flt = _fraction_to_finite_float(scale)
+    if scale_flt is None:
+        noise_disp: float | None = None
+    else:
+        n_val = scale_flt * h
+        noise_disp = n_val if math.isfinite(n_val) else None
+    q = _fraction_to_finite_float(margin_f / scale)
+    if q is None:
+        ratio_disp: float | None = None
+    else:
+        r_val = q / h
+        ratio_disp = r_val if math.isfinite(r_val) else None
+    return noise_sq, margin_disp, noise_disp, ratio_disp
+
+
+def _median_and_mad_exact(values: Sequence[float]) -> tuple[Fraction, Fraction]:
+    if not isinstance(values, Sequence) or isinstance(values, str | bytes | bytearray):
+        raise GateError(
+            f"median_and_mad requires a sequence of finite floats, got {type(values).__name__}",
+            code="bench.gate.invalid",
+            path="values",
+        )
     if len(values) == 0:
         raise GateError(
             "median_and_mad requires at least one value",
@@ -838,119 +916,140 @@ def median_and_mad(values: Sequence[float]) -> tuple[float, float]:
     med_f = _exact_median_fraction(fracs)
     devs = sorted(abs(x - med_f) for x in fracs)
     mad_f = _exact_median_fraction(devs)
+    return med_f, mad_f
+
+
+def median_and_mad(values: Sequence[float]) -> tuple[float, float]:
+    """Compute exact median and median absolute deviation ``median(|x_i - median(x)|)``.
+
+    Uses exact rational arithmetic (:class:`fractions.Fraction`) so deviations and medians
+    suffer no cancellation or overflow. Requires at least one finite float.
+    """
+    med_f, mad_f = _median_and_mad_exact(values)
     return float(med_f), float(mad_f)
 
 
 def _check_positive_margin(
     *,
     name: str,
-    margin: float,
-    noise_mad: float,
+    margin_f: Fraction,
+    noise_t1: Fraction,
+    noise_t2: Fraction,
     min_mad_margin: float,
     detail_prefix: str,
 ) -> CheckResult:
-    """Decision rule for checks (a) and (b):
+    """Decision rule for checks (a) and (b) in exact rational arithmetic:
 
     - ``margin < 0`` -> ``"fail"``
     - ``margin >= 0`` and ``noise_mad == 0`` -> ``"pass"`` (exact zero-noise match/improvement)
     - ``margin >= 0`` and ``noise_mad > 0`` -> ``"pass"`` iff
-      ``margin / noise_mad >= min_mad_margin``, else ``"inconclusive"``.
+      ``margin^2 >= (min_mad_margin)^2 * noise_mad^2``, else ``"inconclusive"``.
     """
-    if margin < 0.0:
-        ratio = None if noise_mad == 0.0 else margin / noise_mad
+    noise_sq, margin_disp, noise_disp, ratio_disp = _quadrature_display(
+        margin_f, noise_t1, noise_t2
+    )
+    min_mad_f = Fraction(min_mad_margin)
+    margin_str = _fmt_fraction(margin_f, "+.6g")
+
+    if margin_f < 0:
         return CheckResult(
             name=name,
             status="fail",
-            margin=margin,
-            noise_mad=noise_mad,
-            margin_in_mad=ratio,
-            detail=f"{detail_prefix}; regression of {margin:.6g}",
+            margin=margin_disp,
+            noise_mad=noise_disp,
+            margin_in_mad=ratio_disp,
+            detail=f"{detail_prefix}; regression of {_fmt_fraction(margin_f, '.6g')}",
         )
-    if noise_mad == 0.0:
+    if noise_sq == 0:
         return CheckResult(
             name=name,
             status="pass",
-            margin=margin,
+            margin=margin_disp,
             noise_mad=0.0,
             margin_in_mad=None,
-            detail=f"{detail_prefix}; exact zero-noise margin {margin:+.6g}",
+            detail=f"{detail_prefix}; exact zero-noise margin {margin_str}",
         )
-    ratio = margin / noise_mad
-    if ratio >= min_mad_margin:
+    if margin_f * margin_f >= min_mad_f * min_mad_f * noise_sq:
+        ratio_txt = f"{ratio_disp:.3f} MAD" if ratio_disp is not None else ">finite MAD"
         return CheckResult(
             name=name,
             status="pass",
-            margin=margin,
-            noise_mad=noise_mad,
-            margin_in_mad=ratio,
-            detail=(
-                f"{detail_prefix}; margin {margin:+.6g} ({ratio:.3f} MAD >= {min_mad_margin:.3f})"
-            ),
+            margin=margin_disp,
+            noise_mad=noise_disp,
+            margin_in_mad=ratio_disp,
+            detail=(f"{detail_prefix}; margin {margin_str} ({ratio_txt} >= {min_mad_margin:.3f})"),
         )
+    ratio_txt = f"{ratio_disp:.3f} MAD" if ratio_disp is not None else "n/a MAD"
     return CheckResult(
         name=name,
         status="inconclusive",
-        margin=margin,
-        noise_mad=noise_mad,
-        margin_in_mad=ratio,
-        detail=f"{detail_prefix}; margin {margin:+.6g} ({ratio:.3f} MAD < {min_mad_margin:.3f})",
+        margin=margin_disp,
+        noise_mad=noise_disp,
+        margin_in_mad=ratio_disp,
+        detail=f"{detail_prefix}; margin {margin_str} ({ratio_txt} < {min_mad_margin:.3f})",
     )
 
 
 def _check_non_inferiority(
     *,
     name: str,
-    margin: float,
-    noise_mad: float,
+    margin_f: Fraction,
+    noise_t1: Fraction,
+    noise_t2: Fraction,
     min_mad_margin: float,
     detail_prefix: str,
 ) -> CheckResult:
-    """Decision rule for check (c) (fidelity vs replica):
+    """Decision rule for check (c) (fidelity vs replica) in exact rational arithmetic:
 
     - ``margin >= 0`` -> ``"pass"`` (candidate median is at least as good as replica)
     - ``margin < 0`` and ``noise_mad == 0`` -> ``"fail"`` (deterministic degradation)
     - ``margin < 0`` and ``noise_mad > 0``:
-      - ``margin <= -min_mad_margin * noise_mad`` -> ``"fail"``
-      - ``-min_mad_margin * noise_mad < margin < 0`` -> ``"inconclusive"``
+      - ``margin^2 >= (min_mad_margin)^2 * noise_mad^2`` -> ``"fail"``
+      - otherwise -> ``"inconclusive"``
     """
-    ratio = None if noise_mad == 0.0 else margin / noise_mad
-    if margin >= 0.0:
+    noise_sq, margin_disp, noise_disp, ratio_disp = _quadrature_display(
+        margin_f, noise_t1, noise_t2
+    )
+    min_mad_f = Fraction(min_mad_margin)
+
+    if margin_f >= 0:
         return CheckResult(
             name=name,
             status="pass",
-            margin=margin,
-            noise_mad=noise_mad,
-            margin_in_mad=ratio,
-            detail=f"{detail_prefix}; non-inferior margin {margin:+.6g}",
+            margin=margin_disp,
+            noise_mad=noise_disp,
+            margin_in_mad=ratio_disp,
+            detail=f"{detail_prefix}; non-inferior margin {_fmt_fraction(margin_f, '+.6g')}",
         )
-    if noise_mad == 0.0:
+    if noise_sq == 0:
         return CheckResult(
             name=name,
             status="fail",
-            margin=margin,
+            margin=margin_disp,
             noise_mad=0.0,
             margin_in_mad=None,
-            detail=f"{detail_prefix}; deterministic fidelity drop {margin:.6g}",
+            detail=f"{detail_prefix}; deterministic fidelity drop {_fmt_fraction(margin_f, '.6g')}",
         )
-    assert ratio is not None
-    if abs(margin) >= min_mad_margin * noise_mad:
+    if margin_f * margin_f >= min_mad_f * min_mad_f * noise_sq:
+        ratio_txt = f"{ratio_disp:.3f} MAD" if ratio_disp is not None else "<-finite MAD"
         return CheckResult(
             name=name,
             status="fail",
-            margin=margin,
-            noise_mad=noise_mad,
-            margin_in_mad=ratio,
-            detail=f"{detail_prefix}; fidelity drop {margin:.6g} ({ratio:.3f} MAD)",
+            margin=margin_disp,
+            noise_mad=noise_disp,
+            margin_in_mad=ratio_disp,
+            detail=f"{detail_prefix}; fidelity drop {_fmt_fraction(margin_f, '.6g')} ({ratio_txt})",
         )
+    ratio_txt = f"{ratio_disp:.3f} MAD" if ratio_disp is not None else "n/a MAD"
     return CheckResult(
         name=name,
         status="inconclusive",
-        margin=margin,
-        noise_mad=noise_mad,
-        margin_in_mad=ratio,
+        margin=margin_disp,
+        noise_mad=noise_disp,
+        margin_in_mad=ratio_disp,
         detail=(
-            f"{detail_prefix}; fidelity dip {margin:.6g} within noise band "
-            f"({ratio:.3f} MAD, threshold -{min_mad_margin:.3f})"
+            f"{detail_prefix}; fidelity dip {_fmt_fraction(margin_f, '.6g')} within noise band "
+            f"({ratio_txt}, threshold -{min_mad_margin:.3f})"
         ),
     )
 
@@ -963,23 +1062,28 @@ def _eval_reduction_pct(
     recorded_pct: float,
     min_mad_margin: float,
 ) -> CheckResult:
-    med_d, mad_d = median_and_mad(donor_vals)
-    med_a, mad_a = median_and_mad(arah_vals)
-    if med_d <= 0.0:
+    med_d, mad_d = _median_and_mad_exact(donor_vals)
+    med_a, mad_a = _median_and_mad_exact(arah_vals)
+    if med_d <= 0:
         raise GateError(
-            f"{name}: donor_fp32 median must be > 0 to compute percentage reduction, got {med_d!r}",
+            f"{name}: donor_fp32 median must be > 0 to compute percentage reduction, "
+            f"got {float(med_d)!r}",
             code="bench.gate.zero_denominator",
             path=name,
         )
-    observed_pct = 100.0 * (1.0 - med_a / med_d)
-    noise_mad = 100.0 * math.hypot(mad_a / med_d, (med_a * mad_d) / (med_d * med_d))
-    margin = observed_pct - recorded_pct
+    observed_pct_f = Fraction(100) * (med_d - med_a) / med_d
+    noise_t1 = Fraction(100) * mad_a / med_d
+    noise_t2 = Fraction(100) * med_a * mad_d / (med_d * med_d)
+    margin_f = observed_pct_f - Fraction(recorded_pct)
     return _check_positive_margin(
         name=name,
-        margin=margin,
-        noise_mad=noise_mad,
+        margin_f=margin_f,
+        noise_t1=noise_t1,
+        noise_t2=noise_t2,
         min_mad_margin=min_mad_margin,
-        detail_prefix=f"observed={observed_pct:.4f}% vs recorded={recorded_pct:.4f}%",
+        detail_prefix=(
+            f"observed={_fmt_fraction(observed_pct_f, '.4f')}% vs recorded={recorded_pct:.4f}%"
+        ),
     )
 
 
@@ -991,23 +1095,27 @@ def _eval_speedup(
     recorded_speedup: float,
     min_mad_margin: float,
 ) -> CheckResult:
-    med_d, mad_d = median_and_mad(donor_vals)
-    med_a, mad_a = median_and_mad(arah_vals)
-    if med_a <= 0.0 or med_d <= 0.0:
+    med_d, mad_d = _median_and_mad_exact(donor_vals)
+    med_a, mad_a = _median_and_mad_exact(arah_vals)
+    if med_a <= 0 or med_d <= 0:
         raise GateError(
             f"{name}: load times must be > 0 to compute speedup",
             code="bench.gate.zero_denominator",
             path=name,
         )
-    observed = med_d / med_a
-    noise_mad = math.hypot(mad_d / med_a, (med_d * mad_a) / (med_a * med_a))
-    margin = observed - recorded_speedup
+    observed_f = med_d / med_a
+    noise_t1 = mad_d / med_a
+    noise_t2 = med_d * mad_a / (med_a * med_a)
+    margin_f = observed_f - Fraction(recorded_speedup)
     return _check_positive_margin(
         name=name,
-        margin=margin,
-        noise_mad=noise_mad,
+        margin_f=margin_f,
+        noise_t1=noise_t1,
+        noise_t2=noise_t2,
         min_mad_margin=min_mad_margin,
-        detail_prefix=f"observed={observed:.4f}x vs recorded={recorded_speedup:.4f}x",
+        detail_prefix=(
+            f"observed={_fmt_fraction(observed_f, '.4f')}x vs recorded={recorded_speedup:.4f}x"
+        ),
     )
 
 
@@ -1021,6 +1129,28 @@ def _eval_additions(additions: RequiredAdditions) -> list[CheckResult]:
             margin_in_mad=None,
             detail=pass_msg if ok else fail_msg,
         )
+
+    exposure_valid_label = additions.exposure_label in ACCEPTABLE_EXPOSURE_LABELS
+    exposure_has_evidence = additions.exposure_evidence is not None and bool(
+        additions.exposure_evidence.strip()
+    )
+    exposure_ok = exposure_valid_label and (
+        additions.exposure_label != "held-out" or exposure_has_evidence
+    )
+    if not exposure_valid_label:
+        exposure_fail_msg = (
+            f"exposure label {additions.exposure_label!r} is not acceptable; "
+            f"expected one of {sorted(ACCEPTABLE_EXPOSURE_LABELS)}"
+        )
+    else:
+        exposure_fail_msg = (
+            "exposure label 'held-out' requires non-empty non-whitespace exposure_evidence"
+        )
+    exposure_pass_msg = (
+        "exposure label is 'held-out' with evidence"
+        if additions.exposure_label == "held-out"
+        else f"exposure label is {additions.exposure_label!r}"
+    )
 
     return [
         _bool_chk(
@@ -1076,12 +1206,9 @@ def _eval_additions(additions: RequiredAdditions) -> list[CheckResult]:
         ),
         _bool_chk(
             "addition.exposure_label",
-            additions.exposure_label in ACCEPTABLE_EXPOSURE_LABELS,
-            f"exposure label is {additions.exposure_label!r}",
-            (
-                f"exposure label {additions.exposure_label!r} is not acceptable; "
-                f"expected one of {sorted(ACCEPTABLE_EXPOSURE_LABELS)}"
-            ),
+            exposure_ok,
+            exposure_pass_msg,
+            exposure_fail_msg,
         ),
         _bool_chk(
             "addition.pareto_or_replica_recorded",
@@ -1135,6 +1262,13 @@ def evaluate(
         for arm in arms
         if arm.workload_digest != expected_digest
     ]
+    if (
+        baseline.remeasured_absolutes is not None
+        and baseline.remeasured_absolutes.workload_digest != expected_digest
+    ):
+        mismatched.append(
+            f"baseline.remeasured_absolutes={baseline.remeasured_absolutes.workload_digest!r}"
+        )
     if mismatched:
         raise CompositeComparisonError(
             f"refusing composite comparison: arms do not share workload_digest "
@@ -1210,49 +1344,56 @@ def evaluate(
         comparator_status = "remeasured"
         comp = results.comparator_remeasured
         for metric_name in ("disk_mb", "weight_vram_mb", "peak_vram_mb", "load_s"):
-            med_c, mad_c = median_and_mad(getattr(comp, metric_name))
-            med_a, mad_a = median_and_mad(getattr(cand, metric_name))
-            margin = med_c - med_a
-            noise_mad = math.hypot(mad_a, mad_c)
+            med_c, mad_c = _median_and_mad_exact(getattr(comp, metric_name))
+            med_a, mad_a = _median_and_mad_exact(getattr(cand, metric_name))
+            margin_f = med_c - med_a
             checks.append(
                 _check_positive_margin(
                     name=f"remeasured.{metric_name}",
-                    margin=margin,
-                    noise_mad=noise_mad,
+                    margin_f=margin_f,
+                    noise_t1=mad_a,
+                    noise_t2=mad_c,
                     min_mad_margin=min_mad_margin,
-                    detail_prefix=f"arah={med_a:.4f} vs comparator={med_c:.4f}",
+                    detail_prefix=(
+                        f"arah={_fmt_fraction(med_a, '.4f')} "
+                        f"vs comparator={_fmt_fraction(med_c, '.4f')}"
+                    ),
                 )
             )
     elif baseline.remeasured_absolutes is not None:
         comparator_status = "remeasured"
         abs_comp = baseline.remeasured_absolutes
         for metric_name in ("disk_mb", "weight_vram_mb", "peak_vram_mb", "load_s"):
-            med_c = getattr(abs_comp, metric_name)
-            med_a, mad_a = median_and_mad(getattr(cand, metric_name))
-            margin = med_c - med_a
+            med_c = Fraction(getattr(abs_comp, metric_name))
+            med_a, mad_a = _median_and_mad_exact(getattr(cand, metric_name))
+            margin_f = med_c - med_a
             checks.append(
                 _check_positive_margin(
                     name=f"remeasured.{metric_name}",
-                    margin=margin,
-                    noise_mad=mad_a,
+                    margin_f=margin_f,
+                    noise_t1=mad_a,
+                    noise_t2=Fraction(0),
                     min_mad_margin=min_mad_margin,
-                    detail_prefix=f"arah={med_a:.4f} vs comparator={med_c:.4f}",
+                    detail_prefix=(
+                        f"arah={_fmt_fraction(med_a, '.4f')} "
+                        f"vs comparator={_fmt_fraction(med_c, '.4f')}"
+                    ),
                 )
             )
 
     # (c) Fidelity is no worse than replica arm, within the noise band.
-    med_af, mad_af = median_and_mad(cand.fidelity)
-    med_rf, mad_rf = median_and_mad(replica.fidelity)
-    fid_margin = (med_af - med_rf) if results.fidelity_higher_is_better else (med_rf - med_af)
-    fid_noise = math.hypot(mad_af, mad_rf)
+    med_af, mad_af = _median_and_mad_exact(cand.fidelity)
+    med_rf, mad_rf = _median_and_mad_exact(replica.fidelity)
+    fid_margin_f = (med_af - med_rf) if results.fidelity_higher_is_better else (med_rf - med_af)
     checks.append(
         _check_non_inferiority(
             name="fidelity.vs_replica",
-            margin=fid_margin,
-            noise_mad=fid_noise,
+            margin_f=fid_margin_f,
+            noise_t1=mad_af,
+            noise_t2=mad_rf,
             min_mad_margin=min_mad_margin,
             detail_prefix=(
-                f"arah={med_af:.6g} vs replica={med_rf:.6g} "
+                f"arah={_fmt_fraction(med_af, '.6g')} vs replica={_fmt_fraction(med_rf, '.6g')} "
                 f"({'higher' if results.fidelity_higher_is_better else 'lower'}-is-better)"
             ),
         )
@@ -1335,7 +1476,7 @@ def main(
             min_mad_margin=args.min_mad_margin,
             min_repeats=args.min_repeats,
         )
-    except (OSError, GateError) as exc:
+    except (OSError, UnicodeDecodeError, GateError) as exc:
         stderr.write(f"error: {exc}\n")
         return 3
 

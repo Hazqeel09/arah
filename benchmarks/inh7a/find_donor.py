@@ -53,9 +53,20 @@ _VALID_FORMATS: frozenset[str] = frozenset({"zip", "safetensors", "unknown"})
 
 
 def _nofollow_opener(path_str: str, flags: int) -> int:
-    """Open ``path_str`` with ``O_NOFOLLOW`` when supported by the OS."""
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    return os.open(path_str, flags | nofollow)
+    """Open ``path_str`` with ``O_NOFOLLOW | O_NONBLOCK`` and require a regular file."""
+    fd = os.open(path_str, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DonorError(
+                f"refusing non-regular file: {path_str}",
+                code="donor.unsafe_format",
+                path=path_str,
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 @dataclass(frozen=True)
@@ -134,11 +145,20 @@ def sniff_format(path: Path, *, size: int | None = None) -> DonorFormat:
             path=str(path),
         )
 
-    file_size = st.st_size if size is None else size
     try:
         # buffering=0 ensures even the OS read syscall requests at most MAGIC_READ_BYTES bytes.
         with open(path, "rb", buffering=0, opener=_nofollow_opener) as f:
+            fd_st = os.fstat(f.fileno())
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise DonorError(
+                    f"refusing non-regular file: {path}",
+                    code="donor.unsafe_format",
+                    path=str(path),
+                )
+            file_size = fd_st.st_size if size is None else size
             magic = f.read(MAGIC_READ_BYTES)
+    except DonorError:
+        raise
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise DonorError(

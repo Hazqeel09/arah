@@ -36,10 +36,11 @@ import numpy as np
 import torch
 
 from arah._canonical import canonical_dumps, canonical_loads
-from arah._io import open_safetensors
+from arah._io import get_tensor, open_safetensors
 from arah.errors import ArahError, CanonicalFormError, CanonicalTypeError
 
 __all__ = [
+    "DEFAULT_ALLOWED_MODULES",
     "ArmMode",
     "ArmSpec",
     "DeviceKind",
@@ -53,6 +54,8 @@ __all__ = [
 
 DeviceKind = Literal["cpu", "cuda"]
 ArmMode = Literal["noop", "read_bytes", "safetensors", "callable"]
+
+DEFAULT_ALLOWED_MODULES: tuple[str, ...] = ("arah.", "benchmarks.inh7a.")
 
 _DECIMAL_MB: float = 1_000_000.0
 _READ_CHUNK_BYTES: int = 16 * 1024 * 1024
@@ -176,12 +179,17 @@ class ArmSpec:
         for i, f in enumerate(self.files):
             _check_nonempty_str(f, f"arm_spec.files[{i}]")
         _check_nonempty_str(self.workload_digest, "arm_spec.workload_digest")
-        if self.device not in ("cpu", "cuda"):
+        if type(self.device) is not str or self.device not in ("cpu", "cuda"):
             raise ProbeError(
                 f"arm_spec.device must be 'cpu' or 'cuda', got {self.device!r}",
                 path="arm_spec.device",
             )
-        if self.mode not in ("noop", "read_bytes", "safetensors", "callable"):
+        if type(self.mode) is not str or self.mode not in (
+            "noop",
+            "read_bytes",
+            "safetensors",
+            "callable",
+        ):
             raise ProbeError(
                 f"arm_spec.mode must be 'noop', 'read_bytes', 'safetensors', or 'callable', "
                 f"got {self.mode!r}",
@@ -278,7 +286,7 @@ class ProbeResult:
     def __post_init__(self) -> None:
         _check_nonempty_str(self.arm_name, "probe_result.arm_name")
         _check_nonempty_str(self.workload_digest, "probe_result.workload_digest")
-        if self.device not in ("cpu", "cuda"):
+        if type(self.device) is not str or self.device not in ("cpu", "cuda"):
             raise ProbeError(
                 f"probe_result.device must be 'cpu' or 'cuda', got {self.device!r}",
                 path="probe_result.device",
@@ -408,6 +416,36 @@ def _stat_regular_files(paths: Sequence[Path]) -> int:
     return total
 
 
+def _open_regular_nofollow(path_str: str, flags: int) -> int:
+    """Open ``path_str`` with ``O_NOFOLLOW | O_NONBLOCK`` and require a regular file."""
+    try:
+        fd = os.open(path_str, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ProbeError(
+                f"refusing symlink in arm files: {path_str}",
+                code="bench.probe.symlink",
+                path=path_str,
+            ) from None
+        raise ProbeError(
+            f"cannot open arm file {path_str}: {exc}",
+            code="bench.probe.io",
+            path=path_str,
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ProbeError(
+                f"arm file is not a regular file: {path_str}",
+                code="bench.probe.invalid",
+                path=path_str,
+            )
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def drop_page_cache(
     paths: Sequence[Path],
     *,
@@ -415,7 +453,8 @@ def drop_page_cache(
 ) -> tuple[bool, str, int | None, int | None]:
     """Drop ``paths`` from the OS page cache with ``posix_fadvise(POSIX_FADV_DONTNEED)``.
 
-    Returns ``(dropped, note, cached_kb_before, cached_kb_after)``. Never follows symlinks.
+    Returns ``(dropped, note, cached_kb_before, cached_kb_after)``. Never follows symlinks
+    and opens with ``O_NOFOLLOW | O_NONBLOCK`` so FIFOs/devices cannot hang.
     """
     before = read_meminfo_cached_kb(meminfo_path)
     if not paths:
@@ -428,11 +467,10 @@ def drop_page_cache(
         after = read_meminfo_cached_kb(meminfo_path)
         return False, "posix_fadvise-unavailable", before, after
 
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     errors: list[str] = []
     for path in paths:
         try:
-            fd = os.open(path, os.O_RDONLY | nofollow)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ProbeError(
@@ -462,8 +500,45 @@ def drop_page_cache(
     return True, "ok", before, after
 
 
-def _resolve_target(target: str) -> Callable[..., Any]:
+def _module_allowed(mod_name: str, allowed_modules: tuple[str, ...]) -> bool:
+    for prefix in allowed_modules:
+        base = prefix.rstrip(".")
+        if mod_name == base or mod_name.startswith(base + "."):
+            return True
+    return False
+
+
+def _normalize_allowed_modules(
+    allowed_modules: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    if allowed_modules is None:
+        return None
+    if not isinstance(allowed_modules, Sequence) or isinstance(
+        allowed_modules, str | bytes | bytearray
+    ):
+        raise ProbeError(
+            f"allowed_modules must be a sequence of module prefixes or None, "
+            f"got {type(allowed_modules).__name__}",
+            path="allowed_modules",
+        )
+    out: list[str] = []
+    for i, item in enumerate(allowed_modules):
+        out.append(_check_nonempty_str(item, f"allowed_modules[{i}]"))
+    return tuple(out)
+
+
+def _resolve_target(
+    target: str,
+    *,
+    allowed_modules: tuple[str, ...] | None = DEFAULT_ALLOWED_MODULES,
+) -> Callable[..., Any]:
     mod_name, attr_name = target.split(":", 1)
+    if allowed_modules is not None and not _module_allowed(mod_name, allowed_modules):
+        raise ProbeError(
+            f"refusing callable target {target!r}: module {mod_name!r} is outside "
+            f"allowed_modules={allowed_modules!r}",
+            code="bench.probe.import",
+        )
     try:
         mod = importlib.import_module(mod_name)
         fn = getattr(mod, attr_name)
@@ -480,18 +555,32 @@ def _resolve_target(target: str) -> Callable[..., Any]:
     return fn  # type: ignore[no-any-return]
 
 
-def _default_load(spec: ArmSpec, paths: Sequence[Path]) -> Any:
+def _default_load(
+    spec: ArmSpec,
+    paths: Sequence[Path],
+    *,
+    allow_callable: bool = False,
+    allowed_modules: tuple[str, ...] | None = DEFAULT_ALLOWED_MODULES,
+) -> Any:
     if spec.mode == "noop":
         return None
     if spec.mode == "read_bytes":
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
         total = 0
         buf = bytearray(_READ_CHUNK_BYTES)
         view = memoryview(buf)
         for path in paths:
-            with open(path, "rb", opener=lambda p, fl: os.open(p, fl | nofollow)) as f:
-                while n := f.readinto(view):
-                    total += n
+            try:
+                with open(path, "rb", opener=_open_regular_nofollow) as f:
+                    while n := f.readinto(view):
+                        total += n
+            except ProbeError:
+                raise
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ProbeError(
+                    f"cannot read arm file {path}: {exc}",
+                    code="bench.probe.io",
+                    path=str(path),
+                ) from None
         return total
     if spec.mode == "safetensors":
         tensors: dict[str, torch.Tensor] = {}
@@ -499,24 +588,46 @@ def _default_load(spec: ArmSpec, paths: Sequence[Path]) -> Any:
         def _probe_fail(where: str, msg: str) -> ProbeError:
             return ProbeError(msg, path=where)
 
-        for path in paths:
+        for i, path in enumerate(paths):
+            fd = _open_regular_nofollow(str(path), os.O_RDONLY)
+            os.close(fd)
             with open_safetensors(path, what=str(path), fail=_probe_fail) as f:
                 tensor_keys = list(f.keys())
                 for key in tensor_keys:
-                    t = f.get_tensor(key)
+                    t = get_tensor(f, key, str(path), fail=_probe_fail)
                     if spec.device == "cuda":
                         t = t.to("cuda", non_blocking=False)
-                    tensors[f"{path.name}:{key}"] = t
+                    tensors[f"{i}:{path.name}:{key}"] = t
         return tensors
+    if not allow_callable:
+        raise ProbeError(
+            "mode='callable' is disabled by default; pass allow_callable=True "
+            "(or --allow-callable on CLI) only for trusted arm specs",
+            code="bench.probe.callable_disabled",
+            path="arm_spec.mode",
+        )
     assert spec.loader is not None
-    loader = _resolve_target(spec.loader)
+    loader = _resolve_target(spec.loader, allowed_modules=allowed_modules)
     return loader(spec)
 
 
-def _default_workload(loaded: Any, spec: ArmSpec) -> Any:
+def _default_workload(
+    loaded: Any,
+    spec: ArmSpec,
+    *,
+    allow_callable: bool = False,
+    allowed_modules: tuple[str, ...] | None = DEFAULT_ALLOWED_MODULES,
+) -> Any:
     if spec.mode == "callable":
+        if not allow_callable:
+            raise ProbeError(
+                "mode='callable' is disabled by default; pass allow_callable=True "
+                "(or --allow-callable on CLI) only for trusted arm specs",
+                code="bench.probe.callable_disabled",
+                path="arm_spec.mode",
+            )
         assert spec.workload is not None
-        fn = _resolve_target(spec.workload)
+        fn = _resolve_target(spec.workload, allowed_modules=allowed_modules)
         return fn(loaded, spec)
     gen = torch.Generator(device="cpu").manual_seed(spec.seed)
     if spec.mode == "safetensors" and isinstance(loaded, dict) and loaded:
@@ -536,14 +647,43 @@ def run_probe(
     loader_fn: Callable[[ArmSpec], Any] | None = None,
     workload_fn: Callable[[Any, ArmSpec], Any] | None = None,
     meminfo_path: Path = Path("/proc/meminfo"),
+    allow_callable: bool = False,
+    allowed_modules: Sequence[str] | None = DEFAULT_ALLOWED_MODULES,
 ) -> ProbeResult:
     """Run one cold-cache measurement probe for ``arm_spec``.
 
     ``loader_fn`` and ``workload_fn`` allow in-process Python callers (such as unit tests) to
-    supply callables directly; otherwise the built-in mode or ``loader``/``workload`` targets
-    from ``arm_spec`` are used.
+    supply callables directly; otherwise the built-in mode (``"noop"``, ``"read_bytes"``,
+    ``"safetensors"``) or dynamic ``mode="callable"`` targets are used.
+
+    Trust boundary: ``mode="callable"`` imports and executes ``loader``/``workload`` targets
+    specified in ``arm_spec``. It is refused unless ``allow_callable=True`` is explicitly set,
+    and module imports are restricted to ``allowed_modules`` (defaulting to
+    ``("arah.", "benchmarks.inh7a.")``) unless explicitly overridden by the Python caller.
     """
-    spec = arm_spec if isinstance(arm_spec, ArmSpec) else ArmSpec.from_json(dict(arm_spec))
+    if isinstance(arm_spec, ArmSpec):
+        spec = arm_spec
+    elif isinstance(arm_spec, Mapping):
+        spec = ArmSpec.from_json(dict(arm_spec))
+    else:
+        raise ProbeError(
+            f"arm_spec must be ArmSpec or Mapping, got {type(arm_spec).__name__}",
+            path="arm_spec",
+        )
+    if type(allow_callable) is not bool:
+        raise ProbeError(
+            f"allow_callable must be bool, got {allow_callable!r}",
+            path="allow_callable",
+        )
+    norm_allowed = _normalize_allowed_modules(allowed_modules)
+
+    if spec.mode == "callable" and not allow_callable:
+        raise ProbeError(
+            "mode='callable' is disabled by default; pass allow_callable=True "
+            "(or --allow-callable on CLI) only for trusted arm specs",
+            code="bench.probe.callable_disabled",
+            path="arm_spec.mode",
+        )
 
     use_cuda = spec.device == "cuda"
     if use_cuda and not torch.cuda.is_available():
@@ -562,7 +702,16 @@ def run_probe(
     if use_cuda:
         torch.cuda.synchronize()
     t0 = time.perf_counter()
-    loaded = loader_fn(spec) if loader_fn is not None else _default_load(spec, paths)
+    loaded = (
+        loader_fn(spec)
+        if loader_fn is not None
+        else _default_load(
+            spec,
+            paths,
+            allow_callable=allow_callable,
+            allowed_modules=norm_allowed,
+        )
+    )
     if use_cuda:
         torch.cuda.synchronize()
     load_s = time.perf_counter() - t0
@@ -572,7 +721,12 @@ def run_probe(
     def _run_once() -> Any:
         if workload_fn is not None:
             return workload_fn(loaded, spec)
-        return _default_workload(loaded, spec)
+        return _default_workload(
+            loaded,
+            spec,
+            allow_callable=allow_callable,
+            allowed_modules=norm_allowed,
+        )
 
     for _ in range(spec.warmup_runs):
         _run_once()
@@ -613,7 +767,7 @@ def _load_arm_arg(raw: str) -> ArmSpec:
     path = Path(raw)
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ProbeError(
             f"cannot read arm spec file {path}: {exc}",
             code="bench.probe.io",
@@ -640,6 +794,15 @@ def main(
         required=True,
         help="Canonical JSON string or path to a canonical JSON file describing the arm.",
     )
+    parser.add_argument(
+        "--allow-callable",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt in to mode='callable' dynamic imports (restricted to "
+            "arah.* and benchmarks.inh7a.* modules). Use only with trusted arm specs."
+        ),
+    )
     try:
         args = parser.parse_args(list(argv) if argv is not None else None)
     except SystemExit as exc:
@@ -647,10 +810,10 @@ def main(
 
     try:
         spec = _load_arm_arg(args.arm)
-        result = run_probe(spec)
+        result = run_probe(spec, allow_callable=args.allow_callable)
         stdout.write(result.to_canonical_json() + "\n")
         return 0
-    except ProbeError as exc:
+    except (OSError, UnicodeDecodeError, ProbeError) as exc:
         stderr.write(f"error: {exc}\n")
         return 2
 
