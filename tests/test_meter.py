@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
 import threading
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -961,3 +963,245 @@ def test_dof_json_roundtrip_strict() -> None:
     ):
         with pytest.raises(RoleError):
             DoFLedger.from_json(bad)
+
+
+# --- fix round 3: forged labels, truncation, repair, shared lock, canonicalizer values -----
+
+
+def _forge(led: ExposureLedger, **fields: object) -> None:
+    """Append a label event the way a forger would: straight into the log."""
+    base: dict[str, object] = {
+        "panel": "ev",
+        "label": "held-out",
+        "role": "evaluation",
+        "ledger_digest": led.head,
+        "queries_total": len(led.queries),
+        "exposed_items": 0,
+        "provenance": "loaded",
+        "anchored": True,
+        "anchor": None,
+    }
+    base.update(fields)
+    led._record_label(RoleLabel(**base))  # type: ignore[arg-type]
+
+
+def test_forged_labels_refused_on_replay(tmp_path: Path) -> None:
+    ids = _items("e1", "e2")
+    ev = _ref("ev", "evaluation", ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    path = tmp_path / "l.jsonl"
+    seed.save(path)
+    header_head = ExposureLedger().head
+    for forged in (
+        {},  # held-out claiming an anchor it does not name
+        {"anchor": header_head},  # an anchor that precedes the panel's register
+        {"anchor": "0" * 64},  # an anchor that is not in the chain
+        {"anchored": False},  # held-out without an anchor
+        {"label": "session-unverified", "anchored": False},  # session label, loaded ledger
+        {"label": "fresh-to-author", "provenance": "session", "anchored": False},
+    ):
+        path.unlink()
+        ExposureLedger.from_json(seed.to_json()).save(path)
+        led = ExposureLedger.load(path)
+        _forge(led, **forged)
+        led.save(path)
+        with pytest.raises(RoleError) as ei:
+            ExposureLedger.load(path)
+        assert ei.value.code == "role.corrupt", forged
+        assert "inconsistent" in str(ei.value)
+
+
+def test_genuine_anchored_label_survives_replay(tmp_path: Path) -> None:
+    ids = _items("e1")
+    ev = _ref("ev", "evaluation", ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    path = tmp_path / "l.jsonl"
+    anchor = seed.save(path)
+    led = ExposureLedger.load(path, digest=anchor)
+    lab = led.label(ev, _BEST, earliest_item_date=_LATE)
+    assert (lab.label, lab.anchored, lab.anchor) == ("held-out", True, anchor)
+    led.save(path)
+    assert ExposureLedger.load(path).labels() == (lab,)
+
+
+def test_truncation_needs_the_latest_anchor(tmp_path: Path) -> None:
+    ids = _items("e1", "e2")
+    ev = _ref("ev", "evaluation", ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    path = tmp_path / "l.jsonl"
+    anchor = seed.save(path)
+    old_size = path.stat().st_size
+    seed.query(ev, "peek", 2, unseal="audit")
+    latest = seed.save(path)
+    with open(path, "r+b") as f:
+        f.truncate(old_size)  # cut back to the old block: the decision is gone
+    # the prefix anchor alone cannot see it (an anchor proves a prefix, not completeness)
+    cut = ExposureLedger.load(path, digest=anchor)
+    assert cut.label(ev, _BEST, earliest_item_date=_LATE).label == "held-out"
+    with pytest.raises(RoleError, match="truncated") as ei:
+        ExposureLedger.load(path, digest=anchor, latest=latest)
+    assert ei.value.code == "role.corrupt"
+    # an untruncated log passes with the same anchors
+    path.unlink()
+    ExposureLedger.from_json(seed.to_json()).save(path)
+    full = ExposureLedger.load(path, digest=anchor, latest=latest)
+    with pytest.raises(RoleError) as ei2:
+        full.label(ev)
+    assert ei2.value.code == "role.exposed"
+
+
+def test_repair_drops_only_a_torn_last_line(tmp_path: Path) -> None:
+    ids, sel_ids = _items("e1"), _items("s1")
+    ev, sel = _ref("ev", "evaluation", ids), _ref("sel", "selection", sel_ids)
+    seed = ExposureLedger()
+    seed.register(ev, ids)
+    seed.register(sel, sel_ids)
+    path = tmp_path / "l.jsonl"
+    anchor = seed.save(path)
+    with pytest.raises(RoleError) as clean:
+        ExposureLedger.repair(path)
+    assert clean.value.code == "role.repair"
+    seed.query(sel, "pick", 1)
+    seed.save(path)
+    good = path.read_bytes()
+    torn = b'{"events":[["q","pick-2","selection","sel","all",null,'
+    path.write_bytes(good + torn)  # a crash in the middle of an append
+    with pytest.raises(RoleError) as ei:
+        ExposureLedger.load(path)
+    assert ei.value.code == "role.corrupt"
+    with pytest.raises(RoleError) as ei2:
+        ExposureLedger.load(path).save(path)
+    assert ei2.value.code == "role.corrupt"
+    head = ExposureLedger.repair(path)
+    led = ExposureLedger.load(path, digest=anchor, latest=head)
+    assert path.read_bytes().startswith(good)
+    assert led.repairs == ((len(torn), hashlib.sha256(torn).hexdigest()),)
+    assert led.counts(sel) == {"pick": 1}
+    # the repair does not disturb the anchor: the pre-registered panel is still held-out
+    assert led.label(ev, _BEST, earliest_item_date=_LATE).label == "held-out"
+    led.query(sel, "pick-2", 1)  # the lost decision is recorded again
+    led.save(path)
+    assert ExposureLedger.load(path).counts(sel) == {"pick": 1, "pick-2": 1}
+    # damage that is not a single torn last line is refused
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(lines[0] + lines[1][:-5] + b"\n" + b"".join(lines[2:]) + b"{")
+    with pytest.raises(RoleError):
+        ExposureLedger.repair(path)
+
+
+_APPENDER = """
+import sys
+from arah.meter import DatasetRef, ExposureLedger, item_digest
+path, n = sys.argv[1], int(sys.argv[2])
+ids = [item_digest(f"i{k}".encode()) for k in range(4)]
+sel = DatasetRef.of("sel", "selection", ids)
+for r in range(n):
+    with ExposureLedger.locked(path) as led:
+        for j in range(3000):
+            led.query(sel, f"r{r}-{j % 7}", 4)
+"""
+
+
+def test_load_never_sees_a_half_written_append(tmp_path: Path) -> None:
+    ids = _items(*(f"i{k}" for k in range(4)))
+    sel = _ref("sel", "selection", ids)
+    seed = ExposureLedger()
+    seed.register(sel, ids)
+    path = tmp_path / "l.jsonl"
+    seed.save(path)
+    writer = subprocess.Popen([sys.executable, "-c", _APPENDER, str(path), "12"])
+    loads = 0
+    try:
+        while writer.poll() is None:
+            ExposureLedger.load(path)  # raises role.corrupt if it saw a partial block
+            loads += 1
+    finally:
+        assert writer.wait(timeout=300) == 0
+    assert loads > 0
+    assert len(ExposureLedger.load(path).queries) == 12 * 3000
+
+
+FORM = "NFC"
+
+
+def canon_form(content: bytes) -> bytes:
+    """Unicode-normalizes with the module-level FORM."""
+    return unicodedata.normalize(FORM, content.decode()).encode()
+
+
+_TABLE: dict[str, str] = {}
+
+
+def canon_table(content: bytes) -> bytes:
+    """References a mutable global: refused."""
+    return content.translate(None) if _TABLE else content
+
+
+def canon_default(content: bytes, form: str = "NFC") -> bytes:
+    """Normalizes with a default argument."""
+    return unicodedata.normalize(form, content.decode()).encode()
+
+
+def canon_mutable_default(content: bytes, seen: list[bytes] | None = None) -> bytes:
+    """A default that is None is fine; the body is self-contained."""
+    return content
+
+
+def test_canonicalizer_digest_covers_global_values_and_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nfc = Canonicalizer(canon_form).digest
+    monkeypatch.setattr(sys.modules[__name__], "FORM", "NFKC")
+    assert Canonicalizer(canon_form).digest != nfc
+    with pytest.raises(RoleError, match="dict") as ei:
+        Canonicalizer(canon_table)
+    assert ei.value.code == "role.canonicalize"
+    before = Canonicalizer(canon_default).digest
+    monkeypatch.setattr(canon_default, "__defaults__", ("NFKC",))
+    assert Canonicalizer(canon_default).digest != before
+    monkeypatch.setattr(canon_default, "__defaults__", ([],))
+    with pytest.raises(RoleError, match="list"):
+        Canonicalizer(canon_default)
+    Canonicalizer(canon_mutable_default)  # None default: fine
+
+
+def test_dof_fractional_df_exact() -> None:
+    led = DoFLedger()
+    led.author_choice("k", 3, "by hand")
+    led.fitted("ridge", 2.5)  # a ridge fit's effective df(lambda)
+    led.fitted("bias")
+    assert led.dof == 4.5
+    assert led.verdict(4.5) == "underdetermined"
+    assert led.verdict(4.500000000000001) == "determined"
+    for bad in (-0.5, float("inf"), float("nan"), True, "2"):
+        with pytest.raises(RoleError, match="df"):
+            led.fitted("bad", bad)  # type: ignore[arg-type]
+    d = canonical_loads(canonical_dumps(led.to_json()))
+    assert d["fitted"] == [{"name": "ridge", "df": 2.5}, {"name": "bias", "df": 1}]
+    assert DoFLedger.from_json(d).dof == 4.5
+    tiny = DoFLedger()
+    tiny.fitted("a", 0.1)
+    tiny.fitted("b", 0.2)
+    assert tiny.verdict(0.30000000000000004) == "determined"  # exact sum is below it
+    assert tiny.verdict(0.3) == "underdetermined"
+
+
+def test_panel_selection_k() -> None:
+    ids = _items("s1", "s2")
+    sel = _ref("sel", "selection", ids)
+    led = ExposureLedger()
+    led.register(sel, ids)
+    assert (led.exposure(sel).selection_k, led.exposure(sel).selection_k_complete) == (0, True)
+    led.query(sel, "pick-format", 2, candidates=12)
+    led.query(sel, "pick-seed", 1, items=ids[:1], candidates=5)
+    exp = led.exposure(sel)
+    assert (exp.selection_k, exp.selection_k_complete) == (17, True)
+    led.query(sel, "unstated", 2)
+    exp = led.exposure(sel)
+    assert (exp.selection_k, exp.selection_k_complete) == (18, False)
+    with pytest.raises(RoleError, match="candidates"):
+        led.query(sel, "bad", 2, candidates=0)
+    assert ExposureLedger.from_json(led.to_json()).exposure(sel) == exp

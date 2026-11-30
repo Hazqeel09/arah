@@ -47,6 +47,7 @@ import builtins
 import fcntl
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
@@ -58,6 +59,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, Protocol, get_args
 
@@ -438,7 +440,31 @@ def _all_names(code: types.CodeType) -> list[str]:
     return names
 
 
-def _global_qualname(fn: Callable[..., Any], name: str) -> str:
+def _value_fingerprint(value: object, what: str) -> Any:
+    """A canonical fingerprint of an immutable value a canonicalizer depends on (a global it
+    reads or a default argument); mutable values are refused, since they can change after
+    the digest is taken."""
+    if value is None or type(value) in (bool, int, str):
+        return [type(value).__name__, value]
+    if type(value) is float:
+        return ["float", value.hex()]
+    if type(value) is bytes:
+        return ["bytes", value.hex()]
+    if type(value) is tuple:
+        return ["tuple", [_value_fingerprint(v, what) for v in value]]
+    if type(value) is frozenset:
+        return ["frozenset", sorted(canonical_dumps(_value_fingerprint(v, what)) for v in value)]
+    if isinstance(value, re.Pattern):
+        return ["re", _value_fingerprint(value.pattern, what), value.flags]
+    raise RoleError(
+        f"canonicalizer {what} is a {type(value).__name__}, which can change after the "
+        "ledger records the canonicalizer's digest; use an immutable value (str, int, float, "
+        "bytes, bool, None, tuple, frozenset or a compiled regex) or a constant in the body",
+        code="role.canonicalize",
+    )
+
+
+def _global_ref(fn: Callable[..., Any], name: str) -> Any:
     g = getattr(fn, "__globals__", {})
     if name in g:
         obj = g[name]
@@ -448,11 +474,12 @@ def _global_qualname(fn: Callable[..., Any], name: str) -> str:
         return name  # an attribute name (``loads`` in ``json.loads``) or an unbound name
     if isinstance(obj, types.ModuleType):
         return f"module:{obj.__name__}"
-    module = getattr(obj, "__module__", None)
-    qual = getattr(obj, "__qualname__", None)
-    if isinstance(module, str) and isinstance(qual, str):
-        return f"{module}.{qual}"
-    return f"{name}:{type(obj).__module__}.{type(obj).__qualname__}"
+    if callable(obj):
+        module = getattr(obj, "__module__", None)
+        qual = getattr(obj, "__qualname__", None)
+        if isinstance(module, str) and isinstance(qual, str):
+            return f"{module}.{qual}"
+    return [name, _value_fingerprint(obj, f"global {name!r}")]
 
 
 @dataclass(frozen=True)
@@ -462,12 +489,15 @@ class Canonicalizer:
 
     The ledger records ``name`` (the function's module and qualified name) and ``digest``,
     and a ledger file is only loaded with the same canonicalizer. The digest covers the
-    function's source text, its constants (``co_consts``, nested functions included) and the
-    qualified names of the globals it references (``co_names``). It does **not** cover the
-    code of helpers it calls: editing a helper changes item identity without changing the
-    digest. Canonicalizers must therefore be self-contained (standard-library calls are
-    fine). The function must be a named module-level or class-level function whose source
-    is available.
+    function's source text, its constants (``co_consts``, nested functions included), its
+    default arguments, and every global it references (``co_names``): modules and callables
+    by qualified name, immutable values (str, int, float, bytes, bool, None, tuples,
+    frozensets, compiled regexes) by value. A canonicalizer that references a mutable global
+    value (a dict, list or set) or has a mutable default is refused, because the value could
+    change after the digest is taken. The digest does **not** cover the code of helpers it
+    calls: editing a helper changes item identity without changing the digest.
+    Canonicalizers must therefore be self-contained (standard-library calls are fine). The
+    function must be a named module-level or class-level function whose source is available.
     """
 
     fn: Callable[[bytes], bytes]
@@ -503,8 +533,15 @@ class Canonicalizer:
                 "ledger cannot record its digest",
                 code="role.canonicalize",
             ) from None
-        refs = sorted({_global_qualname(fn, n) for n in _all_names(code)})
-        digest = canonical_digest(["arah-canonicalizer-v1", source, _code_fingerprint(code), refs])
+        refs = sorted({canonical_dumps(_global_ref(fn, n)) for n in _all_names(code)})
+        defaults = _value_fingerprint(getattr(fn, "__defaults__", None), "default arguments")
+        kwdefaults = getattr(fn, "__kwdefaults__", None) or {}
+        kw = sorted(
+            [k, _value_fingerprint(v, f"keyword default {k!r}")] for k, v in kwdefaults.items()
+        )
+        digest = canonical_digest(
+            ["arah-canonicalizer-v2", source, _code_fingerprint(code), refs, defaults, kw]
+        )
         object.__setattr__(self, "name", f"{module}.{qual}")
         object.__setattr__(self, "digest", digest)
 
@@ -532,6 +569,7 @@ class Query:
     panel: str
     items: frozenset[str]
     unseal: str | None = None
+    candidates: int | None = None
 
 
 @dataclass(frozen=True)
@@ -541,6 +579,11 @@ class PanelExposure:
     ``exposed_items`` of its ``n`` items were read by at least one decision; ``queries`` is
     the number of decision queries that read any of its items; ``max_item_queries`` is the
     most queries any one of its items received; ``decisions`` are the decision ids, sorted.
+
+    ``selection_k`` is the number of candidates compared on its items: the sum, over those
+    queries, of the ``candidates`` each decision chose among (a query that did not say counts
+    as one candidate, so the value is then a lower bound and ``selection_k_complete`` is
+    False). A best-of-K number reported on this panel is to be deflated with this K.
     """
 
     panel: str
@@ -549,6 +592,8 @@ class PanelExposure:
     queries: int
     max_item_queries: int
     decisions: tuple[str, ...]
+    selection_k: int = 0
+    selection_k_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -558,10 +603,16 @@ class RoleLabel:
     ``label`` is ``held-out``, ``fresh-to-author`` or ``session-unverified``. The record
     binds the ledger state it was issued against: ``ledger_digest`` (the head of the hash
     chain just before the label), ``queries_total`` (all queries recorded then), the panel's
-    ``exposed_items`` then (always 0 for an issued label), the ledger's ``provenance`` and
+    ``exposed_items`` then (always 0 for an issued label), the ledger's ``provenance``,
     whether the panel was ``anchored`` (registered inside the anchored prefix, before every
-    decision). ``retracted`` turns true, with the decision ids in ``retracted_by``, once a
-    later decision query reads any item of the panel.
+    decision) and the ``anchor`` head that prefix ends at (None unless anchored).
+    ``retracted`` turns true, with the decision ids in ``retracted_by``, once a later
+    decision query reads any item of the panel.
+
+    A label read back from a log is checked against the chain (see
+    :meth:`ExposureLedger.load`), but it is a record, not an authority: the anchor that made
+    it ``held-out`` is a head of the log itself. To rely on ``held-out``, label again on a
+    ledger loaded with your own recorded anchor.
     """
 
     panel: str
@@ -572,6 +623,7 @@ class RoleLabel:
     exposed_items: int
     provenance: Provenance
     anchored: bool
+    anchor: str | None = None
     retracted: bool = False
     retracted_by: tuple[str, ...] = ()
 
@@ -617,15 +669,16 @@ def _real(path: str | os.PathLike[str]) -> Path:
 
 
 @contextmanager
-def _flock(path: Path) -> Iterator[None]:
-    """Hold an exclusive ``fcntl.flock`` on ``<realpath>.lock`` (the single-writer lock)."""
+def _flock(path: Path, *, shared: bool = False) -> Iterator[None]:
+    """Hold ``fcntl.flock`` on ``<realpath>.lock``: exclusive for writers (one at a time),
+    shared for readers (so a reader never sees a half-written append)."""
     lock = path.with_name(path.name + ".lock")
     try:
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
     except OSError as e:
         raise _io_error(lock, "create the lock of", e) from None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)  # closing the descriptor releases the flock
@@ -650,7 +703,7 @@ _HEADER_MAX = 4096
 _EVENT_FIELDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "items": ("i", ("digest", "items")),
     "register": ("r", ("ref",)),
-    "query": ("q", ("decision", "kind", "panel", "items", "unseal")),
+    "query": ("q", ("decision", "kind", "panel", "items", "unseal", "candidates")),
     "label": (
         "l",
         (
@@ -662,8 +715,10 @@ _EVENT_FIELDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "exposed_items",
             "provenance",
             "anchored",
+            "anchor",
         ),
     ),
+    "repair": ("x", ("dropped_bytes", "dropped_digest")),
 }
 _EVENT_CODES = {code: (op, fields) for op, (code, fields) in _EVENT_FIELDS.items()}
 
@@ -703,7 +758,9 @@ def _tail_head(path: Path) -> str:
         raise _io_error(path, "read", e) from None
     if m is None:
         raise _corrupt(
-            path, "the last line is not a complete block (an interrupted or foreign append)"
+            path,
+            "the last line is not a complete block (an interrupted or foreign append); "
+            "ExposureLedger.repair(path) drops an incomplete last line and records it",
         )
     return m.group(1).decode("ascii")
 
@@ -790,6 +847,9 @@ class ExposureLedger:
         self._head = hashlib.sha256(self._header).hexdigest()
         self._provenance: Provenance = "session"
         self._anchor_events: int | None = None  # events inside the anchored prefix
+        self._anchor: str | None = None
+        self._heads = bytearray(bytes.fromhex(self._head))  # head after 0, 1, ... events
+        self._repairs: list[tuple[int, str]] = []
         self._bases: dict[Path, tuple[str, int]] = {}  # per file: (head, events) last synced
         self._held: Path | None = None
         self._lock = threading.RLock()
@@ -836,6 +896,7 @@ class ExposureLedger:
         enc = _encode_event(event)
         self._encs.append(enc)
         self._head = _chain(self._head, enc)
+        self._heads += bytes.fromhex(self._head)
 
     def _intern(self, items: frozenset[str]) -> str:
         key = items_digest(items)
@@ -898,7 +959,9 @@ class ExposureLedger:
         return seen[1]
 
     @staticmethod
-    def _check_query_fields(decision: object, kind: object, unseal: object) -> None:
+    def _check_query_fields(
+        decision: object, kind: object, unseal: object, candidates: object
+    ) -> None:
         _check_name(decision, "decision")
         if kind not in DECISION_KINDS:
             raise RoleError(
@@ -907,6 +970,12 @@ class ExposureLedger:
             )
         if unseal is not None:
             _check_name(unseal, "unseal reason")
+        if candidates is not None and (type(candidates) is not int or candidates < 1):
+            raise RoleError(
+                f"candidates must be a positive int (how many candidates the decision chose "
+                f"among), got {candidates!r}",
+                code="role.query",
+            )
 
     def query(
         self,
@@ -917,6 +986,7 @@ class ExposureLedger:
         kind: DecisionKind = "selection",
         items: Iterable[str] | None = None,
         unseal: str | None = None,
+        candidates: int | None = None,
     ) -> None:
         """Record that ``decision`` read ``n_items`` items of ``ref``.
 
@@ -928,7 +998,7 @@ class ExposureLedger:
         (code ``role.sealed``) unless ``unseal`` gives the reason, which is recorded; that
         query exposes the items and retracts every label issued on those panels.
         """
-        self._check_query_fields(decision, kind, unseal)
+        self._check_query_fields(decision, kind, unseal, candidates)
         if type(n_items) is not int or n_items < 1:
             raise RoleError(f"n_items must be a positive int, got {n_items!r}")
         with self._lock:
@@ -956,7 +1026,7 @@ class ExposureLedger:
                         f"{ref.name!r}",
                         code="role.query",
                     )
-            self._query(ref, decision, kind, read, unseal)
+            self._query(ref, decision, kind, read, unseal, candidates)
 
     def _query(
         self,
@@ -965,6 +1035,7 @@ class ExposureLedger:
         kind: DecisionKind,
         read: frozenset[str],
         unseal: str | None,
+        candidates: int | None,
     ) -> None:
         sealed = sorted(
             name
@@ -985,7 +1056,7 @@ class ExposureLedger:
         read = self._sets[key]  # share one frozenset per distinct item list
         if self._first_query is None:
             self._first_query = len(self._encs)
-        self._queries.append(Query(decision, kind, ref.name, read, unseal))
+        self._queries.append(Query(decision, kind, ref.name, read, unseal, candidates))
         self._query_keys.append(key)
         self._set_queries[key] += 1
         self._emit(
@@ -996,6 +1067,7 @@ class ExposureLedger:
                 "panel": ref.name,
                 "items": "all" if whole else key,
                 "unseal": unseal,
+                "candidates": candidates,
             }
         )
 
@@ -1025,6 +1097,12 @@ class ExposureLedger:
                     for item in self._sets[key] & panel:
                         per_item[item] += n
             counts = self.counts(ref)
+            touches = self._touching(panel)
+            k, complete = 0, True
+            for q, key in zip(self._queries, self._query_keys, strict=True):
+                if touches[key]:
+                    k += 1 if q.candidates is None else q.candidates
+                    complete = complete and q.candidates is not None
             return PanelExposure(
                 panel=ref.name,
                 n=ref.n,
@@ -1032,6 +1110,8 @@ class ExposureLedger:
                 queries=sum(counts.values()),
                 max_item_queries=max(per_item.values(), default=0),
                 decisions=tuple(counts),
+                selection_k=k,
+                selection_k_complete=complete,
             )
 
     def _current(self, rec: _LabelRecord) -> RoleLabel:
@@ -1152,6 +1232,7 @@ class ExposureLedger:
                 exposed_items=0,
                 provenance=self._provenance,
                 anchored=anchored,
+                anchor=self._anchor if anchored else None,
             )
             self._record_label(result)
             return result
@@ -1169,6 +1250,7 @@ class ExposureLedger:
                 "exposed_items": lab.exposed_items,
                 "provenance": lab.provenance,
                 "anchored": lab.anchored,
+                "anchor": lab.anchor,
             }
         )
 
@@ -1196,9 +1278,11 @@ class ExposureLedger:
             self._register(ref)
         elif op == "query":
             d = _exact_keys(
-                e, {"op", "decision", "kind", "panel", "items", "unseal"}, "a query event"
+                e,
+                {"op", "decision", "kind", "panel", "items", "unseal", "candidates"},
+                "a query event",
             )
-            self._check_query_fields(d["decision"], d["kind"], d["unseal"])
+            self._check_query_fields(d["decision"], d["kind"], d["unseal"], d["candidates"])
             name = d["panel"]
             if not isinstance(name, str) or name not in self._panels:
                 raise RoleError(f"query of unknown panel {name!r}")
@@ -1212,38 +1296,72 @@ class ExposureLedger:
                     raise RoleError(f"a query reads items outside panel {name!r}")
             else:
                 raise RoleError(f"a query names unknown items {key!r}")
-            self._query(ref, d["decision"], d["kind"], read, d["unseal"])
+            self._query(ref, d["decision"], d["kind"], read, d["unseal"], d["candidates"])
         elif op == "label":
             self._replay_label(e)
+        elif op == "repair":
+            d = _exact_keys(e, {"op", "dropped_bytes", "dropped_digest"}, "a repair event")
+            if type(d["dropped_bytes"]) is not int or d["dropped_bytes"] < 1:
+                raise RoleError("a repair event must record a positive dropped_bytes")
+            _check_hex(d["dropped_digest"], "repair dropped_digest")
+            self._record_repair(d["dropped_bytes"], d["dropped_digest"])
         else:
             raise RoleError(f"unknown exposure ledger event {e!r}")
 
+    def _record_repair(self, dropped_bytes: int, dropped_digest: str) -> None:
+        self._repairs.append((dropped_bytes, dropped_digest))
+        self._emit(
+            {"op": "repair", "dropped_bytes": dropped_bytes, "dropped_digest": dropped_digest}
+        )
+
+    def _head_index(self, digest: str) -> int | None:
+        """The number of events after which the chain head was ``digest``, if it was."""
+        target = bytes.fromhex(digest)
+        at = self._heads.find(target)
+        while at >= 0 and at % 32:
+            at = self._heads.find(target, at + 1)
+        return None if at < 0 else at // 32
+
     def _replay_label(self, e: object) -> None:
-        keys = {
-            "op",
-            "panel",
-            "label",
-            "role",
-            "ledger_digest",
-            "queries_total",
-            "exposed_items",
-            "provenance",
-            "anchored",
-        }
-        d = _exact_keys(e, keys, "a label event")
+        """Check a stored label against what the chain says it could have been: a mismatch
+        is a forged or edited label (code ``role.corrupt``)."""
+        d = _exact_keys(e, {"op", *_EVENT_FIELDS["label"][1]}, "a label event")
         name = _check_name(d["panel"], "label panel")
+
+        def forged(why: str) -> RoleError:
+            return RoleError(
+                f"label event for {name!r} is inconsistent: {why}", code="role.corrupt"
+            )
+
         if name not in self._panels or self._panels[name][0].role != d["role"]:
-            raise RoleError(f"label of unknown panel {name!r} or with the wrong role")
+            raise forged("unknown panel or wrong role")
         if d["label"] not in _LABELS or d["provenance"] not in _PROVENANCES:
-            raise RoleError(f"label event has an unknown label or provenance: {d!r}")
+            raise forged(f"unknown label or provenance: {d!r}")
         if type(d["queries_total"]) is not int or d["queries_total"] != len(self._queries):
-            raise RoleError("label event queries_total does not match its place in the log")
+            raise forged("queries_total does not match its place in the log")
         if type(d["exposed_items"]) is not int or d["exposed_items"] != 0:
-            raise RoleError("label event records exposed items; such a label is never issued")
+            raise forged("it records exposed items; such a label is never issued")
+        if self.exposure(self._panels[name][0]).exposed_items:
+            raise forged("its panel had exposed items when it was issued")
         if d["ledger_digest"] != self._head:
-            raise RoleError("label event ledger_digest is not the chain head before it")
+            raise forged("ledger_digest is not the chain head before it")
         if type(d["anchored"]) is not bool:
-            raise RoleError("label event anchored must be a bool")
+            raise forged("anchored must be a bool")
+        if (d["label"] == "session-unverified") != (d["provenance"] == "session"):
+            raise forged("session-unverified is given exactly by session ledgers")
+        if d["label"] == "held-out" and not d["anchored"]:
+            raise forged("held-out requires an anchored panel")
+        if d["anchored"]:
+            if d["provenance"] != "loaded" or not isinstance(d["anchor"], str):
+                raise forged("an anchored label needs a loaded ledger and its anchor")
+            a = self._head_index(_check_hex(d["anchor"], "label anchor"))
+            at = self._registered_at[name]
+            if a is None:
+                raise forged("its anchor is not a head of the chain before it")
+            if at >= a or (self._first_query is not None and at >= self._first_query):
+                raise forged("the panel is not registered inside the anchor, before every decision")
+        elif d["anchor"] is not None:
+            raise forged("an unanchored label records an anchor")
         self._record_label(
             RoleLabel(
                 panel=name,
@@ -1254,6 +1372,7 @@ class ExposureLedger:
                 exposed_items=0,
                 provenance=d["provenance"],
                 anchored=d["anchored"],
+                anchor=d["anchor"],
             )
         )
 
@@ -1310,24 +1429,50 @@ class ExposureLedger:
         *,
         canonicalize: Canonicalizer | Callable[[bytes], bytes] | None = None,
         digest: str | None = None,
+        latest: str | None = None,
     ) -> ExposureLedger:
-        """Read the hash-chained log at ``path`` (``provenance = "loaded"``), streaming it.
+        """Read the hash-chained log at ``path`` (``provenance = "loaded"``), streaming it
+        under a shared lock (a concurrent writer's append is never seen half-written).
 
         Every line must be canonical JSON, and every block's ``prev`` must be the chain head
-        after the events before it; a broken chain, an invalid event or an incomplete last
-        line is refused (code ``role.corrupt``). ``canonicalize`` must match the one recorded.
+        after the events before it; a broken chain, an invalid or inconsistent event (a
+        stored label is re-checked against the chain) or an incomplete last line is refused
+        (code ``role.corrupt``; see :meth:`repair` for the last case). ``canonicalize`` must
+        match the one recorded.
 
         ``digest`` is the anchor: a chain head recorded outside the ledger before the first
         decision (for example the value :meth:`save` returned, kept in a store manifest or
         a recipe). It must be the head after some event of the chain (else ``role.corrupt``);
         panels registered inside that prefix, before every decision, can be ``held-out``.
+
+        An anchor proves a *prefix*, not completeness: a file cut back to an older block
+        still contains the anchor, and the decisions after the cut are gone. ``latest`` is
+        the tail anchor that detects this: a head recorded after the last decision (the
+        value of the last :meth:`save`); it must be in the chain, else ``role.corrupt``.
         """
         p = _real(path)
+        with _flock(p, shared=True):
+            return cls._load(p, canonicalize=canonicalize, digest=digest, latest=latest)
+
+    @classmethod
+    def _load(
+        cls,
+        p: Path,
+        *,
+        canonicalize: Canonicalizer | Callable[[bytes], bytes] | None,
+        digest: str | None,
+        latest: str | None,
+        data: bytes | None = None,
+    ) -> ExposureLedger:
+        """:meth:`load` without taking the lock (the caller holds it); reads ``data``
+        instead of the file when given."""
         if digest is not None:
             _check_hex(digest, "digest")
+        if latest is not None:
+            _check_hex(latest, "latest")
         led = cls(canonicalize=canonicalize)
         try:
-            f = open(p, "rb")  # noqa: SIM115 (closed below; streamed line by line)
+            f = io.BytesIO(data) if data is not None else open(p, "rb")  # noqa: SIM115
         except FileNotFoundError:
             raise RoleError(
                 f"exposure ledger file {str(p)!r} does not exist",
@@ -1339,23 +1484,87 @@ class ExposureLedger:
             raise _io_error(p, "read", e) from None
         with f:
             try:
-                header = f.readline()
-                led._load_header(p, header)
-                anchor = 0 if digest == led._head else None
+                led._load_header(p, f.readline())
                 for n, raw in enumerate(f, start=2):
-                    found = led._load_block(p, n, raw, None if anchor is not None else digest)
-                    if found is not None:
-                        anchor = found
+                    led._load_block(p, n, raw)
             except OSError as e:
                 raise _io_error(p, "read", e) from None
+        anchor = None if digest is None else led._head_index(digest)
         if digest is not None and anchor is None:
             raise _corrupt(
                 p, f"the anchor digest {digest} is not the head of any prefix of the chain"
             )
+        if latest is not None and led._head_index(latest) is None:
+            raise _corrupt(
+                p,
+                f"the latest head {latest} is not in the chain: the log was truncated or "
+                "rewritten after it was recorded",
+            )
         led._provenance = "loaded"
         led._anchor_events = anchor
+        led._anchor = digest
         led._bases[p] = (led._head, len(led._encs))
         return led
+
+    @property
+    def repairs(self) -> tuple[tuple[int, str], ...]:
+        """``(dropped_bytes, dropped_digest)`` of every :meth:`repair` in the log."""
+        with self._lock:
+            return tuple(self._repairs)
+
+    @classmethod
+    def repair(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        canonicalize: Canonicalizer | Callable[[bytes], bytes] | None = None,
+    ) -> str:
+        """Drop an incomplete last line left by an interrupted append, and return the new head.
+
+        Only a final fragment that does not end in ``}\\n`` and holds no other line break is
+        dropped; everything before it must load cleanly. A ``repair`` event recording the
+        dropped byte count and sha256 is appended, and the file is replaced atomically under
+        the writer lock. Anything else (nothing torn, a torn header, damage earlier in the
+        file) is refused (code ``role.repair`` or ``role.corrupt``).
+
+        The events in the dropped fragment are lost: a decision whose save was interrupted
+        must be recorded again. The repair event changes nothing before it, so a panel
+        anchored before the repair keeps its anchor.
+        """
+        p = _real(path)
+        with _flock(p):
+            try:
+                data = p.read_bytes()
+            except OSError as e:
+                raise _io_error(p, "read", e) from None
+            if data.endswith(b"}\n"):
+                raise RoleError(
+                    f"exposure ledger file {str(p)!r} has no incomplete last line to repair",
+                    code="role.repair",
+                    path=str(p),
+                )
+            cut = data.rfind(b"}\n") + 2
+            torn = data[cut:]
+            if cut < 2 or b"\n" in torn:
+                raise RoleError(
+                    f"exposure ledger file {str(p)!r} does not end in one incomplete line "
+                    "after a complete header; repair only drops an interrupted append",
+                    code="role.repair",
+                    path=str(p),
+                )
+            led = cls._load(p, canonicalize=canonicalize, digest=None, latest=None, data=data[:cut])
+            prev = led._head
+            led._record_repair(len(torn), hashlib.sha256(torn).hexdigest())
+            new = data[:cut] + _block_line(prev, led._encs[-1:], led._head)
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp")
+            try:
+                write_bytes(tmp, new)
+                os.replace(tmp, p)
+                fsync_dir(p.parent)
+            except OSError as e:
+                tmp.unlink(missing_ok=True)
+                raise _io_error(p, "write", e) from None
+            return led._head
 
     def _load_header(self, p: Path, raw: bytes) -> None:
         if not raw.endswith(b"\n"):
@@ -1369,9 +1578,8 @@ class ExposureLedger:
             raise _corrupt(p, f"unknown format {d['format']!r}")
         self._check_spec(d["canonicalize"])
 
-    def _load_block(self, p: Path, n: int, raw: bytes, anchor: str | None) -> int | None:
-        """Replay one block line; return the event count at which the chain head equals
-        ``anchor``, if it does inside this block."""
+    def _load_block(self, p: Path, n: int, raw: bytes) -> None:
+        """Replay one block line."""
         if not raw.endswith(b"\n"):
             raise _corrupt(p, f"line {n} is incomplete (an interrupted append)")
         try:
@@ -1385,19 +1593,16 @@ class ExposureLedger:
         events = doc["events"]
         if not isinstance(events, list) or not events:
             raise _corrupt(p, f"line {n} has no events")
-        prev, before, found = self._head, len(self._encs), None
+        prev, before = self._head, len(self._encs)
         for arr in events:
             try:
                 self._apply(_decode_event(arr))
             except RoleError as e:
                 raise _corrupt(p, f"line {n}: {e}") from None
-            if found is None and anchor is not None and self._head == anchor:
-                found = len(self._encs)
         if _block_line(prev, self._encs[before:], self._head) != raw:
             raise _corrupt(
                 p, f"line {n} is not in canonical form or its head is not its chain head"
             )
-        return found
 
     def save(self, path: str | os.PathLike[str]) -> str:
         """Write the new events to ``path`` under the single-writer lock and return the head.
@@ -1461,12 +1666,13 @@ class ExposureLedger:
         *,
         canonicalize: Canonicalizer | Callable[[bytes], bytes] | None = None,
         digest: str | None = None,
+        latest: str | None = None,
     ) -> Iterator[ExposureLedger]:
         """Hold the single-writer lock on ``path``, :meth:`load` it, yield the ledger, and
         save it when the block exits normally (nothing is saved on an exception)."""
         p = _real(path)
         with _flock(p):
-            led = cls.load(p, canonicalize=canonicalize, digest=digest)
+            led = cls._load(p, canonicalize=canonicalize, digest=digest, latest=latest)
             led._held = p
             try:
                 yield led
@@ -1481,6 +1687,10 @@ class ExposureLedger:
 class DoFLedger:
     """Counts the free constants of a configuration: typed author choices and fitted values.
 
+    Each author choice counts 1. A fitted value counts its degrees of freedom ``df``: 1 for
+    a plain fit, or a fractional effective df such as a ridge fit's ``df(lambda)``. Sums
+    are exact (rational arithmetic over the exact float values).
+
     :meth:`verdict` compares that count with an effective sample size the caller supplies.
     arah does not compute ``n_eff`` here; EVAL.18 will provide it with saturated items (every
     arm near the ceiling) discounted, and that is the hook to plug in.
@@ -1488,12 +1698,12 @@ class DoFLedger:
 
     def __init__(self) -> None:
         self._choices: list[tuple[str, bool | int | float | str, str]] = []
-        self._fitted: list[str] = []
+        self._fitted: list[tuple[str, int | float]] = []
         self._lock = threading.Lock()
 
     def _claim(self, name: object) -> str:
         n = _check_name(name, "constant name")
-        if n in self._fitted or any(c[0] == n for c in self._choices):
+        if any(f[0] == n for f in self._fitted) or any(c[0] == n for c in self._choices):
             raise RoleError(f"constant {n!r} is already in the ledger", code="role.dof")
         return n
 
@@ -1516,22 +1726,36 @@ class DoFLedger:
         with self._lock:
             self._choices.append((self._claim(name), value, why))
 
-    def fitted(self, name: str) -> None:
-        """Record a constant fitted to data."""
+    def fitted(self, name: str, df: int | float = 1) -> None:
+        """Record a constant (or a group of them) fitted to data, worth ``df`` degrees of
+        freedom: an int or a finite float >= 0 (stored exactly; a ridge fit's effective
+        df(lambda) is fractional)."""
+        if isinstance(df, np.generic):
+            df = df.item()
+        if type(df) not in (int, float) or not math.isfinite(df) or df < 0:
+            raise RoleError(
+                f"fitted {name!r} needs df as a finite int or float >= 0, got {df!r}",
+                code="role.dof",
+            )
         with self._lock:
-            self._fitted.append(self._claim(name))
+            self._fitted.append((self._claim(name), df))
+
+    def _exact(self) -> Fraction:
+        return len(self._choices) + sum((Fraction(df) for _, df in self._fitted), Fraction(0))
 
     @property
-    def dof(self) -> int:
-        """Number of free constants (author choices plus fitted)."""
+    def dof(self) -> int | float:
+        """Degrees of freedom: author choices plus fitted df (an int when every df is an
+        int, otherwise the nearest float to the exact sum)."""
         with self._lock:
-            return len(self._choices) + len(self._fitted)
+            exact = self._exact()
+        return exact.numerator if exact.denominator == 1 else float(exact)
 
     def verdict(self, n_eff: float) -> Literal["determined", "underdetermined"]:
         """``underdetermined`` when there are free constants and :attr:`dof` is at least
-        the effective sample size ``n_eff``: with as many constants as samples the fit can
-        interpolate the evidence, which is not determination. ``n_eff`` is supplied by the
-        caller (see the class docstring)."""
+        the effective sample size ``n_eff`` (compared exactly): with as many constants as
+        samples the fit can interpolate the evidence, which is not determination. ``n_eff``
+        is supplied by the caller (see the class docstring)."""
         if (
             isinstance(n_eff, bool)
             or not isinstance(n_eff, int | float)
@@ -1539,8 +1763,9 @@ class DoFLedger:
             or n_eff < 0
         ):
             raise RoleError(f"n_eff must be a finite number >= 0, got {n_eff!r}", code="role.dof")
-        dof = self.dof
-        return "underdetermined" if dof > 0 and dof >= n_eff else "determined"
+        with self._lock:
+            dof = self._exact()
+        return "underdetermined" if dof > 0 and dof >= Fraction(n_eff) else "determined"
 
     def to_json(self) -> dict[str, Any]:
         """Canonical-JSON-ready dict (floats are encoded exactly by the canonical codec)."""
@@ -1548,7 +1773,7 @@ class DoFLedger:
             return {
                 "version": _DOF_VERSION,
                 "author_choices": [{"name": n, "value": v, "why": w} for n, v, w in self._choices],
-                "fitted": list(self._fitted),
+                "fitted": [{"name": n, "df": df} for n, df in self._fitted],
             }
 
     @classmethod
@@ -1563,6 +1788,7 @@ class DoFLedger:
         for c in doc["author_choices"]:
             c = _exact_keys(c, {"name", "value", "why"}, "a DoF author choice")
             led.author_choice(c["name"], c["value"], c["why"])
-        for name in doc["fitted"]:
-            led.fitted(name)
+        for f in doc["fitted"]:
+            f = _exact_keys(f, {"name", "df"}, "a DoF fitted entry")
+            led.fitted(f["name"], f["df"])
         return led
