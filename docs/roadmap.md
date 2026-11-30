@@ -468,6 +468,71 @@ Licensing is out of scope. The project using arah owns license compliance for it
    - Feedback runs on *practice* data only, split into a finding half and a confirming half. The gate and the sealed holdout never feed findings.
 9. **arah-bench measures it.** A "no feedback" arm runs at matched forward passes, and null tasks count false findings. Whether this closes the mid-tier gap on weight-space tasks is still unmeasured, and arah reports that honestly.
 
+## Phase 9: Architecture creation, e.g. "give it BERT, get a better BERT" (⬜)
+
+**Goal.** An LLM working through arah proposes *architecture* changes, not only weight edits. The aim is a model that is better on the user's task: more accurate, faster, or both. Old weights are inherited into the new structure, so nothing restarts from scratch.
+
+**What the evidence says, honestly.**
+- **LLM-discovered architectures have gained little so far.** Measured gains are 0.4–2 benchmark points at ≤400M parameters, from single runs, often with an LLM judge inside the fitness score. In [ASI-Arch](https://arxiv.org/abs/2507.18074), the gains shrank as the models grew. No independent replication exists.
+- **Random search is a near-equal baseline whenever anyone runs it.** Examples: [Li & Talwalkar](https://arxiv.org/abs/1902.07638); [Yang et al.](https://arxiv.org/abs/1912.12522); random search 93.70 vs GPT-4-guided search 93.79 on NAS-Bench-201. Agents also recover under 20% of human architecture speedups ([2506.22419](https://arxiv.org/abs/2506.22419)).
+- **Training-free architecture wins are mostly about efficiency.** Pruning BERT took 3 minutes for 2.0× fewer FLOPs and 1.56× lower latency at under 1% loss ([Kwon et al.](https://arxiv.org/abs/2204.09656)). Other examples: layer and head drops, MoE carving, local windows, and quantisation.
+- **Mechanism swaps need a short training step.** RoPE, linear attention, MLA and new tokenizers are examples (LoLCATs, Liger, MHA2MLA). ModernBERT's core features needed 2T tokens of pretraining. And at matched data, DeBERTaV3 beats ModernBERT on accuracy ([2504.08716](https://arxiv.org/abs/2504.08716)).
+
+So "a better BERT" honestly means one of two things: **Pareto-better at the user's operating point** (faster or smaller at equal accuracy), or a **trained-short** mechanism change that is labelled as such. Swapping to ModernBERT is a baseline to beat, not an arah result.
+
+**Design.**
+
+1. **`ArchSpec`: architecture as data.** A canonical, typed block graph. Each block declares:
+   - its mixer;
+   - its heads;
+   - its FFN kind;
+   - norm placement;
+   - its position scheme;
+   - its widths.
+
+   The spec is content-addressed, with a hash of its forward code, and is recorded in every commit next to `model_class`. Blocks are built through a default-deny registry, as `@weight_function` is. Prior art for declarative architecture genomes: [STAR](https://arxiv.org/abs/2411.17800).
+2. **`ArchOp`: a typed architecture diff.** Each op carries:
+   - its preconditions, for example "pre-norm only" (SliceGPT-style rotation does not apply to post-LN BERT);
+   - an **inheritance map** from old regions to new regions, via `slice_of(imported(…))`;
+   - an **equivalence class computed by arah**, never declared by the author: exact-bit, exact-value, approximate-training-free (with measured per-layer deviation), fitted (counted in the degrees-of-freedom ledger), trained-short, or retrained.
+
+   Diffs, not whole models: diff-based LLM NAS raised the share of valid architectures from 50.6% to 66–75% ([2605.04903](https://arxiv.org/abs/2605.04903)).
+3. **Starter op catalogue (BERT-class encoders).**
+   - **Approximate, with optional least-squares repair:** `drop_head`, `drop_layer`, `drop_ffn_units`.
+   - **Local attention:** `local_window(layer, w)`.
+   - **MoE carving:** `moefy_ffn(E, k)`, with a fitted router.
+   - **Fitted:** `quantize`; `early_exit(layer)` with a fitted head.
+   - **Exact:** `widen_replicate`, `insert_identity_block`, and `glu_morph` (an exact FFN → GLU morph using a gate bias).
+   - **Trained-short only:** `linearize_attention`, `rope_convert`.
+
+   `swap_donor(ModernBERT)` is a *baseline arm*.
+4. **Located feedback at architecture level** (Phase 8b). Each finding carries a matched control and an e-value:
+   - the per-block share of latency on the target hardware, which gives each op's Amdahl ceiling;
+   - layer, head and FFN ablation effects;
+   - attention mass that falls outside a window;
+   - FFN sparsity;
+   - per-layer probe ceilings, which suggest early exit or layer drops;
+   - Block Influence as a cheap pre-signal, confirmed by ablation.
+5. **The search loop** is the same epoch runner (Phase 8):
+   - K small ArchOps per epoch, each citing findings.
+   - A cheap-first cascade: static cost → equivalence contract → latency micro-benchmark → practice → gate → holdout.
+   - A **Pareto archive** over quality, measured p50/p95 latency, peak memory and parameters.
+   - A commit must extend the front **and** beat a matched random ArchOp, under an anytime-valid gate.
+   - Novelty is judged by mechanism signature, and there is **no LLM judge in fitness**.
+   - The model is evaluated at its real size, not a proxy, because weights are inherited. That removes the proxy-to-scale instability ASI-Arch showed.
+6. **Accountability.**
+   - Lineage is a DAG of ArchSpec digests.
+   - Every weight records whether it was inherited, transformed exactly, fitted, written or trained.
+   - Every edit has a revert-delta on quality and latency.
+   - The share of the improvement attributed to each op comes from a factorial design whenever several factors moved.
+7. **arah-bench, "better BERT".**
+   - **Incumbent:** the user's fine-tuned BERT.
+   - **Baselines:** fine-tuned ModernBERT, DistilBERT, Kwon-pruned BERT, INT8 BERT, random search and average-architecture search over the same op catalogue, a frontier LLM with arah, and a mid-tier LLM with a naive harness.
+   - **Budgets:** matched forward passes, fitted degrees of freedom, and training steps.
+   - **Claim:** pre-registered. A Pareto improvement on the sealed holdout, with a hypervolume CI against every arm, on ≥2 hardware targets plus CPU, and ≥5 seeds for any trained arm.
+
+**Beyond current practice:** computed equivalence classes with float preconditions, per-weight origin that survives architecture changes, matched-random architecture controls, anytime-valid Pareto commits, and architecture-level feedback with multiplicity control. **Not new:** LLM-driven architecture evolution, growth, pruning and conversion operators, and search from a pretrained parent (Puzzle, Jet-Nemotron).
+
 ## Cross-cutting: written models must not stay too small
 
 **The failure.** Hand-written models drift toward being tiny, for example a few hundred parameters. Every number an LLM writes costs it attention and tokens. Studies of LLM-written networks find them about 93% zeros and built as small sparse tables ([2611.16981](https://arxiv.org/abs/2611.16981), [2611.22055](https://arxiv.org/abs/2611.22055)). The size then reflects authoring effort, not the task, and capacity quietly caps what the model can learn to do.
