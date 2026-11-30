@@ -24,6 +24,77 @@ Status legend: ✅ done · 🔨 in progress · ⬜ planned.
 
   None of the systems above provides this layer.
 
+## The whole picture: one loop, not a toolbox
+
+Every phase below is one part of a single loop. Training has a fixed shape: data → loss → gradient → update, repeated for epochs. arah keeps that shape and replaces each piece:
+
+| Training loop | arah loop | Where it lives |
+|---|---|---|
+| Random initialisation | **Written structure**: recipes, inherited donor parts, compiled programs, exact math | Phases 1, 5, 7 |
+| Loss on a batch | **Contracts plus a three-tier evaluation**: practice, gate and a sealed holdout | Phases 3, 8 |
+| Gradient | **Located feedback.** Which region, unit or constant causes which failures, measured by forward-only attribution, ablation and probes, and written as fix-it errors the LLM can act on | Phases 3, 7, 8 |
+| Optimizer step | **A proposed edit with a reason**: an overlay (set, add or mul), a transplant, growth, or a closed-form solve that arah computes and labels as *fitted* | Phases 2, 7 |
+| Early stopping, regularisation, model selection | **Anytime-valid gates against matched-noise controls**, a capacity diagnosis, selection-deflated curves, and value-of-information stopping | Phases 3, 8, capacity |
+| Loss curve | **Honest curves**: gate best-so-far against the control band, with sealed-holdout markers | Phase 8 |
+| Checkpoint | **A self-verifying checkpoint that rebuilds from recipes**, with full provenance | Phase 1 |
+
+Two notes on wording:
+
+- **"Zero training"** means arah runs no gradient-descent loop. Any number estimated from data, such as a closed-form least-squares head or a calibration, is allowed. It is labelled *fitted*, never passed off as *written*, and measured like everything else.
+- **Underfitting and overfitting become measured quantities** instead of a sweet spot found by hand. Underfitting shows up as a capacity diagnosis with growth suggestions. Overfitting shows up as the gap between practice and gate, the selection-deflated curve, and holdout markers.
+
+### Walkthrough: "build the AI for my rambutan-picking robot"
+
+A user tells a mid-tier LLM:
+
+> "Build the vision and grasp model for my rambutan-picking arm. Here is my robot setup (camera intrinsics, 6-DoF arm, gripper), some labelled rambutan images, and two open models I have: a general object detector and a depth estimator."
+
+The LLM drives arah. Each step uses one part of the system.
+
+1. **Setup.** `arah.run` creates the task.
+   - The images are split into **practice, gate and a sealed holdout** by content hash (Phase 3).
+   - The user's limits become a `Budget`: epochs, tokens, forward passes, cost and time (Phase 8).
+   - The preflight planner reports how many candidate edits that budget can actually decide.
+2. **What can be written exactly is written exactly.** Camera projection and arm kinematics are geometry, not learning.
+   - The LLM writes them as recipes: rotations as `givens`, plus translations and projections.
+   - arah proves them with **exact contracts** against an independent reference, such as forward and inverse kinematics round trips (Phases 1, 3).
+   - These weights never drift, and their claims can reach *checked*.
+3. **What already exists is inherited, not retrained.** The LLM calls `arah.donor.open` on both models.
+   - It reads the **bounded inspection summaries** and selects the detector backbone and the depth trunk (Phase 7).
+   - Each selection is a record with **matched random and magnitude-only controls**.
+   - Each transplant carries a **local-equivalence contract**.
+4. **The task-specific part starts small and grows when measured to need it.** The ripe-versus-unripe head and the grasp-point head start as written structure:
+   - a colour-space rule as an exact construction;
+   - a linear head solved in closed form, labelled *fitted*.
+
+   When `diagnose_capacity` reports the head saturated, the LLM **grows it without changing its behaviour**, then continues (capacity section).
+5. **Epochs.** Each epoch the LLM receives a **deterministic brief** (Phase 8) containing:
+   - state;
+   - the frontier of best recipes;
+   - "do not repeat" failure signatures;
+   - located feedback: for example, "62% of gate misses are occluded fruit; units 40–47 of head layer 2 fire on leaves".
+
+   It proposes a few small edits. arah:
+   - **blocks rule-breaking actions** with fix-it errors;
+   - runs the cheap-first **cascade**;
+   - **commits only when an edit beats both the incumbent and matched noise** under an anytime-valid gate.
+
+   arah does the numeric tuning: closed forms and guarded sweeps. The LLM chooses structure.
+6. **The curves show the truth.**
+   - Gate best-so-far rises against the random-edit control band.
+   - The practice–gate gap flags overfitting early.
+   - Holdout ✓/✗ markers appear only when the budget allows.
+   - The run stops when value-of-information says another epoch is not worth its cost.
+7. **The result is accountable.** `save` writes a self-verifying checkpoint. `audit` shows, for every weight:
+   - written, fitted or inherited;
+   - which donor it came from;
+   - why it exists;
+   - which claims are checked.
+
+   **arah-bench** has already measured how often this harness lets a mid-tier model reach the frontier model's result, so the user knows how much to trust the run.
+
+Everything in this walkthrough maps to a phase below. Anything that does not fit the loop does not get built.
+
 ---
 
 ## Phase 1: Core (🔨)
