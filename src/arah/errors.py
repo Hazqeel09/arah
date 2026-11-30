@@ -122,6 +122,15 @@ class TransactionError(ArahError):
     default_code = "edit.error"
 
 
+class ReachError(ArahError):
+    """Reach tracing was refused or its result cannot be trusted (codes ``reach.invalid``
+    (a bad argument), ``reach.unsupported``, ``reach.unsupported_state``, ``reach.mutated``,
+    ``reach.nondeterministic``, ``reach.drift``, ``reach.budget``, ``reach.blind_spot``;
+    default ``reach.invalid``)."""
+
+    default_code = "reach.invalid"
+
+
 class RollbackError(TransactionError):
     """A failed transaction could not be rolled back (default code ``edit.rollback``)."""
 
