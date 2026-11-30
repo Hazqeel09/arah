@@ -71,10 +71,11 @@ do not change the label (``unknown``). They are authoring outside a recipe:
 :func:`arah.drift` reports them.
 
 **torch interplay.** With ``torch.__future__.set_swap_module_params_on_conversion(True)``,
-torch refuses ``module.to(...)`` on tracked parameters ("Couldn't swap ..."), because they
-carry hooks and weak references. Untrack first, convert, then track again. The default
-``.to()`` converts in place and keeps the hooks. :class:`arah.Module` records hold weak
-references too, so an authored model is refused even when it is untracked.
+:meth:`arah.Module._apply` releases drift baseline weak references and temporarily detaches
+and re-syncs an attached tracker around conversion so ``module.to(...)`` succeeds while
+keeping records and gradient hooks. Plain ``nn.Module`` instances tracked with :func:`track`
+are refused by torch ("Couldn't swap ..."): untrack first, convert, then track again. The
+default ``.to()`` converts in place and keeps the hooks.
 
 **Copies.** ``copy.deepcopy``, ``copy.copy`` and pickling give a model whose tracker does
 not hold the copy (torch does not copy tensor hooks either), so every use raises
@@ -86,6 +87,7 @@ are updated under a lock.
 
 from __future__ import annotations
 
+import os
 import threading
 import weakref
 from collections.abc import Callable, Mapping
@@ -101,7 +103,7 @@ from arah._io import model_schema
 from arah.drift import drift_report
 from arah.edit._index import ModelIndex
 from arah.errors import ArahError, StoreError, TransactionError
-from arah.module import WeightRecord, _groups, _unwrap, records
+from arah.module import _RECORDS, WeightRecord, _groups, _unwrap, records
 from arah.store.objects import GRAD_PRESENT_MAX, GradientInfo, RecordObject, TreeEntry
 from arah.store.repo import Store, check_branch
 
@@ -120,6 +122,25 @@ __all__ = [
 ]
 
 _TRACKER = "_arah_tracker"
+
+# For the at-fork hook: registered lazily by the first Tracker created in the process.
+_LIVE: weakref.WeakSet[Tracker] = weakref.WeakSet()
+_fork_hook_installed = False
+
+
+def _after_fork_in_child() -> None:
+    """In a forked child (only the forking thread survives): replace every live Tracker's
+    thread locks so a lock held by another thread in the parent can never deadlock the child."""
+    for t in list(_LIVE):
+        t._after_fork()
+
+
+def _install_fork_hook() -> None:
+    """Register the at-fork hook once (lock-free, guarded for non-POSIX platforms)."""
+    global _fork_hook_installed
+    if not _fork_hook_installed and hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_after_fork_in_child)
+        _fork_hook_installed = True
 
 
 @dataclass(frozen=True)
@@ -216,6 +237,15 @@ class Tracker:
         self._seen: list[tuple[weakref.ref[torch.Tensor], bool]] = []
         self._finalizer: weakref.finalize[Any, Any] | None = None
         self._prehook: RemovableHandle | None = None
+        _install_fork_hook()
+        _LIVE.add(self)
+
+    def _after_fork(self) -> None:
+        if self._sync_lock.locked():
+            self.needs_sync = True
+            self._seen = []
+        self._lock = threading.Lock()
+        self._sync_lock = threading.Lock()
 
     def __reduce__(self) -> tuple[Any, ...]:
         # copy.copy, copy.deepcopy and pickle all come here: a copy keeps branch, head,
@@ -276,8 +306,9 @@ class Tracker:
 
     @property
     def hooked(self) -> int:
-        """How many parameters carry this tracker's hooks."""
-        return len(self._entries)
+        """How many live parameters carry this tracker's hooks."""
+        with self._sync_lock:
+            return sum(1 for ref in self._params.values() if ref() is not None)
 
     # ---- hooks
 
@@ -304,8 +335,9 @@ class Tracker:
             live: dict[int, nn.Parameter] = {
                 id(p): p for p in params if isinstance(p, nn.Parameter)
             }
-            for pid in list(self._entries) if prune else ():
-                if live.get(pid) is not self._params[pid]():
+            for pid in list(self._entries):
+                ref_p = self._params[pid]()
+                if ref_p is None or (prune and live.get(pid) is not ref_p):
                     _remove_entries({pid: self._entries.pop(pid)})
                     del self._params[pid]
             me = weakref.ref(self)
@@ -321,6 +353,7 @@ class Tracker:
                 self._entries[pid] = _hook_entries(p, handles)
                 self._params[pid] = weakref.ref(p)
             self._seen = [(weakref.ref(p), p.requires_grad) for p in params]
+            self.needs_sync = False
 
     def _changed(self, model: nn.Module) -> bool:
         """Whether ``model``'s parameters (objects, order, ``requires_grad``) differ from
@@ -334,6 +367,56 @@ class Tracker:
             if ref() is not p or p.requires_grad != rg:
                 return True
         return i + 1 != len(seen)
+
+    def _covers(self, mod_ids: set[int], param_ids: set[int]) -> nn.Module | None:
+        """Return this tracker's root module if its model overlaps ``mod_ids`` or its
+        hooked parameters overlap ``param_ids``, else None."""
+        root = self.model()
+        if root is None:
+            return None
+        if id(root) in mod_ids:
+            return root
+        if any(id(m) in mod_ids for m in root.modules()):
+            return root
+        with self._sync_lock:
+            if any(pid in self._params for pid in param_ids):
+                return root
+        return None
+
+    def _detach_for_swap(self) -> None:
+        """Temporarily drop parameter hooks and weakrefs before ``torch.utils.swap_tensors``
+        (which refuses parameters with live weakrefs and swaps in a fresh C++ TensorImpl
+        whose AutogradMeta has no registered hook dict). Resetting empty hook dicts to None
+        ensures :meth:`sync_hooks` re-registers C++ autograd hooks on the swapped TensorImpl."""
+        with self._sync_lock:
+            live_params = [p for ref in self._params.values() if (p := ref()) is not None]
+            _remove_entries(self._entries)
+            for p in live_params:
+                if getattr(p, "_backward_hooks", None) == {}:
+                    p._backward_hooks = None
+                if getattr(p, "_post_accumulate_grad_hooks", None) == {}:
+                    p._post_accumulate_grad_hooks = None  # type: ignore[assignment]
+            self._params.clear()
+            self._seen = []
+        root = self.model()
+        if root is not None:
+            for mod in root.modules():
+                recs = mod.__dict__.get(_RECORDS)
+                if recs:
+                    for rec in recs.values():
+                        base = rec._baseline
+                        if base is not None and base.ref is not None:
+                            object.__setattr__(base, "ref", None)
+        for rec, _ in self._state.committed.values():
+            base = rec._baseline
+            if base is not None and base.ref is not None:
+                object.__setattr__(base, "ref", None)
+        if self._state.index is not None:
+            for mod_fp in self._state.index.modules:
+                for rec in mod_fp.recs:
+                    base = rec._baseline
+                    if base is not None and base.ref is not None:
+                        object.__setattr__(base, "ref", None)
 
     def _remove_hooks(self) -> None:
         with self._sync_lock:
@@ -416,7 +499,7 @@ class _SyncHook:
         if not torch.is_grad_enabled() or self._tracker is None or torch.compiler.is_compiling():
             return
         t = self._tracker()
-        if t is not None and t.model() is module and t._changed(module):
+        if t is not None and t.model() is module and (t.needs_sync or t._changed(module)):
             t.sync_hooks(module, prune=False)
 
     def __reduce__(self) -> tuple[Any, ...]:

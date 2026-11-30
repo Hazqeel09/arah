@@ -1805,3 +1805,74 @@ def test_tied_tensor_delete_both_directions(store: Store, drift_check: str) -> N
         with m2.edit("after tie delete 2", author="a", drift_check="fast") as tx2b:
             tx2b.overlay("dec.weight", (0, 0), full(3.0), why="y")
         _as_a_full_rebuild(s2, m2)
+
+
+@pytest.mark.parametrize("drift_check", ["full", "fast"])
+def test_shared_submodule_non_canonical_alias_delete(store: Store, drift_check: str) -> None:
+    """Deleting a non-canonical alias of a shared submodule (self.b = self.a) behaves
+    identically on drift_check='full' and drift_check='fast', including claim withdrawal."""
+
+    class Shared(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(2, 2, bias=False)
+            self.b = self.a  # shared submodule: a.weight is canonical, b.weight is alias
+            self.other = weight(full(1.0, [2, 2]), why="other", author="a")
+            author(
+                self,
+                "a.weight",
+                weight(full(0.5, [2, 2]), why="shared", author="a", claims=[exact("shared half")]),
+            )
+
+    m = tracked(store, Shared())
+    head_tree = store.flat_tree(store.commit(tracker_of(m).head or "").tree)
+    assert head_tree["a.weight"].aliases == ("b.weight",)
+
+    # Deleting via non-canonical alias without withdraw= is refused on both full and fast.
+    with (
+        pytest.raises(TransactionError) as ec,
+        m.edit("drop shared no withdraw", author="a", drift_check=drift_check) as tx_no_w,  # type: ignore[arg-type]
+    ):
+        tx_no_w.delete("b.weight")
+    assert ec.value.code == "edit.claims"
+
+    # Deleting via non-canonical alias with withdraw= removes the shared parameter cleanly.
+    with m.edit("drop shared via alias", author="a", drift_check=drift_check) as tx:  # type: ignore[arg-type]
+        tx.delete("b.weight", withdraw="removed shared submodule parameter")
+    assert "a.weight" not in dict(m.named_parameters())
+    assert "b.weight" not in dict(m.named_parameters())
+    assert tx.changes["a.weight"].change == "deleted"
+    flat = store.flat_tree(store.commit(tx.commit_id).tree)
+    assert list(flat) == ["other"]
+    _as_a_full_rebuild(store, m)
+
+    # Subsequent fast edit on remaining weight works cleanly.
+    with m.edit("after shared alias delete", author="a", drift_check="fast") as tx2:
+        tx2.overlay("other", (0, 0), full(2.0), why="bump")
+    _as_a_full_rebuild(store, m)
+
+    # Shared submodule combined with a distinct-module tie whose distinct slot owns the record:
+    # deleting via the shared submodule's non-canonical alias leaves the distinct slot intact.
+    class SharedAndTied(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(2, 2, bias=False)
+            self.b = self.a
+            self.c = nn.Linear(2, 2, bias=False)
+            self.c.weight = self.a.weight
+            author(
+                self,
+                "c.weight",
+                weight(full(0.5, [2, 2]), why="tied3", author="a", claims=[exact("kept")]),
+            )
+
+    s2_dir = store.root.parent / f"shared_tied_{drift_check}"
+    s2_dir.mkdir(exist_ok=True)
+    with Store.init(s2_dir) as s2:
+        m2 = tracked(s2, SharedAndTied())
+        with m2.edit("drop shared pair", author="a", drift_check=drift_check) as tx3:  # type: ignore[arg-type]
+            tx3.delete("b.weight")
+        assert list(s2.flat_tree(s2.commit(tx3.commit_id).tree)) == ["c.weight"]
+        assert s2.flat_tree(s2.commit(tx3.commit_id).tree)["c.weight"].aliases == ()
+        assert len(arah.records(m2)["c.weight"].claims) == 1
+        _as_a_full_rebuild(s2, m2)

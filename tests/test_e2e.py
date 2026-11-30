@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -326,3 +327,144 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         )
         assert res.returncode == 0, (code, res.stdout, res.stderr)
         assert res.stdout.strip() == "ok"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork required")
+def test_fork_safety_registries_crtrig_fpenv_and_tracker(tmp_path: Path) -> None:
+    """Post-fork access to recipe registries, _crtrig caches, _fpenv guard and live Trackers
+    never deadlocks even when another thread held locks during fork()."""
+    (tmp_path / "fork_store").mkdir()
+    code = f"""
+import os, sys, tempfile, threading, time, warnings
+import torch
+torch.set_num_threads(1)  # avoid libgomp fork hazard in parent test process
+warnings.simplefilter("ignore", DeprecationWarning)
+
+import arah
+from arah import Module, weight, track
+from arah.recipe import full, from_json, registered_kinds, registered_functions
+from arah.recipe import _crtrig, base as recipe_base, external as recipe_ext
+from arah._fpenv import check_gradual_underflow, exact_fp, _ACTIVE
+from arah.store.repo import Store
+
+# Warm _crtrig caches in parent
+c0, s0 = _crtrig.cr_cos_sin_turns(1, 8)
+c1, s1 = _crtrig.cr_cos_sin(0.5)
+assert _crtrig._cos_sin_reduced_turn.cache_info().currsize > 0
+assert _crtrig._pi.cache_info().currsize > 0
+
+class Net(Module):
+    def __init__(self):
+        super().__init__()
+        self.w = weight(full(1.0, [2, 2]), why="w", author="a")
+
+store = Store.init({str(tmp_path / "fork_store")!r})
+m = Net()
+t = track(m, store)
+
+# Hold Tracker._lock and Tracker._sync_lock in a background thread across fork();
+# also briefly hold recipe locks so before-fork handlers synchronize cleanly.
+tracker_locked = threading.Event()
+release_tracker = threading.Event()
+def hold_tracker():
+    with t._lock, t._sync_lock:
+        tracker_locked.set()
+        release_tracker.wait(5.0)
+
+th_t = threading.Thread(target=hold_tracker)
+th_t.start()
+assert tracker_locked.wait(5.0)
+
+recipe_locked = threading.Event()
+def brief_recipe_locks():
+    with recipe_base._REGISTRY_LOCK, recipe_ext._FUNCTIONS_LOCK:
+        recipe_locked.set()
+        time.sleep(0.05)
+
+th_r = threading.Thread(target=brief_recipe_locks)
+th_r.start()
+assert recipe_locked.wait(5.0)
+
+try:
+    with exact_fp():
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                # 1. Recipe registries usable without deadlock
+                assert "full" in registered_kinds()
+                _ = registered_functions()
+                full_json = {{"kind": "full", "params": {{"value": 1.0, "shape": [2]}}}}
+                assert from_json(full_json) is not None
+                # 2. _crtrig caches replaced with fresh unlocked wrappers
+                assert _crtrig._cos_sin_reduced_turn.cache_info().currsize == 0
+                assert _crtrig._pi.cache_info().currsize == 0
+                assert _crtrig.cr_cos_sin_turns(1, 8) == (c0, s0)
+                assert _crtrig.cr_cos_sin(0.5) == (c1, s1)
+                # 3. _fpenv guard was reset in child and probes cleanly
+                assert _ACTIVE.get() is None
+                with exact_fp():
+                    check_gradual_underflow()
+                # 4. Tracker locks were reset in child (no deadlock even though held at fork)
+                assert t.needs_sync is True
+                _ = t.hook_events
+                assert t.hooked == 1
+                t.sync_hooks(m)
+                code = 0
+            except BaseException as e:
+                print("CHILD_ERR:", repr(e), file=sys.stderr)
+                code = 2
+            finally:
+                os._exit(code)
+    deadline = time.monotonic() + 15.0
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            raise AssertionError("forked child deadlocked")
+        time.sleep(0.01)
+    assert os.waitstatus_to_exitcode(status) == 0, status
+finally:
+    release_tracker.set()
+    th_t.join(5.0)
+    th_r.join(5.0)
+    store.close()
+
+# Parent locks remain usable after fork
+assert "full" in registered_kinds()
+_ = registered_functions()
+print("ok")
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    assert res.stdout.strip() == "ok"
+
+    # Simulated off-POSIX (no fcntl and no os.register_at_fork): import arah & recipe still works.
+    code_no_posix = (
+        "import os, sys, torch\n"
+        "sys.modules['fcntl'] = None\n"
+        "if hasattr(os, 'register_at_fork'):\n"
+        "    delattr(os, 'register_at_fork')\n"
+        "import arah\n"
+        "from arah.recipe import _crtrig, full, registered_kinds, registered_functions\n"
+        "from arah._fpenv import check_gradual_underflow\n"
+        "assert 'full' in registered_kinds()\n"
+        "assert isinstance(registered_functions(), tuple)\n"
+        "assert _crtrig.cr_cos_sin_turns(0, 4) == (1.0, 0.0)\n"
+        "check_gradual_underflow(pool=False)\n"
+        "print('ok')\n"
+    )
+    res2 = subprocess.run(
+        [sys.executable, "-c", code_no_posix],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert res2.returncode == 0, (res2.stdout, res2.stderr)
+    assert res2.stdout.strip() == "ok"

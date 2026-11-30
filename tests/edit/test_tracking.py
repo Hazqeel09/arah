@@ -897,3 +897,88 @@ def test_departed_parameter_errs_toward_detected(store: Store) -> None:
     (old * 2).sum().backward()
     old.grad = None
     assert gradient_info(t, m, declared_note=None).label == "unknown"
+
+
+def test_hooked_deterministic_when_replaced_param_address_not_reused(store: Store) -> None:
+    """Replacing a parameter when the allocator does NOT reuse the freed Parameter's address
+    still reports exact t.hooked and prunes the dead entry during prune=False sync."""
+    m = Net()
+    t = track(m, store)
+    old = m.w
+    old_id = id(old)
+    # Replace while old is still alive so the new Parameter is guaranteed a distinct id,
+    # then drop old so its weakref dies before forward sync.
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    assert id(m.w) != old_id
+    del old
+    # Before forward sync, only the surviving live parameter m.b is hooked.
+    assert t.hooked == 1
+    m(X)  # pre-hook runs sync_hooks(prune=False): prunes dead old_id, hooks new m.w
+    assert hook_counts(m.w) == (1, 1)
+    assert t.hooked == 2
+    assert len(t._entries) == 2
+
+
+def test_sync_hook_resyncs_when_needs_sync_even_if_seen_matches(store: Store) -> None:
+    """When t.needs_sync is True (e.g. after fork mid-_detach_for_swap), the forward
+    pre-hook must re-sync hooks even if t._seen still matches the model's parameters."""
+    from arah.edit.tracking import _remove_entries
+
+    class OneParam(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(1.0, [2, 2]), why="w", author="a")
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x @ self.w
+
+    m = OneParam()
+    t = track(m, store)
+    assert t.hooked == 1
+
+    # Simulate hooks detached while _seen is still intact and needs_sync=True.
+    _remove_entries(t._entries)
+    t._params.clear()
+    t.needs_sync = True
+    assert t.hooked == 0
+    assert not t._changed(m)
+
+    # Forward triggers _SyncHook -> re-syncs despite _changed(m) being False.
+    out = m(torch.ones(1, 2))
+    assert t.needs_sync is False
+    assert t.hooked == 1
+
+    torch.autograd.grad(out.sum(), (m.w,))
+    assert t.hook_events > 0
+    assert gradient_info(t, m, declared_note=None).label == "detected"
+
+
+def test_after_fork_with_held_sync_lock_clears_seen_and_resyncs_on_forward(store: Store) -> None:
+    """Tracker._after_fork() clears _seen and sets needs_sync=True when _sync_lock was
+    held at fork time, so the next forward in the child immediately re-syncs."""
+
+    class OneParam(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(full(1.0, [2, 2]), why="w", author="a")
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x @ self.w
+
+    m = OneParam()
+    t = track(m, store)
+    assert t.hooked == 1
+    assert not t._changed(m)
+
+    # Simulate fork occurring while another thread held _sync_lock.
+    assert t._sync_lock.acquire(blocking=False)
+    t._after_fork()
+    assert t.needs_sync is True
+    assert t._seen == []
+    assert t._changed(m)
+
+    out = m(torch.ones(1, 2))
+    assert t.needs_sync is False
+    assert t.hooked == 1
+    torch.autograd.grad(out.sum(), (m.w,))
+    assert t.hook_events > 0

@@ -2582,3 +2582,88 @@ def test_crash_at_any_step_of_a_branch_creation(tmp_path: Path) -> None:
     )
     assert out.stdout.startswith("ok "), (out.stdout, out.stderr)
     assert int(out.stdout.split()[1]) > 10  # every step of the creation was a crash point
+
+
+def test_read_blob_deeply_nested_json_raises_store_corrupt(tmp_path: Path) -> None:
+    """A deeply nested JSON safetensors header under ST_MAX_HEADER_BYTES raises
+    StoreCorruptError rather than raw RecursionError."""
+    import struct
+
+    from arah.store.fsck import fsck
+
+    s = new_store(tmp_path)
+    oid = s.put_tensor(torch.arange(4.0))
+    p = s.root / "objects" / "tensor" / oid[:2] / f"{oid[2:]}.safetensors"
+    nested = (b"[" * 20_000) + (b"]" * 20_000)
+    p.chmod(0o644)
+    p.write_bytes(struct.pack("<Q", len(nested)) + nested)
+    with pytest.raises(StoreCorruptError, match="not JSON"):
+        s.get_tensor(oid)
+    report = fsck(s)
+    assert not report.ok
+    assert any(issue.code == "fsck.blob_corrupt" for issue in report.errors)
+
+
+def test_update_ref_undo_reread_oserror_rolls_back_reflog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError when undo() re-reads the ref does not mask the original error and still
+    rolls back the reflog line."""
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    b = make_commit(s, (a,))
+    log = s.root / "logs" / "refs" / "heads" / "main"
+    before = log.read_bytes()
+
+    real_read_ref = Store._read_ref
+    fail_reread = [False]
+
+    def flaky_read_ref(self: Store, branch: str) -> str | None:
+        if fail_reread[0]:
+            raise OSError("transient EIO on ref re-read")
+        return real_read_ref(self, branch)
+
+    def boom_replace(dfd: int, name: str, data: bytes) -> None:
+        fail_reread[0] = True
+        raise OSError("disk full on ref replace")
+
+    monkeypatch.setattr(Store, "_read_ref", flaky_read_ref)
+    monkeypatch.setattr(repo_mod, "_replace_at", boom_replace)
+    with pytest.raises(StoreError) as ei:
+        s.update_ref("main", b, expected=a, author="a", message="m")
+    monkeypatch.undo()
+    assert ei.value.code == "store.io"
+    assert not any("cleanup" in n for n in getattr(ei.value, "__notes__", ()))
+    assert s.branches()["main"] == a
+    assert log.read_bytes() == before
+
+
+def test_create_log_fsyncs_parent_and_tmp_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_create_log fsyncs both the destination reflog directory and tmp/ after rename."""
+    s = new_store(tmp_path)
+    (a,) = chain(s, 1)
+    fsynced: list[int] = []
+    real_fsync = repo_mod._fsync_dir
+    real_rename = repo_mod.os.rename
+    events: list[str] = []
+
+    def spy_rename(*args: Any, **kwargs: Any) -> None:
+        events.append("rename")
+        real_rename(*args, **kwargs)
+
+    def spy_fsync(fd: int) -> None:
+        events.append("fsync_dir")
+        fsynced.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(repo_mod.os, "rename", spy_rename)
+    monkeypatch.setattr(repo_mod, "_fsync_dir", spy_fsync)
+    s.create_branch("fresh-branch", a, author="a")
+    monkeypatch.undo()
+    assert "rename" in events
+    rename_idx = events.index("rename")
+    # After rename in _create_log, at least two dir fsyncs occur (log dir + tmp dir), plus ref dir.
+    assert events[rename_idx + 1 : rename_idx + 3] == ["fsync_dir", "fsync_dir"]
+    assert len(set(fsynced[-3:])) >= 2

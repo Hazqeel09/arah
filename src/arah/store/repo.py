@@ -294,7 +294,7 @@ def _install_fork_hook() -> None:
     two threads racing here may both register, which is harmless (the hooks are
     idempotent)."""
     global _fork_hook_installed
-    if not _fork_hook_installed:
+    if not _fork_hook_installed and hasattr(os, "register_at_fork"):
         os.register_at_fork(before=_before_fork, after_in_child=_after_fork_in_child)
         _fork_hook_installed = True
 
@@ -1559,7 +1559,7 @@ class Store:
                     if current != new:
                         try:
                             now = self._read_ref(branch)
-                        except StoreError:
+                        except (StoreError, OSError):
                             now = None  # unreadable (the failure itself): it did not move
                         if now == new:
                             return  # the ref did move (an interrupt right after the rename)
@@ -2007,9 +2007,10 @@ def _write_all(fd: int, data: bytes) -> None:
 def _create_log(tmp_fd: int, dfd: int, name: str, line: bytes) -> None:
     """Create reflog ``name`` in directory ``dfd`` holding just ``line``: written to a new
     file in ``tmp/`` (directory ``tmp_fd``, named ``<name>-<16 hex>`` like every staged
-    object) and fsynced, renamed into place, then ``dfd`` fsynced. The caller holds the
-    lock and has proven the name free. The final name never holds less than the whole
-    line; a crash leaves at most a stray file in ``tmp/``, removed on any failure here."""
+    object) and fsynced, renamed into place, then ``dfd`` and ``tmp_fd`` fsynced. The
+    caller holds the lock and has proven the name free. The final name never holds less
+    than the whole line; a crash leaves at most a stray file in ``tmp/``, removed on any
+    failure here."""
     tmp = f"{name[:16]}-{secrets.token_hex(8)}"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _SAFE, 0o644, dir_fd=tmp_fd)
@@ -2023,6 +2024,7 @@ def _create_log(tmp_fd: int, dfd: int, name: str, line: bytes) -> None:
         _cleanup(e, [lambda: _unlink(tmp, tmp_fd)])
         raise
     _fsync_dir(dfd)
+    _fsync_dir(tmp_fd)
 
 
 def _append_log(dfd: int, name: str, line: bytes, where: str, before: list[int]) -> None:
@@ -2307,7 +2309,7 @@ def _read_blob(fd: int, what: str, oid: str) -> torch.Tensor:
         raise bad("changed size while it was read")
     try:
         h = json.loads(raw)
-    except ValueError as e:  # includes UnicodeDecodeError
+    except (ValueError, RecursionError) as e:  # includes UnicodeDecodeError
         raise bad(f"has a header that is not JSON: {e}") from None
     if type(h) is not dict or set(h) != {"__metadata__", "tensor"}:
         raise bad("must hold exactly the key 'tensor' and arah's metadata")
