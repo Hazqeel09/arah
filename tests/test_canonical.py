@@ -182,3 +182,32 @@ def test_error_classes_are_arah_and_builtin() -> None:
         canonical_dumps({1: "x"})
     with pytest.raises(CanonicalFormError):
         canonical_dumps({"$f": "x"})
+
+
+def test_huge_int_rejected_not_raw_valueerror() -> None:
+    with pytest.raises(CanonicalFormError, match="digits"):
+        canonical_dumps(10**5000)
+    with pytest.raises(CanonicalFormError, match="digits"):
+        canonical_dumps([-(10**5000)])
+    assert canonical_dumps(10**100) == "1" + "0" * 100
+
+
+def test_deep_nesting_rejected_not_recursionerror() -> None:
+    deep: list[object] = []
+    for _ in range(3000):
+        deep = [deep]
+    with pytest.raises(CanonicalFormError, match="too deep"):
+        canonical_dumps(deep)
+
+
+def test_cycles_rejected() -> None:
+    a: list[object] = []
+    a.append(a)
+    with pytest.raises(CanonicalFormError, match="cyclic"):
+        canonical_dumps(a)
+    d: dict[str, object] = {}
+    d["x"] = [d]
+    with pytest.raises(CanonicalFormError, match="cyclic"):
+        canonical_dumps(d)
+    shared = [1]
+    assert canonical_dumps([shared, shared]) == "[[1],[1]]"  # sharing is not a cycle

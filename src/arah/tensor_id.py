@@ -150,7 +150,8 @@ def _pieces(x: torch.Tensor, step: int) -> Iterator[torch.Tensor]:
     """Yield 1-D pieces of ``x`` in row-major order, each about ``step`` elements.
 
     Never materializes the whole tensor: a non-contiguous tensor is walked over its leading
-    dimensions, so peak extra memory is about one chunk plus one row.
+    dimensions, and rows larger than a chunk are recursed into, so peak extra memory is about
+    one chunk (at least one element).
     """
     n = x.numel()
     if n == 0:

@@ -11,7 +11,7 @@ from arah.errors import RecipeError, UnsupportedPlatformError
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
 GOLDEN_ARANGE4_F32 = "6f217d88f1c97c37181c52e0694f570c5177f67dfcbb486629646081c418a542"
-GOLDEN_ZEROS_1E8_F32 = "05bb11749c3d3bba31f42f1ebf4064943ffa9b13a01a21c7369b56f22ed5478a"
+GOLDEN_ZEROS_1E6_F32 = "7042ea9f746ee2e9b82f9b61d95a112629d1a7ed30298159c3c303510849b211"
 GOLDEN_TRUE_FALSE = "1efd99ac957c7ac92cf53bd58e80a0e9e156f1400cf7388075988426631c992c"
 
 ALL_DTYPES = [
@@ -186,16 +186,47 @@ def test_noncontiguous_chunked_paths(monkeypatch: pytest.MonkeyPatch) -> None:
         assert [digest(v) for v in views] == expected
 
 
-def test_huge_expand_digest_is_bounded_and_golden() -> None:
-    n = 10**8
+def test_large_expand_digest_streams_to_golden(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Multi-slab path (64 KiB chunks over a 4 MB expanded tensor); no memory is measured here.
+    monkeypatch.setattr(tensor_id, "CHUNK_BYTES", 1 << 16)
+    n = 10**6
     hdr = canonical_dumps(["arah-tensor-v1", "float32", [n], "le"]).encode() + b"\n"
-    h = hashlib.sha256(hdr)
-    block = bytes(1 << 20)
-    for _ in range(4 * n // len(block)):
-        h.update(block)
-    h.update(bytes(4 * n % len(block)))
-    assert h.hexdigest() == GOLDEN_ZEROS_1E8_F32
-    assert digest(torch.zeros(1).expand(n)) == GOLDEN_ZEROS_1E8_F32
+    assert hashlib.sha256(hdr + bytes(4 * n)).hexdigest() == GOLDEN_ZEROS_1E6_F32
+    assert digest(torch.zeros(1).expand(n)) == GOLDEN_ZEROS_1E6_F32
+
+
+def _reference(t: torch.Tensor) -> str:
+    name = dtype_name(t.dtype)
+    hdr = canonical_dumps(["arah-tensor-v1", name, list(t.shape), "le"]).encode() + b"\n"
+    raw = t.contiguous().clone().view(torch.uint8).numpy().tobytes() if t.numel() else b""
+    return hashlib.sha256(hdr + raw).hexdigest()
+
+
+def test_leftover_stride_guard_regressions() -> None:
+    a = torch.zeros(1, dtype=torch.float64).expand(1, 1)
+    assert digest(a) == _reference(torch.zeros(1, 1, dtype=torch.float64))
+    b = torch.arange(6.0).bfloat16()[::2][1:2]
+    assert b.is_contiguous()
+    assert b.stride(-1) != 1
+    assert digest(b) == _reference(torch.tensor([2.0], dtype=torch.bfloat16))
+
+
+@pytest.mark.cuda
+def test_cuda_transposed_digest_bounded_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    base = torch.arange(10 * 12, dtype=torch.float32).reshape(10, 12)
+    expected = digest(base.T)
+    monkeypatch.setattr(tensor_id, "CHUNK_BYTES", 40)
+    assert digest(base.cuda().T) == expected
+    monkeypatch.undo()
+    big = torch.zeros(8192, 8192, device="cuda").T  # 256 MiB, non-contiguous
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    digest(big)
+    growth = torch.cuda.max_memory_allocated() - before
+    assert growth < 4 * tensor_id.CHUNK_BYTES
 
 
 def test_zero_dim_and_expanded_scalar() -> None:

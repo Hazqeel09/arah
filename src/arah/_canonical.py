@@ -12,6 +12,7 @@ could have produced and nothing else.
 
 import hashlib
 import json
+import sys
 from typing import Any
 
 from arah.errors import CanonicalFormError, CanonicalTypeError
@@ -29,31 +30,43 @@ def _check_str(s: str) -> None:
         ) from None
 
 
-def _encode(obj: Any) -> Any:
+def _encode(obj: Any, path: frozenset[int] = frozenset()) -> Any:
     # bool is an int subclass: handle it before int/float.
-    if obj is None or isinstance(obj, bool | int):
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        try:
+            str(obj)  # enforces the interpreter's int-digit limit (0 means unlimited)
+        except ValueError:
+            raise CanonicalFormError(
+                f"integer has more than {sys.get_int_max_str_digits()} decimal digits "
+                "(sys.get_int_max_str_digits()); store huge integers as strings or raise the limit"
+            ) from None
         return obj
     if isinstance(obj, str):
         _check_str(obj)
         return obj
     if isinstance(obj, float):
         return {_FLOAT_KEY: obj.hex()}
-    if isinstance(obj, list | tuple):
-        return [_encode(v) for v in obj]
-    if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if not isinstance(k, str):
-                raise CanonicalTypeError(
-                    f"canonical JSON keys must be str, got {type(k).__name__}: {k!r}"
-                )
-            if k == _FLOAT_KEY:
-                raise CanonicalFormError(
-                    f"dict key {_FLOAT_KEY!r} is reserved for exact float encoding; rename it"
-                )
-            _check_str(k)
-            out[k] = _encode(v)
-        return out
+    if isinstance(obj, list | tuple | dict):
+        if id(obj) in path:
+            raise CanonicalFormError("cyclic structure cannot be canonically encoded")
+        inner = path | {id(obj)}
+        if isinstance(obj, dict):
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    raise CanonicalTypeError(
+                        f"canonical JSON keys must be str, got {type(k).__name__}: {k!r}"
+                    )
+                if k == _FLOAT_KEY:
+                    raise CanonicalFormError(
+                        f"dict key {_FLOAT_KEY!r} is reserved for exact float encoding; rename it"
+                    )
+                _check_str(k)
+                out[k] = _encode(v, inner)
+            return out
+        return [_encode(v, inner) for v in obj]
     raise CanonicalTypeError(f"cannot canonically encode object of type {type(obj).__name__}")
 
 
@@ -109,13 +122,18 @@ def _reject_constant(text: str) -> Any:
 
 def canonical_dumps(obj: Any) -> str:
     """Serialize ``obj`` to canonical JSON (floats exact, keys sorted, no whitespace)."""
-    return json.dumps(
-        _encode(obj),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
+    try:
+        return json.dumps(
+            _encode(obj),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except RecursionError:
+        raise CanonicalFormError(
+            "nesting too deep to canonically encode; flatten the structure"
+        ) from None
 
 
 def canonical_loads(s: str) -> Any:
