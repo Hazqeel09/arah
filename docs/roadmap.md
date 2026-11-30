@@ -548,7 +548,16 @@ Efficiency findings join the same brief from TGT, and architecture-level finding
    - There are no scaling laws for written models yet, so arah measures where the size frontier is, task by task, instead of assuming one.
 6. **Planning ahead.** The preflight planner reports parameters per layer next to the task's input and output dimensions. It warns when a design is narrower than the information it has to carry, for example a hidden width smaller than the number of distinct classes or features it must keep apart.
 
-7. **Data-limited is its own verdict, distinct from underfitting.** When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*. Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger, not merely labelled.
+7. **Data-limited is its own verdict, distinct from underfitting.** When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*. Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger, . **Certified capacity verdicts** (Lean-verified in `../solved` entries 37–39). Each verdict comes with a certificate, not a heuristic:
+   - *underfit*: a large ridge excess over the ridge optimum;
+   - *capacity-limited*: the ridge optimum, or the Eckart–Young rank floor of the layer's best low-rank fit, stays high;
+   - *data-limited*: a large leave-one-out gap, or effective degrees of freedom df(λ) high against n_eff.
+
+   Optimal Brain Surgeon saliency is exact for layer-wise reconstruction ‖XΔw‖², not a Taylor approximation, so it certifies GPTQ-style pruning and quantization steps too.
+9. **Certified output-change bounds** (`arah.bounds`). Exact ‖ΔW‖ (from `arah._exact`) becomes a per-layer bound ‖ΔW‖·‖x‖ over the declared inputs. A depth composition shows how much of the total bound each tensor accounts for, and an argmax-agreement certificate covers classifiers.
+   - These results are proved over ℝ for affine and ReLU layers. GELU, SiLU, LayerNorm and attention need their own lemmas before arah claims them.
+   - The composed bound is informative for small written models and vacuous at LLM depth; arah says which.
+   - Float forward error is a separate bound.
 
 **Status.** ⬜ Planned. Built with RUN.
 
