@@ -533,6 +533,41 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
 
 **Beyond current practice:** computed equivalence classes with float preconditions, per-weight origin that survives architecture changes, matched-random architecture controls, anytime-valid Pareto commits, and architecture-level feedback with multiplicity control. **Not new:** LLM-driven architecture evolution, growth, pruning and conversion operators, and search from a pretrained parent (Puzzle, Jet-Nemotron).
 
+## Cross-cutting: target-aware profiling, so efficiency feedback is about where the model actually runs
+
+**The idea.** arah includes a profiler, so the LLM learns *which part* of the model is slow or wasteful and can tune that part immediately. Efficiency becomes located feedback in the same loop as quality.
+
+**The trap it must avoid.** People author on a PC and deploy on a phone, a Raspberry Pi or a microcontroller. A block that is cheap on a desktop GPU can dominate on an edge CPU, because memory bandwidth, cache and operator support all differ. Arm's own ExecuTorch guidance warns that timings describe the system that captured them and will differ elsewhere ([Arm](https://learn.arm.com/learning-paths/cross-platform/explore-model-artifacts-with-model-explorer/8-etrecord-etdump-overlays/)).
+
+So arah profiles **deployment targets**. The dev machine is just one target among them.
+
+1. **`arah.Target`, declared up front.** Each target is a named device with a runtime, for example `"rtx3090-fp16"`, `"x86-cpu"` or `"rpi5-executorch-int8"`. It carries:
+   - its constraints: latency budget, memory, power;
+   - how to measure on it:
+     - local measurement via `torch.profiler` / Kineto;
+     - a remote device through the ExecuTorch runner over adb or ssh, with ETDump and ETRecord taken from the *same export*;
+     - for targets that cannot be reached, a calibrated predictor.
+
+   Every measurement records a hardware fingerprint, the runtime version, the export digest, batch size, sequence length and thermal/clock notes.
+2. **Measure first; predict only when you must.**
+   - When the device can't be reached, arah uses a per-target latency predictor. Options are kernel-aware ([PM2Lat](https://arxiv.org/pdf/2603.00549): under 10% error on transformers across dtypes and hardware) or few-shot transfer to a new device ([NASFLAT](https://arxiv.org/html/2403.02446v1); [CloserToMe](https://ojs.aaai.org/index.php/AAAI/article/view/39779)).
+   - Predictions are labelled *fitted*, carry prediction intervals and their measured rank correlation, and are recalibrated whenever the real device is reachable.
+   - A predicted latency never becomes an efficiency *claim*. Only a measured one does.
+3. **Profiles map back to the model, not just to kernels.**
+   - Per-operator timings, from Kineto or from ETDump nodes, are attributed to arah regions, recipes and ArchSpec blocks.
+   - The brief can then say: "on `rpi5-int8`, block 7's FFN is 42% of p95 latency and memory-bound (roofline); Amdahl ceiling 1.7×; suggested ops: `drop_ffn_units`, `quantize`, `moefy_ffn`".
+   - Roofline classification marks each hotspot compute-bound or memory-bound, because the right fix differs.
+4. **Efficiency is a gated objective, per target.**
+   - Latency (p50/p95), peak memory, model size and energy where available are measured with repeated runs and confidence intervals.
+   - Commits must improve the **Pareto front on the declared targets** and beat a matched random edit, under the same anytime-valid gate as quality (Phases 8 and 9).
+   - FLOPs are never accepted in place of a measurement ([Efficiency Misnomer](https://arxiv.org/abs/2110.12894)).
+5. **Deployment parity checks.**
+   - The same recipe is exported for each target and its outputs are compared against the reference within a stated tolerance, so an edge runtime's numerical differences are caught before they are shipped.
+   - Quantized or edge-specific variants are separate, recorded branches of the same lineage.
+6. **For the LLM.**
+   - Efficiency findings join the Phase 8b brief, ranked by impact on the *declared* target.
+   - A mid-tier model then tunes the part that matters on the device the user actually ships to.
+
 ## Cross-cutting: written models must not stay too small
 
 **The failure.** Hand-written models drift toward being tiny, for example a few hundred parameters. Every number an LLM writes costs it attention and tokens. Studies of LLM-written networks find them about 93% zeros and built as small sparse tables ([2611.16981](https://arxiv.org/abs/2611.16981), [2611.22055](https://arxiv.org/abs/2611.22055)). The size then reflects authoring effort, not the task, and capacity quietly caps what the model can learn to do.
