@@ -94,7 +94,9 @@ __all__ = [
     "build_trees",
     "change_stats_problem",
     "changes_parts_problem",
+    "check_extensions",
     "parse_object",
+    "update_trees",
 ]
 
 RECORD_FORMAT = "arah-record-v1"
@@ -739,6 +741,110 @@ def build_trees(flat: Mapping[str, TreeEntry]) -> tuple[str, list[TreeObject]]:
     return ids[id(root)], out
 
 
+def update_trees(
+    load: Callable[[str], TreeObject],
+    root: str,
+    changes: Mapping[str, TreeEntry | None],
+) -> tuple[str, list[TreeObject]]:
+    """The trees of ``root`` with ``changes`` applied: ``{dotted name: TreeEntry}`` sets a
+    tensor, ``{name: None}`` removes one (a subtree left empty is removed too).
+
+    Only the trees on the changed names' paths are rebuilt: every other subtree keeps its
+    id, so the cost is the changed names times the depth (plus reading those trees with
+    ``load``, usually :meth:`arah.store.Store.tree`), not the model's size. The result is
+    exactly what :func:`build_trees` gives for the whole updated name set (the same root
+    id). Returns the root id and the new tree objects, children first. Raises
+    :class:`~arah.errors.StoreError` (``store.invalid``) when a name would be both a tensor
+    and a prefix of another, or a removed name is not a tensor of ``root``. Alias
+    uniqueness across the whole tree is not re-checked (the caller changes a tree it
+    built).
+    """
+    at: dict[tuple[str, ...], dict[str, TreeEntry | None]] = {}
+    for name, e in _mapping(changes, "changes").items():
+        _name(name, "changes")
+        if e is not None and not isinstance(e, TreeEntry):
+            raise _bad(f"changes[{name!r}]", f"must be a TreeEntry or None, got {type(e).__name__}")
+        *parents, leaf = name.split(".")
+        at.setdefault(tuple(parents), {})[leaf] = e
+    paths: set[tuple[str, ...]] = {()}
+    for p in at:
+        paths.update(p[:i] for i in range(1, len(p) + 1))
+    kids: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    for p in paths:
+        if p:
+            kids.setdefault(p[:-1], []).append(p)
+    loaded: dict[str, dict[str, str | TreeEntry]] = {}
+
+    def entries_of(oid: str | None) -> dict[str, str | TreeEntry]:
+        if oid is None:
+            return {}
+        if oid not in loaded:
+            loaded[oid] = dict(load(oid).entries)
+        return dict(loaded[oid])
+
+    old: dict[tuple[str, ...], str | None] = {(): None if root == _EMPTY_TREE else root}
+    for p in sorted(paths, key=len):  # top-down: the old subtree id of every path
+        if not p:
+            continue
+        v = entries_of(old[p[:-1]]).get(p[-1])
+        if isinstance(v, TreeEntry):
+            # Allowed when p is deleted in the same change set (replaced by a subtree).
+            parent_at = at.get(p[:-1])
+            if parent_at is None or p[-1] not in parent_at or parent_at[p[-1]] is not None:
+                raise _bad("changes", f"{'.'.join(p)!r} is a tensor, so it cannot hold other names")
+            v = None
+        old[p] = v
+    new: dict[tuple[str, ...], str | None] = {}
+    out: list[TreeObject] = []
+    known: set[str] = set()
+    for p in sorted(paths, key=len, reverse=True):  # bottom-up: children first
+        entries = entries_of(old[p])
+        local = at.get(p, {})
+        # 1. Remove deleted tensors first (must currently be a tensor, never a subtree or absent).
+        for seg, e in local.items():
+            if e is not None:
+                continue
+            cur = entries.get(seg)
+            name = ".".join((*p, seg))
+            if isinstance(cur, str):
+                raise _bad(f"changes[{name!r}]", f"{name!r} is a prefix of other names")
+            if cur is None:
+                raise _bad(f"changes[{name!r}]", f"{name!r} is not a tensor of the tree")
+            del entries[seg]
+        # 2. Apply updated child subtrees (emptied subtrees are removed before tensor writes).
+        for child in kids.get(p, ()):
+            seg = child[-1]
+            oid = new[child]
+            if oid is None:
+                if isinstance(entries.get(seg), str):
+                    del entries[seg]
+            else:
+                if isinstance(entries.get(seg), TreeEntry):
+                    name = ".".join(child)
+                    raise _bad("changes", f"{name!r} is a tensor, so it cannot hold other names")
+                entries[seg] = oid
+        # 3. Apply added/updated tensors (must not collide with a surviving or new subtree).
+        for seg, e in local.items():
+            if e is None:
+                continue
+            cur = entries.get(seg)
+            name = ".".join((*p, seg))
+            if isinstance(cur, str):
+                raise _bad(f"changes[{name!r}]", f"{name!r} is a prefix of other names")
+            entries[seg] = e
+        if not entries and p:
+            new[p] = None
+            continue
+        tree = TreeObject(entries)
+        new[p] = tree.oid
+        if tree.oid not in known:
+            known.add(tree.oid)
+            out.append(tree)
+    top = new[()]
+    assert top is not None  # the root is always built (an empty root is the empty tree)
+    return top, out
+
+
 # --------------------------------------------------------------------------- commit parts
 
 
@@ -1296,6 +1402,25 @@ def changes_parts_problem(parts: Sequence[Changes]) -> str | None:
 # --------------------------------------------------------------------------- commit
 
 
+def check_extensions(extensions: object) -> str:
+    """Check a commit's ``extensions`` and return their canonical JSON text.
+
+    A mapping of dotted namespaced keys (``[a-z0-9_]+`` segments, at least two, like
+    ``phase8.ledger``) to plain JSON data, at most :data:`JSON_MAX_DEPTH` deep and
+    :data:`EXTENSIONS_MAX_BYTES` canonical bytes. Raises :class:`~arah.errors.StoreError`
+    (``store.invalid``, ``path`` starting with ``extensions``). :class:`Commit` uses it, and a
+    transaction calls it when it is opened, before anything is applied."""
+    ext = dict(_mapping(extensions, "extensions"))
+    for k in ext:
+        if not isinstance(k, str) or not _EXT_KEY_RE.fullmatch(k):
+            raise _bad(
+                "extensions",
+                f"key {k!r:.80} must be a dotted namespaced key like 'phase8.ledger' "
+                "([a-z0-9_]+ segments, at least two)",
+            )
+    return _json_text(ext, "extensions", JSON_MAX_DEPTH, EXTENSIONS_MAX_BYTES)
+
+
 def _changes_ids(changes: object) -> tuple[str, ...]:
     ids = tuple(_hex64(c, "changes") for c in _seq(changes, "changes"))
     if len(ids) > CHANGES_MAX_PARTS:
@@ -1446,16 +1571,7 @@ class Commit(_Content):
             for n in _seq(unchecked_allowed, "unchecked_allowed")
         )
         set_(self, "unchecked_allowed", _sorted_unique(unchecked, "unchecked_allowed"))
-        ext = dict(_mapping(extensions, "extensions"))
-        for k in ext:
-            if not isinstance(k, str) or not _EXT_KEY_RE.fullmatch(k):
-                raise _bad(
-                    "extensions",
-                    f"key {k!r:.80} must be a dotted namespaced key like 'phase8.ledger' "
-                    "([a-z0-9_]+ segments, at least two)",
-                )
-        text = _json_text(ext, "extensions", JSON_MAX_DEPTH, EXTENSIONS_MAX_BYTES)
-        set_(self, "extensions_json", text)
+        set_(self, "extensions_json", check_extensions(extensions))
         self._seal()
 
     @property

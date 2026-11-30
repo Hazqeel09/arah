@@ -119,6 +119,9 @@ def drift_report(model: nn.Module, *, full: bool = True) -> list[DriftEntry]:
             and base.ref() is t
             and t._version == base.version
             and t.data_ptr() == base.data_ptr
+            and t.device == base.device
+            and t.shape == base.shape
+            and t.stride() == base.stride
         ):
             continue
         d = digest(t)

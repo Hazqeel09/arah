@@ -22,7 +22,7 @@ import sys
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from torch import nn
@@ -35,6 +35,9 @@ from arah.claims import Claim, Status
 from arah.errors import ArahError, AuthoringError, RecipeError, RollbackError
 from arah.recipe import Construction, EvalBudget, Imported, ImportResolver, Recipe
 from arah.tensor_id import TensorSpec, digest, dtype_name
+
+if TYPE_CHECKING:
+    from arah.edit.transaction import Transaction
 
 __all__ = [
     "UNSPECIFIED_AUTHOR",
@@ -284,14 +287,16 @@ class _Baseline:
     version: int
     data_ptr: int
     device: torch.device
+    shape: torch.Size
+    stride: tuple[int, ...]
     ref: weakref.ref[torch.Tensor] | None
-    """The verified tensor object itself (weakly). The fast drift path trusts ``version``
-    and ``data_ptr`` only for this very object; ``None`` (after ``copy.deepcopy``,
-    pickling or any ``__setstate__``) forces a digest check."""
+    """The verified tensor object itself (weakly). The fast drift path trusts ``version``,
+    ``data_ptr``, ``device``, ``shape`` and ``stride`` only for this very object; ``None``
+    (after ``copy.deepcopy``, pickling or any ``__setstate__``) forces a digest check."""
 
     @classmethod
     def of(cls, t: torch.Tensor) -> _Baseline:
-        return cls(t._version, t.data_ptr(), t.device, weakref.ref(t))
+        return cls(t._version, t.data_ptr(), t.device, t.shape, t.stride(), weakref.ref(t))
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -976,6 +981,33 @@ class _Atomic:
         self._state = "applied"
         return self
 
+    def old_values(self) -> list[torch.Tensor | None]:
+        """Per plan, in order: the CPU copy of the values it overwrote (the snapshot's own
+        tensor, not a new copy; None for a meta tensor). Only while applied, inside the
+        with block (a transaction computes its change statistics from them)."""
+        if self._state != "applied" or self._snaps is None:
+            raise AuthoringError(
+                f"{self.name}: the old values exist only while the batch is applied (it is "
+                f"{self._state})"
+            )
+        out: list[torch.Tensor | None] = [None] * len(self._plans)
+        for s in self._snaps:
+            if s.step < len(out) and s.old_values is not None and out[s.step] is None:
+                out[s.step] = s.old_values
+        return out
+
+    def keep(self) -> None:
+        """Make the applied batch final: drop the snapshots and close, so leaving the with
+        block never rolls back, whatever it raises (the commit point of a transaction).
+        Idempotent once kept; :class:`~arah.errors.AuthoringError` if the batch was not
+        applied or was rolled back."""
+        if self._state == "closed":
+            return
+        if self._state != "applied":
+            raise AuthoringError(f"{self.name}: nothing to keep (the apply is {self._state})")
+        self._state = "closed"
+        self._snaps = None
+
     def rollback(self, reason: str) -> None:
         """Undo the whole applied batch (a failed check, a lost ref update).
 
@@ -1293,6 +1325,15 @@ class Module(nn.Module):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         object.__setattr__(self, _RECORDS, {})
+
+    def edit(self, why: str, **kw: Any) -> Transaction:
+        """Open a transaction on this tracked model: ``with model.edit("why") as tx:``.
+
+        Exactly :func:`arah.edit.transaction.edit` with this model (see it for the keyword
+        arguments, the staging methods and the checks a commit passes)."""
+        from arah.edit.transaction import edit
+
+        return edit(self, why, **kw)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if isinstance(value, WeightDecl | BufferDecl):
