@@ -1,0 +1,918 @@
+"""Transactions: staging, the checks a commit passes, atomic rollback and one immutable commit."""
+
+from __future__ import annotations
+
+import dataclasses
+import subprocess
+import sys
+import textwrap
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from tests.recipe._funcs import ramp
+from torch import nn
+
+import arah
+from arah import _fpenv, author, buffer, weight
+from arah.claims import exact
+from arah.drift import drift
+from arah.edit import transaction
+from arah.edit.checks import (
+    CommitLimits,
+    VerifierResult,
+    VerifyContext,
+    structural_claims,
+)
+from arah.edit.stats import AlarmPolicy
+from arah.edit.tracking import track, tracker_of
+from arah.edit.transaction import edit
+from arah.errors import (
+    AuthoringError,
+    RollbackError,
+    StoreConflictError,
+    TransactionError,
+)
+from arah.recipe import from_function as from_fn
+from arah.recipe import full, imported, zeros
+from arah.store import Harness, Store
+from arah.store.repo import MESSAGE_MAX
+
+# --------------------------------------------------------------------------- helpers
+
+
+class Net(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(full(1.0, [4, 4]), why="ones", author="a", claims=[exact("all ones")])
+        self.b = weight(zeros([4]), why="no offset", author="a")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.w + self.b
+
+
+def new_store(tmp_path: Path, **kw: Any) -> Store:
+    project = tmp_path / "proj"
+    project.mkdir(exist_ok=True)
+    return Store.init(project, **kw)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[Store]:
+    s = new_store(tmp_path)
+    yield s
+    s.close()
+
+
+def tracked(store: Store, model: nn.Module | None = None, *, root: bool = True) -> nn.Module:
+    m = Net() if model is None else model
+    track(m, store)
+    if root:
+        with edit(m, "root commit", author="a"):
+            pass
+    return m
+
+
+def object_files(store: Store) -> set[str]:
+    base = store.root / "objects"
+    return {str(p.relative_to(base)) for p in base.rglob("*") if p.is_file()}
+
+
+def model_state(model: nn.Module) -> dict[str, Any]:
+    """Every tensor object with its bits, ``requires_grad``, dtype and device, and the
+    records. Records compare by value: a full drift check re-baselines a record by
+    replacing it with an equal one, so identity is not kept for untouched tensors."""
+    out: dict[str, Any] = {}
+    for name, t in [*model.named_parameters(), *model.named_buffers()]:
+        out[name] = (id(t), t.detach().cpu().clone(), t.requires_grad, t.dtype, t.device)
+    out["records"] = arah.records(model)
+    return out
+
+
+def assert_state(model: nn.Module, before: dict[str, Any]) -> None:
+    after = model_state(model)
+    assert after.keys() == before.keys()
+    for k, v in before.items():
+        if k == "records":
+            assert after[k] == v
+            continue
+        obj, t, rg, dtype, device = after[k]
+        assert (obj, rg, dtype, device) == (v[0], v[2], v[3], v[4]), k
+        assert torch.equal(t.view(torch.uint8), v[1].view(torch.uint8)), k
+
+
+def assert_refused(
+    store: Store, model: nn.Module, run: Callable[[], object], code: str
+) -> TransactionError:
+    """Run a transaction that must be refused: the error code, the model bit-identical with
+    the same record objects, the ref unchanged and no object left behind."""
+    before = model_state(model)
+    files = object_files(store)
+    head = store.branches()["main"]
+    with pytest.raises(TransactionError) as e:
+        run()
+    assert e.value.code == code, e.value
+    assert_state(model, before)
+    assert object_files(store) == files
+    assert store.branches()["main"] == head
+    assert tracker_of(model).head == head
+    assert not tracker_of(model).dirty
+    return e.value
+
+
+# --------------------------------------------------------------------------- commits
+
+
+def test_root_commit_contains_full_state(store: Store) -> None:
+    m = tracked(store, root=False)
+    with edit(m, "first state of the net", author="alice", clock=lambda: 123) as tx:
+        pass
+    c = store.commit(tx.commit_id)
+    assert c.parents == ()
+    assert c.why == "first state of the net"
+    assert c.author == "alice"
+    assert c.time_ns == 123
+    assert c.model_class == f"{Net.__module__}:{Net.__qualname__}"
+    assert c.store_genesis == store.genesis
+    assert c.checks.audit_ok
+    assert c.checks.drift_check == "full"
+    assert [v.name for v in c.checks.verifiers] == ["structural_claims"]
+    assert c.gradient.label == "unknown"
+    flat = store.flat_tree(c.tree)
+    assert sorted(flat) == ["b", "w"]
+    for name, rec in arah.records(m).items():
+        assert store.load_record(flat[name].record, store.import_cache()) == rec
+    assert {n: ch.change for n, ch in tx.changes.items()} == {"b": "added", "w": "added"}
+    assert tx.changes["w"].numel == 16
+    assert len(c.changes) == 1
+    assert store.changes(c.changes[0]).tensors == tx.changes
+    assert store.branches()["main"] == tx.commit_id
+    t = tracker_of(m)
+    assert t.head == tx.commit_id
+    assert {n: oid for n, (_, oid) in t.committed.items()} == {n: e.record for n, e in flat.items()}
+    (entry,) = store.reflog("main")
+    assert entry.message == "commit (initial): first state of the net"
+    assert entry.author == "alice"
+
+
+class Deep(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.a = nn.Module()
+        self.a.b = nn.Module()
+        for i in range(200):
+            self.a.b.register_parameter(f"w{i}", nn.Parameter(torch.zeros(3)))
+        author(
+            self,
+            {
+                f"a.b.w{i}": weight(full(float(i), [3]), why=f"value {i}", author="a")
+                for i in range(200)
+            },
+        )
+
+
+def test_overlay_commit_writes_one_record_and_depth_trees(store: Store) -> None:
+    m = tracked(store, Deep())
+    parent = tracker_of(m).head
+    before = object_files(store)
+    with m.edit("bump one element", author="a") as tx:  # type: ignore[operator]
+        tx.overlay("a.b.w7", (1,), full(70.0), why="raise it")
+    new = object_files(store) - before
+    assert all(f.startswith("json/") for f in new), new  # no tensor objects
+    kinds = sorted(type(store.get_json(f[5:7] + f[8:])).__name__ for f in new)
+    assert kinds == ["Changes", "Commit", "RecordObject", "TreeObject", "TreeObject", "TreeObject"]
+    ch = tx.changes["a.b.w7"]
+    assert ch.change == "modified"
+    assert (ch.numel, ch.changed, ch.max_abs_delta) == (3, 1, 63.0)
+    assert dict(ch.overlays) == {"kept": 0, "added": 1, "removed": 0}
+    assert list(tx.changes) == ["a.b.w7"]
+    assert m.a.b.w7.tolist() == [7.0, 70.0, 7.0]
+    assert store.commit(tx.commit_id).parents == (parent,)
+
+
+def test_overlay_counts_kept_added_removed(store: Store) -> None:
+    m = tracked(store)
+    with m.edit("one", author="a") as tx:
+        tx.overlay("w", (0, 0), full(2.0), why="first")
+    assert dict(tx.changes["w"].overlays) == {"kept": 0, "added": 1, "removed": 0}
+    with m.edit("two", author="a") as tx:
+        tx.overlay("w", (0, 1), full(3.0), why="second")
+        tx.overlay("w", (0, 2), full(4.0), why="third")
+    assert dict(tx.changes["w"].overlays) == {"kept": 1, "added": 2, "removed": 0}
+    with m.edit("drop", author="a") as tx:
+        base = tx.current("w")
+        assert len(base.overlays) == 3
+        tx.replace("w", dataclasses.replace(base, overlays=base.overlays[:1]))
+    assert dict(tx.changes["w"].overlays) == {"kept": 1, "added": 0, "removed": 2}
+    assert tx.changes["w"].changed == 2
+
+
+class Mixed(arah.Module):
+    def __init__(self, donor: torch.Tensor) -> None:
+        super().__init__()
+        self.c = weight(from_fn(ramp, [5]), why="ramp", author="a")
+        self.i = weight(imported(donor, "donor"), why="donor", author="a")
+
+
+def test_computed_record_pinned_and_imported_blob_stored_once(store: Store) -> None:
+    donor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    m = tracked(store, Mixed(donor))
+    recs = arah.records(m)
+    dg = arah.digest(donor)
+    tensors = {f for f in object_files(store) if f.startswith("tensor/")}
+    assert tensors == {f"tensor/{d[:2]}/{d[2:]}.safetensors" for d in (dg, recs["c"].value_digest)}
+    flat = store.flat_tree(store.commit(tracker_of(m).head or "").tree)
+    assert store.record(flat["c"].record).pin == recs["c"].value_digest
+    assert store.record(flat["i"].record).pin == recs["i"].value_digest  # imported: pinned
+    with m.edit("adjust the donor", author="a") as tx:
+        tx.overlay("i", (0, 0), full(9.0), why="fix")
+    after = {f for f in object_files(store) if f.startswith("tensor/")}
+    assert sum(1 for f in after if f.startswith(f"tensor/{dg[:2]}/{dg[2:]}")) == 1
+    new_pin = arah.records(m)["i"].value_digest
+    assert after == tensors | {f"tensor/{new_pin[:2]}/{new_pin[2:]}.safetensors"}
+    assert torch.equal(store.get_tensor(new_pin), m.i.detach())
+    assert tx.changes["i"].change == "modified"
+
+
+def test_pin_all_store_pins_authored_values(tmp_path: Path) -> None:
+    s = new_store(tmp_path, pin="all")
+    m = tracked(s)
+    flat = s.flat_tree(s.commit(tracker_of(m).head or "").tree)
+    for name, rec in arah.records(m).items():
+        assert s.record(flat[name].record).pin == rec.value_digest
+        assert s.has_tensor(rec.value_digest)
+    s.close()
+
+
+def test_exception_in_body_changes_nothing(store: Store) -> None:
+    m = tracked(store)
+
+    def run() -> None:
+        with m.edit("will fail", author="a") as tx:
+            tx.overlay("w", (0, 0), full(5.0), why="x")
+            raise TransactionError("the body failed", code="edit.error")
+
+    e = assert_refused(store, m, run, "edit.error")
+    assert "the body failed" in str(e)
+
+
+def test_interrupt_in_body_propagates_and_changes_nothing(store: Store) -> None:
+    m = tracked(store)
+    before, files = model_state(m), object_files(store)
+    with pytest.raises(KeyboardInterrupt), m.edit("interrupted", author="a") as tx:  # noqa: PT012
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+        raise KeyboardInterrupt
+    assert_state(m, before)
+    assert object_files(store) == files
+    assert tx.state == "failed"
+
+
+# --------------------------------------------------------------------------- refused checks
+
+
+def test_audit_failure_rolls_back(store: Store) -> None:
+    m = tracked(store)
+
+    def run() -> None:
+        with m.edit("adds loose state", author="a") as tx:
+            tx.overlay("w", (0, 0), full(5.0), why="x")
+            m.junk = torch.zeros(2)  # plain tensor state: escapes the records
+
+    before, files, head = model_state(m), object_files(store), store.branches()["main"]
+    with pytest.raises(TransactionError) as err:
+        run()
+    assert err.value.code == "edit.audit"
+    assert "junk" in str(err.value)
+    del m.junk  # the test's own loose tensor (not the transaction's to remove)
+    assert_state(m, before)
+    assert object_files(store) == files
+    assert store.branches()["main"] == head
+
+
+def test_drift_failure_rolls_back(store: Store) -> None:
+    m = tracked(store)
+    before, files, head = model_state(m), object_files(store), store.branches()["main"]
+    with pytest.raises(TransactionError) as e, m.edit("writes in place", author="a") as tx:  # noqa: PT012
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+        with torch.no_grad():
+            m.b.add_(1.0)  # an out-of-band value write inside the body
+    assert e.value.code == "edit.drift"
+    assert "'b (value)'" in str(e.value)
+    with torch.no_grad():
+        m.b.sub_(1.0)  # the test's own write, undone (exact: 0 + 1 - 1)
+    assert_state(m, before)
+    assert object_files(store) == files
+    assert store.branches()["main"] == head
+
+
+def test_claims_failure_rolls_back(store: Store) -> None:
+    m = tracked(store)
+
+    def run() -> None:
+        with m.edit("re-author without its claim", author="a") as tx:
+            tx.author("w", weight(full(2.0, [4, 4]), why="twos", author="a"))
+
+    e = assert_refused(store, m, run, "edit.claims")
+    assert "carry it in claims= or pass claim.withdraw(reason)" in str(e)
+    assert e.path == "structural_claims"
+
+
+def test_dropped_claim_refused_withdraw_accepted(store: Store) -> None:
+    m = tracked(store)
+    (claim,) = arah.records(m)["w"].claims
+    with m.edit("keep the claim", author="a") as tx:
+        tx.author("w", weight(full(1.0, [4, 4]), why="still ones", author="a", claims=[claim]))
+    assert tx.changes["w"].change == "record_only"
+    with pytest.raises(TransactionError, match="dropped"), m.edit("drop it", author="a") as tx:
+        tx.replace("w", tx.current("w"), claims=[])
+    gone = claim.withdraw("superseded")
+    with m.edit("withdraw it", author="a") as tx:
+        tx.replace("w", tx.current("w"), claims=[gone])
+    assert arah.records(m)["w"].claims == (gone,)
+    with m.edit("withdrawn claims may go", author="a") as tx:
+        tx.replace("w", tx.current("w"), claims=[])
+    assert arah.records(m)["w"].claims == ()
+
+
+def test_limits_failure_rolls_back(store: Store) -> None:
+    m = tracked(store)
+
+    def run(limits: CommitLimits) -> Callable[[], None]:
+        def go() -> None:
+            with m.edit("too big", author="a", limits=limits) as tx:
+                tx.overlay("w", (0, 0), full(5.0), why="x")
+
+        return go
+
+    e = assert_refused(store, m, run(CommitLimits(max_changed_tensors=0)), "edit.limits")
+    assert "max_changed_tensors 0" in str(e)
+    e = assert_refused(store, m, run(CommitLimits(max_json_object_bytes=100)), "edit.limits")
+    assert "max_json_object_bytes 100" in str(e)
+
+
+def test_blob_limit(store: Store) -> None:
+    m = tracked(store)
+    donor = torch.ones(8)
+
+    def go() -> None:
+        with m.edit("import", author="a", limits=CommitLimits(max_new_blob_bytes=15)) as tx:
+            tx.replace("b", arah.Recipe.of(imported(donor[:4], "d"), why="d", author="a"))
+
+    e = assert_refused(store, m, go, "edit.limits")
+    assert "max_new_blob_bytes 15" in str(e)
+
+
+class Wide(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = weight(full(1.0, [1000]), why="ones", author="a")
+        self.v = weight(full(1.0, [1000]), why="ones", author="a")
+
+
+def test_alarm_block_rolls_back(store: Store) -> None:
+    m = tracked(store, Wide())
+
+    def run() -> None:
+        with m.edit("sparse spike", author="a", on_alarm="block") as tx:
+            tx.overlay("w", (3,), full(1000.0), why="spike")
+
+    e = assert_refused(store, m, run, "edit.alarm")
+    assert "w" in str(e)
+
+
+def test_alarm_recorded_by_default(store: Store) -> None:
+    m = tracked(store, Wide())
+    with m.edit("sparse spike", author="a") as tx:
+        tx.overlay("w", (3,), full(1000.0), why="spike")
+        tx.overlay("v", slice(0, 1000), full(2.0), why="dense, small")
+    c = store.commit(tx.commit_id)
+    assert c.checks.alarms == ("w",)
+    assert c.checks.on_alarm == "record"
+    assert tx.changes["w"].alarm
+    assert not tx.changes["v"].alarm
+    with m.edit("custom policy", author="a", alarm=AlarmPolicy(magnitude_ratio=1e9)) as tx:
+        tx.overlay("w", (4,), full(1000.0), why="spike")
+    assert store.commit(tx.commit_id).checks.alarms == ()
+
+
+def test_mid_batch_copy_failure_rolls_back(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    m = tracked(store)
+    real = arah.module._write_values
+    calls = {"n": 0}
+
+    def flaky(t: torch.Tensor, values: torch.Tensor) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:  # the second plan's copy_ fails, after the first one wrote
+            raise RuntimeError("copy_ failed")
+        real(t, values)
+
+    before, files = model_state(m), object_files(store)
+    monkeypatch.setattr(arah.module, "_write_values", flaky)
+    with pytest.raises(RuntimeError, match="copy_ failed"), m.edit("two", author="a") as tx:  # noqa: PT012
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+        tx.overlay("b", (0,), full(5.0), why="y")
+    monkeypatch.undo()
+    assert_state(m, before)
+    assert object_files(store) == files
+    assert not tracker_of(m).dirty
+
+
+def test_interrupt_in_checks_rolls_back_and_reraises(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = tracked(store)
+
+    def interrupted(model: nn.Module) -> object:
+        raise KeyboardInterrupt
+
+    before, files = model_state(m), object_files(store)
+    monkeypatch.setattr(transaction, "audit", interrupted)
+    with pytest.raises(KeyboardInterrupt), m.edit("x", author="a") as tx:
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+    assert_state(m, before)
+    assert object_files(store) == files
+
+
+def test_failed_rollback_marks_tracker_dirty(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    m = tracked(store)
+
+    def broken_audit(model: nn.Module) -> object:
+        raise ValueError("audit crashed")
+
+    def broken_restore(s: object) -> None:
+        raise RuntimeError("cannot restore")
+
+    monkeypatch.setattr(transaction, "audit", broken_audit)
+    monkeypatch.setattr(arah.module, "_restore_record", broken_restore)
+    with pytest.raises(RollbackError), m.edit("x", author="a") as tx:
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+    monkeypatch.undo()
+    assert tracker_of(m).dirty
+    with pytest.raises(TransactionError) as e, m.edit("next", author="a"):
+        pass
+    assert e.value.code == "edit.dirty"
+
+
+def test_cas_conflict_rolls_back_model(store: Store) -> None:
+    m = tracked(store)
+    first = store.branches()["main"]
+    with m.edit("second", author="a") as tx:
+        tx.overlay("w", (0, 0), full(2.0), why="x")
+    second = tx.commit_id
+    before, head = model_state(m), store.branches()["main"]
+    assert head == second
+    with pytest.raises(StoreConflictError) as e, m.edit("third", author="a") as tx:  # noqa: PT012
+        tx.overlay("w", (1, 1), full(3.0), why="y")
+        assert first is not None
+        store.update_ref("main", first, expected=second, author="other", message="reset")
+    assert e.value.code == "store.conflict"
+    assert first in str(e.value)
+    assert second in str(e.value)
+    assert_state(m, before)
+    assert tracker_of(m).head == second
+    assert store.branches()["main"] == first
+
+
+def test_out_of_band_author_inside_body_refused(store: Store) -> None:
+    m = tracked(store)
+    with pytest.raises(TransactionError) as e, m.edit("x", author="a") as tx:  # noqa: PT012
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+        author(m, "b", weight(full(3.0, [4]), why="sneaky", author="a"))
+    assert e.value.code == "edit.out_of_band"
+    assert "'b'" in str(e.value)
+    assert m.w[0, 0].item() == 1.0  # the staged overlay was never applied
+
+
+def test_out_of_band_on_unborn_branch_refused(store: Store) -> None:
+    m = tracked(store, root=False)
+    with pytest.raises(TransactionError) as e, m.edit("root", author="a"):
+        author(m, "b", weight(full(3.0, [4]), why="sneaky", author="a"))
+    assert e.value.code == "edit.out_of_band"
+    assert store.branches()["main"] is None
+
+
+def test_empty_refused_allow_empty_ok(store: Store) -> None:
+    m = tracked(store)
+    files = object_files(store)
+    with pytest.raises(TransactionError) as e, m.edit("nothing", author="a"):
+        pass
+    assert e.value.code == "edit.empty"
+    assert object_files(store) == files
+    with m.edit("a marker commit", author="a", allow_empty=True) as tx:
+        pass
+    c = store.commit(tx.commit_id)
+    assert c.changes == ()
+    assert dict(tx.changes) == {}
+    assert tx.change_parts == ()
+    assert c.tree == store.commit(c.parents[0]).tree
+
+
+def test_harness_and_extensions_recorded(store: Store) -> None:
+    m = tracked(store)
+    h = Harness(tools_allowed=("eval", "python"), forward_passes=3, eval_queries=2)
+    ext = {"phase8.ledger": {"step": 1, "ok": True}}
+    with m.edit(
+        "with metadata",
+        author="a",
+        message="a longer\nmessage",
+        harness=h,
+        extensions=ext,
+        allow_empty=True,
+    ) as tx:
+        pass
+    c = store.commit(tx.commit_id)
+    assert c.harness == h
+    assert c.extensions == ext
+    assert c.message == "a longer\nmessage"
+
+
+def test_bad_extensions_refused_before_anything_is_written(store: Store) -> None:
+    m = tracked(store)
+
+    def run() -> None:
+        with m.edit("bad ext", author="a", extensions={"nodots": 1}) as tx:
+            tx.overlay("w", (0, 0), full(5.0), why="x")
+
+    assert_refused(store, m, run, "edit.invalid")
+
+
+def test_delete_commit_changes_schema(store: Store) -> None:
+    m = tracked(store)
+    with m.edit("drop the bias", author="a") as tx:
+        tx.delete("b")
+        with pytest.raises(TransactionError) as e:
+            tx.overlay("b", (0,), full(1.0), why="x")
+        assert e.value.code == "edit.staging"
+    assert "b" not in dict(m.named_parameters())
+    c = store.commit(tx.commit_id)
+    assert sorted(store.flat_tree(c.tree)) == ["w"]
+    ch = tx.changes["b"]
+    assert (ch.change, ch.numel, ch.changed) == ("deleted", 4, None)
+    assert dict(ch.overlays) == {"kept": 0, "added": 0, "removed": 0}
+    assert set(tracker_of(m).committed) == {"w"}
+
+
+def test_fast_drift_recorded_in_commit(store: Store) -> None:
+    m = tracked(store)
+    with m.edit("fast", author="a", drift_check="fast") as tx:
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+    assert store.commit(tx.commit_id).checks.drift_check == "fast"
+
+
+class Tied(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.enc = nn.Linear(3, 3, bias=False)
+        self.dec = nn.Linear(3, 3, bias=False)
+        self.dec.weight = self.enc.weight
+        author(self, "enc.weight", weight(full(0.5, [3, 3]), why="tied", author="a"))
+
+
+def test_tied_weights_single_record_in_tree(store: Store) -> None:
+    m = tracked(store, Tied())
+    flat = store.flat_tree(store.commit(tracker_of(m).head or "").tree)
+    assert list(flat) == ["enc.weight"]
+    assert flat["enc.weight"].aliases == ("dec.weight",)
+    with m.edit("tied edit", author="a") as tx:
+        tx.overlay("enc.weight", (0, 0), full(2.0), why="x")
+        with pytest.raises(TransactionError, match="tied"):
+            tx.overlay("dec.weight", (1, 1), full(2.0), why="x")
+    assert list(tx.changes) == ["enc.weight"]
+    assert m.dec.weight[0, 0].item() == 2.0
+    flat = store.flat_tree(store.commit(tx.commit_id).tree)
+    assert list(flat) == ["enc.weight"]
+    assert flat["enc.weight"].aliases == ("dec.weight",)
+
+
+def test_author_unauthored_slot_and_buffer(store: Store) -> None:
+    class Half(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(2, 2, bias=False)
+            self.register_buffer("scale", torch.zeros(2))
+            author(self, "lin.weight", weight(full(1.0, [2, 2]), why="x", author="a"))
+
+    m = Half()
+    track(m, store)
+    with pytest.raises(TransactionError) as e, m.edit("root", author="a"):
+        pass
+    assert e.value.code == "edit.audit"  # the buffer is unauthored
+    assert store.branches()["main"] is None
+    with m.edit("root", author="a") as tx:
+        tx.author({"scale": buffer(full(3.0, [2]), why="scale", author="a")})
+    assert tx.changes["scale"].change == "added"
+    assert m.scale.tolist() == [3.0, 3.0]
+
+
+# --------------------------------------------------------------------------- staging
+
+
+def test_staging_validates_eagerly(store: Store) -> None:
+    m = tracked(store)
+    with m.edit("staging", author="a", allow_empty=True) as tx:
+        for bad, run in [
+            ("no slot", lambda: tx.overlay("nope", (0,), full(1.0), why="x")),
+            ("region", lambda: tx.overlay("w", (9, 9), full(1.0), why="x")),
+            ("blank why", lambda: tx.overlay("w", (0, 0), full(1.0), why=" ")),
+            ("shape", lambda: tx.replace("w", arah.Recipe.of(zeros([3]), why="x", author="a"))),
+            ("kind", lambda: tx.author("w", buffer(zeros([4, 4]), why="x", author="a"))),
+            ("not a recipe", lambda: tx.replace("w", zeros([4, 4]))),  # type: ignore[arg-type]
+            ("name", lambda: tx.current("")),
+        ]:
+            with pytest.raises(TransactionError) as e:
+                run()
+            assert e.value.code == "edit.staging", bad
+        assert tx.staged == ()
+        tx.overlay("w", (0, 0), full(7.0), why="ok")
+        tx.overlay("w", (0, 1), full(8.0), author="bob", why="ok")
+        assert [o.author for o in tx.current("w").overlays] == ["a", "bob"]
+        assert [s.op for s in tx.staged] == ["overlay", "overlay"]
+        assert m.w[0, 0].item() == 1.0  # staging never writes
+        with pytest.raises(TransactionError, match="staged changes"):
+            tx.delete("w")
+    with pytest.raises(TransactionError) as e:
+        tx.overlay("w", (0, 0), full(1.0), why="late")
+    assert e.value.code == "edit.staging"
+    assert tx.state == "committed"
+
+
+def test_preview_is_bounded(store: Store) -> None:
+    m = tracked(store, Deep())
+    with m.edit("many", author="a") as tx:
+        for i in range(200):
+            tx.overlay(f"a.b.w{i}", (0,), full(-1.0), why="x")
+        text = tx.preview(400)
+        assert len(text) <= 400
+        assert "more)" in text
+        assert "overlay a.b.w0" in text
+        assert len(tx.preview()) <= transaction.PREVIEW_MAX_CHARS
+    with pytest.raises(TransactionError):
+        tx.preview(10)
+
+
+def test_module_edit_delegates_and_arguments_are_checked(store: Store) -> None:
+    m = Net()
+    with pytest.raises(TransactionError) as e:
+        m.edit("untracked")
+    assert e.value.code == "edit.untracked"
+    track(m, store)
+    with pytest.raises(AuthoringError):
+        m.edit("  ")
+    for kw in [
+        {"author": "x" * 2000},
+        {"drift_check": "slow"},
+        {"on_alarm": "panic"},
+        {"allow_empty": 1},
+        {"limits": 3},
+        {"harness": {}},
+        {"verifiers": [object()]},
+        {"verifiers": [structural_claims, structural_claims]},
+        {"gradient_note": ""},
+    ]:
+        with pytest.raises(TransactionError) as e:
+            m.edit("x", **kw)
+        assert e.value.code == "edit.invalid", kw
+    tx = m.edit("ok", author="a")
+    assert isinstance(tx, transaction.Transaction)
+    with pytest.raises(TransactionError):
+        tx.commit_id  # noqa: B018
+
+
+# --------------------------------------------------------------------------- verifiers
+
+
+class Recorder:
+    name = "recorder"
+    version = "2"
+    kind = "sampled"
+
+    def __init__(self, status: str = "pass") -> None:
+        self.status = status
+        self.seen: list[VerifyContext] = []
+
+    def __call__(self, ctx: VerifyContext) -> VerifierResult:
+        self.seen.append(ctx)
+        return VerifierResult(self.status, ("looked",))  # type: ignore[arg-type]
+
+
+def test_custom_verifier_sees_changed_and_previous(store: Store) -> None:
+    m = tracked(store)
+    old = arah.records(m)["w"]
+    v = Recorder()
+    with m.edit("checked", author="a", verifiers=[structural_claims, v]) as tx:
+        tx.overlay("w", (0, 0), full(5.0), why="x")
+        tx.delete("b")
+    (ctx,) = v.seen
+    assert ctx.model is m
+    assert ctx.changed["w"] is arah.records(m)["w"]
+    assert ctx.changed["b"] is None
+    assert ctx.previous["w"] is old
+    out = store.commit(tx.commit_id).checks.verifiers
+    assert [(o.name, o.version, o.kind, o.status) for o in out] == [
+        ("structural_claims", "1", "structural", "pass"),
+        ("recorder", "2", "sampled", "pass"),
+    ]
+    m2_store = store
+    fail = Recorder("fail")
+
+    def run() -> None:
+        with m.edit("refused", author="a", verifiers=[fail]) as tx:
+            tx.overlay("w", (0, 1), full(5.0), why="x")
+
+    e = assert_refused(m2_store, m, run, "edit.claims")
+    assert "looked" in str(e)
+
+
+def test_verifier_result_is_validated() -> None:
+    with pytest.raises(TransactionError):
+        VerifierResult("maybe")  # type: ignore[arg-type]
+    with pytest.raises(TransactionError):
+        VerifierResult("pass", ("",))
+    assert VerifierResult("pass", ["a"]).findings == ("a",)  # type: ignore[arg-type]
+    with pytest.raises(TransactionError):
+        CommitLimits(max_json_object_bytes=0)
+    with pytest.raises(TransactionError):
+        CommitLimits(max_changed_tensors=-1)
+
+
+# --------------------------------------------------------------------------- the label
+
+
+def test_gradient_label_from_the_tracker(store: Store) -> None:
+    m = tracked(store)
+    assert store.commit(tracker_of(m).head or "").gradient.label == "unknown"
+    with m.edit("declared", author="a", gradient_note="nudged by one SGD step offline") as tx:
+        tx.overlay("w", (0, 0), full(2.0), why="x")
+    g = store.commit(tx.commit_id).gradient
+    assert (g.label, g.declared_note) == ("declared", "nudged by one SGD step offline")
+    m(torch.ones(1, 4)).sum().backward()
+    with m.edit("after backward", author="a") as tx:
+        tx.overlay("w", (0, 1), full(2.0), why="x")
+    g = store.commit(tx.commit_id).gradient
+    assert g.label == "detected"
+    assert g.hook_events > 0
+    assert g.grad_present == ("b", "w")
+    assert tracker_of(m).hook_events == 0  # reset by the commit
+    m.zero_grad(set_to_none=True)
+    with m.edit("clean again", author="a") as tx:
+        tx.overlay("w", (0, 2), full(2.0), why="x")
+    assert store.commit(tx.commit_id).gradient.label == "unknown"
+
+
+# --------------------------------------------------------------------------- reflog
+
+
+def test_reflog_subject_bounded_full_why_kept(store: Store) -> None:
+    m = tracked(store)
+    why = "\n  " + "x" * 10_000 + "\nsecond line"
+    with m.edit(why, author="a") as tx:
+        tx.overlay("w", (0, 0), full(2.0), why="x")
+    assert store.commit(tx.commit_id).why == why
+    entry = store.reflog("main")[0]
+    assert len(entry.message) <= MESSAGE_MAX
+    assert entry.message.startswith("commit: xxx")
+    assert entry.message.endswith(transaction._SUBJECT_CUT)
+    assert "second line" not in entry.message
+
+
+# --------------------------------------------------------------------------- floating point
+
+
+def test_commit_probes_the_pool_once(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    m = tracked(store, Deep())
+    counts = {"pool": 0}
+    real = _fpenv._pool_ok
+
+    def pool() -> bool:
+        counts["pool"] += 1
+        return real()
+
+    with m.edit("many modified tensors", author="a") as tx:
+        for i in range(50):
+            tx.overlay(f"a.b.w{i}", (0,), full(-1.0), why="x")
+        monkeypatch.setattr(_fpenv, "_pool_ok", pool)
+    monkeypatch.undo()
+    assert sum(c.change == "modified" for c in tx.changes.values()) == 50
+    assert counts["pool"] == 1
+
+
+# --------------------------------------------------------------------------- scale
+
+
+def test_root_commit_of_90k_tensors_has_several_changes_parts(store: Store) -> None:
+    root = nn.Module()
+    decls = {}
+    for i in range(300):
+        sub = nn.Module()
+        for j in range(300):
+            sub.register_parameter(f"p{j}", nn.Parameter(torch.zeros(1)))
+            decls[f"m{i}.p{j}"] = None
+        root.add_module(f"m{i}", sub)
+    one = weight(zeros([1]), why="zero", author="a")
+    author(root, dict.fromkeys(decls, one))
+    track(root, store)
+    with edit(root, "a very wide model", author="a", drift_check="fast") as tx:
+        pass
+    c = store.commit(tx.commit_id)
+    assert len(c.changes) >= 2
+    assert len(tx.changes) == 90_000
+    names = [n for oid in c.changes for n in store.changes(oid).tensors]
+    assert names == sorted(names)
+    assert len(names) == 90_000
+    assert len(tracker_of(root).committed) == 90_000
+
+
+# --------------------------------------------------------------------------- concurrency
+
+_RACER = textwrap.dedent(
+    """
+    import sys, time
+    from pathlib import Path
+    import torch
+    import arah
+    from arah import weight
+    from arah.claims import exact
+    from arah.edit.tracking import track
+    from arah.errors import StoreConflictError
+    from arah.recipe import full, zeros
+    from arah.store import Store
+
+    class Net(arah.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = weight(full(1.0, [4, 4]), why="ones", author="a", claims=[exact("all ones")])
+            self.b = weight(zeros([4]), why="no offset", author="a")
+
+    proj, me, other = sys.argv[1:4]
+    store = Store.open(proj)
+    m = Net()
+    track(m, store)
+    before = m.w.detach().clone()
+    try:
+        with m.edit("racer " + me, author=me) as tx:
+            tx.overlay("w", (0, 0), full(float(len(me))), why="race")
+            Path(proj, "ready-" + me).touch()
+            deadline = time.monotonic() + 120
+            while not Path(proj, "ready-" + other).exists():
+                assert time.monotonic() < deadline, "the other racer never arrived"
+                time.sleep(0.01)
+        print("WON", tx.commit_id)
+    except StoreConflictError as e:
+        same = torch.equal(m.w, before) and arah.records(m)["w"].recipe.overlays == ()
+        print("CONFLICT", e.code, same)
+    """
+)
+
+
+def test_two_processes_racing_on_one_branch(store: Store) -> None:
+    m = tracked(store)
+    del m
+    proj = str(store.root.parent)
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _RACER, proj, me, other],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for me, other in (("one", "three"), ("three", "one"))
+    ]
+    outs = []
+    for p in procs:
+        out, err = p.communicate(timeout=300)
+        assert p.returncode == 0, err
+        outs.append(out.split())
+    won = [o for o in outs if o[0] == "WON"]
+    lost = [o for o in outs if o[0] == "CONFLICT"]
+    assert (len(won), len(lost)) == (1, 1), outs
+    assert lost[0][1:] == ["store.conflict", "True"]
+    assert store.branches()["main"] == won[0][1]
+
+
+# --------------------------------------------------------------------------- cuda
+
+
+@pytest.mark.cuda
+def test_cuda_model_commit(store: Store) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    m = Net().to("cuda")
+    tracked(store, m)
+    with m.edit("on the gpu", author="a") as tx:
+        tx.overlay("w", (0, 0), full(4.0), why="x")
+    assert m.w.device.type == "cuda"
+    assert m.w[0, 0].item() == 4.0
+    ch = tx.changes["w"]
+    assert (ch.change, ch.changed, ch.max_abs_delta) == ("modified", 1, 3.0)
+    assert drift(m) == []
+    before = model_state(m)
+
+    def run() -> None:
+        with m.edit("refused", author="a", limits=CommitLimits(max_changed_tensors=0)) as tx:
+            tx.overlay("w", (1, 1), full(4.0), why="x")
+
+    with pytest.raises(TransactionError):
+        run()
+    assert_state(m, before)

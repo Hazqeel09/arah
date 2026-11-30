@@ -1,0 +1,1128 @@
+"""Transactions: stage edits to a tracked model, check them, and commit them atomically.
+
+::
+
+    with model.edit("strengthen class-2 read-out", author="claude") as tx:
+        tx.overlay("head.weight", (2, slice(0, 4)), full(0.5), why="...")
+    tx.commit_id  # the new commit on the tracked branch
+
+:func:`edit` (also :meth:`arah.Module.edit`) opens a :class:`Transaction` on a model tracked
+with :func:`arah.edit.tracking.track`. Inside the ``with`` block the staging methods
+(:meth:`~Transaction.overlay`, :meth:`~Transaction.replace`, :meth:`~Transaction.author`,
+:meth:`~Transaction.delete`) validate eagerly and never write. On a clean exit the whole edit
+is applied, checked and committed as one immutable commit, or refused with nothing changed.
+
+**The exit pipeline.**
+
+1. Entry checks: the model is tracked, not ``dirty``, and its records still equal the
+   committed ones (``edit.out_of_band`` names an ``author``, re-declaration or delete made
+   outside the transaction, including inside its body). On an unborn branch the records
+   are compared with those at entry instead, and every record counts as added.
+2. The staged operations become write plans; nothing staged on a born branch is
+   ``edit.empty`` (unless ``allow_empty``).
+3. Every evaluation budget is checked, then every value is materialised.
+4. The plans are applied atomically (:func:`arah.module._atomic`). From here any failure,
+   including ``KeyboardInterrupt``, rolls the model back bit-exactly and re-raises; if the
+   rollback itself fails, :class:`~arah.errors.RollbackError` is raised and the tracker is
+   marked ``dirty`` (every later edit is refused with ``edit.dirty``).
+5. Checks, in order: :func:`arah.audit` (``edit.audit``), :func:`arah.drift.drift_report`
+   (``edit.drift``: a value written outside its recipe, in the body or before), the live
+   records against committed plus staged (``edit.out_of_band``), each verifier
+   (``edit.claims``), the :class:`~arah.edit.checks.CommitLimits` (``edit.limits``) and the
+   diff alarm (``edit.alarm`` with ``on_alarm="block"``; by default alarms are recorded).
+6. The commit's objects are built: changed records (pinned per the store's pin rule),
+   value and imported blobs, trees, ``Changes`` parts and the commit.
+7. They are written (blobs, records, trees, changes, commit: children first).
+8. The branch moves by compare-and-swap under the store lock. If another writer moved it,
+   :class:`~arah.errors.StoreConflictError` (``store.conflict``, naming both ids) is raised
+   and the model is rolled back; the objects already written stay unreferenced (fsck lists
+   them).
+9. The tracker records the new head and committed state, resets its gradient counters and
+   re-syncs its hooks.
+
+**Floating point.** Steps 3 to 6 run under one :func:`arah._fpenv.exact_fp` guard, so a
+commit probes torch's worker pool for flush-to-zero once (plus once more on exit when user
+code ran: a ``from_function`` recipe or a verifier other than the default), whatever the
+number of tensors. The guard closes before anything is written to the store.
+
+**Cost.** A commit walks the model a few times (records, audit, a full drift digest of
+every tensor unless ``drift_check="fast"``), holds every new value and a CPU copy of every
+overwritten value at once, and writes only the changed records, the trees on their paths
+and two small objects (plus blobs for pinned or imported values).
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Literal
+
+import torch
+from torch import nn
+
+from arah import _io
+from arah._fpenv import exact_fp
+from arah.basis import Basis, check_basis, check_claims, check_text
+from arah.claims import Claim
+from arah.drift import drift_report
+from arah.edit.checks import (
+    ClaimVerifier,
+    CommitLimits,
+    VerifierResult,
+    VerifyContext,
+    structural_claims,
+)
+from arah.edit.stats import AlarmPolicy, build_changes, delta_stats, enforce_alarms, modified_change
+from arah.edit.tracking import (
+    Tracker,
+    assert_matches_committed,
+    gradient_info,
+    record_oid,
+    tracker_of,
+)
+from arah.errors import ArahError, RollbackError, StoreError, TransactionError
+from arah.module import (
+    _RECORDS,
+    UNSPECIFIED_AUTHOR,
+    BufferDecl,
+    Kind,
+    WeightDecl,
+    WeightRecord,
+    _atomic,
+    _Group,
+    _groups,
+    _Plan,
+    _plan,
+    _plan_decl,
+    _resolve,
+    _slot,
+    _slot_index,
+    _SlotIndex,
+    _unwrap,
+    audit,
+    records,
+)
+from arah.recipe import Construction, EvalBudget, Imported, Recipe
+from arah.recipe.recipe import OverlayOp
+from arah.store.objects import (
+    Changes,
+    CheckResults,
+    Commit,
+    GradientInfo,
+    Harness,
+    RecordObject,
+    TensorChange,
+    TreeEntry,
+    TreeObject,
+    VerifierOutcome,
+    build_trees,
+)
+from arah.store.repo import AUTHOR_MAX, MESSAGE_MAX, Store
+
+__all__ = ["PREVIEW_MAX_CHARS", "StagedChange", "Transaction", "edit"]
+
+PREVIEW_MAX_CHARS = 2000
+"""Default size bound of :meth:`Transaction.preview`."""
+
+_SUBJECT_CUT = " [cut: the commit holds the full text]"
+"""Appended to a reflog subject that had to be shortened (never cut silently)."""
+
+_NO_OVERLAYS: Mapping[str, int] = MappingProxyType({"kept": 0, "added": 0, "removed": 0})
+
+Op = Literal["overlay", "replace", "author", "delete"]
+
+
+def _invalid(message: str, path: str | None = None, hint: str | None = None) -> TransactionError:
+    return TransactionError(message, code="edit.invalid", path=path, hint=hint)
+
+
+def _staging(message: str, name: str | None = None, hint: str | None = None) -> TransactionError:
+    return TransactionError(message, code="edit.staging", path=name, hint=hint)
+
+
+def _shown(names: Sequence[str], limit: int = 20) -> str:
+    out = ", ".join(repr(n) for n in names[:limit])
+    return out + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+@dataclass(frozen=True)
+class StagedChange:
+    """One staged operation, in staging order: ``op`` (``overlay``, ``replace``,
+    ``author`` or ``delete``), the ``name`` it targets and a one-line ``summary``."""
+
+    op: Op
+    name: str
+    summary: str
+
+
+@dataclass
+class _Pending:
+    """The staged state of one written tensor (every op on a name folds into it)."""
+
+    name: str
+    owner: nn.Module
+    local: str
+    tensor_id: int
+    kind: Kind
+    recipe: Recipe
+    claims: tuple[Claim, ...]
+    basis: Basis
+    citation: str | None
+    derivation: str | None
+    requires_grad: bool | None = None
+    budget: EvalBudget | None = None
+
+
+@dataclass
+class _Prepared:
+    """Everything a checked commit writes (built under the floating-point guard)."""
+
+    blobs: dict[str, torch.Tensor]
+    objects: list[RecordObject | TreeObject | Changes]
+    commit: Commit
+    parts: tuple[Changes, ...]
+    committed: dict[str, tuple[WeightRecord, str]]
+
+
+def _model_class(model: nn.Module) -> str:
+    cls = type(model)
+    return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _overlay_counts(old: Recipe | None, new: Recipe | None) -> dict[str, int]:
+    """``{"kept", "added", "removed"}``: the overlays both recipes share as a prefix (on the
+    same base), the new ones after it and the old ones after it."""
+    if new is None:
+        return dict(_NO_OVERLAYS)
+    if old is None or old.base != new.base or old.spec != new.spec:
+        return {
+            "kept": 0,
+            "added": len(new.overlays),
+            "removed": 0 if old is None else len(old.overlays),
+        }
+    kept = 0
+    for a, b in zip(old.overlays, new.overlays, strict=False):
+        if a != b:
+            break
+        kept += 1
+    return {"kept": kept, "added": len(new.overlays) - kept, "removed": len(old.overlays) - kept}
+
+
+def _subject(why: str, root: bool) -> str:
+    """The reflog line's message: the first non-blank line of ``why``, prefixed like git,
+    at most :data:`~arah.store.repo.MESSAGE_MAX` characters (a cut is marked)."""
+    line = next(ln.strip() for ln in why.splitlines() if ln.strip())
+    text = f"{'commit (initial)' if root else 'commit'}: {line}"
+    if len(text) > MESSAGE_MAX:
+        text = text[: MESSAGE_MAX - len(_SUBJECT_CUT)] + _SUBJECT_CUT
+    return text
+
+
+def _rollback_failed(e: BaseException) -> bool:
+    """Whether ``e`` (or what it is chained to) reports a failed rollback."""
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [e]
+    while stack:
+        x = stack.pop()
+        if x is None or id(x) in seen:
+            continue
+        seen.add(id(x))
+        if isinstance(x, RollbackError):
+            return True
+        if any(n.startswith("RollbackError") for n in getattr(x, "__notes__", ())):
+            return True
+        stack.extend((x.__cause__, x.__context__))
+    return False
+
+
+class Transaction:
+    """One edit of a tracked model: stage inside ``with``, commit on a clean exit.
+
+    Create it with :func:`edit` (or :meth:`arah.Module.edit`). See the module docstring for
+    what the exit does. Staging methods raise :class:`~arah.errors.TransactionError` with
+    code ``edit.staging`` (a bad name, region, shape, kind, or a name that was deleted),
+    before anything is written. An exception in the body leaves the model and the store
+    untouched and propagates.
+
+    After a successful exit, :attr:`commit_id` is the new commit's id, :attr:`changes`
+    maps every added, modified, deleted or record-only tensor to its
+    :class:`~arah.store.TensorChange`, and :attr:`change_parts` holds the commit's
+    ``Changes`` objects (several only for very large commits).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        tracker: Tracker,
+        why: str,
+        *,
+        author: str,
+        message: str | None,
+        gradient_note: str | None,
+        harness: Harness,
+        verifiers: tuple[ClaimVerifier, ...],
+        limits: CommitLimits,
+        budget: EvalBudget | None,
+        drift_check: Literal["full", "fast"],
+        alarm: AlarmPolicy,
+        on_alarm: Literal["record", "block"],
+        allow_empty: bool,
+        extensions: Mapping[str, Any],
+        clock: Callable[[], int],
+    ) -> None:
+        self.model = model
+        self.tracker = tracker
+        self.why = why
+        self.author_name = author
+        self.message = message
+        self.gradient_note = gradient_note
+        self.harness = harness
+        self.verifiers = verifiers
+        self.limits = limits
+        self.budget = budget
+        self.drift_check = drift_check
+        self.alarm = alarm
+        self.on_alarm = on_alarm
+        self.allow_empty = allow_empty
+        self.extensions = dict(extensions)
+        self._clock = clock
+        self._state: Literal["new", "open", "committed", "failed"] = "new"
+        self._pending: dict[str, _Pending] = {}
+        self._deleted: dict[str, tuple[nn.Module, str, int]] = {}
+        self._by_tensor: dict[int, str] = {}
+        self._staged: list[StagedChange] = []
+        self._index: _SlotIndex | None = None
+        self._entry: dict[str, WeightRecord] = {}
+        self._commit_id: str | None = None
+        self._changes: Mapping[str, TensorChange] | None = None
+        self._parts: tuple[Changes, ...] = ()
+
+    def __repr__(self) -> str:
+        return (
+            f"Transaction(why={self.why[:40]!r}, branch={self.tracker.branch!r}, "
+            f"state={self._state}, staged={len(self._staged)})"
+        )
+
+    # ---- results
+
+    @property
+    def state(self) -> str:
+        """``new``, ``open`` (inside ``with``), ``committed`` or ``failed``."""
+        return self._state
+
+    @property
+    def commit_id(self) -> str:
+        """The new commit's id (after a successful exit; else ``edit.invalid``)."""
+        if self._commit_id is None:
+            raise _invalid(f"the transaction has no commit (it is {self._state})")
+        return self._commit_id
+
+    @property
+    def changes(self) -> Mapping[str, TensorChange]:
+        """``{tensor name: TensorChange}`` of the commit, sorted by name (read-only)."""
+        if self._changes is None:
+            raise _invalid(f"the transaction has no commit (it is {self._state})")
+        return self._changes
+
+    @property
+    def change_parts(self) -> tuple[Changes, ...]:
+        """The commit's ``Changes`` objects in name order (``()`` when nothing changed)."""
+        self.commit_id  # noqa: B018  # raises before a commit
+        return self._parts
+
+    # ---- context manager
+
+    def __enter__(self) -> Transaction:
+        if self._state != "new":
+            raise _invalid("a transaction can be entered only once; open a new one with edit()")
+        self._entry_checks()
+        self._entry = records(self.model)
+        self._state = "open"
+        return self
+
+    def __exit__(self, exc_type: object, exc: BaseException | None, tb: object) -> None:
+        if self._state != "open":
+            return
+        if exc is not None:
+            self._state = "failed"  # nothing was written; exc propagates
+            return
+        try:
+            self._commit()
+        except BaseException:
+            self._state = "failed"
+            raise
+        self._state = "committed"
+
+    # ---- staging
+
+    def _require_open(self) -> None:
+        if self._state != "open":
+            raise _staging(
+                f"staging needs an open transaction (it is {self._state}); stage inside "
+                "`with model.edit(...) as tx:`"
+            )
+
+    def _slot_index(self) -> _SlotIndex:
+        if self._index is None:
+            self._index = _slot_index(self.model)
+        return self._index
+
+    def _target(self, name: object) -> tuple[str, nn.Module, str, torch.Tensor, Kind]:
+        self._require_open()
+        if not isinstance(name, str) or not name:
+            raise _staging(f"a tensor name must be a non-empty string, got {name!r:.80}")
+        if name in self._deleted:
+            raise _staging(f"{name!r} is deleted in this transaction", name)
+        try:
+            owner, local = _resolve(self.model, name)
+        except ArahError as e:
+            raise _staging(f"{name!r}: {e}", name) from None
+        slot = _slot(owner, local)
+        if slot is None:
+            raise _staging(f"the model has no parameter or buffer {name!r}", name)
+        kind, t = slot
+        other = self._by_tensor.get(id(t))
+        if other is not None and other != name:
+            raise _staging(
+                f"{name!r} and {other!r} are the same tensor (tied); stage it under {other!r}",
+                name,
+            )
+        return name, owner, local, t, kind
+
+    def _record_of(self, owner: nn.Module, local: str, t: torch.Tensor) -> WeightRecord | None:
+        rec: WeightRecord | None = owner.__dict__.get(_RECORDS, {}).get(local)
+        if rec is not None:
+            return rec
+        for mod, n in self._slot_index().get(id(t), []):  # a tie: the record may be elsewhere
+            rec = mod.__dict__.get(_RECORDS, {}).get(n)
+            if rec is not None:
+                return rec
+        return None
+
+    def _pending_for(self, name: object) -> _Pending:
+        """The staged state of an authored ``name``, started from its live record."""
+        n, owner, local, t, kind = self._target(name)
+        pend = self._pending.get(n)
+        if pend is not None:
+            return pend
+        rec = self._record_of(owner, local, t)
+        if rec is None or rec.kind != kind:
+            raise _staging(
+                f"{n!r} is not authored, so it has no recipe to change",
+                n,
+                hint="author it first with tx.author(name, weight(...))",
+            )
+        return _Pending(
+            n,
+            owner,
+            local,
+            id(t),
+            kind,
+            rec.recipe,
+            rec.claims,
+            rec.basis,
+            rec.citation,
+            rec.derivation,
+        )
+
+    def _stage(self, pend: _Pending, op: Op, summary: str) -> None:
+        self._pending[pend.name] = pend
+        self._by_tensor[pend.tensor_id] = pend.name
+        self._staged.append(StagedChange(op, pend.name, summary))
+
+    def current(self, name: str) -> Recipe:
+        """The recipe ``name`` will have when the transaction commits: the staged one, else
+        the live record's. ``edit.staging`` for an unauthored or deleted name."""
+        n = name if isinstance(name, str) else ""
+        if n in self._pending:
+            self._require_open()
+            return self._pending[n].recipe
+        return self._pending_for(name).recipe
+
+    def overlay(
+        self,
+        name: str,
+        key: object,
+        construction: Construction,
+        *,
+        why: str,
+        author: str | None = None,
+        op: OverlayOp = "set",
+        claims: Sequence[Claim] = (),
+        basis: Basis = Basis.author_choice,
+        citation: str | None = None,
+        derivation: str | None = None,
+    ) -> None:
+        """Stage one more overlay on ``name``'s current recipe (:meth:`Recipe.overlay
+        <arah.recipe.Recipe.overlay>`: ``key`` is a region of the tensor, ``op`` one of
+        ``set``, ``add`` or ``mul``). ``author=None`` is the transaction's author. The name
+        must be authored; the record keeps its own claims and basis."""
+        pend = self._pending_for(name)
+        try:
+            new = pend.recipe.overlay(
+                key,
+                construction,
+                why=why,
+                author=self.author_name if author is None else author,
+                op=op,
+                claims=claims,
+                basis=basis,
+                citation=citation,
+                derivation=derivation,
+            )
+        except ArahError as e:
+            raise _staging(f"overlay on {pend.name!r}: {e}", pend.name) from None
+        pend.recipe = new
+        o = new.overlays[-1]
+        self._stage(pend, "overlay", f"{o.op} {o.region} <- {type(construction).__name__}")
+
+    def replace(
+        self,
+        name: str,
+        recipe: Recipe,
+        *,
+        claims: Sequence[Claim] | None = None,
+        basis: Basis | None = None,
+        citation: str | None = None,
+        derivation: str | None = None,
+    ) -> None:
+        """Stage ``recipe`` as the whole new recipe of the authored ``name`` (same shape and
+        dtype as the tensor). ``claims=None`` keeps the current claims; ``basis=None``
+        keeps the current basis with its citation and derivation (a citation or derivation
+        given explicitly replaces the kept one)."""
+        pend = self._pending_for(name)
+        if not isinstance(recipe, Recipe):
+            raise _staging(f"replace takes a Recipe, got {type(recipe).__name__}", pend.name)
+        t = self._target(pend.name)[3]
+        if recipe.spec.shape != tuple(t.shape) or recipe.spec.dtype != t.dtype:
+            raise _staging(
+                f"{pend.name!r} is {tuple(t.shape)} {t.dtype} but the recipe writes "
+                f"{recipe.spec.shape} {recipe.spec.dtype}",
+                pend.name,
+            )
+        try:
+            new_claims = pend.claims if claims is None else check_claims(claims)
+            if basis is None:
+                b, c, d = check_basis(
+                    pend.basis,
+                    pend.citation if citation is None else citation,
+                    pend.derivation if derivation is None else derivation,
+                )
+            else:
+                b, c, d = check_basis(basis, citation, derivation)
+        except ArahError as e:
+            raise _staging(f"replace {pend.name!r}: {e}", pend.name) from None
+        pend.recipe, pend.claims = recipe, new_claims
+        pend.basis, pend.citation, pend.derivation = b, c, d
+        self._stage(pend, "replace", f"recipe {recipe.spec.shape} {recipe.spec.dtype}")
+
+    def author(
+        self,
+        name: str | Mapping[str, WeightDecl | BufferDecl],
+        decl: WeightDecl | BufferDecl | None = None,
+    ) -> None:
+        """Stage declarations for any parameter or buffer, authored or not: the forms of
+        :func:`arah.author` (one name and a declaration, or a mapping). A later stage of the
+        same name replaces this one's recipe and provenance."""
+        self._require_open()
+        if isinstance(name, Mapping):
+            if decl is not None:
+                raise _staging("the mapping form tx.author({name: decl}) takes no third argument")
+            entries = list(name.items())
+        elif isinstance(name, str):
+            if decl is None:
+                raise _staging(f"tx.author({name!r}, decl) needs a declaration", name)
+            entries = [(name, decl)]
+        else:
+            raise _staging(
+                f"tx.author takes a name and a declaration, or a mapping; got {type(name).__name__}"
+            )
+        staged: list[_Pending] = []
+        for n, d in entries:
+            n, owner, local, t, kind = self._target(n)
+            try:
+                p = _plan_decl(self._slot_index(), self.model, n, d)
+            except ArahError as e:
+                raise _staging(f"author {n!r}: {e}", n) from None
+            staged.append(
+                _Pending(
+                    n,
+                    owner,
+                    local,
+                    id(t),
+                    kind,
+                    p.recipe,
+                    p.claims,
+                    p.basis,
+                    p.citation,
+                    p.derivation,
+                    p.requires_grad,
+                    p.budget,
+                )
+            )
+        ids = [s.tensor_id for s in staged]
+        if len(set(ids)) != len(ids):
+            raise _staging("one tx.author call names the same tensor twice (a name or a tie)")
+        for s in staged:
+            self._stage(s, "author", f"{s.kind} {s.recipe.spec.shape} {s.recipe.spec.dtype}")
+
+    def delete(self, name: str) -> None:
+        """Stage removing the parameter or buffer ``name`` and its record from its module.
+        Staging anything on ``name`` afterwards raises ``edit.staging``; so does deleting a
+        name with staged changes."""
+        n, owner, local, t, kind = self._target(name)
+        if n in self._pending:
+            raise _staging(f"{n!r} has staged changes; it cannot also be deleted", n)
+        self._deleted[n] = (owner, local, id(t))
+        self._by_tensor[id(t)] = n
+        self._staged.append(StagedChange("delete", n, f"remove the {kind}"))
+
+    @property
+    def staged(self) -> tuple[StagedChange, ...]:
+        """Every staged operation, in order."""
+        return tuple(self._staged)
+
+    def preview(self, max_chars: int = PREVIEW_MAX_CHARS) -> str:
+        """A short text of the transaction and its staged operations, at most
+        ``max_chars`` characters (operations that do not fit are counted)."""
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 80:
+            raise _invalid(f"max_chars must be an int >= 80, got {max_chars!r}")
+        head = self.tracker.head or "(unborn)"
+        lines = [
+            f"edit on {self.tracker.branch!r} at {head} by {self.author_name!r}: "
+            f"{len(self._staged)} staged",
+            f"why: {self.why}",
+        ]
+        lines = [ln if len(ln) <= max_chars else ln[: max_chars - 3] + "..." for ln in lines]
+        size = sum(len(ln) + 1 for ln in lines)
+        for i, s in enumerate(self._staged):
+            line = f"  {s.op} {s.name}: {s.summary}"
+            rest = len(self._staged) - i
+            tail = f"  ... (+{rest} more)"
+            if size + len(line) + 1 + len(tail) > max_chars and rest > 1:
+                lines.append(tail)
+                break
+            if size + len(line) > max_chars:
+                lines.append(f"  ... (+{rest} more)")
+                break
+            lines.append(line)
+            size += len(line) + 1
+        return "\n".join(lines)[:max_chars]
+
+    # ---- the commit
+
+    def _entry_checks(self) -> None:
+        t = self.tracker
+        t._require(self.model)
+        if t.dirty:
+            raise TransactionError(
+                "a failed rollback left this model in an unknown state",
+                code="edit.dirty",
+                hint="restore it (arah.checkout, or a checkpoint) before editing",
+            )
+        if t.head is not None:
+            assert_matches_committed(t, self.model)
+
+    def _entry_records(self) -> dict[str, WeightRecord]:
+        """The records the edit starts from (committed, or at entry on an unborn branch)."""
+        if self.tracker.head is not None:
+            return {n: r for n, (r, _) in self.tracker.committed.items()}
+        return dict(self._entry)
+
+    def _check_unborn_entry(self) -> None:
+        live = records(self.model)
+        diff = sorted(
+            n
+            for n in set(live) | set(self._entry)
+            if n not in live or n not in self._entry or live[n] != self._entry[n]
+        )
+        if diff:
+            raise TransactionError(
+                f"the model's records changed outside the transaction since it was opened: "
+                f"{_shown(diff)}",
+                code="edit.out_of_band",
+                hint="stage changes with tx.author / tx.overlay / tx.replace / tx.delete",
+            )
+
+    def _plans(self) -> tuple[list[_Plan], list[tuple[nn.Module, str]]]:
+        index = _slot_index(self.model)
+        plans: list[_Plan] = []
+        for pend in self._pending.values():
+            try:
+                p = _plan(
+                    index,
+                    self.model,
+                    pend.owner,
+                    pend.local,
+                    pend.recipe,
+                    pend.claims,
+                    pend.kind,
+                    pend.basis,
+                    pend.citation,
+                    pend.derivation,
+                )
+            except ArahError as e:
+                raise _staging(f"{pend.name!r} can no longer be written: {e}", pend.name) from None
+            p.requires_grad = pend.requires_grad
+            p.budget = pend.budget if pend.budget is not None else self.budget
+            p.name = pend.name
+            plans.append(p)
+        return plans, [(owner, local) for owner, local, _ in self._deleted.values()]
+
+    def _commit(self) -> None:
+        model, tracker = self.model, self.tracker
+        store = tracker.store
+        # 1. entry checks
+        self._entry_checks()
+        head = tracker.head
+        if head is None:
+            self._check_unborn_entry()
+        entry = self._entry_records()
+        parent = entry if head is not None else {}
+        # 2. plans
+        plans, deletes = self._plans()
+        if not plans and not deletes and head is not None and not self.allow_empty:
+            raise TransactionError(
+                "nothing is staged, so there is nothing to commit",
+                code="edit.empty",
+                hint="stage a change, or pass allow_empty=True to record an empty commit",
+            )
+        # 3. budgets first, then values (one floating-point guard to the end of step 6)
+        for p in plans:
+            p.recipe.check_budget(p.budget, what=f"records[{p.name!r}].recipe")
+        user = any("user_code" in p.recipe.flags for p in plans) or any(
+            v is not structural_claims for v in self.verifiers
+        )
+        gradient = gradient_info(tracker, model, declared_note=self.gradient_note)
+        try:
+            with ExitStack() as stack:
+                with exact_fp(user_code=user):
+                    for p in plans:
+                        p.values = p.recipe.materialize(budget=p.budget)
+                    # 4. apply (rolled back by the stack on any failure from here on)
+                    at = stack.enter_context(_atomic(plans, deletes, name="edit"))
+                    prepared = self._check_and_build(
+                        store, plans, at.records, at.old_values(), entry, parent, head, gradient
+                    )
+                # 7. write, children first
+                for t in prepared.blobs.values():
+                    store.put_tensor(t)
+                for obj in prepared.objects:
+                    store.put_json(obj)
+                commit_oid = store.put_json(prepared.commit)
+                # 8. move the branch (a conflict propagates: the stack rolls the model back)
+                store.update_ref(
+                    tracker.branch,
+                    commit_oid,
+                    expected=head,
+                    author=self.author_name,
+                    message=_subject(self.why, head is None),
+                )
+        except BaseException as e:
+            if _rollback_failed(e):
+                tracker.dirty = True
+            raise
+        # 9. the tracker
+        tracker.mark_committed(model, commit_oid, prepared.committed)
+        self._commit_id = commit_oid
+        merged: dict[str, TensorChange] = {}
+        for part in prepared.parts:
+            merged.update(part.tensors)
+        self._changes = MappingProxyType(merged)
+        self._parts = prepared.parts
+
+    def _check_and_build(
+        self,
+        store: Store,
+        plans: list[_Plan],
+        new_records: list[WeightRecord],
+        old_values: list[torch.Tensor | None],
+        entry: dict[str, WeightRecord],
+        parent: dict[str, WeightRecord],
+        head: str | None,
+        gradient: GradientInfo,
+    ) -> _Prepared:
+        model = self.model
+        # 5a. audit
+        report = audit(model)
+        if not report.ok:
+            bad = [*report.unauthored, *report.unchecked_state]
+            raise TransactionError(
+                f"audit is not ok after the edit: unauthored {report.unauthored or '-'}, "
+                f"unchecked state {report.unchecked_state or '-'}",
+                code="edit.audit",
+                path=", ".join(bad[:20]),
+                hint="author every parameter and persistent buffer (tx.author) and remove "
+                "plain tensor attributes, or register them as authored buffers",
+            )
+        # 5b. drift
+        drifted = drift_report(model, full=self.drift_check == "full")
+        if drifted:
+            names = [f"{d.name} ({d.reason})" for d in drifted]
+            raise TransactionError(
+                f"values were written outside their recipes: {_shown(names)}",
+                code="edit.drift",
+                path=", ".join(d.name for d in drifted[:20]),
+                hint="stage every change through the transaction; a value written in place "
+                "(no_grad, .data, an optimizer step) is not a recipe",
+            )
+        # 5c. live records = entry records + staged. Compared by value: the full drift
+        # check above re-baselines records, which replaces the record objects.
+        groups = [g for g in _groups(model) if g.record is not None]
+        live = {g.names[0]: g.record for g in groups if g.record is not None}
+        group_of = {id(g.first.tensor): g for g in groups}
+        expected: dict[str, WeightRecord] = dict(entry)
+        for n in self._deleted:
+            expected.pop(n, None)
+        bad_names: list[str] = []
+        written: dict[str, tuple[_Plan, torch.Tensor | None]] = {}
+        for p, r, old in zip(plans, new_records, old_values, strict=True):
+            g = group_of.get(id(p.t))
+            if g is None:
+                bad_names.append(str(p.name))
+                continue
+            for alias in g.names[1:]:
+                expected.pop(alias, None)
+            expected[g.names[0]] = r
+            written[g.names[0]] = (p, old)
+        bad_names += [
+            n
+            for n in set(live) | set(expected)
+            if n not in live or n not in expected or live[n] != expected[n]
+        ]
+        if bad_names:
+            raise TransactionError(
+                f"the model's records differ from the committed state plus the staged "
+                f"changes: {_shown(sorted(set(bad_names)))}",
+                code="edit.out_of_band",
+                hint="stage changes with tx.author / tx.overlay / tx.replace / tx.delete",
+            )
+        # change statistics, in one pass (inside the caller's single exact_fp guard)
+        alarms: list[str] = []
+        changes: dict[str, TensorChange] = {}
+        for name, rec in live.items():
+            prev = parent.get(name)
+            if prev is None:
+                ov = _overlay_counts(None, rec.recipe)
+                numel = math.prod(rec.recipe.spec.shape)
+                changes[name] = TensorChange("added", numel, *(None,) * 7, False, ov)
+                continue
+            if rec is prev or rec == prev:
+                continue
+            w = written.get(name)
+            old = None if w is None else w[1]
+            new_values = None if w is None else w[0].values
+            if old is None or new_values is None:
+                raise TransactionError(
+                    f"{name!r} has a new record but no value to compare it with",
+                    code="edit.out_of_band",
+                    path=name,
+                )
+            stats = delta_stats(old, new_values)
+            fired = self.alarm.fires(stats)
+            if fired:
+                alarms.append(name)
+            ov = _overlay_counts(prev.recipe, rec.recipe)
+            changes[name] = modified_change(stats, alarm=fired, overlays=ov)
+        for name, prev in parent.items():
+            if name not in live:
+                numel = math.prod(prev.recipe.spec.shape)
+                changes[name] = TensorChange("deleted", numel, *(None,) * 7, False, _NO_OVERLAYS)
+        # 5d. verifiers
+        changed: dict[str, WeightRecord | None] = {}
+        previous: dict[str, WeightRecord | None] = {}
+        for g_name, (p, _) in written.items():
+            n = str(p.name)
+            changed[n], previous[n] = live[g_name], self._previous(n, written, entry)
+        for n in self._deleted:
+            changed[n], previous[n] = None, entry.get(n)
+        ctx = VerifyContext(model, MappingProxyType(changed), MappingProxyType(previous))
+        outcomes = self._run_verifiers(ctx)
+        # 6. objects
+        prepared = self._build(
+            store, live, groups, written, parent, changes, alarms, outcomes, head, gradient
+        )
+        # 5e. limits, then 5f. the alarm
+        self._check_limits(prepared, len(changes))
+        enforce_alarms(alarms, self.on_alarm)
+        return prepared
+
+    def _previous(
+        self,
+        name: str,
+        written: Mapping[str, tuple[_Plan, torch.Tensor | None]],
+        entry: Mapping[str, WeightRecord],
+    ) -> WeightRecord | None:
+        if name in entry:
+            return entry[name]
+        for g, (p, _) in written.items():  # staged under an alias of a tie
+            if p.name == name:
+                return entry.get(g)
+        return None
+
+    def _run_verifiers(self, ctx: VerifyContext) -> list[VerifierOutcome]:
+        outcomes: list[VerifierOutcome] = []
+        for v in self.verifiers:
+            result = v(ctx)
+            if not isinstance(result, VerifierResult):
+                raise _invalid(
+                    f"verifier {v.name!r} returned {type(result).__name__}, not a VerifierResult",
+                    v.name,
+                )
+            kind = getattr(v, "kind", "structural")
+            try:
+                outcome = VerifierOutcome(v.name, v.version, kind, result.status, result.findings)
+            except StoreError as e:
+                raise _invalid(f"verifier {v.name!r}: {e}", v.name) from None
+            if result.status == "fail":
+                shown = "; ".join(result.findings[:10]) or "(no findings)"
+                more = len(result.findings) - 10
+                raise TransactionError(
+                    f"verifier {v.name!r} failed: {shown}"
+                    + (f" (+{more} more)" if more > 0 else ""),
+                    code="edit.claims",
+                    path=v.name,
+                )
+            outcomes.append(outcome)
+        return outcomes
+
+    def _build(
+        self,
+        store: Store,
+        live: Mapping[str, WeightRecord],
+        groups: list[_Group],
+        written: Mapping[str, tuple[_Plan, torch.Tensor | None]],
+        parent: Mapping[str, WeightRecord],
+        changes: Mapping[str, TensorChange],
+        alarms: list[str],
+        outcomes: list[VerifierOutcome],
+        head: str | None,
+        gradient: GradientInfo,
+    ) -> _Prepared:
+        committed_oids = self.tracker.committed if head is not None else {}
+        oid_of: dict[str, str] = {}
+        blobs: dict[str, torch.Tensor] = {}
+        records_out: dict[str, RecordObject] = {}
+        tensor_of = {g.names[0]: g.first.tensor for g in groups}
+        for name, rec in live.items():
+            known = committed_oids.get(name)
+            if known is not None and (rec is known[0] or rec == known[0]) and name in parent:
+                oid_of[name] = known[1]
+                continue
+            oid = record_oid(store, rec)
+            oid_of[name] = oid
+            if oid in records_out or store.has_json(oid):
+                continue
+            pin = rec.value_digest if (rec.origin != "authored" or store.pin == "all") else None
+            records_out[oid] = RecordObject(rec.to_json(), pin)
+            if pin is not None and pin not in blobs and not store.has_tensor(pin):
+                w = written.get(name)
+                values = w[0].values if w is not None else None
+                blobs[pin] = values if values is not None else tensor_of[name]
+            for node in rec.recipe.nodes():
+                if isinstance(node, Imported):
+                    dg = node.tensor_digest
+                    if dg not in blobs and not store.has_tensor(dg):
+                        blobs[dg] = node._stored()
+        schema, _ = _io.model_schema(groups, fail=_schema_fail)
+        flat = {
+            n: TreeEntry(
+                oid_of[n],
+                s["kind"],
+                tuple(s["shape"]),
+                s["dtype"],
+                tuple(s["aliases"]),
+                s["requires_grad"],
+            )
+            for n, s in schema.items()
+        }
+        root, trees = build_trees(flat)
+        parts = build_changes(changes)
+        try:
+            commit = Commit(
+                [head] if head is not None else [],
+                root,
+                _model_class(self.model),
+                self.why,
+                self.message,
+                self.author_name,
+                self._clock(),
+                _io.environment(),
+                store.genesis,
+                gradient,
+                self.harness,
+                CheckResults(
+                    True, self.drift_check, tuple(outcomes), tuple(sorted(alarms)), self.on_alarm
+                ),
+                [p.oid for p in parts],
+                (),
+                self.extensions,
+            )
+        except StoreError as e:
+            raise _invalid(f"the commit cannot be built: {e}", e.path) from None
+        objects: list[RecordObject | TreeObject | Changes] = list(records_out.values())
+        objects += [t for t in trees if not store.has_json(t.oid)]
+        objects += [p for p in parts if not store.has_json(p.oid)]
+        committed = {n: (rec, oid_of[n]) for n, rec in live.items()}
+        return _Prepared(blobs, objects, commit, parts, committed)
+
+    def _check_limits(self, prepared: _Prepared, n_changes: int) -> None:
+        lim = self.limits
+        problems: list[str] = []
+        for obj in [*prepared.objects, prepared.commit]:
+            size = len(obj.to_bytes())
+            if size > lim.max_json_object_bytes:
+                problems.append(
+                    f"{type(obj).__name__} {obj.oid} is {size} bytes (max_json_object_bytes "
+                    f"{lim.max_json_object_bytes})"
+                )
+        blob_bytes = sum(t.numel() * t.element_size() for t in prepared.blobs.values())
+        if lim.max_new_blob_bytes is not None and blob_bytes > lim.max_new_blob_bytes:
+            problems.append(
+                f"new blobs total {blob_bytes} bytes (max_new_blob_bytes {lim.max_new_blob_bytes})"
+            )
+        if lim.max_changed_tensors is not None and n_changes > lim.max_changed_tensors:
+            problems.append(
+                f"{n_changes} tensors change (max_changed_tensors {lim.max_changed_tensors})"
+            )
+        if problems:
+            raise TransactionError(
+                f"the commit exceeds its limits: {'; '.join(problems[:10])}",
+                code="edit.limits",
+                hint="split the edit into smaller commits, or pass looser CommitLimits",
+            )
+
+
+def _schema_fail(where: str, message: str) -> TransactionError:
+    return TransactionError(f"{where}: {message}", code="edit.invalid", path=where)
+
+
+# --------------------------------------------------------------------------- edit()
+
+
+def _check_verifiers(verifiers: object) -> tuple[ClaimVerifier, ...]:
+    if isinstance(verifiers, str | bytes) or not isinstance(verifiers, Iterable):
+        raise _invalid(
+            f"verifiers must be a sequence of ClaimVerifier, got {type(verifiers).__name__}"
+        )
+    out = tuple(verifiers)
+    names: set[str] = set()
+    for v in out:
+        name, version = getattr(v, "name", None), getattr(v, "version", None)
+        if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
+            raise _invalid(
+                f"a verifier needs a non-empty str name and version, got {v!r:.80}",
+                hint="implement arah.edit.checks.ClaimVerifier",
+            )
+        if not callable(v):
+            raise _invalid(f"verifier {name!r} is not callable", name)
+        if name in names:
+            raise _invalid(f"verifier name {name!r} appears twice", name)
+        names.add(name)
+    return out
+
+
+def edit(
+    model: nn.Module,
+    why: str,
+    *,
+    author: str = UNSPECIFIED_AUTHOR,
+    message: str | None = None,
+    gradient_note: str | None = None,
+    harness: Harness | None = None,
+    verifiers: Sequence[ClaimVerifier] = (structural_claims,),
+    limits: CommitLimits | None = None,
+    budget: EvalBudget | None = None,
+    drift_check: Literal["full", "fast"] = "full",
+    alarm: AlarmPolicy | None = None,
+    on_alarm: Literal["record", "block"] = "record",
+    allow_empty: bool = False,
+    extensions: Mapping[str, Any] | None = None,
+    clock: Callable[[], int] = time.time_ns,
+) -> Transaction:
+    """Open a :class:`Transaction` on the tracked ``model``: ``with edit(model, why) as tx:``.
+
+    * ``why`` (required free text: there is no default rationale), ``author`` (at most
+      :data:`~arah.store.repo.AUTHOR_MAX` characters; also the default author of staged
+      overlays) and an optional longer ``message`` are recorded in the commit; the reflog
+      line holds the first line of ``why``;
+    * ``gradient_note``: say how gradients were used; the commit's label is ``detected``
+      when arah saw gradients, else ``declared`` with a note, else ``unknown``;
+    * ``harness`` (what the editing harness allowed and spent) and ``extensions``
+      (``{"ns.key": JSON}``) are stored as given;
+    * ``verifiers`` run on the changed records (default: :data:`structural_claims`),
+      ``limits`` bound the commit (:class:`~arah.edit.checks.CommitLimits`), ``budget``
+      bounds evaluating each staged recipe (a declaration's own budget wins);
+    * ``drift_check``: ``full`` digests every tensor; ``fast`` trusts unchanged version
+      counters (recorded in the commit);
+    * ``alarm`` (:class:`~arah.edit.stats.AlarmPolicy`) and ``on_alarm``: the diff alarm
+      is recorded (``record``, the default) or refuses the commit (``block``);
+    * ``allow_empty``: commit even when nothing is staged (a root commit always may);
+    * ``clock``: the commit time source, in ns since the epoch (a seam for tests).
+
+    Raises :class:`~arah.errors.TransactionError` ``edit.untracked`` for a model without a
+    tracker (:func:`arah.edit.tracking.track`), ``edit.invalid`` for a bad argument, and
+    :class:`~arah.errors.AuthoringError` for a blank ``why``.
+    """
+    model = _unwrap(model)
+    tracker = tracker_of(model)
+    why = check_text(why, "why")
+    author = check_text(author, "author")
+    if len(author) > AUTHOR_MAX:
+        raise _invalid(
+            f"author must be at most {AUTHOR_MAX} characters, got {len(author)}", "author"
+        )
+    if message is not None:
+        message = check_text(message, "message")
+    if gradient_note is not None and (type(gradient_note) is not str or not gradient_note.strip()):
+        raise _invalid(
+            f"gradient_note must be a non-empty string or None, got {gradient_note!r:.80}"
+        )
+    if harness is None:
+        harness = Harness()
+    elif not isinstance(harness, Harness):
+        raise _invalid(f"harness must be an arah Harness or None, got {type(harness).__name__}")
+    if limits is None:
+        limits = CommitLimits()
+    elif not isinstance(limits, CommitLimits):
+        raise _invalid(f"limits must be a CommitLimits or None, got {type(limits).__name__}")
+    if budget is not None and not isinstance(budget, EvalBudget):
+        raise _invalid(f"budget must be an EvalBudget or None, got {type(budget).__name__}")
+    if drift_check not in ("full", "fast"):
+        raise _invalid(f"drift_check must be 'full' or 'fast', got {drift_check!r}")
+    if alarm is None:
+        alarm = AlarmPolicy()
+    elif not isinstance(alarm, AlarmPolicy):
+        raise _invalid(f"alarm must be an AlarmPolicy or None, got {type(alarm).__name__}")
+    if on_alarm not in ("record", "block"):
+        raise _invalid(f"on_alarm must be 'record' or 'block', got {on_alarm!r}")
+    if type(allow_empty) is not bool:
+        raise _invalid(f"allow_empty must be a bool, got {allow_empty!r}")
+    if extensions is None:
+        extensions = {}
+    elif not isinstance(extensions, Mapping):
+        raise _invalid(f"extensions must be a mapping or None, got {type(extensions).__name__}")
+    if not callable(clock):
+        raise _invalid("clock must be callable")
+    return Transaction(
+        model,
+        tracker,
+        why,
+        author=author,
+        message=message,
+        gradient_note=gradient_note,
+        harness=harness,
+        verifiers=_check_verifiers(verifiers),
+        limits=limits,
+        budget=budget,
+        drift_check=drift_check,
+        alarm=alarm,
+        on_alarm=on_alarm,
+        allow_empty=allow_empty,
+        extensions=extensions,
+        clock=clock,
+    )
