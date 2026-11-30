@@ -64,6 +64,9 @@ class Frozen(arah.Module):
         super().__init__()
         self.w = weight(eye(3), why="identity", author="a", requires_grad=False)
 
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x @ self.w
+
 
 def new_store(tmp_path: Path, **kw: object) -> Store:
     project = tmp_path / "proj"
@@ -127,7 +130,7 @@ def test_backward_marks_detected(store: Store) -> None:
     m(X).sum().backward()
     g = gradient_info(t, m, declared_note=None)
     assert g.label == "detected"
-    assert g.hook_events == 4  # w and b: one post-accumulate and one tensor hook each
+    assert g.hook_events == 2  # the unit: one per parameter per gradient computation
     assert g.grad_present == ("b", "w")
     assert g.grad_present_total == 2
     assert g.tracked is True
@@ -221,6 +224,10 @@ def test_functional_call_yields_unknown(store: Store) -> None:
     t = track(m, store)
     copies = {k: v.detach().clone().requires_grad_() for k, v in m.named_parameters()}
     functional_call(m, copies, (X,)).sum().backward()
+    # The forward pre-hook saw the swapped-in copies: it hooks none of them and keeps
+    # the model's own parameters hooked.
+    assert all(hook_counts(c) == (0, 0) for c in copies.values())
+    assert all(hook_counts(p) == (1, 1) for p in m.parameters())
     assert copies["w"].grad is not None  # gradients did happen, outside the model
     g = gradient_info(t, m, declared_note=None)
     assert g.label == "unknown"
@@ -264,7 +271,7 @@ def test_counters_reset_only_by_commit(store: Store) -> None:
     m.zero_grad()
     gradient_info(t, m, declared_note=None)
     gradient_info(t, m, declared_note=None)
-    assert t.hook_events == 4  # reading the label resets nothing
+    assert t.hook_events == 2  # reading the label resets nothing
     t.mark_committed(m, "a" * 64, t.committed)
     assert t.hook_events == 0
     assert t.head == "a" * 64
@@ -305,7 +312,7 @@ def test_tied_parameter_counted_once(store: Store) -> None:
     (m.a.w * 2).sum().backward()
     g = gradient_info(t, m, declared_note=None)
     assert g.grad_present == ("a.w",)
-    assert g.hook_events == 2
+    assert g.hook_events == 1
 
 
 # --------------------------------------------------------------------------- hooks
@@ -372,6 +379,135 @@ def test_hooks_hold_tracker_weakly_and_gc_leaves_nothing(store: Store) -> None:
     for p in params:
         assert not p._post_accumulate_grad_hooks
         assert not p._backward_hooks
+
+
+def test_cyclic_gc_leaves_no_hooks(store: Store) -> None:
+    """A model in a reference cycle is collected by the cyclic GC, which clears the
+    handles' weak references first; the finalizer still removes every hook."""
+    m = Net()
+    m.selfref = [m]  # a cycle, as a parent back-reference or a bound method makes
+    track(m, store)
+    params = list(m.parameters())
+    assert all(hook_counts(p) == (1, 1) for p in params)
+    m_ref = weakref.ref(m)
+    del m
+    gc.collect()
+    assert m_ref() is None
+    for p in params:
+        assert hook_counts(p) == (0, 0)
+
+
+def test_untrack_in_cycle(store: Store) -> None:
+    m = Net()
+    m.selfref = [m]
+    pre = len(m._forward_pre_hooks)
+    track(m, store)
+    assert len(m._forward_pre_hooks) == pre + 1
+    params = list(m.parameters())
+    untrack(m)
+    assert len(m._forward_pre_hooks) == pre
+    assert all(hook_counts(p) == (0, 0) for p in params)
+    t = track(m, store)  # tracking again works and hooks once
+    assert all(hook_counts(p) == (1, 1) for p in params)
+    del m, t
+    gc.collect()
+    assert all(hook_counts(p) == (0, 0) for p in params)
+
+
+def test_hook_storage_is_torchs() -> None:
+    """arah removes hooks through torch's private per-tensor hook dicts (no public API
+    gives them). This fails loudly if torch renames or restructures them."""
+    p = nn.Parameter(torch.ones(2))
+    handles = tracking._install(p, weakref.ref(Tracker(None, "main", None, {}, lambda: None)))
+    entries = tracking._hook_entries(p, handles)
+    assert entries[0][0] is p._post_accumulate_grad_hooks
+    assert entries[1][0] is p._backward_hooks
+    assert all(hid in d for d, hid in entries)
+    with pytest.raises(TransactionError) as ei:
+        tracking._hook_entries(object(), handles)  # type: ignore[arg-type]
+    assert "hook" in str(ei.value)
+    with pytest.raises(TransactionError):
+        tracking._hook_entries(nn.Parameter(torch.ones(2)), handles)  # ids not there
+
+
+def _train_step(m: nn.Module) -> None:
+    opt = torch.optim.SGD([p for p in m.parameters() if p.requires_grad], lr=0.1)
+    m(X).sum().backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+
+def test_redeclared_weight_then_training_detected(store: Store) -> None:
+    """A weight re-declared after tracking (a new Parameter object, as inside an edit
+    body) is hooked by the forward pre-hook before the forward that trains it."""
+    m = Net()
+    t = track(m, store)
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    _train_step(m)
+    assert m.w.grad is None
+    assert hook_counts(m.w) == (1, 1)
+    assert t.tensor_hook_events == 2  # w (hooked by the pre-hook) and b
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 2
+
+
+def test_requires_grad_toggle_then_training_detected(store: Store) -> None:
+    m = Frozen()
+    t = track(m, store)
+    m.w.requires_grad_(True)
+    _train_step(m)
+    g = gradient_info(t, m, declared_note=None)
+    assert g.label == "detected"
+    assert g.hook_events == 1
+
+
+def test_backward_without_forward_after_redeclare_undetected(store: Store) -> None:
+    """Documented limit: a parameter added since the last sync and used without a forward
+    through the tracked root (a direct functional use) has no hooks yet; once its .grad is
+    cleared the label is unknown."""
+    m = Net()
+    t = track(m, store)
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    (m.w * 2).sum().backward()
+    m.w.grad = None
+    assert gradient_info(t, m, declared_note=None).label == "unknown"
+
+
+def test_forward_presync_cheap_and_idempotent(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    calls: list[int] = []
+    real = t.sync_hooks
+
+    def counting(model: nn.Module, *, prune: bool = True) -> None:
+        calls.append(1)
+        real(model, prune=prune)
+
+    t.sync_hooks = counting  # type: ignore[method-assign]
+    m(X)
+    m(X)
+    assert calls == []  # nothing changed: no re-sync
+    m.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    m(X)
+    m(X)
+    assert calls == [1]
+    m.b.requires_grad_(False)
+    m(X)
+    assert calls == [1, 1]
+
+
+def test_copied_forward_prehook_is_inert(store: Store) -> None:
+    m = Net()
+    t = track(m, store)
+    m2 = copy.deepcopy(m)
+    m2.w = weight(full(2.0, [3, 3]), why="twos", author="a")
+    m2(X).sum().backward()  # the copy's pre-hook neither hooks nor counts for m
+    assert hook_counts(m2.w) == (0, 0)
+    assert t.hook_events == 0
+    m3 = pickle.loads(pickle.dumps(m))
+    m3(X).sum().backward()
+    assert t.hook_events == 0
 
 
 def test_hooks_do_not_keep_model_alive(store: Store) -> None:
@@ -445,7 +581,7 @@ def test_deepcopy_untracked(store: Store) -> None:
     assert t3.model() is m2
     m2.zero_grad()
     m2(X).sum().backward()
-    assert t3.hook_events == 4
+    assert t3.hook_events == 2
     assert t.hook_events == 0
 
 
@@ -655,11 +791,14 @@ def test_counters_thread_safe_cpu(store: Store) -> None:
     n = 8 * 50
     assert t.accumulate_events == 2 * n
     assert t.tensor_hook_events == 2 * n + n
-    assert gradient_info(t, m, declared_note=None).hook_events == 4 * n + n
+    assert gradient_info(t, m, declared_note=None).hook_events == 3 * n
 
 
 @pytest.mark.cuda
 def test_counters_thread_safe_cuda(store: Store) -> None:
+    """Exact counts with hooks on CUDA's autograd device thread. Under the GIL this test
+    does not catch a removed lock; test_counters_thread_safe_cpu is the one that guards it
+    (mutation-checked: a non-atomic increment fails there)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
     m = Net().cuda()
@@ -671,7 +810,7 @@ def test_counters_thread_safe_cuda(store: Store) -> None:
     assert t.tensor_hook_events == 3 * n
     g = gradient_info(t, m, declared_note=None)
     assert g.label == "detected"
-    assert g.hook_events == 5 * n
+    assert g.hook_events == 3 * n
     assert g.grad_present == ("b", "w")
 
 
@@ -689,3 +828,23 @@ def test_hooks_fire_on_cuda_autograd_thread(store: Store) -> None:
     assert t.accumulate_events == 2
     m.w.grad = None
     m.b.grad = None
+
+
+def test_swap_on_conversion_refuses_tracked_params(store: Store) -> None:
+    """Documented torch interplay: with swap_module_params_on_conversion, torch refuses
+    ``.to()`` on tracked parameters (they carry hooks and weak references); untrack,
+    convert, track again. The default ``.to()`` converts in place and keeps the hooks."""
+    m = nn.Linear(3, 2)
+    track(m, store)
+    m.to(torch.float32)
+    assert all(hook_counts(p) == (1, 1) for p in m.parameters())
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    try:
+        with pytest.raises(RuntimeError, match="swap"):
+            m.to(torch.float64)
+        untrack(m)
+        gc.collect()
+        m.to(torch.float64)
+        assert m.weight.dtype == torch.float64
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(False)

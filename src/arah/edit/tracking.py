@@ -22,11 +22,23 @@ own parameter objects (nothing global, nothing at import time), two hooks:
   gradient, which also covers ``torch.autograd.grad(..., inputs=params)``, where nothing
   is accumulated and post-accumulate hooks stay silent (:attr:`Tracker.tensor_hook_events`).
 
-``backward()`` fires both; :attr:`Tracker.hook_events` is their sum. On top of the hooks,
-:func:`gradient_info` checks every parameter for a ``.grad``, which catches a manual
-``p.grad = ...`` and parameters that had no hooks (``requires_grad=False`` at the last
-sync). arah never clears ``.grad`` (see :data:`STALE_GRAD_HINT`), and the counters reset
-only after a successful commit (:meth:`Tracker.mark_committed`).
+``backward()`` fires both. A commit records :attr:`Tracker.hook_events`, the tensor-hook
+count: one per parameter per gradient computation, for ``backward()`` and
+``autograd.grad`` alike; the post-accumulate count is kept in memory for diagnostics only.
+
+On top of the hooks, :func:`gradient_info` checks every parameter for a ``.grad`` that is
+still there when the label is read: a manual ``p.grad = ...`` left in place, or a
+``.grad`` on a parameter without hooks. arah never clears ``.grad`` (see
+:data:`STALE_GRAD_HINT`), and the counters reset only after a successful commit
+(:meth:`Tracker.mark_committed`).
+
+**Hook sync.** :func:`track` and every commit hook new parameters and unhook departed
+ones. A forward pre-hook on the tracked root module (per instance, removed by
+:func:`untrack`) re-syncs before a forward whose parameters changed: a re-declared weight
+(a new ``Parameter``) or a ``requires_grad`` toggle. Its unchanged-case cost is one pass
+over the parameters. Inside ``torch.compile`` the pre-hook does nothing. It hooks only
+``nn.Parameter`` objects, so the caller's tensors that ``torch.func.functional_call``
+swaps in are left alone.
 
 **Not detected** (the label then stays ``unknown`` unless declared):
 
@@ -34,12 +46,25 @@ only after a successful commit (:meth:`Tracker.mark_committed`).
   / ``vjp`` / ``jacrev`` even on the model's own parameters: they differentiate other
   tensor objects (functorch wrappers), so no hook of the model's parameters fires and no
   ``.grad`` appears;
-* gradients computed in another process, or on a copy of the model;
-* gradients taken while a parameter had no hooks (it was added or got ``requires_grad``
-  after the last sync) whose ``.grad`` was cleared before the label was read.
+* a manual ``p.grad = g`` (for example, then ``optimizer.step()``) that is cleared again
+  (``p.grad = None``, ``zero_grad()``) before the label is read: no hook fires for an
+  assignment;
+* gradients taken on a parameter that had no hooks yet, because it was added or got
+  ``requires_grad`` after the last sync and was used without a forward through the
+  tracked root (a direct functional use), whose ``.grad`` was cleared before the label
+  was read;
+* gradients computed in another process, or on a copy of the model.
 
 ``functional_call`` with the model's own parameter objects is ordinary autograd and is
-detected.
+detected. Writes under ``torch.no_grad()`` or through ``.data`` are not gradients, so they
+do not change the label (``unknown``). They are authoring outside a recipe:
+:func:`arah.drift` reports them.
+
+**torch interplay.** With ``torch.__future__.set_swap_module_params_on_conversion(True)``,
+torch refuses ``module.to(...)`` on tracked parameters ("Couldn't swap ..."), because they
+carry hooks and weak references. Untrack first, convert, then track again. The default
+``.to()`` converts in place and keeps the hooks. :class:`arah.Module` records hold weak
+references too, so an authored model is refused even when it is untracked.
 
 **Copies.** ``copy.deepcopy``, ``copy.copy`` and pickling give a model whose tracker does
 not hold the copy (torch does not copy tensor hooks either), so every use raises
@@ -105,6 +130,11 @@ def _names(names: list[str], limit: int = 20) -> str:
     return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
+_HookDict = dict[int, Any]
+_Entries = dict[int, list[tuple[_HookDict, int]]]
+"""``id(param) -> [(torch's hook dict, hook id), ...]``: what removes a parameter's hooks."""
+
+
 class Tracker:
     """A model's link to a store branch (see the module docstring).
 
@@ -114,8 +144,9 @@ class Tracker:
     * ``dirty``: set when a failed rollback left the model in an unknown state;
     * ``model``: a weak reference; call it to get the model (None or another object for a
       copy, see :func:`tracker_of`);
-    * gradient counters: :attr:`accumulate_events`, :attr:`tensor_hook_events` and their
-      sum :attr:`hook_events`, updated from autograd threads under a lock.
+    * gradient counters, updated from autograd threads under a lock:
+      :attr:`hook_events` (tensor-hook calls: the number a commit records) and
+      :attr:`accumulate_events` (post-accumulate calls, kept in memory for diagnostics).
 
     Create with :func:`track`; never construct directly.
     """
@@ -140,22 +171,24 @@ class Tracker:
         self.committed = committed
         self.dirty = False
         self.model = model
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # the counters
+        self._sync_lock = threading.Lock()  # the hook tables (forward may run in threads)
         self._accumulate = 0
         self._tensor = 0
-        # id(param) -> (weak reference to the param, its two hook handles)
-        self._hooks: dict[int, tuple[weakref.ref[torch.Tensor], list[RemovableHandle]]] = {}
+        # id(param) -> weak reference to the hooked param
+        self._params: dict[int, weakref.ref[torch.Tensor]] = {}
+        # id(param) -> where its hooks live; shared with the model's finalizer, which holds
+        # these dicts strongly (cyclic GC clears the handles' weak references first).
+        self._entries: _Entries = {}
+        # (param, requires_grad) of every parameter at the last sync, held weakly.
+        self._seen: list[tuple[weakref.ref[torch.Tensor], bool]] = []
+        self._finalizer: weakref.finalize[Any, Any] | None = None
+        self._prehook: RemovableHandle | None = None
 
     def __reduce__(self) -> tuple[Any, ...]:
         # copy.copy, copy.deepcopy and pickle all come here: a copy keeps branch, head,
         # committed and dirty, but holds no store, no model and no hooks (see tracker_of).
         return (_unpickle, (self.branch, self.head, dict(self.committed), self.dirty))
-
-    def __del__(self) -> None:
-        # Parameters may outlive the model (an optimizer holds them): leave no hook behind.
-        hooks = getattr(self, "_hooks", None)
-        if hooks:
-            self._remove_hooks()
 
     def __repr__(self) -> str:
         return f"Tracker(branch={self.branch!r}, head={self.head!r}, dirty={self.dirty})"
@@ -175,26 +208,27 @@ class Tracker:
 
     @property
     def accumulate_events(self) -> int:
-        """Post-accumulate-grad hook calls since the last commit (``backward()``)."""
+        """Post-accumulate-grad hook calls since the last commit (``backward()`` only;
+        diagnostics, never recorded)."""
         with self._lock:
             return self._accumulate
 
     @property
     def tensor_hook_events(self) -> int:
-        """Tensor-hook calls since the last commit (``backward()`` and ``autograd.grad``)."""
+        """Tensor-hook calls since the last commit: one per parameter per gradient
+        computation (``backward()`` and ``autograd.grad``)."""
         with self._lock:
             return self._tensor
 
     @property
     def hook_events(self) -> int:
-        """Every gradient hook call since the last commit (both kinds)."""
-        with self._lock:
-            return self._accumulate + self._tensor
+        """What a commit records as ``hook_events``: :attr:`tensor_hook_events`."""
+        return self.tensor_hook_events
 
     @property
     def hooked(self) -> int:
         """How many parameters carry this tracker's hooks."""
-        return len(self._hooks)
+        return len(self._entries)
 
     # ---- hooks
 
@@ -206,29 +240,63 @@ class Tracker:
         with self._lock:
             self._tensor += 1
 
-    def sync_hooks(self, model: nn.Module) -> None:
-        """Hook every parameter of ``model`` that requires grad and has no hooks yet, and
-        unhook parameters no longer in ``model``. Idempotent; called by :func:`track` and
-        :meth:`mark_committed`."""
+    def sync_hooks(self, model: nn.Module, *, prune: bool = True) -> None:
+        """Hook every ``nn.Parameter`` of ``model`` that requires grad and has no hooks
+        yet, and (``prune``) unhook parameters no longer in ``model``. Idempotent; called by
+        :func:`track` and :meth:`mark_committed`, and with ``prune=False`` before a forward
+        of the tracked root module whose parameters changed.
+
+        Plain tensors standing in a parameter slot are never hooked: they are the caller's
+        tensors swapped in by ``torch.func.functional_call`` for one call (which is also why
+        the forward path never prunes: the model's own parameters come back after it)."""
         model = self._require(model)
-        live: dict[int, nn.Parameter] = {id(p): p for p in model.parameters()}
-        for pid in list(self._hooks):
-            ref, handles = self._hooks[pid]
-            if live.get(pid) is not ref():
-                for h in handles:
-                    h.remove()
-                del self._hooks[pid]
-        me = weakref.ref(self)
-        for pid, p in live.items():
-            if pid in self._hooks or not p.requires_grad:
-                continue
-            self._hooks[pid] = (weakref.ref(p), _install(p, me))
+        with self._sync_lock:
+            params = list(model.parameters())
+            live: dict[int, nn.Parameter] = {
+                id(p): p for p in params if isinstance(p, nn.Parameter)
+            }
+            for pid in list(self._entries) if prune else ():
+                if live.get(pid) is not self._params[pid]():
+                    _remove_entries({pid: self._entries.pop(pid)})
+                    del self._params[pid]
+            me = weakref.ref(self)
+            for pid, p in live.items():
+                if not p.requires_grad:
+                    continue
+                if pid in self._entries:
+                    if self._params[pid]() is p:
+                        continue
+                    # A dead parameter's id reused by a new one: its old hooks are gone.
+                    _remove_entries({pid: self._entries.pop(pid)})
+                handles = _install(p, me)
+                self._entries[pid] = _hook_entries(p, handles)
+                self._params[pid] = weakref.ref(p)
+            self._seen = [(weakref.ref(p), p.requires_grad) for p in params]
+
+    def _changed(self, model: nn.Module) -> bool:
+        """Whether ``model``'s parameters (objects, order, ``requires_grad``) differ from
+        the last sync (one pass over the parameters, no allocation per unchanged one)."""
+        seen = self._seen
+        i = -1
+        for i, p in enumerate(model.parameters()):
+            if i >= len(seen):
+                return True
+            ref, rg = seen[i]
+            if ref() is not p or p.requires_grad != rg:
+                return True
+        return i + 1 != len(seen)
 
     def _remove_hooks(self) -> None:
-        for _ref, handles in self._hooks.values():
-            for h in handles:
-                h.remove()
-        self._hooks.clear()
+        with self._sync_lock:
+            _remove_entries(self._entries)
+            self._params.clear()
+            self._seen = []
+            if self._prehook is not None:
+                self._prehook.remove()
+                self._prehook = None
+            if self._finalizer is not None:
+                self._finalizer.detach()
+                self._finalizer = None
 
     # ---- state
 
@@ -265,9 +333,30 @@ class Tracker:
         self.sync_hooks(model)
 
 
+class _SyncHook:
+    """The root module's forward pre-hook: re-syncs the tracker's parameter hooks when the
+    parameters changed since the last sync (a re-declared weight, a ``requires_grad``
+    toggle), so a forward-then-backward is hooked. Holds the tracker weakly; a copied or
+    pickled model gets an inert one."""
+
+    def __init__(self, tracker: weakref.ref[Tracker] | None) -> None:
+        self._tracker = tracker
+
+    def __call__(self, module: nn.Module, _args: object) -> None:
+        if self._tracker is None or torch.compiler.is_compiling():
+            return
+        t = self._tracker()
+        if t is not None and t.model() is module and t._changed(module):
+            t.sync_hooks(module, prune=False)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_SyncHook, (None,))
+
+
 def _install(p: nn.Parameter, tracker: weakref.ref[Tracker]) -> list[RemovableHandle]:
-    """Hook ``p`` for ``tracker``; the hooks hold the tracker weakly (they never keep the
-    model or tracker alive) and never change the gradient."""
+    """Hook ``p`` for ``tracker`` (post-accumulate hook, then tensor hook); the hooks hold
+    the tracker weakly (they never keep the model or tracker alive) and never change the
+    gradient."""
 
     def on_accumulate(_p: torch.Tensor) -> None:
         t = tracker()
@@ -283,6 +372,40 @@ def _install(p: nn.Parameter, tracker: weakref.ref[Tracker]) -> list[RemovableHa
     on_acc = cast(_Register, p.register_post_accumulate_grad_hook)
     on_tensor = cast(_Register, p.register_hook)
     return [on_acc(on_accumulate), on_tensor(on_grad)]
+
+
+def _hook_entries(p: nn.Parameter, handles: list[RemovableHandle]) -> list[tuple[_HookDict, int]]:
+    """``[(hook dict, hook id)]`` for the handles :func:`_install` returned.
+
+    The only place arah reads torch's private hook storage (``_post_accumulate_grad_hooks``
+    and ``_backward_hooks``): torch has no public way to remove a hook once the handle's
+    weak reference is gone, which the cyclic GC does before any finalizer runs. A change in
+    torch raises here, at tracking time, never silently."""
+    dicts: tuple[object, object]
+    try:
+        dicts = (p._post_accumulate_grad_hooks, p._backward_hooks)
+    except AttributeError:
+        dicts = (None, None)
+    out: list[tuple[_HookDict, int]] = []
+    for d, h in zip(dicts, handles, strict=True):
+        if not isinstance(d, dict) or h.id not in d:
+            raise TransactionError(
+                f"torch {torch.__version__} no longer stores tensor hooks where arah removes "
+                "them from (Tensor._post_accumulate_grad_hooks / _backward_hooks)",
+                code="edit.error",
+                hint="use a torch version arah supports, or report this to arah",
+            )
+        out.append((d, h.id))
+    return out
+
+
+def _remove_entries(entries: _Entries) -> None:
+    """Pop every listed hook from torch's hook dicts (the model's finalizer, and
+    untrack/sync). Holds no model and no parameter."""
+    for lst in entries.values():
+        for d, hid in lst:
+            d.pop(hid, None)
+    entries.clear()
 
 
 def _unpickle(
@@ -454,7 +577,12 @@ def track(model: nn.Module, store: Store, *, branch: str = "main") -> Tracker:
     if head is not None:
         committed = _check_head(store, model, head)
     t = Tracker(store, branch, head, committed, weakref.ref(model))
+    # When the model is collected (cyclic GC included), pop every parameter hook: the
+    # finalizer holds torch's hook dicts and ids, never the model or a parameter.
+    t._finalizer = weakref.finalize(model, _remove_entries, t._entries)
+    t._finalizer.atexit = False
     t.sync_hooks(model)
+    t._prehook = model.register_forward_pre_hook(_SyncHook(weakref.ref(t)))
     object.__setattr__(model, _TRACKER, t)  # a plain attribute: never a state_dict key
     return t
 
