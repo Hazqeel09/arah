@@ -149,6 +149,9 @@ from arah.store.objects import (
 from arah.tensor_id import digest
 
 if TYPE_CHECKING:
+    from arah.edit.stats import AlarmPolicy
+    from arah.history.diff import Diff
+    from arah.recipe import EvalBudget
     from arah.store.fsck import FsckReport
 
 try:
@@ -1881,6 +1884,38 @@ class Store:
         from arah.store.fsck import fsck as _fsck
 
         return _fsck(self, full=full)
+
+    def commits(self, rev: str = "HEAD", *, limit: int | None = None) -> Iterator[Commit]:
+        """Walk first-parent commits starting at ``rev`` (see :func:`arah.history.commits`)."""
+        from arah.history.log import commits as _commits
+
+        return _commits(self, rev, limit=limit)
+
+    def log(self, rev: str = "HEAD", *, max_commits: int = 20, max_chars: int = 4000) -> str:
+        """Bounded, deterministic commit log from ``rev`` (see :func:`arah.history.log`)."""
+        from arah.history.log import log as _log
+
+        return _log(self, rev, max_commits=max_commits, max_chars=max_chars)
+
+    def show(self, rev: str = "HEAD", *, max_chars: int = 4000) -> str:
+        """Bounded, deterministic details of commit ``rev`` (see :func:`arah.history.show`)."""
+        from arah.history.log import show as _show
+
+        return _show(self, rev, max_chars=max_chars)
+
+    def diff(
+        self,
+        a: str,
+        b: str,
+        *,
+        values: bool = True,
+        budget: EvalBudget | None = None,
+        alarm: AlarmPolicy | None = None,
+    ) -> Diff:
+        """Compare commits ``a`` and ``b`` (see :func:`arah.history.diff`)."""
+        from arah.history.diff import diff as _diff
+
+        return _diff(self, a, b, values=values, budget=budget, alarm=alarm)
 
 
 # --------------------------------------------------------------------------- ref helpers
