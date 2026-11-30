@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/arah-social.png" alt="Arah: create and edit AI by writing its weights, with LLMs, not training loops." width="100%">
+  <img src="assets/brand/arah-social.png" alt="arah: Write AI weights. Don't train them. A PyTorch toolkit for building and editing models with LLMs, line by line." width="100%">
 </p>
 
 # Arah

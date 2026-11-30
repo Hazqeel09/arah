@@ -1,15 +1,20 @@
 """Render the arah README banner and GitHub social-preview image.
 
-The image is drawn entirely from code: a pinned font (Inter 4, SIL OFL, in ``assets/fonts``)
-and geometric shapes. No network access, system fonts or generative models are involved, so a
-checkout renders the same picture on every machine with the pinned Pillow version.
+Everything is drawn from code: a pinned font (Inter 4, SIL OFL, in ``assets/fonts``) and
+geometry. No network access, system fonts or generative models are involved, so any checkout
+renders the same picture with the pinned Pillow version.
 
-Each shape is drawn at ``SUPERSAMPLE``x resolution and then downsampled with a Lanczos filter.
-That gives antialiased edges without depending on platform rasterizer settings.
+Each shape is drawn at ``SUPERSAMPLE``x and downsampled with a Lanczos filter, which gives clean
+antialiased edges without relying on platform rasterizer settings.
 
-The motif is an 8x8 weight matrix. Most cells are quiet. The diagonal is a faint identity, the
-base recipe. A bright chevron overlay points right. "Arah" means "direction" in Malay, and the
-overlay stands for an authored edit to a region of the weights.
+Layout: a light, editorial card. Wordmark top left, a two-line headline, one supporting line and
+the repository URL. On the right is a figure drawn the way a paper would draw it:
+
+- a weight matrix in hairline cells;
+- the identity it starts from, in a quiet tone;
+- one authored edit, outlined in the accent colour, with a callout giving its reason.
+
+That is the idea of the project in one picture: weights you can read, edit and explain.
 
 Usage (memory-capped, as every Python run in this repo)::
 
@@ -39,26 +44,23 @@ MANIFEST: Final = OUT_DIR / "manifest.json"
 
 WIDTH: Final = 1280
 HEIGHT: Final = 640
-SUPERSAMPLE: Final = 3  # 3x keeps 1px hairlines crisp after the Lanczos downsample.
+SUPERSAMPLE: Final = 3
 
-# Copy is kept here, in one place, so the manifest records exactly what was rendered.
-TITLE: Final = "Arah"
-SUBTITLE: Final = ("Create and edit AI by writing its weights,", "with LLMs, not training loops.")
-PILLARS: Final = ("Recipes", "Provenance", "Claims", "Verified checkpoints")
-FOOTER: Final = "Open source  ·  Built on PyTorch"
+# All copy lives here, so the manifest records exactly what was rendered.
+WORDMARK: Final = "arah"
+HEADLINE: Final = ("Write AI weights.", "Don't train them.")
+SUPPORT: Final = ("A PyTorch toolkit for building and editing", "models with LLMs, line by line.")
+URL: Final = "github.com/Hazqeel09/arah"
+CALLOUT: Final = ("why: features 4\u20135 now read 0\u20131", "author: claude")
 
-# Palette: deep ink background, cool neutrals, one teal accent. Contrast of every text colour
-# against the background stays at or above WCAG AA for its size.
-BG: Final = (11, 15, 25)
-BG_GLOW: Final = (18, 30, 44)
-TEXT: Final = (240, 244, 248)
-MUTED: Final = (148, 160, 176)
-FAINT: Final = (96, 108, 124)
-CELL_IDLE: Final = (26, 34, 48)
-CELL_DIAG: Final = (44, 60, 78)
-ACCENT: Final = (45, 212, 191)
-ACCENT_SOFT: Final = (20, 98, 92)
-RULE: Final = (40, 50, 66)
+# Palette: warm paper, near-black ink, one deep accent. Every text colour meets WCAG AA on PAPER.
+PAPER: Final = (247, 246, 243)
+INK: Final = (20, 22, 28)
+INK_SOFT: Final = (82, 86, 98)
+ACCENT: Final = (196, 72, 32)  # deep vermilion, about 4.9:1 on PAPER
+HAIRLINE: Final = (214, 212, 206)
+CELL_BASE: Final = (232, 230, 225)
+CELL_DIAG: Final = (178, 176, 170)
 
 
 def _sha256(path: Path) -> str:
@@ -66,16 +68,15 @@ def _sha256(path: Path) -> str:
 
 
 def _font(size: int, weight: int) -> ImageFont.FreeTypeFont:
-    """Inter at ``size`` px (pre-supersampling) and an exact variable ``weight``."""
+    """Inter at ``size`` px (pre-supersampling) with an exact variable ``weight``."""
     font = ImageFont.truetype(str(FONT_PATH), size * SUPERSAMPLE)
-    axes = font.get_variation_axes()
     values = []
-    for axis in axes:
-        name = axis.get("name", b"")
-        name = name.decode() if isinstance(name, bytes) else str(name)
-        if name.lower().startswith("weight"):
+    for axis in font.get_variation_axes():
+        raw = axis.get("name", b"")
+        name = (raw.decode() if isinstance(raw, bytes) else str(raw)).lower()
+        if name.startswith("weight"):
             values.append(weight)
-        elif name.lower().startswith("optical"):
+        elif name.startswith("optical"):
             values.append(min(max(size, axis["minimum"]), axis["maximum"]))
         else:
             values.append(axis["default"])
@@ -88,101 +89,98 @@ def _s(v: float) -> int:
     return round(v * SUPERSAMPLE)
 
 
-def _glow(img: Image.Image) -> None:
-    """Soft radial glow behind the matrix, drawn as concentric low-alpha ellipses."""
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    cx, cy = _s(980), _s(320)
-    steps = 40
-    for i in range(steps, 0, -1):
-        r = _s(40 + i * 9)
-        alpha = round(5 * (1 - i / steps) + 1)
-        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(*BG_GLOW, alpha))
-    img.alpha_composite(layer)
-
-
-def _matrix(draw: ImageDraw.ImageDraw) -> None:
-    """8x8 weight matrix: idle cells, a faint identity diagonal, a bright chevron overlay."""
-    n = 8
-    cell = 46
-    gap = 10
-    size = n * cell + (n - 1) * gap
-    x0 = 980 - size / 2
-    y0 = 320 - size / 2
-    # Chevron pointing right: rows 1..6, column offset peaks at the middle rows.
-    chevron = {(1, 2), (2, 3), (3, 4), (4, 4), (5, 3), (6, 2)}
-    # The overlay region (an authored edit) is the bounding block of the chevron.
-    region = (1, 2, 6, 4)  # row0, col0, row1, col1 inclusive
-    r0, c0, r1, c1 = region
-    pad = 6
-    draw.rounded_rectangle(
-        (
-            _s(x0 + c0 * (cell + gap) - pad),
-            _s(y0 + r0 * (cell + gap) - pad),
-            _s(x0 + c1 * (cell + gap) + cell + pad),
-            _s(y0 + r1 * (cell + gap) + cell + pad),
-        ),
-        radius=_s(14),
-        outline=ACCENT_SOFT,
-        width=_s(2),
-    )
-    for r in range(n):
-        for c in range(n):
-            if (r, c) in chevron:
+def _mark(draw: ImageDraw.ImageDraw, x: float, y: float, size: float) -> None:
+    """Logo mark: a 3x3 matrix whose diagonal is ink and whose last cell is the accent."""
+    gap = size * 0.12
+    cell = (size - 2 * gap) / 3
+    for r in range(3):
+        for c in range(3):
+            if r == c == 2:
                 fill = ACCENT
-            elif r0 <= r <= r1 and c0 <= c <= c1:
-                fill = ACCENT_SOFT
             elif r == c:
-                fill = CELL_DIAG
+                fill = INK
             else:
-                fill = CELL_IDLE
-            x = x0 + c * (cell + gap)
-            y = y0 + r * (cell + gap)
+                fill = CELL_DIAG
+            cx = x + c * (cell + gap)
+            cy = y + r * (cell + gap)
             draw.rounded_rectangle(
-                (_s(x), _s(y), _s(x + cell), _s(y + cell)), radius=_s(9), fill=fill
+                (_s(cx), _s(cy), _s(cx + cell), _s(cy + cell)), radius=_s(cell * 0.22), fill=fill
             )
 
 
-def _text(draw: ImageDraw.ImageDraw) -> None:
-    left = 96
-    top = 22  # vertical offset that balances the top and bottom margins
-    title_font = _font(132, 700)
-    sub_font = _font(34, 450)
-    pillar_font = _font(22, 550)
-    footer_font = _font(20, 450)
-
-    draw.text((_s(left), _s(150 + top)), TITLE, font=title_font, fill=TEXT, anchor="ls")
-    # Small accent bar under the wordmark.
+def _figure(draw: ImageDraw.ImageDraw) -> None:
+    """A 6x6 weight matrix: identity base, one outlined edit, and its reason in a callout."""
+    n = 6
+    cell = 52
+    gap = 8
+    size = n * cell + (n - 1) * gap
+    x0, y0 = 760, 150
+    edit = (4, 0, 5, 1)  # rows 4..5, cols 0..1: the authored overlay region
+    r0, c0, r1, c1 = edit
+    for r in range(n):
+        for c in range(n):
+            x = x0 + c * (cell + gap)
+            y = y0 + r * (cell + gap)
+            box = (_s(x), _s(y), _s(x + cell), _s(y + cell))
+            if r0 <= r <= r1 and c0 <= c <= c1:
+                draw.rounded_rectangle(box, radius=_s(6), fill=ACCENT)
+            elif r == c:
+                draw.rounded_rectangle(box, radius=_s(6), fill=CELL_DIAG)
+            else:
+                draw.rounded_rectangle(
+                    box, radius=_s(6), fill=CELL_BASE, outline=HAIRLINE, width=_s(1)
+                )
+    # Outline of the edited region, offset slightly outward.
+    pad = 7
+    ex0 = x0 + c0 * (cell + gap) - pad
+    ey0 = y0 + r0 * (cell + gap) - pad
+    ex1 = x0 + c1 * (cell + gap) + cell + pad
+    ey1 = y0 + r1 * (cell + gap) + cell + pad
     draw.rounded_rectangle(
-        (_s(left + 4), _s(178 + top), _s(left + 76), _s(184 + top)), radius=_s(3), fill=ACCENT
+        (_s(ex0), _s(ey0), _s(ex1), _s(ey1)), radius=_s(11), outline=ACCENT, width=_s(2)
     )
-    y = 252 + top
-    for line in SUBTITLE:
-        draw.text((_s(left), _s(y)), line, font=sub_font, fill=TEXT, anchor="ls")
-        y += 48
+    # Leader line from the region down to the callout below the matrix.
+    lx = (ex0 + ex1) / 2
+    ly0 = ey1
+    ly1 = y0 + size + 34
+    draw.line((_s(lx), _s(ly0), _s(lx), _s(ly1)), fill=ACCENT, width=_s(2))
+    draw.ellipse((_s(lx - 4), _s(ly1 - 4), _s(lx + 4), _s(ly1 + 4)), fill=ACCENT)
+    font = _font(19, 500)
+    tx = lx + 16
+    ty = ly1 + 7
+    for i, line in enumerate(CALLOUT):
+        draw.text(
+            (_s(tx), _s(ty + i * 26)),
+            line,
+            font=font,
+            fill=INK if i == 0 else INK_SOFT,
+            anchor="ls",
+        )
 
-    # Pillars as a single muted row separated by accent dots.
-    x = left
-    y = 392 + top
-    for i, word in enumerate(PILLARS):
-        if i:
-            draw.ellipse((_s(x + 10), _s(y - 10), _s(x + 16), _s(y - 4)), fill=ACCENT)
-            x += 26
-        draw.text((_s(x), _s(y)), word, font=pillar_font, fill=MUTED, anchor="ls")
-        x += draw.textlength(word, font=pillar_font) / SUPERSAMPLE
 
-    draw.line((_s(left), _s(520 + top), _s(left + 520), _s(520 + top)), fill=RULE, width=_s(1))
-    draw.text((_s(left), _s(560 + top)), FOOTER, font=footer_font, fill=FAINT, anchor="ls")
+def _text(draw: ImageDraw.ImageDraw) -> None:
+    left = 80
+    _mark(draw, left, 62, 34)
+    draw.text((_s(left + 48), _s(91)), WORDMARK, font=_font(34, 650), fill=INK, anchor="ls")
+
+    head = _font(68, 640)
+    draw.text((_s(left), _s(262)), HEADLINE[0], font=head, fill=INK, anchor="ls")
+    draw.text((_s(left), _s(346)), HEADLINE[1], font=head, fill=ACCENT, anchor="ls")
+
+    support = _font(27, 420)
+    for i, line in enumerate(SUPPORT):
+        draw.text((_s(left), _s(426 + i * 40)), line, font=support, fill=INK_SOFT, anchor="ls")
+
+    draw.text((_s(left), _s(574)), URL, font=_font(22, 520), fill=ACCENT, anchor="ls")
 
 
 def render() -> dict[str, object]:
     """Render the banner to ``OUT_PNG`` and write ``MANIFEST``; return the manifest."""
-    canvas = Image.new("RGBA", (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE), (*BG, 255))
-    _glow(canvas)
+    canvas = Image.new("RGB", (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE), PAPER)
     draw = ImageDraw.Draw(canvas)
-    _matrix(draw)
+    _figure(draw)
     _text(draw)
-    final = canvas.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS).convert("RGB")
+    final = canvas.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     tmp = OUT_PNG.with_suffix(".png.partial")
@@ -196,10 +194,11 @@ def render() -> dict[str, object]:
         "bytes": OUT_PNG.stat().st_size,
         "sha256": _sha256(OUT_PNG),
         "copy": {
-            "title": TITLE,
-            "subtitle": list(SUBTITLE),
-            "pillars": list(PILLARS),
-            "footer": FOOTER,
+            "wordmark": WORDMARK,
+            "headline": list(HEADLINE),
+            "support": list(SUPPORT),
+            "url": URL,
+            "callout": list(CALLOUT),
         },
         "inputs": {
             "renderer": {
