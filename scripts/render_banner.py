@@ -7,8 +7,8 @@ renders the same picture with the pinned Pillow version.
 Each shape is drawn at ``SUPERSAMPLE``x and downsampled with a Lanczos filter, which gives clean
 antialiased edges without relying on platform rasterizer settings.
 
-Layout: a light, editorial card. Wordmark top left, a two-line headline, one supporting line and
-the repository URL. On the right is a figure drawn the way a paper would draw it:
+Layout: a light, editorial card. Wordmark top left, a two-line headline and one supporting
+line. On the right is a figure drawn the way a paper would draw it:
 
 - a weight matrix in hairline cells;
 - the identity it starts from, in a quiet tone;
@@ -50,7 +50,6 @@ SUPERSAMPLE: Final = 3
 WORDMARK: Final = "arah"
 HEADLINE: Final = ("Write AI weights.", "Don't train them.")
 SUPPORT: Final = ("A PyTorch toolkit for building and editing", "models with LLMs, line by line.")
-URL: Final = "github.com/Hazqeel09/arah"
 CALLOUT: Final = ("why: features 4\u20135 now read 0\u20131", "author: claude")
 
 # Palette: warm paper, near-black ink, one deep accent. Every text colour meets WCAG AA on PAPER.
@@ -164,14 +163,12 @@ def _text(draw: ImageDraw.ImageDraw) -> None:
     draw.text((_s(left + 48), _s(91)), WORDMARK, font=_font(34, 650), fill=INK, anchor="ls")
 
     head = _font(68, 640)
-    draw.text((_s(left), _s(262)), HEADLINE[0], font=head, fill=INK, anchor="ls")
-    draw.text((_s(left), _s(346)), HEADLINE[1], font=head, fill=ACCENT, anchor="ls")
+    draw.text((_s(left), _s(286)), HEADLINE[0], font=head, fill=INK, anchor="ls")
+    draw.text((_s(left), _s(370)), HEADLINE[1], font=head, fill=ACCENT, anchor="ls")
 
     support = _font(27, 420)
     for i, line in enumerate(SUPPORT):
-        draw.text((_s(left), _s(426 + i * 40)), line, font=support, fill=INK_SOFT, anchor="ls")
-
-    draw.text((_s(left), _s(574)), URL, font=_font(22, 520), fill=ACCENT, anchor="ls")
+        draw.text((_s(left), _s(450 + i * 40)), line, font=support, fill=INK_SOFT, anchor="ls")
 
 
 def render() -> dict[str, object]:
@@ -197,7 +194,6 @@ def render() -> dict[str, object]:
             "wordmark": WORDMARK,
             "headline": list(HEADLINE),
             "support": list(SUPPORT),
-            "url": URL,
             "callout": list(CALLOUT),
         },
         "inputs": {
