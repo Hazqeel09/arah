@@ -15,6 +15,8 @@ Public entry points:
   :func:`block_scaled`, :func:`reach`.
 * :class:`ImportedLazy`, :func:`imported_lazy`, :class:`DonorResolver`: lazy recipe
   constructions backed by pinned donor handles.
+* Descriptive inspection: :func:`inspect`, :class:`InspectionRecord`,
+  :class:`UnitSummary`, :class:`UnitStats`.
 
 The format readers live in private modules: :mod:`arah.donor._safetensors`,
 :mod:`arah.donor._pickle`, and :mod:`arah.donor._torchzip`. They describe where every
@@ -41,6 +43,14 @@ if TYPE_CHECKING:
         ExposedKind,
         RootSummary,
         open,
+    )
+    from arah.donor.inspect import (
+        InspectionRecord,
+        SpectrumKind,
+        SVDKind,
+        UnitStats,
+        UnitSummary,
+        inspect,
     )
     from arah.donor.layout import (
         BlockScaledLayout,
@@ -79,13 +89,18 @@ __all__ = [
     "GLUOrder",
     "GateUpGLULayout",
     "ImportedLazy",
+    "InspectionRecord",
     "LayoutSpec",
     "MoEExpertStackLayout",
     "QKVOrder",
     "ReachSet",
     "RootSummary",
+    "SVDKind",
+    "SpectrumKind",
     "TensorInfo",
     "TiedLayout",
+    "UnitStats",
+    "UnitSummary",
     "WalkBudget",
     "block_scaled",
     "convert",
@@ -93,6 +108,7 @@ __all__ = [
     "gate_up_glu",
     "get_layout",
     "imported_lazy",
+    "inspect",
     "moe_expert_stack",
     "open",
     "reach",
@@ -118,6 +134,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ExposedKind": ("arah.donor.handle", "ExposedKind"),
     "RootSummary": ("arah.donor.handle", "RootSummary"),
     "open": ("arah.donor.handle", "open"),
+    "InspectionRecord": ("arah.donor.inspect", "InspectionRecord"),
+    "SVDKind": ("arah.donor.inspect", "SVDKind"),
+    "SpectrumKind": ("arah.donor.inspect", "SpectrumKind"),
+    "UnitStats": ("arah.donor.inspect", "UnitStats"),
+    "UnitSummary": ("arah.donor.inspect", "UnitSummary"),
+    "inspect": ("arah.donor.inspect", "inspect"),
     "BlockScaledLayout": ("arah.donor.layout", "BlockScaledLayout"),
     "FusedQKVLayout": ("arah.donor.layout", "FusedQKVLayout"),
     "GateUpGLULayout": ("arah.donor.layout", "GateUpGLULayout"),
