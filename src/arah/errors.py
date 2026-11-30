@@ -124,3 +124,20 @@ class RollbackError(TransactionError):
     """A failed transaction could not be rolled back (default code ``edit.rollback``)."""
 
     default_code = "edit.rollback"
+
+
+# ----- INH 7a Task 2: donor reader errors (merge note: if Task 1's error block already
+# defines DonorError and UnsafeFormatError, keep one copy; both use these codes) -----
+
+
+class DonorError(ArahError):
+    """A donor file (a third-party checkpoint) cannot be read (codes ``donor.*``)."""
+
+    default_code = "donor.error"
+
+
+class UnsafeFormatError(DonorError):
+    """A donor file uses a format or construct arah refuses to read because reading it
+    could run code or alias bytes (code ``donor.unsafe_format``)."""
+
+    default_code = "donor.unsafe_format"
