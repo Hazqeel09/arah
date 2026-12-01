@@ -343,6 +343,82 @@ class TestSummarizePanel:
         assert math.isfinite(s3.top_contributor_share)
         canonical_dumps(s3.to_json())
 
+    def test_exact_median_opposite_sign_overflow_and_subnormal_parity(self) -> None:
+        # Opposite-sign extremes must not overflow (b - a) to inf
+        s_opp = summarize_panel([0.0, 0.0], [1e308, -1e308], min_power_n=1)
+        assert s_opp.median_delta == 0.0
+        assert math.isfinite(s_opp.median_delta)
+        assert math.copysign(1.0, s_opp.median_delta) == 1.0
+        canonical_dumps(s_opp.to_json())
+
+        # Subnormal parity preserved without underflow
+        s_sub = summarize_panel([0.0, 0.0], [5e-324, 5e-324], min_power_n=1)
+        assert s_sub.median_delta == 5e-324
+
+        # Same-sign extremes still avoid (a + b) overflow
+        s_pos = summarize_panel([0.0, 0.0], [1e308, 1e308], min_power_n=1)
+        assert s_pos.median_delta == 1e308
+        s_neg = summarize_panel([0.0, 0.0], [-1e308, -1e308], min_power_n=1)
+        assert s_neg.median_delta == -1e308
+
+    def test_exposure_ledger_proper_subset_of_non_eval_panel_blocks_generalization(self) -> None:
+        digs = [item_digest(f"sub-{i}".encode()) for i in range(10)]
+        disjoint = [item_digest(f"disj-{i}".encode()) for i in range(6)]
+        for role in ("selection", "calibration"):
+            led = ExposureLedger()
+            non_eval_ref = DatasetRef.of(f"{role}_full", role, digs)
+            led.register(non_eval_ref, digs)
+
+            # Proper subset via item_ids (dataset_ref is None)
+            sub_by_ids = summarize_panel(
+                [0.2] * 6,
+                [0.5] * 6,
+                item_ids=digs[:6],
+                min_power_n=5,
+                exposure_ledger=led,
+            )
+            assert sub_by_ids.can_claim_generalization is False
+
+            # Proper subset re-registered as an evaluation DatasetRef (dataset_ref is not None)
+            rebadged_eval = DatasetRef.of(f"rebadged_from_{role}", "evaluation", digs[:6])
+            led.register(rebadged_eval, digs[:6])
+            sub_by_ref = summarize_panel(
+                [0.2] * 6,
+                [0.5] * 6,
+                min_power_n=5,
+                exposure_ledger=led,
+                dataset_ref=rebadged_eval,
+            )
+            assert sub_by_ref.can_claim_generalization is False
+
+            # Disjoint evaluation panel remains eligible for generalization claims
+            clean_eval = DatasetRef.of(f"clean_eval_{role}", "evaluation", disjoint)
+            led.register(clean_eval, disjoint)
+            ok = summarize_panel(
+                [0.2] * 6,
+                [0.5] * 6,
+                min_power_n=5,
+                exposure_ledger=led,
+                dataset_ref=clean_eval,
+            )
+            assert ok.can_claim_generalization is True
+
+    def test_sample_se_extreme_scale_no_spurious_overflow(self) -> None:
+        # max_dev * scale (~2.0e308) would overflow float64 if multiplied before sqrt(...)
+        s = summarize_panel(
+            [0.0] * 3,
+            [1.5e308, 1.5e308, -1.5e308],
+            min_power_n=1,
+            selection_k=2,
+        )
+        assert s.deflated_mean_delta_dist_free is not None
+        assert s.deflated_mean_delta_subgaussian is not None
+        assert math.isfinite(s.deflated_mean_delta_dist_free)
+        assert math.isfinite(s.deflated_mean_delta_subgaussian)
+        assert s.deflated_mean_delta_dist_free < s.mean_delta
+        assert s.deflated_mean_delta_subgaussian < s.mean_delta
+        canonical_dumps(s.to_json())
+
 
 class TestSolvabilityAndBestOfK:
     def test_exact_decomposition_and_selector_bottleneck(self) -> None:

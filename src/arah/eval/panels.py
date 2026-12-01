@@ -217,6 +217,8 @@ def _exact_median(xs: Sequence[float]) -> float:
     if n % 2 == 1:
         return _canonical_zero(s[mid])
     a, b = s[mid - 1], s[mid]
+    if (a < 0.0) != (b < 0.0):
+        return _canonical_zero((a + b) / 2.0)
     return _canonical_zero(a + (b - a) / 2.0)
 
 
@@ -234,7 +236,7 @@ def _sample_se(xs: Sequence[float], mean_x: float) -> float:
     if max_dev == 0.0:
         return 0.0
     ss_unit = math.fsum((d / max_dev) ** 2 for d in devs)
-    se = math.sqrt(ss_unit / (n * (n - 1))) * (max_dev * scale)
+    se = (math.sqrt(ss_unit / (n * (n - 1))) * max_dev) * scale
     return _canonical_zero(se)
 
 
@@ -314,11 +316,17 @@ def _inspect_ledger_exposure(
                 f"dataset_ref must be a DatasetRef, got {type(dataset_ref).__name__}",
                 code="eval.invalid",
             )
-        role_allows_gen = dataset_ref.role in ("evaluation", "holdout")
         try:
-            exp = ledger.exposure(dataset_ref)
+            with ledger._lock:
+                exp = ledger.exposure(dataset_ref)
+                id_set = ledger._panel(dataset_ref)
+                has_non_eval_overlap = any(
+                    ref.role not in ("evaluation", "holdout") and not panel_items.isdisjoint(id_set)
+                    for ref, panel_items in ledger._panels.values()
+                )
         except RoleError as exc:
             raise EvalError(str(exc), code="eval.invalid", hint=exc.hint) from exc
+        role_allows_gen = dataset_ref.role in ("evaluation", "holdout") and not has_non_eval_overlap
         if exp.exposed_items > 0:
             return exp.exposed_items, exp.selection_k, "reused-tainted", False
         active_labels = [lab for lab in ledger.labels(dataset_ref) if not lab.retracted]
@@ -338,16 +346,18 @@ def _inspect_ledger_exposure(
     if exposed_set:
         return len(exposed_set), k, "reused-tainted", False
 
-    # Check whether a registered panel with matching item digest holds an unretracted label
+    # Check whether any item overlaps a registered non-eval/non-holdout panel,
+    # and whether a registered panel with matching item digest holds an unretracted label
     panel_digest = items_digest(ids)
     with ledger._lock:
-        matching_panels = [
-            (name, ref)
-            for name, (ref, _) in ledger._panels.items()
-            if ref.items_digest == panel_digest
-        ]
-    role_allows_gen = all(ref.role in ("evaluation", "holdout") for _, ref in matching_panels)
-    matching_panel_names = {name for name, _ in matching_panels}
+        has_non_eval_overlap = any(
+            ref.role not in ("evaluation", "holdout") and not panel_items.isdisjoint(id_set)
+            for ref, panel_items in ledger._panels.values()
+        )
+        matching_panel_names = {
+            name for name, (ref, _) in ledger._panels.items() if ref.items_digest == panel_digest
+        }
+    role_allows_gen = not has_non_eval_overlap
     if matching_panel_names:
         active = [
             lab
