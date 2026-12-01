@@ -250,7 +250,7 @@ def walsh_hadamard_epistasis(
 
     f_vals = [_canonical_zero(float(v)) for v in out_arr.tolist()]
 
-    # Fast Walsh-Hadamard Transform O(m 2^m) matching Epistasis.lean:
+    # Fast Walsh-Hadamard Transform O(m 2^m):
     # spin(false)=+1, spin(true)=-1 -> walsh(S, x) = (-1)^{popcount(S & x)}.
     # Divide by 2 at each butterfly stage so 1e308 inputs never overflow intermediate sums.
     buf = list(f_vals)
@@ -312,7 +312,7 @@ def walsh_hadamard_epistasis(
                 code="fb.overflow",
             )
 
-    # Exact wild-type single-mutant additive extrapolation L^2 error (Epistasis.lean Thm 18.2)
+    # Exact wild-type single-mutant additive extrapolation L^2 error
     base_val = f_vals[0]
     singles = [f_vals[1 << i] - base_val for i in range(m)]
     wt_diffs: list[float] = []
@@ -337,7 +337,7 @@ def walsh_hadamard_epistasis(
                 code="fb.overflow",
             )
 
-    # Exact sign epistasis and reciprocal sign epistasis detection (Epistasis.lean Thm 18.5).
+    # Exact sign epistasis and reciprocal sign epistasis detection.
     # Operate in unit-rescaled coordinates so tolerance is scale-invariant and subtraction
     # never overflows on +-1e308 landscapes.
     max_abs_f = max(abs(v) for v in f_vals)
@@ -473,7 +473,7 @@ def select_active_probes_d_optimal(
     """Select ``k`` maximally informative probes maximizing ``log det(sum_{i in S} x_i x_i^T +
     reg * I)`` via Sherman-Morrison greedy initialization + Fedorov 1-swap exchange refinement,
     reporting the Kiefer-Wolfowitz equivalence-theorem max leverage ratio
-    ``max_x (k * x^T M^{-1} x) / d`` (``ExperimentalDesign.lean`` Theorems 1, 2, 3, 7)."""
+    ``max_x (k * x^T M^{-1} x) / d``."""
     x = _to_f64_array(candidate_features, "candidate_features")
     if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] < 1:
         raise FeedbackError(
@@ -754,7 +754,7 @@ def select_active_probes_d_optimal(
 
 @dataclass(frozen=True)
 class PortfolioBoundResult:
-    """Lean-verified correlated hit-portfolio envelopes (``PortfolioBounds.lean``)."""
+    """Correlated hit-portfolio probability envelopes."""
 
     total_budget_k: int
     mean_marginal_prob: float
@@ -816,8 +816,7 @@ def correlated_portfolio_bounds(
     *,
     total_budget_k: int,
 ) -> PortfolioBoundResult:
-    """Compute Lean-verified correlated batch hit-probability envelopes
-    (``PortfolioBounds.lean`` Theorems 2a, 2b, 2c, 3a, 3b, 3c): independent ceiling,
+    """Compute exact correlated batch hit-probability envelopes: independent ceiling,
     positive-correlation discounting, effective independent trials
     ``k_eff = k / (1 + (k - 1) * rho_bar)``, sharp two-sided exchangeable moment envelopes,
     Dawson-Sankoff, Chung-Erdos, and Hunter-Worsley bounds."""
@@ -911,7 +910,7 @@ def correlated_portfolio_bounds(
                 min(1.0, max(0.0, -math.expm1(k_f * math.log1p(-p_bar))))
             )
 
-    # Sharp two-sided exchangeable moment envelopes (PortfolioBounds.lean Thm 3a & 3b)
+    # Sharp two-sided exchangeable moment envelopes
     if p_bar == 0.0:
         exch_lo, exch_hi = 0.0, 0.0
     elif p_bar == 1.0:

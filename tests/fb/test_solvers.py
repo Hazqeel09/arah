@@ -118,7 +118,7 @@ def test_ridge_fit_auto_loo_selects_optimal_lambda_and_obeys_lean_monotonicity()
     assert res_auto.loo_mse is not None
     assert res_auto.loo_mse <= res.loo_mse + 1e-2
 
-    # Lean RidgeCapacity.lean Theorem 3: effective_dof & ||w||_2 monotonically non-increasing in lam
+    # effective_dof & ||w||_2 are monotonically non-increasing in lam
     r_small = ridge_fit(x, y, lambdas=[0.1], auto_loo=False)
     r_large = ridge_fit(x, y, lambdas=[10.0], auto_loo=False)
     assert 0.0 <= r_large.effective_dof <= r_small.effective_dof <= 12.0 + 1e-12
@@ -127,7 +127,7 @@ def test_ridge_fit_auto_loo_selects_optimal_lambda_and_obeys_lean_monotonicity()
         <= float(torch.linalg.vector_norm(r_small.weights)) + 1e-12
     )
 
-    # Lean RidgeCapacity.lean Theorem 1: exact quadratic excess at wHat
+    # Exact quadratic excess at wHat
     w_hat = r_small.weights.numpy()
     delta = rng.normal(size=(12,))
     w_pert = w_hat + delta

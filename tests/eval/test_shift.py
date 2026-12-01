@@ -520,7 +520,7 @@ def test_manski_ate_bounds_and_impossibility_wall() -> None:
 def test_lean_attainment_witnesses_and_randomized_properties() -> None:
     rng = np.random.default_rng(2026)
 
-    # 1. TV risk-shift envelope exact attainment (DistributionShift.lean Theorem 1)
+    # 1. TV risk-shift envelope exact attainment
     for _ in range(25):
         p = rng.dirichlet(np.ones(8))
         q = rng.dirichlet(np.ones(8))
@@ -530,7 +530,7 @@ def test_lean_attainment_witnesses_and_randomized_properties() -> None:
         gap = float(np.sum(q * l_star) - np.sum(p * l_star))
         assert gap == pytest.approx(tv_risk_shift_envelope(tv, a, b), rel=1e-12)
 
-    # 2. Ben-David bound on randomized hypotheses (DistributionShift.lean Theorem 3)
+    # 2. Ben-David bound on randomized hypotheses
     for _ in range(25):
         p = rng.dirichlet(np.ones(6))
         q = rng.dirichlet(np.ones(6))
@@ -544,7 +544,7 @@ def test_lean_attainment_witnesses_and_randomized_properties() -> None:
         tv = 0.5 * float(np.sum(np.abs(p - q)))
         assert r_q <= ben_david_bound(r_p, tv, lam) + 1e-12
 
-    # 3. Goodhart chi2 exact attainment witness eps*(x) = q(x)/p0(x) - 1 (GoodhartBounds.lean 2d)
+    # 3. Goodhart chi2 exact attainment witness eps*(x) = q(x)/p0(x) - 1
     for _ in range(25):
         p0 = rng.dirichlet(np.ones(6) * 2.0)
         q = rng.dirichlet(np.ones(6))
@@ -554,7 +554,7 @@ def test_lean_attainment_witnesses_and_randomized_properties() -> None:
         gap = abs(float(np.sum(q * eps) - np.sum(p0 * eps)))
         assert gap == pytest.approx(gb.chi2_gap_bound, rel=1e-12)
 
-    # 4. Surrogate paradox 4-point constructive witness (SurrogateParadox.lean Section 1)
+    # 4. Surrogate paradox 4-point constructive witness
     for r_ts, r_sy in [(0.5, 0.5), (0.6, 0.7), (0.6, 0.8), (0.3, 0.9)]:
         res = surrogate_paradox_check(r_ts, r_sy)
         a = math.sqrt(1.0 - r_ts * r_ts)
@@ -568,7 +568,7 @@ def test_lean_attainment_witnesses_and_randomized_properties() -> None:
         assert rho_ty_witness <= 1e-12
         assert res.sign_guaranteed is False
 
-    # 5. Cluster leakage inequalities on randomized cluster sizes (SplitLeakage.lean Section 1)
+    # 5. Cluster leakage inequalities on randomized cluster sizes
     for _ in range(25):
         sizes = rng.integers(1, 15, size=10).tolist()
         f = float(rng.uniform(0.05, 0.5))
@@ -577,7 +577,7 @@ def test_lean_attainment_witnesses_and_randomized_properties() -> None:
         assert cl.p_unif <= cl.p_coll + 1e-12
         assert cl.p_unif <= cl.jensen_ceiling + 1e-12
 
-    # 6. Manski ATE bounds bracket every feasible true ATE (SurrogateParadox.lean Section 4)
+    # 6. Manski ATE bounds bracket every feasible true ATE
     for _ in range(30):
         lo, hi = -2.0, 5.0
         q1 = float(rng.uniform(0.0, 1.0))

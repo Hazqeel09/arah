@@ -5,10 +5,9 @@ finite-precision execution certificates (:class:`FloatLayer`), reusing exact dya
 :mod:`arah._exact` with zero re-implementation:
 
 * :func:`verify_weight_gap`: exact dyadic Frobenius, max-abs, induced L1/Linf, and Schur
-  spectral-norm ceiling ``min(sqrt(||D||_1 ||D||_inf), ||D||_F)``
-  (``WeightPerturb.lean`` Theorem 1);
+  spectral-norm ceiling ``min(sqrt(||D||_1 ||D||_inf), ||D||_F)``;
 * :func:`certify_topk_margin`: exact discrete top-k / argmax margin stability certificate with
-  strict tightness at ``2 * delta_inf`` (``WeightPerturb.lean`` Theorem 5);
+  strict tightness at ``2 * delta_inf``;
 * :func:`higham_gamma`, :func:`hybrid_precision_drift`, :func:`check_sub_ulp_stagnation`, and
   :func:`double_rounding_bound`: exact finite-precision drift and ULP barrier diagnostics.
 """
@@ -326,7 +325,7 @@ class WeightGapCertificate:
 
     Reuses :class:`~arah._exact.ExactNorms` from :func:`~arah._exact.exact_diff_norms`.
     All float64 scalar bounds are rounded UP from exact :class:`~arah._exact.Dyadic` values so
-    they remain mathematically valid upper bounds (``WeightPerturb.lean`` Theorem 1).
+    they remain mathematically valid upper bounds.
     """
 
     frobenius: float
@@ -469,7 +468,7 @@ def verify_weight_gap(
 
 @dataclass(frozen=True)
 class MarginCertificate:
-    """Exact discrete top-k / argmax margin stability certificate (``WeightPerturb.lean`` Thm 5).
+    """Exact discrete top-k / argmax margin stability certificate.
 
     Certifies ``stable = True`` strictly when every row's sorted boundary margin
     ``s[k - 1] - s[k]`` is strictly greater than ``2 * delta_inf`` in exact dyadic arithmetic.
@@ -771,7 +770,7 @@ def certify_topk_margin(
 
     Evaluates ``margin = sorted_logits[..., k - 1] - sorted_logits[..., k]`` and checks strict
     inequality ``margin > 2 * delta_inf`` in exact :class:`~arah._exact.Dyadic` arithmetic
-    (exact sharpness at ``2 * delta_inf`` per ``WeightPerturb.lean`` Theorem 5). Integer tensors,
+    (exact sharpness at ``2 * delta_inf``). Integer tensors,
     integer NumPy arrays, and Python ``int`` sequences are never cast through ``float64``.
     """
     kind, data, n_rows, n_classes = _logits_to_2d_exact(logits)

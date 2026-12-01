@@ -385,7 +385,7 @@ def test_manifest_strict_json_roundtrip(tmp_path: Path) -> None:
             accounted_params=cert.accounted_params,
             partition_exact=cert.partition_exact,
             unaccounted=cert.unaccounted,
-            theorem_links=("solved:quantization_and_widening", "solved:schur_fro_bound"),
+            theorem_links=("formal:quantization_and_widening", "formal:schur_fro_bound"),
             runtime_effective=True,
         )
         raw_cert_str = canonical_dumps(cert_d.to_json())
@@ -393,8 +393,8 @@ def test_manifest_strict_json_roundtrip(tmp_path: Path) -> None:
         assert cert_back == cert_d
         assert cert_back.digest == cert_d.digest
         assert cert_back.theorem_links == (
-            "solved:quantization_and_widening",
-            "solved:schur_fro_bound",
+            "formal:quantization_and_widening",
+            "formal:schur_fro_bound",
         )
         assert cert_back.runtime_effective is True
         assert cert_d.to_json()["format"] == CERT_FORMAT
@@ -960,7 +960,7 @@ def test_streaming_write_amendment_d_and_overlay_tamper(tmp_path: Path) -> None:
             accounted_params=cert_raw.accounted_params,
             partition_exact=cert_raw.partition_exact,
             unaccounted=cert_raw.unaccounted,
-            theorem_links=("solved:quantization_and_widening",),
+            theorem_links=("formal:quantization_and_widening",),
             runtime_effective=True,
         )
         dest = tmp_path / "stream_art"
@@ -969,7 +969,7 @@ def test_streaming_write_amendment_d_and_overlay_tamper(tmp_path: Path) -> None:
         assert donor.resident_bytes() == 0
 
         loaded = read_compiled(dest, verify="full")
-        assert loaded.certificate.theorem_links == ("solved:quantization_and_widening",)
+        assert loaded.certificate.theorem_links == ("formal:quantization_and_widening",)
         assert loaded.certificate.runtime_effective is True
         ov_blocks = loaded.load_overlays("proj.weight")
         assert len(ov_blocks) == 1

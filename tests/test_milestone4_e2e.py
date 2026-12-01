@@ -629,10 +629,10 @@ def test_e2e_eval_and_claim_pipeline(tmp_path: Path) -> None:
     # TwoLayerClaim: exact dyadic weight gap + 2*delta margin + sub-ULP stagnation check
     real_layer = certify_real_layer(
         statement="Exact 2x scaling preserves argmax under bounded perturbations",
-        theorem_ref="Solved.WeightPerturb.argmax_margin_2delta",
+        theorem_ref="Formal.WeightPerturb.argmax_margin_2delta",
         theorem_artifact={
             "passed": True,
-            "theorem_ref": "Solved.WeightPerturb.argmax_margin_2delta",
+            "theorem_ref": "Formal.WeightPerturb.argmax_margin_2delta",
             "checker": "lean4-kernel",
             "axioms": ["propext", "Classical.choice"],
         },

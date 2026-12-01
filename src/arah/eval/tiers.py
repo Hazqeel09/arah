@@ -1013,7 +1013,7 @@ def gate_feedback(
     return GateFeedback(decision=decision, bucket=bucket, threshold=th)
 
 
-# --- Exact Certification Power (Solved.Stats.Certification) ------------------------------
+# --- Exact Certification Power ------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -1045,7 +1045,7 @@ def certification_power(
     alpha: float = 0.05,
     delta: float = 0.05,
 ) -> CertificationPower:
-    """Compute exact zero-violation certification power from ``Solved.Stats.Certification``."""
+    """Compute exact zero-violation certification power ``ceil(ln(delta) / ln(1 - alpha))``."""
     n = _check_int(n_items, "n_items")
     if n < 0:
         raise HoldoutError(f"n_items must be >= 0, got {n!r}", code="eval.holdout_invalid")

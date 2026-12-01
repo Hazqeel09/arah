@@ -1,13 +1,13 @@
 """Distribution-shift diagnostics, conformal ESS barriers, split leakage, ranking envelopes,
 and Goodhart / surrogate-paradox guards.
 
-Every bound in this module implements a machine-checked Lean 4 theorem from:
-- ``Formal.Stats.ConformalShift``
-- ``Solved.Stats.Shift`` (``DistributionShift.lean``)
-- ``Formal.Stats.SplitLeakage``
-- ``Solved.Stats.Ranking`` (``RankingEnvelopes.lean``)
-- ``Solved.Stats.Goodhart`` (``GoodhartBounds.lean``)
-- ``Formal.Stats.SurrogateParadox``
+Every bound in this module implements exact finite-sample inequalities covering:
+- Weighted conformal prediction and Kish-ESS triviality barriers
+- Total-variation, Wasserstein-1, and Ben-David risk-shift envelopes
+- Random-split cluster-collision leakage and intra-cluster effective sample size
+- Ranking metric (ROC-AUC / top-k) shift envelopes
+- Pearson chi-squared / KL Goodhart gap bounds
+- 3x3 correlation-cone surrogate-paradox and Manski partial-identification bounds
 
 Off-POSIX safe: uses only Python stdlib + NumPy (no ``arah.store`` or ``fcntl`` imports).
 """
@@ -212,7 +212,8 @@ def _wasserstein1_1d_exact(x: NDArray[np.float64], y: NDArray[np.float64]) -> fl
     xs = np.sort(x)
     ys = np.sort(y)
     all_vals = np.sort(np.concatenate([xs, ys]))
-    deltas = np.diff(all_vals)
+    with np.errstate(over="ignore"):
+        deltas = np.diff(all_vals)
     if deltas.size == 0:
         return 0.0
     left = all_vals[:-1]
@@ -390,7 +391,8 @@ def check_shift(
                 tv, overlap, disjoint = 1.0, 0.0, True
             else:
                 pooled = np.concatenate([src_val, tgt_val])
-                edges = np.unique(np.quantile(pooled, np.linspace(0.0, 1.0, bins + 1)))
+                with np.errstate(over="ignore"):
+                    edges = np.unique(np.quantile(pooled, np.linspace(0.0, 1.0, bins + 1)))
                 if edges.size < 2:
                     tv, overlap, disjoint = 0.0, 1.0, False
                 else:
@@ -450,7 +452,7 @@ def wasserstein1_plan_bound(
 ) -> float:
     """Verify a transport coupling ``pi`` and return exact ``L * sum_{i,j} pi_{i,j} d_{i,j}``.
 
-    Matches ``Solved.Stats.Shift.wasserstein1_risk_shift``.
+    Computes the Lipschitz Wasserstein-1 risk-shift upper bound from an explicit coupling.
     """
     lip = _check_finite_float(lipschitz, "lipschitz")
     if lip < 0.0:
@@ -505,7 +507,7 @@ def wasserstein1_plan_bound(
 
 @dataclass(frozen=True)
 class KishESSResult:
-    """Exact Kish effective sample size and Pearson chi2 identity (``ConformalShift.lean``)."""
+    """Exact Kish effective sample size and Pearson chi2 identity."""
 
     n: int
     n_eff: float
@@ -598,7 +600,7 @@ def weighted_conformal_quantile(
             "or pass allow_trivial=True for diagnostics only",
         )
 
-    # Exact wcpQuantile matching ConformalShift.lean Theorem 20.1 with zero cumulative float drift:
+    # Exact weighted conformal quantile with zero cumulative float drift:
     # approach target quickly with float running sum, then verify the crossing boundary using exact
     # rational Fraction arithmetic on unnormalized weights vs total_w_exact * (1 - Fraction(a)).
     order = np.argsort(s, kind="mergesort")
@@ -827,7 +829,7 @@ def multi_target_bayes_conflict(
 
 @dataclass(frozen=True)
 class ClusterLeakageResult:
-    """Exact random-split cluster-collision leakage diagnostics (``SplitLeakage.lean``)."""
+    """Exact random-split cluster-collision leakage diagnostics."""
 
     n_clusters: int
     n_items: int
@@ -1050,8 +1052,9 @@ def mcshane_whitney_envelope(
                 f"x_query feature dim ({xq.shape[1]}) must match x_train ({xt.shape[1]})",
                 code="eval.shift_invalid",
             )
-        d_train = np.linalg.norm(xt[:, None, :] - xt[None, :, :], axis=-1)
-        d_query = np.linalg.norm(xq[:, None, :] - xt[None, :, :], axis=-1)
+        with np.errstate(over="ignore"):
+            d_train = np.linalg.norm(xt[:, None, :] - xt[None, :, :], axis=-1)
+            d_query = np.linalg.norm(xq[:, None, :] - xt[None, :, :], axis=-1)
     else:
         if not callable(dist_fn):
             raise ShiftError("dist_fn must be callable", code="eval.shift_invalid")
@@ -1214,7 +1217,7 @@ def ranking_envelopes(
 
 @dataclass(frozen=True)
 class GoodhartBound:
-    """Exact chi2, KL, relative Kish ESS, and Goodhart gap bounds (``GoodhartBounds.lean``)."""
+    """Exact chi2, KL, relative Kish ESS, and Goodhart gap bounds."""
 
     chi2: float
     kl: float
@@ -1297,7 +1300,7 @@ def consensus_echo_chamber_floor(rho: float, sigma: float) -> float:
 
 @dataclass(frozen=True)
 class SurrogateParadoxResult:
-    """Exact 3x3 correlation-cone surrogate-paradox check (``SurrogateParadox.lean``)."""
+    """Exact 3x3 correlation-cone surrogate-paradox check."""
 
     rho_ts: float
     rho_sy: float
