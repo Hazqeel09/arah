@@ -14,6 +14,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
@@ -117,7 +118,7 @@ def _extract_field_path(payload: Any, field_path: str) -> Any:
                 )
             cur = cur[seg]
         elif isinstance(cur, list | tuple):
-            if not seg.isdigit():
+            if not (seg.isascii() and seg.isdigit()):
                 raise ClaimError(
                     f"field_path {field_path!r} expects integer index at {'.'.join(walked)!r}, "
                     f"got {seg!r}",
@@ -142,6 +143,32 @@ def _extract_field_path(payload: Any, field_path: str) -> Any:
     return cur
 
 
+def _freeze_json_value(value: Any) -> Any:
+    """Recursively freeze canonical JSON containers into ``MappingProxyType`` and ``tuple``."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_json_value(v) for k, v in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_json_value(v) for v in value)
+    return value
+
+
+def _thaw_json_value(value: Any, _seen: frozenset[int] = frozenset()) -> Any:
+    """Recursively convert ``Mapping``/``tuple`` containers to plain ``dict``/``list``."""
+    if isinstance(value, Mapping):
+        obj_id = id(value)
+        if obj_id in _seen:
+            raise ClaimError("cyclic mapping cannot be canonically encoded", code="claim.invalid")
+        nxt = _seen | {obj_id}
+        return {k: _thaw_json_value(v, nxt) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        obj_id = id(value)
+        if obj_id in _seen:
+            raise ClaimError("cyclic sequence cannot be canonically encoded", code="claim.invalid")
+        nxt = _seen | {obj_id}
+        return [_thaw_json_value(v, nxt) for v in value]
+    return value
+
+
 def _assert_finite_json_value(value: Any, path: str) -> None:
     if isinstance(value, float) and not math.isfinite(value):
         raise ClaimError(
@@ -157,7 +184,49 @@ def _assert_finite_json_value(value: Any, path: str) -> None:
             _assert_finite_json_value(v, f"{path}.{k}")
 
 
-def _check_reach(reach_report: object, cited_weights: tuple[str, ...]) -> str | None:
+def _validate_aliases(
+    aliases: Mapping[str, Sequence[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    if aliases is None:
+        return {}
+    if not isinstance(aliases, Mapping):
+        raise ClaimError(
+            f"aliases must be a mapping or None, got {type(aliases).__name__}",
+            code="claim.invalid",
+        )
+    out: dict[str, tuple[str, ...]] = {}
+    for k, v in aliases.items():
+        canon = _require_non_empty_str(k, "aliases key")
+        out[canon] = _require_str_tuple(v, f"aliases[{canon!r}]")
+    return out
+
+
+def _expanded_never_read(
+    reach_report: ReachReport,
+    aliases: Mapping[str, Sequence[str]] | None = None,
+) -> set[str]:
+    never_read = set(reach_report.never_read)
+    alias_map = _validate_aliases(aliases)
+    if not alias_map:
+        return never_read
+    changed = True
+    while changed:
+        changed = False
+        for canon, names in alias_map.items():
+            group = {canon, *names}
+            if (never_read & group) and not group.issubset(never_read):
+                never_read |= group
+                changed = True
+    return never_read
+
+
+def _check_reach(
+    reach_report: object,
+    cited_weights: tuple[str, ...],
+    *,
+    aliases: Mapping[str, Sequence[str]] | None = None,
+) -> str | None:
+    alias_map = _validate_aliases(aliases)
     if reach_report is None:
         return None
     from arah.reach import ReachReport
@@ -167,7 +236,7 @@ def _check_reach(reach_report: object, cited_weights: tuple[str, ...]) -> str | 
             f"reach_report must be a ReachReport or None, got {type(reach_report).__name__}",
             code="claim.invalid",
         )
-    never_read = set(reach_report.never_read)
+    never_read = _expanded_never_read(reach_report, alias_map)
     for w in cited_weights:
         if w in never_read:
             raise ClaimError(
@@ -177,6 +246,30 @@ def _check_reach(reach_report: object, cited_weights: tuple[str, ...]) -> str | 
                 path=w,
             )
     return reach_report.inputs_digest
+
+
+def _resolve_control_receipts(
+    artifact_payload: Any,
+    control_receipts: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    if control_receipts is not None:
+        if not isinstance(control_receipts, Mapping):
+            raise ClaimError(
+                f"control_receipts must be a mapping or None, "
+                f"got {type(control_receipts).__name__}",
+                code="claim.invalid_receipts",
+            )
+        return control_receipts
+    if isinstance(artifact_payload, Mapping) and "control_receipts" in artifact_payload:
+        embedded = artifact_payload["control_receipts"]
+        if not isinstance(embedded, Mapping):
+            raise ClaimError(
+                f"artifact_payload['control_receipts'] must be a mapping, "
+                f"got {type(embedded).__name__}",
+                code="claim.invalid_receipts",
+            )
+        return embedded
+    return None
 
 
 def _verify_control_receipts(
@@ -192,11 +285,11 @@ def _verify_control_receipts(
     if not set(required_controls).issubset(present_set):
         return False, {}
     if control_receipts is None:
-        return True, {}
+        return False, {}
     if not isinstance(control_receipts, Mapping):
         raise ClaimError(
             f"control_receipts must be a mapping or None, got {type(control_receipts).__name__}",
-            code="claim.invalid",
+            code="claim.invalid_receipts",
         )
     receipt_digests: dict[str, str] = {}
     for ctrl in required_controls:
@@ -215,7 +308,7 @@ def _verify_control_receipts(
             receipt_digests[ctrl] = raw_dig
         else:
             try:
-                receipt_digests[ctrl] = canonical_digest(dict(rcpt))
+                receipt_digests[ctrl] = canonical_digest(_thaw_json_value(rcpt))
             except ArahError:
                 return False, {}
     return True, receipt_digests
@@ -285,13 +378,16 @@ class ArtifactClaim:
                 "ArtifactClaim.statement must match underlying Claim.statement",
                 code="claim.invalid",
             )
+        thawed_obs = _thaw_json_value(self.observed_value)
+        _assert_finite_json_value(thawed_obs, self.field_path)
         try:
-            canonical_dumps(self.observed_value)
+            obs_copy = canonical_loads(canonical_dumps(thawed_obs))
         except ArahError as exc:
             raise ClaimError(
                 f"ArtifactClaim.observed_value is not canonical-JSON representable: {exc}",
                 code="claim.invalid",
             ) from None
+        object.__setattr__(self, "observed_value", _freeze_json_value(obs_copy))
 
     def to_json(self) -> dict[str, Any]:
         """Serialize to a canonical-JSON-compatible dict."""
@@ -300,7 +396,9 @@ class ArtifactClaim:
             "statement": self.statement,
             "artifact_digest": self.artifact_digest,
             "field_path": self.field_path,
-            "observed_value": canonical_loads(canonical_dumps(self.observed_value)),
+            "observed_value": canonical_loads(
+                canonical_dumps(_thaw_json_value(self.observed_value))
+            ),
             "config_digest": self.config_digest,
             "controls_present": list(self.controls_present),
             "required_controls": list(self.required_controls),
@@ -322,6 +420,12 @@ class ArtifactClaim:
                 code="claim.invalid",
             )
         claim = Claim.from_json(data["claim"])
+        for list_field in ("controls_present", "required_controls", "cited_weights"):
+            if not isinstance(data[list_field], list):
+                raise ClaimError(
+                    f"ArtifactClaim.{list_field} must be a list in JSON",
+                    code="claim.invalid",
+                )
         controls_present = _require_str_tuple(
             data["controls_present"], "ArtifactClaim.controls_present"
         )
@@ -366,6 +470,7 @@ def bind_artifact_claim(
     controls_present: Sequence[str] = (),
     cited_weights: Sequence[str] = (),
     reach_report: ReachReport | None = None,
+    aliases: Mapping[str, Sequence[str]] | None = None,
     shipped_config_digest: str | None = None,
     error_bound: float | None = None,
     control_receipts: Mapping[str, Any] | None = None,
@@ -376,9 +481,10 @@ def bind_artifact_claim(
     walking ``field_path`` in ``artifact_payload`` and bound to its canonical SHA-256 digest.
     Refuses missing fields (``claim.missing_field``), non-finite observed metrics
     (``claim.nonfinite``), unreached weights in ``reach_report.never_read``
-    (``claim.unreached``), and config carryover mismatches (``claim.config_mismatch``).
-    Promotes to ``Status.checked`` strictly when all ``required_controls`` are present with
-    verified passing receipts; otherwise keeps ``Status.heuristic``.
+    (``claim.unreached``, expanding across tied ``aliases`` when supplied), and config carryover
+    mismatches (``claim.config_mismatch``). Promotes to ``Status.checked`` strictly when all
+    ``required_controls`` are present with verified passing receipts; otherwise keeps
+    ``Status.heuristic``.
     """
     cid = _require_non_empty_str(claim_id, "claim_id")
     stmt = _require_non_empty_str(statement, "statement")
@@ -397,7 +503,7 @@ def bind_artifact_claim(
                 code="claim.config_mismatch",
             )
 
-    reach_inputs_digest = _check_reach(reach_report, weights)
+    reach_inputs_digest = _check_reach(reach_report, weights, aliases=aliases)
 
     try:
         art_digest = canonical_digest(artifact_payload)
@@ -412,16 +518,7 @@ def bind_artifact_claim(
     obs_val = canonical_loads(canonical_dumps(raw_val))
     obs_digest = canonical_digest(obs_val)
 
-    # Check explicit control_receipts kwarg, or embedded artifact control_receipts if present
-    effective_receipts: Mapping[str, Any] | None = control_receipts
-    if (
-        effective_receipts is None
-        and isinstance(artifact_payload, Mapping)
-        and "control_receipts" in artifact_payload
-        and isinstance(artifact_payload["control_receipts"], Mapping)
-    ):
-        effective_receipts = artifact_payload["control_receipts"]
-
+    effective_receipts = _resolve_control_receipts(artifact_payload, control_receipts)
     controls_ok, receipt_digests = _verify_control_receipts(
         req_ctrls, pres_ctrls, cfg, effective_receipts
     )
@@ -498,6 +595,7 @@ def verify_artifact_claim(
     *,
     shipped_config_digest: str | None = None,
     reach_report: ReachReport | None = None,
+    aliases: Mapping[str, Sequence[str]] | None = None,
     control_receipts: Mapping[str, Any] | None = None,
 ) -> bool:
     """Re-verify an :class:`ArtifactClaim` against ``artifact_payload`` and runtime constraints.
@@ -520,7 +618,7 @@ def verify_artifact_claim(
                 code="claim.config_mismatch",
             )
 
-    _check_reach(reach_report, artifact_claim.cited_weights)
+    _check_reach(reach_report, artifact_claim.cited_weights, aliases=aliases)
 
     try:
         actual_digest = canonical_digest(artifact_payload)
@@ -541,7 +639,7 @@ def verify_artifact_claim(
     _assert_finite_json_value(extracted, artifact_claim.field_path)
 
     extracted_canon = canonical_dumps(extracted)
-    claimed_canon = canonical_dumps(artifact_claim.observed_value)
+    claimed_canon = canonical_dumps(_thaw_json_value(artifact_claim.observed_value))
     if extracted_canon != claimed_canon:
         raise ClaimError(
             f"observed_value mismatch at {artifact_claim.field_path!r}: "
@@ -557,10 +655,14 @@ def verify_artifact_claim(
             code="claim.digest_mismatch",
         )
     if (
-        binding_ev.get("artifact_digest") != artifact_claim.artifact_digest
+        binding_ev.get("claim_id") != artifact_claim.claim_id
+        or binding_ev.get("artifact_digest") != artifact_claim.artifact_digest
         or binding_ev.get("field_path") != artifact_claim.field_path
         or binding_ev.get("config_digest") != artifact_claim.config_digest
         or binding_ev.get("observed_value_digest") != canonical_digest(extracted)
+        or binding_ev.get("cited_weights") != list(artifact_claim.cited_weights)
+        or binding_ev.get("controls_present") != list(artifact_claim.controls_present)
+        or binding_ev.get("required_controls") != list(artifact_claim.required_controls)
     ):
         raise ClaimError(
             "underlying Claim artifact_binding evidence does not match ArtifactClaim fields",
@@ -568,16 +670,39 @@ def verify_artifact_claim(
             path=artifact_claim.field_path,
         )
 
-    if control_receipts is not None and artifact_claim.claim.status is Status.checked:
-        ok, _ = _verify_control_receipts(
+    effective_receipts = _resolve_control_receipts(artifact_payload, control_receipts)
+    recorded_receipts = binding_ev.get("control_receipt_digests")
+
+    if artifact_claim.claim.status is Status.checked and (
+        not artifact_claim.required_controls
+        or not isinstance(recorded_receipts, Mapping)
+        or set(recorded_receipts) != set(artifact_claim.required_controls)
+        or any(
+            type(v) is not str or _HEX64_RE.fullmatch(v) is None for v in recorded_receipts.values()
+        )
+    ):
+        raise ClaimError(
+            "checked ArtifactClaim is missing valid control_receipt_digests in binding evidence",
+            code="claim.control_mismatch",
+        )
+
+    if effective_receipts is not None and (
+        artifact_claim.claim.status is Status.checked or recorded_receipts is not None
+    ):
+        ok, receipt_digests = _verify_control_receipts(
             artifact_claim.required_controls,
             artifact_claim.controls_present,
             artifact_claim.config_digest,
-            control_receipts,
+            effective_receipts,
         )
         if not ok:
             raise ClaimError(
-                "checked ArtifactClaim failed control_receipts verification",
+                "ArtifactClaim failed control_receipts verification",
+                code="claim.control_mismatch",
+            )
+        if not isinstance(recorded_receipts, Mapping) or dict(recorded_receipts) != receipt_digests:
+            raise ClaimError(
+                "control_receipt_digests do not match artifact_binding evidence",
                 code="claim.control_mismatch",
             )
 

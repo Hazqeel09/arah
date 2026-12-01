@@ -22,6 +22,23 @@ CFG_A = "a" * 64
 CFG_B = "b" * 64
 INPUTS_DIGEST = "1" * 64
 RECEIPT_OK = "c" * 64
+RECEIPT_ALT = "d" * 64
+
+
+def _passing_receipts(
+    controls: tuple[str, ...] = ("matched_random",),
+    *,
+    config_digest: str = CFG_A,
+    receipt_digest: str = RECEIPT_OK,
+) -> dict[str, dict[str, object]]:
+    return {
+        ctrl: {
+            "passed": True,
+            "receipt_digest": receipt_digest,
+            "config_digest": config_digest,
+        }
+        for ctrl in controls
+    }
 
 
 def _sample_artifact() -> dict[str, object]:
@@ -49,6 +66,7 @@ def _sample_reach() -> ReachReport:
 
 def test_bind_extracts_value_and_digest_strictly() -> None:
     payload = _sample_artifact()
+    receipts = _passing_receipts()
     ac = bind_artifact_claim(
         "c1",
         "Capture fraction exceeds baseline",
@@ -60,6 +78,7 @@ def test_bind_extracts_value_and_digest_strictly() -> None:
         cited_weights=("layer1.weight",),
         reach_report=_sample_reach(),
         shipped_config_digest=CFG_A,
+        control_receipts=receipts,
     )
     assert ac.claim_id == "c1"
     assert ac.observed_value == 0.9125
@@ -68,12 +87,17 @@ def test_bind_extracts_value_and_digest_strictly() -> None:
     assert ac.config_digest == CFG_A
     assert ac.claim.status is Status.checked
     assert verify_artifact_claim(
-        ac, payload, shipped_config_digest=CFG_A, reach_report=_sample_reach()
+        ac,
+        payload,
+        shipped_config_digest=CFG_A,
+        reach_report=_sample_reach(),
+        control_receipts=receipts,
     )
 
 
 def test_bind_supports_list_index_in_field_path() -> None:
     payload = _sample_artifact()
+    receipts = _passing_receipts()
     ac = bind_artifact_claim(
         "c_arm0",
         "Candidate arm score",
@@ -82,10 +106,11 @@ def test_bind_supports_list_index_in_field_path() -> None:
         config_digest=CFG_A,
         required_controls=("matched_random",),
         controls_present=("matched_random",),
+        control_receipts=receipts,
     )
     assert ac.observed_value == 0.875
     assert ac.claim.status is Status.checked
-    assert verify_artifact_claim(ac, payload)
+    assert verify_artifact_claim(ac, payload, control_receipts=receipts)
 
 
 def test_bind_missing_field_refused() -> None:
@@ -235,6 +260,7 @@ def test_bind_approximate_requires_positive_error_bound() -> None:
         error_bound=0.01,
         required_controls=("matched_random",),
         controls_present=("matched_random",),
+        control_receipts=_passing_receipts(),
     )
     assert ac.claim.exactness is Exactness.approximate
     assert ac.claim.error_bound == 0.01
@@ -324,6 +350,7 @@ def test_verify_detects_payload_tampering_and_config_or_reach_violation() -> Non
 
 def test_artifact_claim_json_roundtrip_demotes_checked_status() -> None:
     payload = _sample_artifact()
+    receipts = _passing_receipts()
     ac = bind_artifact_claim(
         "c_json",
         "Bound capture",
@@ -333,6 +360,7 @@ def test_artifact_claim_json_roundtrip_demotes_checked_status() -> None:
         required_controls=("matched_random",),
         controls_present=("matched_random",),
         cited_weights=("layer1.weight",),
+        control_receipts=receipts,
     )
     assert ac.claim.status is Status.checked
     text = canonical_dumps(ac.to_json())
@@ -343,7 +371,9 @@ def test_artifact_claim_json_roundtrip_demotes_checked_status() -> None:
     # Loaded claim must NEVER trust serialized checked status
     assert loaded.claim.status is Status.heuristic
     # Re-verification against original payload still succeeds
-    assert verify_artifact_claim(loaded, payload, shipped_config_digest=CFG_A)
+    assert verify_artifact_claim(
+        loaded, payload, shipped_config_digest=CFG_A, control_receipts=receipts
+    )
 
 
 def test_bind_refuses_nonfinite_metric_and_invalid_inputs() -> None:
@@ -401,27 +431,28 @@ print("OK")
     assert proc.stdout.strip() == "OK"
 
 
-def test_mutating_observed_container_detected_on_verify() -> None:
-    payload = {"metrics": {"per_class": [0.9, 0.8]}}
+def test_observed_container_is_deeply_immutable() -> None:
+    payload: dict[str, object] = {"metrics": {"per_class": [0.9, 0.8], "nested": {"k": 1.0}}}
     ac = bind_artifact_claim(
         "c_list",
         "Per-class capture",
         payload,
-        "metrics.per_class",
+        "metrics",
         config_digest=CFG_A,
         required_controls=("matched_random",),
         controls_present=("matched_random",),
+        control_receipts=_passing_receipts(),
     )
     # Mutating original payload does not mutate ac.observed_value
-    payload["metrics"]["per_class"].append(0.99)
-    assert ac.observed_value == [0.9, 0.8]
+    assert isinstance(payload["metrics"], dict)
+    payload["metrics"]["per_class"].append(0.99)  # type: ignore[union-attr]
+    assert ac.observed_value["per_class"] == (0.9, 0.8)
 
-    # Mutating ac.observed_value in place is caught by verify_artifact_claim
-    fresh_payload = {"metrics": {"per_class": [0.9, 0.8]}}
-    ac.observed_value.append(999.0)
-    with pytest.raises(ClaimError) as exc_info:
-        verify_artifact_claim(ac, fresh_payload)
-    assert exc_info.value.code == "claim.value_mismatch"
+    # Post-bind in-place mutation of ac.observed_value is impossible
+    with pytest.raises(TypeError):
+        ac.observed_value["nested"]["k"] = 999.0
+    with pytest.raises(AttributeError):
+        ac.observed_value["per_class"].append(999.0)
 
 
 def test_embedded_control_receipts_and_verify_control_mismatch() -> None:
@@ -440,21 +471,173 @@ def test_embedded_control_receipts_and_verify_control_mismatch() -> None:
     )
     assert ac.claim.status is Status.heuristic
 
-    ok_payload = {"metrics": {"score": 0.9}}
-    ac_ok = bind_artifact_claim(
-        "c_ok",
-        "Passing claim",
-        ok_payload,
+    # Missing receipts (control_receipts=None and no embedded mapping) must stay heuristic
+    no_rcpt_payload = {"metrics": {"score": 0.9}}
+    ac_no_rcpt = bind_artifact_claim(
+        "c_no_rcpt",
+        "No receipt provided",
+        no_rcpt_payload,
         "metrics.score",
         config_digest=CFG_A,
         required_controls=("matched_random",),
         controls_present=("matched_random",),
     )
+    assert ac_no_rcpt.claim.status is Status.heuristic
+
+    # Non-mapping embedded control_receipts must raise claim.invalid_receipts (never fall back!)
+    for bad_rcpt in ("passed", ["matched_random"], True, None):
+        with pytest.raises(ClaimError) as exc_bad:
+            bind_artifact_claim(
+                "c_bad_emb",
+                "Malformed embedded receipts",
+                {"metrics": {"score": 0.9}, "control_receipts": bad_rcpt},
+                "metrics.score",
+                config_digest=CFG_A,
+                required_controls=("matched_random",),
+                controls_present=("matched_random",),
+            )
+        assert exc_bad.value.code == "claim.invalid_receipts"
+
+    # Passing receipts promote to checked, and verify checks receipt_digests against binding_ev
+    receipts = _passing_receipts()
+    ac_ok = bind_artifact_claim(
+        "c_ok",
+        "Passing claim",
+        no_rcpt_payload,
+        "metrics.score",
+        config_digest=CFG_A,
+        required_controls=("matched_random",),
+        controls_present=("matched_random",),
+        control_receipts=receipts,
+    )
     assert ac_ok.claim.status is Status.checked
-    with pytest.raises(ClaimError) as exc_info:
+    assert verify_artifact_claim(ac_ok, no_rcpt_payload, control_receipts=receipts)
+
+    # Failing receipt at verify time -> claim.control_mismatch
+    with pytest.raises(ClaimError) as exc_fail:
         verify_artifact_claim(
             ac_ok,
-            ok_payload,
+            no_rcpt_payload,
             control_receipts={"matched_random": {"passed": False}},
         )
-    assert exc_info.value.code == "claim.control_mismatch"
+    assert exc_fail.value.code == "claim.control_mismatch"
+
+    # Swapped passing receipt with different digest -> claim.control_mismatch
+    with pytest.raises(ClaimError) as exc_swap:
+        verify_artifact_claim(
+            ac_ok,
+            no_rcpt_payload,
+            control_receipts=_passing_receipts(receipt_digest=RECEIPT_ALT),
+        )
+    assert exc_swap.value.code == "claim.control_mismatch"
+
+    # Embedded passing receipt verified automatically when control_receipts=None
+    emb_ok_payload = {
+        "metrics": {"score": 0.9},
+        "control_receipts": _passing_receipts(),
+    }
+    ac_emb_ok = bind_artifact_claim(
+        "c_emb_ok",
+        "Embedded passing receipt",
+        emb_ok_payload,
+        "metrics.score",
+        config_digest=CFG_A,
+        required_controls=("matched_random",),
+        controls_present=("matched_random",),
+    )
+    assert ac_emb_ok.claim.status is Status.checked
+    assert verify_artifact_claim(ac_emb_ok, emb_ok_payload)
+
+
+def test_from_json_rejects_nonfinite_and_verify_checks_binding_fields() -> None:
+    payload = _sample_artifact()
+    ac = bind_artifact_claim(
+        "c_f",
+        "Bound claim",
+        payload,
+        "metrics.capture_fraction",
+        config_digest=CFG_A,
+        required_controls=("matched_random",),
+        controls_present=("matched_random",),
+        cited_weights=("layer1.weight",),
+        control_receipts=_passing_receipts(),
+    )
+    # Tamper observed_value to NaN/Inf in JSON -> from_json must reject with claim.nonfinite
+    for bad_float in (float("nan"), float("inf")):
+        bad_json = ac.to_json()
+        bad_json["observed_value"] = bad_float
+        with pytest.raises(ClaimError) as exc_nf:
+            ArtifactClaim.from_json(bad_json)
+        assert exc_nf.value.code == "claim.nonfinite"
+
+    # Tamper claim_id / cited_weights / controls_present / required_controls vs binding_ev
+    for field_name, tampered_val in (
+        ("claim_id", "other_id"),
+        ("cited_weights", ["other.weight"]),
+        ("controls_present", ["other_ctrl"]),
+        ("required_controls", ["other_ctrl"]),
+    ):
+        tampered = ac.to_json()
+        tampered[field_name] = tampered_val
+        loaded = ArtifactClaim.from_json(tampered)
+        with pytest.raises(ClaimError) as exc_tm:
+            verify_artifact_claim(loaded, payload)
+        assert exc_tm.value.code == "claim.value_mismatch"
+
+
+def test_unicode_superscript_index_and_tied_weight_aliases() -> None:
+    # MEDIUM #8: Unicode superscript '²' must raise claim.missing_field, not ValueError
+    payload = _sample_artifact()
+    with pytest.raises(ClaimError) as exc_u:
+        bind_artifact_claim(
+            "c_sup",
+            "Unicode digit index",
+            payload,
+            "metrics.arms.².score",
+            config_digest=CFG_A,
+        )
+    assert exc_u.value.code == "claim.missing_field"
+
+    # MEDIUM #9: tied weight alias of a never_read weight is refused at bind and verify
+    reach = ReachReport(
+        reached=("layer1.weight",),
+        read_without_effect=(),
+        never_read=("embed.weight",),
+        inputs_digest=INPUTS_DIGEST,
+    )
+    aliases = {"embed.weight": ("lm_head.weight",)}
+    with pytest.raises(ClaimError) as exc_bind:
+        bind_artifact_claim(
+            "c_alias_bind",
+            "Cites tied alias of never_read weight",
+            payload,
+            "metrics.capture_fraction",
+            config_digest=CFG_A,
+            cited_weights=("lm_head.weight",),
+            reach_report=reach,
+            aliases=aliases,
+        )
+    assert exc_bind.value.code == "claim.unreached"
+
+    ac = bind_artifact_claim(
+        "c_alias_ver",
+        "Bound without reach then verified with aliases",
+        payload,
+        "metrics.capture_fraction",
+        config_digest=CFG_A,
+        cited_weights=("lm_head.weight",),
+        required_controls=("matched_random",),
+        controls_present=("matched_random",),
+        control_receipts=_passing_receipts(),
+    )
+    with pytest.raises(ClaimError) as exc_ver:
+        verify_artifact_claim(ac, payload, reach_report=reach, aliases=aliases)
+    assert exc_ver.value.code == "claim.unreached"
+
+
+def test_claim_package_dir_returns_public_all_only() -> None:
+    import arah.claim as claim_pkg
+
+    assert dir(claim_pkg) == sorted(claim_pkg.__all__)
+    assert "_LAZY_EXPORTS" not in dir(claim_pkg)
+    assert "importlib" not in dir(claim_pkg)

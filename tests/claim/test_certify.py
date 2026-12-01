@@ -123,3 +123,24 @@ def test_certify_claim_family_refuses_duplicates_empty_and_invalid_inputs() -> N
 
     with pytest.raises(ClaimError):
         certify_claim_family([FamilyCertItem("ok", "Valid", e_value=25.0)], alpha=1.0)
+
+
+def test_family_certification_result_freezes_claims_on_direct_construction() -> None:
+    from arah.claims import empirical
+
+    raw_claims = {"c1": empirical("Heuristic claim")}
+    res = FamilyCertificationResult(
+        alpha=0.05,
+        n_tested=1,
+        certified_ids=(),
+        uncertified_ids=("c1",),
+        claims=raw_claims,
+        ebh_threshold=20.0,
+        fdr_bound=0.05,
+        k_star=0,
+    )
+    # Mutating caller dict does not mutate res.claims
+    raw_claims["c2"] = empirical("Injected")
+    assert "c2" not in res.claims
+    with pytest.raises(TypeError):
+        res.claims["c2"] = empirical("Injected")  # type: ignore[index]

@@ -13,6 +13,7 @@ executable :class:`AssumptionSpec` dependencies for minimal smart revalidation p
 from __future__ import annotations
 
 import enum
+import itertools
 import math
 import numbers
 import re
@@ -191,12 +192,18 @@ class AssumptionSpec:
                 f"AssumptionSpec JSON must have exact keys {sorted(_ASSUMPTION_KEYS)}",
                 code="claim.invalid",
             )
+        raw_ev = data["evidence_digests"]
+        if not isinstance(raw_ev, list):
+            raise ClaimError(
+                "AssumptionSpec.evidence_digests must be a list in JSON",
+                code="claim.invalid",
+            )
         return cls(
             name=data["name"],
             kind=data["kind"],
             digest=data["digest"],
             description=data["description"],
-            evidence_digests=tuple(data["evidence_digests"]),
+            evidence_digests=tuple(raw_ev),
         )
 
 
@@ -250,12 +257,20 @@ class PromotionRecord:
                 f"PromotionRecord JSON must have exact keys {sorted(_PROMOTION_KEYS)}",
                 code="claim.invalid",
             )
+        raw_art = data["artifact_digests"]
+        raw_ctrl = data["control_receipt_digests"]
+        if not isinstance(raw_art, list) or not isinstance(raw_ctrl, list):
+            raise ClaimError(
+                "PromotionRecord.artifact_digests and control_receipt_digests "
+                "must be lists in JSON",
+                code="claim.invalid",
+            )
         return cls(
             capability=data["capability"],
             target_state=_req_state(data["target_state"], "PromotionRecord.target_state"),
             config_digest=data["config_digest"],
-            artifact_digests=tuple(data["artifact_digests"]),
-            control_receipt_digests=tuple(data["control_receipt_digests"]),
+            artifact_digests=tuple(raw_art),
+            control_receipt_digests=tuple(raw_ctrl),
             benchmark_freeze_digest=data["benchmark_freeze_digest"],
             benchmark_name=data["benchmark_name"],
             e_value=data["e_value"],
@@ -305,6 +320,14 @@ class CapabilityEntry:
                 "CapabilityEntry.assumptions must be a tuple of AssumptionSpec",
                 code="claim.invalid",
             )
+        seen_names: set[str] = set()
+        for a in self.assumptions:
+            if a.name in seen_names:
+                raise ClaimError(
+                    f"duplicate assumption name {a.name!r} in CapabilityEntry {self.capability!r}",
+                    code="claim.invalid",
+                )
+            seen_names.add(a.name)
         if type(self.loaded_unverified) is not bool:
             raise ClaimError("CapabilityEntry.loaded_unverified must be bool", code="claim.invalid")
         object.__setattr__(self, "state", st)
@@ -333,11 +356,16 @@ class CapabilityEntry:
                 f"CapabilityEntry JSON must have exact keys {sorted(_ENTRY_KEYS)}",
                 code="claim.invalid",
             )
+        raw_ev = data["evidence_digests"]
         raw_hist = data["history"]
         raw_assump = data["assumptions"]
-        if not isinstance(raw_hist, list) or not isinstance(raw_assump, list):
+        if (
+            not isinstance(raw_ev, list)
+            or not isinstance(raw_hist, list)
+            or not isinstance(raw_assump, list)
+        ):
             raise ClaimError(
-                "CapabilityEntry.history and assumptions must be lists in JSON",
+                "CapabilityEntry.evidence_digests, history, and assumptions must be lists in JSON",
                 code="claim.invalid",
             )
         state = _req_state(data["state"], "CapabilityEntry.state")
@@ -350,7 +378,7 @@ class CapabilityEntry:
             capability=data["capability"],
             state=state,
             config_digest=data["config_digest"],
-            evidence_digests=tuple(data["evidence_digests"]),
+            evidence_digests=tuple(raw_ev),
             benchmark_name=data["benchmark_name"],
             benchmark_freeze_digest=data["benchmark_freeze_digest"],
             history=tuple(PromotionRecord.from_json(r) for r in raw_hist),
@@ -547,27 +575,51 @@ class CapabilityRegistry:
         return entry
 
     def attach_assumption(self, capability: str, assumption: AssumptionSpec) -> CapabilityEntry:
-        """Attach or replace a named :class:`AssumptionSpec` on ``capability``."""
+        """Attach or replace a named :class:`AssumptionSpec` on ``capability``.
+
+        Refuses unverified loaded entries and decays validated entries back to
+        ``implemented_unvalidated`` when a new assumption is added or an existing assumption's
+        digest, kind, or evidence dependencies change.
+        """
         entry = self.get(capability)
+        if entry.loaded_unverified:
+            raise ClaimError(
+                f"capability {entry.capability!r} was loaded from JSON and must be re-verified "
+                "via reverify() before attaching or updating assumptions",
+                code="claim.registry_unverified",
+            )
         if not isinstance(assumption, AssumptionSpec):
             raise ClaimError(
                 f"assumption must be an AssumptionSpec, got {type(assumption).__name__}",
                 code="claim.invalid",
             )
+        existing = next((a for a in entry.assumptions if a.name == assumption.name), None)
+        changed = (
+            existing is None
+            or existing.digest != assumption.digest
+            or existing.kind != assumption.kind
+            or existing.evidence_digests != assumption.evidence_digests
+        )
         updated_specs = tuple(
             [a for a in entry.assumptions if a.name != assumption.name] + [assumption]
         )
+        if changed and entry.state.rank >= CapabilityState.dev_validated.rank:
+            new_state = CapabilityState.implemented_unvalidated
+            decayed_from: CapabilityState | None = entry.state
+        else:
+            new_state = entry.state
+            decayed_from = entry.decayed_from
         new_entry = CapabilityEntry(
             capability=entry.capability,
-            state=entry.state,
+            state=new_state,
             config_digest=entry.config_digest,
             evidence_digests=entry.evidence_digests,
             benchmark_name=entry.benchmark_name,
             benchmark_freeze_digest=entry.benchmark_freeze_digest,
             history=entry.history,
-            decayed_from=entry.decayed_from,
+            decayed_from=decayed_from,
             assumptions=updated_specs,
-            loaded_unverified=entry.loaded_unverified,
+            loaded_unverified=False,
         )
         self._entries[entry.capability] = new_entry
         return new_entry
@@ -654,7 +706,9 @@ class CapabilityRegistry:
         evidence_hit = bool(inv & set(entry.evidence_digests)) or (
             entry.benchmark_freeze_digest is not None and entry.benchmark_freeze_digest in inv
         )
-        assumption_hit = any(a.digest in inv for a in entry.assumptions)
+        assumption_hit = any(
+            (a.digest in inv) or bool(inv & set(a.evidence_digests)) for a in entry.assumptions
+        )
 
         if not (config_changed or evidence_hit or assumption_hit):
             return entry
@@ -717,7 +771,7 @@ class CapabilityRegistry:
             invalidated_ev: list[str] = []
 
             for spec in entry.assumptions:
-                if spec.digest in changed_set:
+                if spec.digest in changed_set or bool(set(spec.evidence_digests) & changed_set):
                     broken_specs.append(spec)
                     broken_pairs.append((entry.capability, spec))
                     for d in spec.evidence_digests:
@@ -732,6 +786,13 @@ class CapabilityRegistry:
 
             # Any evidence digest tied to both a broken and a valid assumption must be invalidated
             inv_set = set(invalidated_ev) | (set(entry.evidence_digests) & changed_set)
+            if (
+                entry.benchmark_freeze_digest is not None
+                and entry.benchmark_freeze_digest in changed_set
+            ):
+                inv_set.add(entry.benchmark_freeze_digest)
+                if entry.benchmark_freeze_digest not in invalidated_ev:
+                    invalidated_ev.append(entry.benchmark_freeze_digest)
             reusable_ev = [d for d in reusable_ev if d not in inv_set]
             for d in entry.evidence_digests:
                 if d in changed_set and d not in invalidated_ev:
@@ -743,6 +804,10 @@ class CapabilityRegistry:
                 bool(broken_specs)
                 or (entry.config_digest in changed_set)
                 or bool(set(entry.evidence_digests) & changed_set)
+                or (
+                    entry.benchmark_freeze_digest is not None
+                    and entry.benchmark_freeze_digest in changed_set
+                )
             )
             if needs:
                 to_revalidate.append(entry.capability)
@@ -780,7 +845,21 @@ class CapabilityRegistry:
 
         verified_entries: dict[str, CapabilityEntry] = {}
         for cap, entry in self._entries.items():
+            for rec in entry.history:
+                if rec.capability != cap:
+                    raise ClaimError(
+                        f"history record capability {rec.capability!r} != {cap!r}",
+                        code="claim.registry_unverified",
+                    )
+                _check_promotion_gate(rec, min_e_value=self._min_e_value)
+
             if entry.state.rank >= CapabilityState.dev_validated.rank:
+                if entry.decayed_from is not None:
+                    raise ClaimError(
+                        f"validated capability {cap!r} cannot have non-None decayed_from "
+                        f"({entry.decayed_from.value!r})",
+                        code="claim.registry_unverified",
+                    )
                 if not entry.history:
                     raise ClaimError(
                         f"capability {cap!r} claims state {entry.state.value!r} with empty history",
@@ -799,23 +878,62 @@ class CapabilityRegistry:
                         code="claim.config_mismatch",
                     )
                 _check_promotion_gate(last, min_e_value=self._min_e_value)
-                if allowed_digests is not None:
-                    cited = set(last.artifact_digests) | set(last.control_receipt_digests)
-                    if last.benchmark_freeze_digest is not None:
-                        cited.add(last.benchmark_freeze_digest)
-                    missing = cited - allowed_digests
-                    if missing:
+
+                # Trailing promotion run under entry.config_digest must strictly advance
+                current_run: list[PromotionRecord] = []
+                for rec in reversed(entry.history):
+                    if rec.config_digest != entry.config_digest:
+                        break
+                    current_run.append(rec)
+                current_run.reverse()
+                for prev_rec, cur_rec in itertools.pairwise(current_run):
+                    if cur_rec.target_state.rank <= prev_rec.target_state.rank:
                         raise ClaimError(
-                            f"capability {cap!r} cites unverified digests {sorted(missing)}",
+                            f"capability {cap!r} promotion history under current config_digest "
+                            f"does not strictly advance ({prev_rec.target_state.value!r} -> "
+                            f"{cur_rec.target_state.value!r})",
                             code="claim.registry_unverified",
                         )
-            for rec in entry.history:
-                if rec.capability != cap:
+
+                expected_bench_name: str | None = None
+                expected_bench_freeze: str | None = None
+                for rec in current_run:
+                    if rec.benchmark_name is not None:
+                        expected_bench_name = rec.benchmark_name
+                    if rec.benchmark_freeze_digest is not None:
+                        expected_bench_freeze = rec.benchmark_freeze_digest
+                if entry.benchmark_name != expected_bench_name:
                     raise ClaimError(
-                        f"history record capability {rec.capability!r} != {cap!r}",
+                        f"capability {cap!r} benchmark_name {entry.benchmark_name!r} does not "
+                        f"match latest promotion history ({expected_bench_name!r})",
                         code="claim.registry_unverified",
                     )
-                _check_promotion_gate(rec, min_e_value=self._min_e_value)
+                if entry.benchmark_freeze_digest != expected_bench_freeze:
+                    raise ClaimError(
+                        f"capability {cap!r} benchmark_freeze_digest "
+                        f"{entry.benchmark_freeze_digest!r} does not match latest promotion "
+                        f"history ({expected_bench_freeze!r})",
+                        code="claim.registry_unverified",
+                    )
+
+                last_cited = set(last.artifact_digests) | set(last.control_receipt_digests)
+                if last.benchmark_freeze_digest is not None:
+                    last_cited.add(last.benchmark_freeze_digest)
+                entry_ev_set = set(entry.evidence_digests)
+                missing_from_entry = last_cited - entry_ev_set
+                if missing_from_entry:
+                    raise ClaimError(
+                        f"capability {cap!r} evidence_digests missing latest promotion digests "
+                        f"{sorted(missing_from_entry)}",
+                        code="claim.registry_unverified",
+                    )
+                if allowed_digests is not None:
+                    unverified = (last_cited | entry_ev_set) - allowed_digests
+                    if unverified:
+                        raise ClaimError(
+                            f"capability {cap!r} cites unverified digests {sorted(unverified)}",
+                            code="claim.registry_unverified",
+                        )
 
             verified_entries[cap] = CapabilityEntry(
                 capability=entry.capability,

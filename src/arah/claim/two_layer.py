@@ -19,6 +19,7 @@ import contextvars
 import math
 import numbers
 import re
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -162,14 +163,29 @@ def _req_int(value: object, what: str, *, min_value: int = 0) -> int:
     return value
 
 
+_F64_MAX_FRAC = Fraction(sys.float_info.max)
+_F64_MAX_DYADIC = Dyadic.from_float(sys.float_info.max)
+
+
 def _fraction_round_up(frac: Fraction) -> float:
     """Return the smallest finite float64 >= ``frac`` (raising ``claim.overflow`` on overflow)."""
     if frac == 0:
         return 0.0
-    approx = float(frac)
+    if frac > _F64_MAX_FRAC or frac < -_F64_MAX_FRAC:
+        raise ClaimError(
+            "exact rational value overflows float64",
+            code="claim.overflow",
+        )
+    try:
+        approx = float(frac)
+    except OverflowError:
+        raise ClaimError(
+            "exact rational value overflows float64",
+            code="claim.overflow",
+        ) from None
     if not math.isfinite(approx):
         raise ClaimError(
-            f"exact rational value overflows float64: {frac}",
+            "exact rational value overflows float64",
             code="claim.overflow",
         )
     if Fraction(approx) < frac:
@@ -416,7 +432,12 @@ def verify_weight_gap(
     try:
         norms = exact_diff_norms(ideal, realized)
     except CompressionError as exc:
-        code = "claim.nonfinite" if exc.code == "compress.nonfinite" else "claim.invalid"
+        if exc.code == "compress.nonfinite":
+            code = "claim.nonfinite"
+        elif exc.code == "compress.overflow":
+            code = "claim.overflow"
+        else:
+            code = "claim.invalid"
         raise ClaimError(str(exc), code=code) from None
 
     return WeightGapCertificate(
@@ -469,11 +490,58 @@ class MarginCertificate:
                 "MarginCertificate.uncertified_indices must be a tuple of valid row indices",
                 code="claim.invalid",
             )
+        if any(
+            a >= b
+            for a, b in zip(self.uncertified_indices, self.uncertified_indices[1:], strict=False)
+        ):
+            raise ClaimError(
+                "MarginCertificate.uncertified_indices must be strictly increasing",
+                code="claim.invalid",
+            )
         if self.stable != (len(self.uncertified_indices) == 0):
             raise ClaimError(
                 "MarginCertificate.stable must equal (len(uncertified_indices) == 0)",
                 code="claim.invalid",
             )
+        d_req = Dyadic(2, 0) * Dyadic.from_float(d)
+        expected_req = d_req.round_up()
+        if not math.isfinite(expected_req):
+            raise ClaimError("2 * delta_inf overflows float64", code="claim.overflow")
+        if req != expected_req:
+            raise ClaimError(
+                f"MarginCertificate.required_margin ({req!r}) must equal exact "
+                f"2 * delta_inf ({expected_req!r})",
+                code="claim.invalid",
+            )
+        if self.stable:
+            if mm < req or hr <= 0.0:
+                raise ClaimError(
+                    "stable MarginCertificate requires min_margin >= required_margin and "
+                    "headroom > 0",
+                    code="claim.invalid",
+                )
+        else:
+            if mm > req or hr > 0.0:
+                raise ClaimError(
+                    "unstable MarginCertificate requires min_margin <= required_margin and "
+                    "headroom <= 0",
+                    code="claim.invalid",
+                )
+        d_mm = Dyadic.from_float(mm)
+        d_hr = Dyadic.from_float(hr)
+        if hr < (d_mm - d_req).round_down():
+            raise ClaimError(
+                "MarginCertificate.headroom is inconsistent with min_margin - required_margin",
+                code="claim.invalid",
+            )
+        if mm < sys.float_info.max:
+            upper_hr = Dyadic.from_float(math.nextafter(mm, math.inf)) - d_req
+            if not (d_hr < upper_hr):
+                raise ClaimError(
+                    "MarginCertificate.headroom exceeds upper bound implied by "
+                    "min_margin - required_margin",
+                    code="claim.invalid",
+                )
         object.__setattr__(self, "delta_inf", d)
         object.__setattr__(self, "required_margin", req)
         object.__setattr__(self, "min_margin", mm)
@@ -516,7 +584,98 @@ class MarginCertificate:
         )
 
 
-def _logits_to_2d_float64(logits: object) -> np.ndarray[Any, np.dtype[np.float64]]:
+def _is_row_container(obj: object) -> bool:
+    return (isinstance(obj, Sequence) and not isinstance(obj, str | bytes)) or isinstance(
+        obj, np.ndarray | torch.Tensor
+    )
+
+
+def _parse_sequence_rows(
+    rows: Sequence[Any],
+) -> tuple[Literal["int", "float", "mixed"], Any, int, int]:
+    n_rows = len(rows)
+    if n_rows < 1:
+        raise ClaimError("logits must have at least 1 row and 2 classes", code="claim.invalid")
+    parsed: list[list[int | float]] = []
+    n_classes: int | None = None
+    has_int = False
+    has_float = False
+    for r_idx, row in enumerate(rows):
+        if isinstance(row, torch.Tensor):
+            t_row = row.detach().cpu()
+            if t_row.ndim != 1 or t_row.dtype == torch.bool or t_row.is_complex():
+                raise ClaimError(
+                    f"logits row {r_idx} must be a 1-D real numeric sequence",
+                    code="claim.invalid",
+                )
+            row_items: Sequence[Any] = t_row.tolist()
+        elif isinstance(row, np.ndarray):
+            if row.ndim != 1 or row.dtype == np.bool_ or np.iscomplexobj(row):
+                raise ClaimError(
+                    f"logits row {r_idx} must be a 1-D real numeric sequence",
+                    code="claim.invalid",
+                )
+            row_items = row.tolist()
+        elif isinstance(row, Sequence) and not isinstance(row, str | bytes):
+            row_items = row
+        else:
+            raise ClaimError(
+                f"logits must be a rectangular 1-D or 2-D sequence; row {r_idx} is "
+                f"{type(row).__name__}",
+                code="claim.invalid",
+            )
+        if n_classes is None:
+            n_classes = len(row_items)
+        elif len(row_items) != n_classes:
+            raise ClaimError(
+                f"ragged logits sequence: row 0 has length {n_classes}, "
+                f"row {r_idx} has length {len(row_items)}",
+                code="claim.invalid",
+            )
+        if n_classes < 2:
+            raise ClaimError(
+                f"logits must have at least 1 row and 2 classes, got shape ({n_rows}, {n_classes})",
+                code="claim.invalid",
+            )
+        out_row: list[int | float] = []
+        for c_idx, val in enumerate(row_items):
+            if isinstance(val, bool | complex) or not isinstance(val, numbers.Real):
+                raise ClaimError(
+                    f"logits[{r_idx}][{c_idx}] must be a real numeric value (not bool/complex), "
+                    f"got {type(val).__name__}",
+                    code="claim.invalid",
+                )
+            if isinstance(val, int | np.integer):
+                out_row.append(int(val))
+                has_int = True
+            else:
+                try:
+                    fv = float(val)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise ClaimError(
+                        f"logits[{r_idx}][{c_idx}] cannot be converted to float: {exc}",
+                        code="claim.invalid",
+                    ) from None
+                if not math.isfinite(fv):
+                    raise ClaimError(
+                        "logits must contain only finite values",
+                        code="claim.nonfinite",
+                    )
+                out_row.append(fv)
+                has_float = True
+        parsed.append(out_row)
+
+    assert n_classes is not None
+    if has_int and not has_float:
+        return "int", parsed, n_rows, n_classes
+    if has_float and not has_int:
+        return "float", np.asarray(parsed, dtype=np.float64), n_rows, n_classes
+    return "mixed", parsed, n_rows, n_classes
+
+
+def _logits_to_2d_exact(
+    logits: object,
+) -> tuple[Literal["int", "float", "mixed"], Any, int, int]:
     if isinstance(logits, torch.Tensor):
         t = logits.detach().cpu()
         if t.dtype == torch.bool or t.is_complex():
@@ -524,43 +683,73 @@ def _logits_to_2d_float64(logits: object) -> np.ndarray[Any, np.dtype[np.float64
                 f"logits must be real numeric (not bool/complex), got {t.dtype}",
                 code="claim.invalid",
             )
+        if t.ndim == 1:
+            t = t.reshape(1, -1)
+        elif t.ndim != 2:
+            raise ClaimError(
+                f"logits must be 1-D (C,) or 2-D (B, C), got shape {tuple(t.shape)}",
+                code="claim.invalid",
+            )
+        n_rows, n_classes = int(t.shape[0]), int(t.shape[1])
+        if n_rows < 1 or n_classes < 2:
+            raise ClaimError(
+                f"logits must have at least 1 row and 2 classes, got shape ({n_rows}, {n_classes})",
+                code="claim.invalid",
+            )
+        if not t.is_floating_point():
+            return "int", t.tolist(), n_rows, n_classes
         arr = t.to(torch.float64).numpy()
-    elif isinstance(logits, np.ndarray):
-        if logits.dtype == np.bool_ or np.iscomplexobj(logits):
+        if not bool(np.isfinite(arr).all()):
+            raise ClaimError("logits must contain only finite values", code="claim.nonfinite")
+        return "float", arr, n_rows, n_classes
+    if isinstance(logits, np.ndarray):
+        if logits.dtype == np.bool_ or np.iscomplexobj(logits) or logits.dtype.kind not in "iuf":
             raise ClaimError(
                 f"logits must be real numeric (not bool/complex), got {logits.dtype}",
                 code="claim.invalid",
             )
-        arr = np.asarray(logits, dtype=np.float64)
-    elif isinstance(logits, Sequence) and not isinstance(logits, str | bytes):
-        arr_raw = np.asarray(logits)
-        if arr_raw.dtype == np.bool_ or np.iscomplexobj(arr_raw) or arr_raw.dtype.kind not in "iuf":
+        arr_nd = logits
+        if arr_nd.ndim == 1:
+            arr_nd = arr_nd.reshape(1, -1)
+        elif arr_nd.ndim != 2:
             raise ClaimError(
-                f"logits must contain real numeric values, got dtype {arr_raw.dtype}",
+                f"logits must be 1-D (C,) or 2-D (B, C), got shape {tuple(arr_nd.shape)}",
                 code="claim.invalid",
             )
-        arr = arr_raw.astype(np.float64)
-    else:
-        raise ClaimError(
-            f"logits must be a 1-D or 2-D tensor, ndarray, or sequence, "
-            f"got {type(logits).__name__}",
-            code="claim.invalid",
-        )
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    elif arr.ndim != 2:
-        raise ClaimError(
-            f"logits must be 1-D (C,) or 2-D (B, C), got shape {tuple(arr.shape)}",
-            code="claim.invalid",
-        )
-    if arr.shape[0] < 1 or arr.shape[1] < 2:
-        raise ClaimError(
-            f"logits must have at least 1 row and 2 classes, got shape {tuple(arr.shape)}",
-            code="claim.invalid",
-        )
-    if not bool(np.isfinite(arr).all()):
-        raise ClaimError("logits must contain only finite values", code="claim.nonfinite")
-    return arr
+        n_rows, n_classes = int(arr_nd.shape[0]), int(arr_nd.shape[1])
+        if n_rows < 1 or n_classes < 2:
+            raise ClaimError(
+                f"logits must have at least 1 row and 2 classes, got shape ({n_rows}, {n_classes})",
+                code="claim.invalid",
+            )
+        if arr_nd.dtype.kind in "iu":
+            return "int", arr_nd.tolist(), n_rows, n_classes
+        arr = np.asarray(arr_nd, dtype=np.float64)
+        if not bool(np.isfinite(arr).all()):
+            raise ClaimError("logits must contain only finite values", code="claim.nonfinite")
+        return "float", arr, n_rows, n_classes
+    if isinstance(logits, Sequence) and not isinstance(logits, str | bytes):
+        if len(logits) == 0:
+            raise ClaimError(
+                "logits must have at least 1 row and 2 classes, got empty sequence",
+                code="claim.invalid",
+            )
+        try:
+            if _is_row_container(logits[0]):
+                return _parse_sequence_rows(logits)
+            return _parse_sequence_rows([logits])
+        except (ValueError, TypeError) as exc:
+            raise ClaimError(f"invalid logits sequence: {exc}", code="claim.invalid") from None
+    raise ClaimError(
+        f"logits must be a 1-D or 2-D tensor, ndarray, or sequence, got {type(logits).__name__}",
+        code="claim.invalid",
+    )
+
+
+def _scalar_to_dyadic(val: int | float) -> Dyadic:
+    if type(val) is int:
+        return Dyadic(val, 0)
+    return Dyadic.from_float(float(val))
 
 
 def certify_topk_margin(
@@ -572,12 +761,12 @@ def certify_topk_margin(
 
     Evaluates ``margin = sorted_logits[..., k - 1] - sorted_logits[..., k]`` and checks strict
     inequality ``margin > 2 * delta_inf`` in exact :class:`~arah._exact.Dyadic` arithmetic
-    (exact sharpness at ``2 * delta_inf`` per ``WeightPerturb.lean`` Theorem 5).
+    (exact sharpness at ``2 * delta_inf`` per ``WeightPerturb.lean`` Theorem 5). Integer tensors,
+    integer NumPy arrays, and Python ``int`` sequences are never cast through ``float64``.
     """
-    arr = _logits_to_2d_float64(logits)
+    kind, data, n_rows, n_classes = _logits_to_2d_exact(logits)
     delta = _req_nonneg_finite(delta_inf, "delta_inf")
     k_int = _req_int(k, "k", min_value=1)
-    n_rows, n_classes = arr.shape
     if k_int >= n_classes:
         raise ClaimError(
             f"k must satisfy 1 <= k < C (C={n_classes}), got k={k_int}",
@@ -585,36 +774,71 @@ def certify_topk_margin(
         )
 
     d_req = Dyadic(2, 0) * Dyadic.from_float(delta)
-    sorted_desc = np.sort(arr, axis=1)[:, ::-1]
+    req_f = d_req.round_up()
+    if not math.isfinite(req_f):
+        raise ClaimError("2 * delta_inf overflows float64", code="claim.overflow")
 
     min_d_margin: Dyadic | None = None
     min_d_headroom: Dyadic | None = None
     uncertified: list[int] = []
 
-    for idx in range(n_rows):
-        d_hi = Dyadic.from_float(float(sorted_desc[idx, k_int - 1]))
-        d_lo = Dyadic.from_float(float(sorted_desc[idx, k_int]))
-        d_margin = d_hi - d_lo
-        d_headroom = d_margin - d_req
-        if not (d_margin > d_req):
-            uncertified.append(idx)
-        if min_d_margin is None or d_margin < min_d_margin:
-            min_d_margin = d_margin
-        if min_d_headroom is None or d_headroom < min_d_headroom:
-            min_d_headroom = d_headroom
+    try:
+        if kind == "float":
+            sorted_desc = np.sort(data, axis=1)[:, ::-1]
+            for idx in range(n_rows):
+                d_hi = Dyadic.from_float(float(sorted_desc[idx, k_int - 1]))
+                d_lo = Dyadic.from_float(float(sorted_desc[idx, k_int]))
+                d_margin = d_hi - d_lo
+                d_headroom = d_margin - d_req
+                if not (d_margin > d_req):
+                    uncertified.append(idx)
+                if min_d_margin is None or d_margin < min_d_margin:
+                    min_d_margin = d_margin
+                if min_d_headroom is None or d_headroom < min_d_headroom:
+                    min_d_headroom = d_headroom
+        elif kind == "int":
+            for idx in range(n_rows):
+                row_sorted: list[int] = sorted(data[idx], reverse=True)
+                d_margin = Dyadic(row_sorted[k_int - 1] - row_sorted[k_int], 0)
+                d_headroom = d_margin - d_req
+                if not (d_margin > d_req):
+                    uncertified.append(idx)
+                if min_d_margin is None or d_margin < min_d_margin:
+                    min_d_margin = d_margin
+                if min_d_headroom is None or d_headroom < min_d_headroom:
+                    min_d_headroom = d_headroom
+        else:
+            for idx in range(n_rows):
+                mixed_sorted: list[int | float] = sorted(data[idx], reverse=True)
+                d_hi = _scalar_to_dyadic(mixed_sorted[k_int - 1])
+                d_lo = _scalar_to_dyadic(mixed_sorted[k_int])
+                d_margin = d_hi - d_lo
+                d_headroom = d_margin - d_req
+                if not (d_margin > d_req):
+                    uncertified.append(idx)
+                if min_d_margin is None or d_margin < min_d_margin:
+                    min_d_margin = d_margin
+                if min_d_headroom is None or d_headroom < min_d_headroom:
+                    min_d_headroom = d_headroom
+    except CompressionError as exc:
+        code = "claim.overflow" if exc.code == "compress.overflow" else "claim.invalid"
+        raise ClaimError(str(exc), code=code) from None
 
     assert min_d_margin is not None
     assert min_d_headroom is not None
-    req_f = d_req.round_up()
-    if not math.isfinite(req_f):
-        raise ClaimError("2 * delta_inf overflows float64", code="claim.overflow")
+    if min_d_margin > _F64_MAX_DYADIC or min_d_headroom > _F64_MAX_DYADIC:
+        raise ClaimError("margin certificate value overflows float64", code="claim.overflow")
+    min_margin_f = min_d_margin.round_down()
+    headroom_f = min_d_headroom.round_down()
+    if not math.isfinite(min_margin_f) or not math.isfinite(headroom_f):
+        raise ClaimError("margin certificate value overflows float64", code="claim.overflow")
 
     return MarginCertificate(
         k=k_int,
         delta_inf=delta,
         required_margin=req_f,
-        min_margin=min_d_margin.round_down(),
-        headroom=min_d_headroom.round_down(),
+        min_margin=min_margin_f,
+        headroom=headroom_f,
         stable=len(uncertified) == 0,
         n_rows=n_rows,
         uncertified_indices=tuple(uncertified),
@@ -782,8 +1006,7 @@ def higham_gamma(k_ops: int, unit_roundoff: float) -> float:
     ku = Fraction(k) * Fraction(u)
     if ku >= 1:
         raise ClaimError(
-            f"Higham gamma_K diverges: k_ops * unit_roundoff = {float(ku)!r} >= 1 "
-            f"(k_ops={k}, unit_roundoff={u!r})",
+            f"Higham gamma_K diverges: k_ops * unit_roundoff >= 1 (k_ops={k}, unit_roundoff={u!r})",
             code="claim.gamma_divergent",
         )
     exact = ku / (Fraction(1) - ku)
@@ -799,6 +1022,9 @@ def hybrid_precision_drift(
     """Exact hybrid two-stage precision drift ceiling:
 
     ``eps_1 * prod_{j=0}^{S-1} L_j + u_2 * sum_{s=0}^{S-1} M_s * prod_{j=s+1}^{S-1} L_j``.
+
+    Evaluated in exact rational (:class:`fractions.Fraction`) arithmetic and rounded UP to
+    float64 so the returned scalar is a guaranteed mathematical upper bound.
     """
     eps1 = _req_nonneg_finite(stage1_err, "stage1_err")
     u2 = _req_nonneg_finite(stage2_u, "stage2_u")
@@ -824,26 +1050,14 @@ def hybrid_precision_drift(
     if not lips:
         return eps1
 
-    suffix_prod = 1.0
-    weighted_terms: list[float] = []
+    suffix_prod = Fraction(1)
+    weighted_sum = Fraction(0)
     for s in range(len(lips) - 1, -1, -1):
-        term = mags[s] * suffix_prod
-        if not math.isfinite(term):
-            raise ClaimError(
-                "hybrid_precision_drift term overflowed float64", code="claim.overflow"
-            )
-        weighted_terms.append(term)
-        suffix_prod *= lips[s]
-        if not math.isfinite(suffix_prod):
-            raise ClaimError(
-                "hybrid_precision_drift Lipschitz product overflowed float64",
-                code="claim.overflow",
-            )
+        weighted_sum += Fraction(mags[s]) * suffix_prod
+        suffix_prod *= Fraction(lips[s])
 
-    total = eps1 * suffix_prod + u2 * math.fsum(weighted_terms)
-    if not math.isfinite(total):
-        raise ClaimError("hybrid_precision_drift total overflowed float64", code="claim.overflow")
-    return total + 0.0
+    total = Fraction(eps1) * suffix_prod + Fraction(u2) * weighted_sum
+    return _fraction_round_up(total)
 
 
 @dataclass(frozen=True)
@@ -932,14 +1146,21 @@ def check_sub_ulp_stagnation(
             any_stagnated=False,
         )
 
-    _, _, w_eb, w_mb, w_bias, _ = _FLOAT_FORMATS[w_flat.dtype]
+    _, w_width, w_eb, w_mb, w_bias, _ = _FLOAT_FORMATS[w_flat.dtype]
+    w_sign = (w_bits >> (w_width - 1)) & 1
     w_biased = (w_bits >> w_mb) & ((1 << w_eb) - 1)
+    w_frac = w_bits & ((1 << w_mb) - 1)
     # ulp(w) = 2**(max(biased, 1) - bias - mb); half_ulp(w) = 2**(ulp_exp - 1)
     half_ulp_exp = torch.clamp(w_biased, min=1) - (w_bias + w_mb + 1)
 
-    _, _, d_eb, d_mb, d_bias, _ = _FLOAT_FORMATS[d_flat.dtype]
+    _, d_width, d_eb, d_mb, d_bias, _ = _FLOAT_FORMATS[d_flat.dtype]
+    d_sign = (d_bits >> (d_width - 1)) & 1
     d_biased = (d_bits >> d_mb) & ((1 << d_eb) - 1)
     d_frac = d_bits & ((1 << d_mb) - 1)
+
+    # Normal power-of-2 binade boundary: stepping toward zero has half the spacing
+    at_pow2_toward_zero = (w_biased > 1) & (w_frac == 0) & (w_sign != d_sign)
+    half_ulp_exp = half_ulp_exp - at_pow2_toward_zero.to(torch.int64)
 
     is_zero = (d_biased == 0) & (d_frac == 0)
     is_subnormal = (d_biased == 0) & (d_frac != 0)

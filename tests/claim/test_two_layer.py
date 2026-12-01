@@ -351,3 +351,163 @@ def test_margin_zero_delta_tie_and_subnormal_sub_ulp() -> None:
     got = hybrid_precision_drift(1.0, [rho] * steps, [eta] * steps, 1.0)
     expected = (rho**steps) * 1.0 + ((1.0 - rho**steps) / (1.0 - rho)) * eta
     assert math.isclose(got, expected, rel_tol=1e-15)
+
+
+def test_certify_topk_margin_exact_integers_and_ragged_sequences() -> None:
+    # HIGH #1: [2**53 + 2, 2**53 + 1] with delta_inf=0.5, k=1 has margin 1 == 2*0.5 -> NOT stable
+    hi = (1 << 53) + 2
+    lo = (1 << 53) + 1
+    for sample in (
+        [hi, lo],
+        torch.tensor([hi, lo], dtype=torch.int64),
+        torch.tensor([hi, lo], dtype=torch.uint64),
+        np.array([hi, lo], dtype=np.int64),
+        np.array([hi, lo], dtype=np.uint64),
+        [hi, lo, 0.5],  # mixed int + float
+    ):
+        cert = certify_topk_margin(sample, delta_inf=0.5, k=1)
+        assert cert.stable is False
+        assert cert.min_margin == 1.0
+        assert cert.required_margin == 1.0
+        assert cert.headroom == 0.0
+        assert cert.uncertified_indices == (0,)
+
+    # Strictly above 2*0.5 (margin = 2 > 1) -> stable
+    cert_ok = certify_topk_margin([(1 << 53) + 3, (1 << 53) + 1], delta_inf=0.5, k=1)
+    assert cert_ok.stable is True
+    assert cert_ok.min_margin == 2.0
+    assert cert_ok.headroom == 1.0
+
+    # Ragged Python sequences must raise ClaimError(code="claim.invalid"), not ValueError/TypeError
+    for bad in ([[1.0, 2.0], [1.0]], [1.0, [2.0]], [True, False], []):
+        with pytest.raises(ClaimError) as exc_bad:
+            certify_topk_margin(bad, delta_inf=0.1, k=1)
+        assert exc_bad.value.code == "claim.invalid"
+
+
+def test_hybrid_precision_drift_exact_rational_round_up_and_overflow() -> None:
+    # HIGH #2: exact Fraction calculation rounded UP never lies below mathematical upper bound
+    # Choose values where float64 arithmetic rounds down: (1 + 2^-52)^2 = 1 + 2^-51 + 2^-104
+    eps1 = 1.0
+    L = [1.0 + 2.0**-52, 1.0 + 2.0**-52]
+    M = [0.0, 0.0]
+    u2 = 0.0
+    exact = Fraction(eps1) * Fraction(L[0]) * Fraction(L[1])
+    got = hybrid_precision_drift(eps1, L, M, u2)
+    assert Fraction(got) >= exact
+    # float64 nearest rounds DOWN to 1 + 2^-51; round-up must be strictly above
+    assert got > float(exact)
+
+    # Overflow must raise ClaimError(code="claim.overflow")
+    with pytest.raises(ClaimError) as exc_ov:
+        hybrid_precision_drift(1e200, [1e200], [0.0], 0.0)
+    assert exc_ov.value.code == "claim.overflow"
+
+
+def test_higham_gamma_huge_k_no_overflow_error() -> None:
+    # HIGH #3: k_ops=10**400, u=0.5 -> ClaimError(code="claim.gamma_divergent"), not OverflowError
+    with pytest.raises(ClaimError) as exc_div:
+        higham_gamma(10**400, 0.5)
+    assert exc_div.value.code == "claim.gamma_divergent"
+
+    # HIGH #3: ku < 1 but exact quotient > sys.float_info.max -> ClaimError(code="claim.overflow")
+    with pytest.raises(ClaimError) as exc_ov:
+        higham_gamma((1 << 1074) - 1, 2.0**-1074)
+    assert exc_ov.value.code == "claim.overflow"
+
+
+def test_margin_certificate_invariants_and_sub_ulp_power_of_two_boundary() -> None:
+    # MEDIUM #10: required_margin, strictly increasing indices, sign consistency with stable
+    with pytest.raises(ClaimError):
+        MarginCertificate(
+            k=1,
+            delta_inf=0.5,
+            required_margin=0.9,  # wrong, must be 1.0
+            min_margin=2.0,
+            headroom=1.0,
+            stable=True,
+            n_rows=1,
+            uncertified_indices=(),
+        )
+    with pytest.raises(ClaimError):
+        MarginCertificate(
+            k=1,
+            delta_inf=0.5,
+            required_margin=1.0,
+            min_margin=0.5,
+            headroom=-0.5,
+            stable=False,
+            n_rows=3,
+            uncertified_indices=(2, 1),  # unsorted
+        )
+    with pytest.raises(ClaimError):
+        MarginCertificate(
+            k=1,
+            delta_inf=0.5,
+            required_margin=1.0,
+            min_margin=0.5,
+            headroom=-0.5,
+            stable=False,
+            n_rows=3,
+            uncertified_indices=(1, 1),  # duplicate
+        )
+    with pytest.raises(ClaimError):
+        MarginCertificate(
+            k=1,
+            delta_inf=0.5,
+            required_margin=1.0,
+            min_margin=0.5,
+            headroom=0.5,  # inconsistent with unstable
+            stable=False,
+            n_rows=1,
+            uncertified_indices=(0,),
+        )
+    with pytest.raises(ClaimError):
+        MarginCertificate(
+            k=1,
+            delta_inf=0.5,
+            required_margin=1.0,
+            min_margin=2.0,
+            headroom=0.0,  # inconsistent with stable
+            stable=True,
+            n_rows=1,
+            uncertified_indices=(),
+        )
+
+    # MEDIUM #11: power-of-2 binade boundary when delta moves w toward zero
+    w = torch.tensor([2.0, -2.0, 2.0, 2.0], dtype=torch.bfloat16)
+    delta = torch.tensor([-0.006, 0.006, 0.006, -0.003], dtype=torch.float32)
+    rep = check_sub_ulp_stagnation(w, delta)
+    # 0: 2.0 - 0.006 -> 1.9921875 (moves!)
+    # 1: -2.0 + 0.006 -> -1.9921875 (moves!)
+    # 2: 2.0 + 0.006 -> 2.0 (stagnates!)
+    # 3: 2.0 - 0.003 -> 2.0 (stagnates!)
+    assert rep.stagnated_count == 2
+    assert rep.nonzero_stagnated_count == 2
+    updated = (w.to(torch.float32) + delta).to(torch.bfloat16)
+    assert updated[0].item() == 1.9921875
+    assert updated[1].item() == -1.9921875
+    assert updated[2].item() == 2.0
+    assert updated[3].item() == 2.0
+
+    rep_single = check_sub_ulp_stagnation(
+        torch.tensor([2.0], dtype=torch.bfloat16),
+        torch.tensor([-0.006], dtype=torch.float32),
+    )
+    assert rep_single.stagnated_count == 0
+
+
+def test_verify_weight_gap_maps_compress_overflow_to_claim_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # LOW #16: compress.overflow maps cleanly to claim.overflow
+    import arah.claim.two_layer as tl
+    from arah.errors import CompressionError
+
+    def _boom(_a: torch.Tensor, _b: torch.Tensor) -> object:
+        raise CompressionError("simulated dyadic overflow", code="compress.overflow")
+
+    monkeypatch.setattr(tl, "exact_diff_norms", _boom)
+    with pytest.raises(ClaimError) as exc_ov:
+        verify_weight_gap(torch.zeros(2), torch.zeros(2))
+    assert exc_ov.value.code == "claim.overflow"

@@ -142,6 +142,15 @@ class FamilyCertificationResult:
     fdr_bound: float
     k_star: int = 0
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.claims, Mapping):
+            raise ClaimError(
+                f"FamilyCertificationResult.claims must be a mapping, "
+                f"got {type(self.claims).__name__}",
+                code="claim.invalid",
+            )
+        object.__setattr__(self, "claims", MappingProxyType(dict(self.claims)))
+
     def to_json(self) -> dict[str, Any]:
         """Serialize to a canonical-JSON-compatible dict."""
         return {

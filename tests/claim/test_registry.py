@@ -350,3 +350,206 @@ def test_decay_on_assumption_digest_invalidation_and_shared_evidence() -> None:
     decayed = reg.decay_on_change("cap_shared", invalidated_digests=(ACT_DIG,))
     assert decayed.state is CapabilityState.implemented_unvalidated
     assert decayed.decayed_from is CapabilityState.dev_validated
+
+
+def test_reverify_catches_tampered_evidence_benchmark_decayed_and_transitions() -> None:
+    # HIGH #6: hardened reverify() checks
+    reg = CapabilityRegistry()
+    reg.register("cap_t", CFG_1)
+    reg.promote(
+        PromotionRecord(
+            capability="cap_t",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    reg.promote(
+        PromotionRecord(
+            capability="cap_t",
+            target_state=CapabilityState.competitive,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+            benchmark_freeze_digest=FREEZE_1,
+            benchmark_name="bench-v1",
+            e_value=30.0,
+        )
+    )
+    base_json = canonical_loads(canonical_dumps(reg.to_json()))
+
+    # 1. Emptied evidence_digests
+    t1 = canonical_loads(canonical_dumps(base_json))
+    t1["entries"]["cap_t"]["evidence_digests"] = []
+    with pytest.raises(ClaimError) as e1:
+        CapabilityRegistry.from_json(t1).reverify()
+    assert e1.value.code == "claim.registry_unverified"
+
+    # 2. Bogus benchmark_name
+    t2 = canonical_loads(canonical_dumps(base_json))
+    t2["entries"]["cap_t"]["benchmark_name"] = "forged-bench"
+    with pytest.raises(ClaimError) as e2:
+        CapabilityRegistry.from_json(t2).reverify()
+    assert e2.value.code == "claim.registry_unverified"
+
+    # 3. Bogus benchmark_freeze_digest
+    t3 = canonical_loads(canonical_dumps(base_json))
+    t3["entries"]["cap_t"]["benchmark_freeze_digest"] = "9" * 64
+    with pytest.raises(ClaimError) as e3:
+        CapabilityRegistry.from_json(t3).reverify()
+    assert e3.value.code == "claim.registry_unverified"
+
+    # 4. Non-None decayed_from on validated entry
+    t4 = canonical_loads(canonical_dumps(base_json))
+    t4["entries"]["cap_t"]["decayed_from"] = "superior"
+    with pytest.raises(ClaimError) as e4:
+        CapabilityRegistry.from_json(t4).reverify()
+    assert e4.value.code == "claim.registry_unverified"
+
+    # 5. Non-advancing history transitions under current config_digest
+    t5 = canonical_loads(canonical_dumps(base_json))
+    t5["entries"]["cap_t"]["history"] = [
+        t5["entries"]["cap_t"]["history"][1],
+        t5["entries"]["cap_t"]["history"][1],
+    ]
+    with pytest.raises(ClaimError) as e5:
+        CapabilityRegistry.from_json(t5).reverify()
+    assert e5.value.code == "claim.registry_unverified"
+
+    # 6. Extra unverified digest in evidence_digests caught when valid_digests provided
+    t6 = canonical_loads(canonical_dumps(base_json))
+    t6["entries"]["cap_t"]["evidence_digests"].append("8" * 64)
+    with pytest.raises(ClaimError) as e6:
+        CapabilityRegistry.from_json(t6).reverify(valid_digests={ART_1, CTRL_1, FREEZE_1})
+    assert e6.value.code == "claim.registry_unverified"
+
+
+def test_assumption_evidence_digests_and_attach_assumption_hardening() -> None:
+    # MEDIUM #12: invalidating spec.evidence_digests breaks assumption in both decay & plan
+    extra_ev = "7" * 64
+    reg = CapabilityRegistry()
+    spec = AssumptionSpec(
+        name="act_spec",
+        kind="activation_digest",
+        digest=ACT_DIG,
+        evidence_digests=(extra_ev,),
+    )
+    reg.register("cap_a", CFG_1, assumptions=(spec,))
+    reg.promote(
+        PromotionRecord(
+            capability="cap_a",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+
+    plan = reg.plan_revalidation([extra_ev])
+    assert plan.capabilities_to_revalidate == ("cap_a",)
+    assert plan.per_capability["cap_a"].broken_assumptions == (spec,)
+    assert extra_ev in plan.per_capability["cap_a"].invalidated_evidence_digests
+
+    decayed = reg.decay_on_change("cap_a", invalidated_digests=(extra_ev,))
+    assert decayed.state is CapabilityState.implemented_unvalidated
+    assert decayed.decayed_from is CapabilityState.dev_validated
+
+    # attach_assumption: refuses loaded_unverified and decays validated entries on add/change
+    reg2 = CapabilityRegistry()
+    reg2.register("cap_b", CFG_1, assumptions=(spec,))
+    reg2.promote(
+        PromotionRecord(
+            capability="cap_b",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    loaded = CapabilityRegistry.from_json(canonical_loads(canonical_dumps(reg2.to_json())))
+    with pytest.raises(ClaimError) as exc_unv:
+        loaded.attach_assumption("cap_b", AssumptionSpec("new_a", "kind", DOM_DIG))
+    assert exc_unv.value.code == "claim.registry_unverified"
+
+    # Adding a new assumption decays a validated entry
+    after_add = reg2.attach_assumption("cap_b", AssumptionSpec("new_a", "kind", DOM_DIG))
+    assert after_add.state is CapabilityState.implemented_unvalidated
+    assert after_add.decayed_from is CapabilityState.dev_validated
+
+    # Replacing an assumption with a different digest decays a validated entry
+    reg2.promote(
+        PromotionRecord(
+            capability="cap_b",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    after_chg = reg2.attach_assumption("cap_b", AssumptionSpec("new_a", "kind", HW_DIG))
+    assert after_chg.state is CapabilityState.implemented_unvalidated
+    assert after_chg.decayed_from is CapabilityState.dev_validated
+
+
+def test_registry_from_json_rejects_non_list_and_duplicate_assumptions() -> None:
+    # MEDIUM #13
+    with pytest.raises(ClaimError) as e1:
+        AssumptionSpec.from_json(
+            {
+                "name": "a",
+                "kind": "k",
+                "digest": ACT_DIG,
+                "description": "",
+                "evidence_digests": "not-a-list",
+            }
+        )
+    assert e1.value.code == "claim.invalid"
+
+    with pytest.raises(ClaimError) as e2:
+        PromotionRecord.from_json(
+            {
+                "capability": "c",
+                "target_state": "dev_validated",
+                "config_digest": CFG_1,
+                "artifact_digests": "not-a-list",
+                "control_receipt_digests": [],
+                "benchmark_freeze_digest": None,
+                "benchmark_name": None,
+                "e_value": None,
+            }
+        )
+    assert e2.value.code == "claim.invalid"
+
+    a_json = AssumptionSpec("dup", "kind", ACT_DIG).to_json()
+    with pytest.raises(ClaimError) as e3:
+        CapabilityEntry.from_json(
+            {
+                "capability": "c",
+                "state": "prototype",
+                "config_digest": CFG_1,
+                "evidence_digests": "not-a-list",
+                "benchmark_name": None,
+                "benchmark_freeze_digest": None,
+                "history": [],
+                "decayed_from": None,
+                "assumptions": [],
+            }
+        )
+    assert e3.value.code == "claim.invalid"
+
+    with pytest.raises(ClaimError) as e4:
+        CapabilityEntry.from_json(
+            {
+                "capability": "c",
+                "state": "prototype",
+                "config_digest": CFG_1,
+                "evidence_digests": [],
+                "benchmark_name": None,
+                "benchmark_freeze_digest": None,
+                "history": [],
+                "decayed_from": None,
+                "assumptions": [a_json, a_json],
+            }
+        )
+    assert e4.value.code == "claim.invalid"

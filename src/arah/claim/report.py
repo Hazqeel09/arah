@@ -7,6 +7,7 @@ or omit mandatory WSP-12 disclosures.
 
 from __future__ import annotations
 
+import contextvars
 import math
 import re
 from collections.abc import Mapping, Sequence
@@ -15,12 +16,21 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
-from arah.claim.artifact import ArtifactClaim, _extract_field_path
+from arah.claim.artifact import (
+    ArtifactClaim,
+    _assert_finite_json_value,
+    _expanded_never_read,
+    _extract_field_path,
+    _freeze_json_value,
+    _thaw_json_value,
+    _validate_aliases,
+)
 from arah.claim.registry import CapabilityRegistry, CapabilityState
-from arah.claims import Status, _enum
+from arah.claims import Claim, Status, _enum
 from arah.errors import ArahError, ClaimError
 
 if TYPE_CHECKING:
+    from arah.claim.two_layer import TwoLayerClaim
     from arah.reach import ReachReport
 
 __all__ = [
@@ -36,31 +46,56 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _RECORD_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _ANY_PLACEHOLDER_RE = re.compile(r"\{\{record:([^}]*)\}\}")
 _VALID_PLACEHOLDER_RE = re.compile(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)$")
+_LEDGER_VERIFIED_TOKEN = object()
+_ALLOW_LEDGER_VERIFIED: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_ledger_allow_verified", default=None
+)
 
-# Bare hand-typed metric numbers (floats, percentages, multipliers, scientific notation,
-# metric-unit numbers, or explicit numeric comparisons/assignments)
+# Bare hand-typed metric numbers (floats including leading/trailing dot, percentages,
+# multipliers, scientific notation, fractions, metric-unit numbers, or explicit numeric
+# comparisons/assignments with ASCII or Unicode operators/minus)
 _UNLINKED_NUMBER_RE = re.compile(
     r"(?:"
-    r"(?<![A-Za-z0-9_.-])[+-]?\d+\.\d+(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])"  # floats: 0.873, -0.05
-    r"|(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?%"  # percentages: 94.2%, 95%
-    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?[x\u00d7](?![A-Za-z0-9_])"  # multipliers: 5.2x, 2x
-    r"|(?<![A-Za-z0-9_])[+-]?\d+[eE][+-]?\d+(?![A-Za-z0-9_])"  # sci notation: 1e-4
-    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*(?:percent|pct|bps|ms|GB|MB|KB|FLOPs)\b"  # unit metrics
-    r"|(?:=|>=|<=|>|<|±)\s*[+-]?\d+(?![A-Za-z0-9_])"  # explicit comparisons/assignments: = 95, > 20
-    r")"
+    # floats (standard, leading-dot .942, trailing-dot 95., optional exponent)
+    r"(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+\.\d*|\.\d+)(?:[eE][+\-\u2212]?\d+)?(?![A-Za-z0-9_])"
+    # percentages: 94.2%, 95%, .5%, 95.%
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)%"
+    # numeric values with common units/multipliers: 0.42s, 3.2GiB, 0.05dB, 12.3pp, 5.2x
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
+    r"\s*(?:s|sec|ms|us|ns|gb|gib|mb|mib|kb|kib|tb|flops|db|pp|pct|percent|bps|hz|x|\u00d7)"
+    r"(?![A-Za-z0-9_])"
+    # scientific notation on integers: 1e-4, 2e-5 (with ASCII or Unicode minus)
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+[eE][+\-\u2212]?\d+(?![A-Za-z0-9_])"
+    # fractions: 9/10, 95/100
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+/\d+(?![A-Za-z0-9_])"
+    # explicit comparisons/assignments: = 95, : 95, ≤ 5, ≥ 90, ≈ 3, ± 2
+    r"|(?:=|>=|<=|>|<|\u00b1|\u2264|\u2265|\u2248|:)\s*[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?![A-Za-z0-9_])"
+    r")",
+    re.IGNORECASE,
 )
 
-_KW_FORMAL_RE = re.compile(r"\bformal(?:ly)?\b", re.IGNORECASE)
+_KW_FORMAL_RE = re.compile(r"\b(?:formal(?:ly)?|prov(?:ed|en|es))\b", re.IGNORECASE)
 _KW_VERIFIED_RE = re.compile(r"\bverified\b", re.IGNORECASE)
-_KW_HELD_OUT_RE = re.compile(r"\bheld[- ]out\b", re.IGNORECASE)
-_KW_SEALED_HOLDOUT_RE = re.compile(r"\bsealed[- ]holdout\b", re.IGNORECASE)
-_KW_COMPETITIVE_RE = re.compile(r"\bcompetitive\b", re.IGNORECASE)
-_KW_SUPERIOR_RE = re.compile(r"\bsuperior\b", re.IGNORECASE)
-
-_HELD_OUT_LABELS = frozenset(
-    {"held-out", "held_out", "held out", "sealed-holdout", "sealed_holdout", "sealed holdout"}
+_KW_HELD_OUT_RE = re.compile(r"\bheld[\s_\-\u2010-\u2015]*out\b", re.IGNORECASE)
+_KW_SEALED_HOLDOUT_RE = re.compile(
+    r"\bsealed[\s_\-\u2010-\u2015]*(?:hold|held)[\s_\-\u2010-\u2015]*out\b",
+    re.IGNORECASE,
 )
-_SEALED_HOLDOUT_LABELS = frozenset({"sealed-holdout", "sealed_holdout", "sealed holdout"})
+_KW_INDEPENDENTLY_VALIDATED_RE = re.compile(
+    r"\bindependently[\s_\-\u2010-\u2015]+validated\b",
+    re.IGNORECASE,
+)
+_KW_COMPETITIVE_RE = re.compile(r"\bcompetitive(?:ness)?\b", re.IGNORECASE)
+_KW_SUPERIOR_RE = re.compile(r"\bsuperior(?:ity)?\b", re.IGNORECASE)
+
+_EXPOSURE_SEP_RE = re.compile(r"[\s_\-\u2010-\u2015]+")
+_HELD_OUT_LABELS = frozenset({"held-out", "sealed-holdout", "sealed-held-out"})
+_SEALED_HOLDOUT_LABELS = frozenset({"sealed-holdout", "sealed-held-out"})
+
+
+def _normalize_exposure_label(label: str) -> str:
+    return _EXPOSURE_SEP_RE.sub("-", label.strip().lower())
+
 
 WSP12_REQUIRED_ITEMS: tuple[str, ...] = (
     "donor_provenance",
@@ -103,9 +138,77 @@ def _req_hex64(value: object, what: str) -> str:
     return value
 
 
+def _coerce_cap_state(value: object, what: str) -> CapabilityState | None:
+    if value is None:
+        return None
+    if isinstance(value, CapabilityState):
+        return value
+    if type(value) is str:
+        try:
+            return CapabilityState(value)
+        except ValueError:
+            pass
+    raise ClaimError(f"{what} invalid: {value!r}", code="claim.invalid")
+
+
+def _resolve_verified_capability_state(
+    capability: str | None,
+    capability_state: CapabilityState | str | None,
+    registry: CapabilityRegistry | None,
+) -> CapabilityState | None:
+    cap_state = _coerce_cap_state(capability_state, "LedgerRecord.capability_state")
+    if registry is not None and not isinstance(registry, CapabilityRegistry):
+        raise ClaimError(
+            f"registry must be CapabilityRegistry or None, got {type(registry).__name__}",
+            code="claim.invalid",
+        )
+    if cap_state is not None and cap_state.rank >= CapabilityState.dev_validated.rank:
+        if registry is None or capability is None:
+            raise ClaimError(
+                f"validated capability_state {cap_state.value!r} requires a verified "
+                "CapabilityRegistry and registered capability name",
+                code="claim.registry_unverified",
+            )
+        if registry.loaded_unverified:
+            raise ClaimError(
+                "registry was loaded from JSON and must be re-verified via reverify()",
+                code="claim.registry_unverified",
+            )
+        entry = registry.get(capability)
+        if entry.loaded_unverified or entry.decayed_from is not None:
+            raise ClaimError(
+                f"capability {capability!r} is unverified or decayed in registry",
+                code="claim.registry_unverified",
+            )
+        if entry.state.rank < cap_state.rank:
+            raise ClaimError(
+                f"requested capability_state {cap_state.value!r} exceeds verified registry "
+                f"state {entry.state.value!r} for {capability!r}",
+                code="claim.registry_unverified",
+            )
+        return cap_state
+    if cap_state is None and registry is not None and capability is not None:
+        if registry.loaded_unverified:
+            raise ClaimError(
+                "registry was loaded from JSON and must be re-verified via reverify()",
+                code="claim.registry_unverified",
+            )
+        entry = registry.get(capability)
+        if entry.loaded_unverified or entry.decayed_from is not None:
+            return CapabilityState.implemented_unvalidated
+        return entry.state
+    return cap_state
+
+
 @dataclass(frozen=True)
 class LedgerRecord:
-    """Immutable ledger entry backing ``{{record:<record_id>.<field_path>}}`` placeholders."""
+    """Immutable ledger entry backing ``{{record:<record_id>.<field_path>}}`` placeholders.
+
+    Direct construction (and :func:`dataclasses.replace`) cannot mint ``Status.checked`` /
+    ``Status.formal`` or validated ``capability_state >= dev_validated``; use
+    :meth:`from_artifact_claim` or :meth:`from_verified_claim` backed by verified claims and
+    a verified :class:`~arah.claim.registry.CapabilityRegistry`.
+    """
 
     record_id: str
     artifact_digest: str
@@ -129,33 +232,39 @@ class LedgerRecord:
                 f"LedgerRecord.values must be a mapping, got {type(self.values).__name__}",
                 code="claim.invalid",
             )
+        thawed_vals = _thaw_json_value(self.values)
+        _assert_finite_json_value(thawed_vals, "values")
         try:
-            copied_vals: dict[str, Any] = canonical_loads(canonical_dumps(dict(self.values)))
+            copied_vals: dict[str, Any] = canonical_loads(canonical_dumps(thawed_vals))
         except ArahError as exc:
             raise ClaimError(
                 f"LedgerRecord.values is not canonical JSON: {exc}",
                 code="claim.invalid",
             ) from None
         st: Status = _enum(Status, self.status, "LedgerRecord.status")
+        if (
+            st in (Status.checked, Status.formal)
+            and _ALLOW_LEDGER_VERIFIED.get() is not _LEDGER_VERIFIED_TOKEN
+        ):
+            raise ClaimError(
+                f"LedgerRecord cannot be constructed directly with status {st.value!r}; "
+                "use LedgerRecord.from_artifact_claim() or LedgerRecord.from_verified_claim()",
+                code="claim.unverified_record",
+            )
         _req_str(self.exposure_label, "LedgerRecord.exposure_label")
 
-        cap_state: CapabilityState | None = None
-        if self.capability_state is not None:
-            if isinstance(self.capability_state, CapabilityState):
-                cap_state = self.capability_state
-            elif type(self.capability_state) is str:
-                try:
-                    cap_state = CapabilityState(self.capability_state)
-                except ValueError:
-                    raise ClaimError(
-                        f"LedgerRecord.capability_state invalid: {self.capability_state!r}",
-                        code="claim.invalid",
-                    ) from None
-            else:
-                raise ClaimError(
-                    f"LedgerRecord.capability_state invalid: {self.capability_state!r}",
-                    code="claim.invalid",
-                )
+        cap_state = _coerce_cap_state(self.capability_state, "LedgerRecord.capability_state")
+        if (
+            cap_state is not None
+            and cap_state.rank >= CapabilityState.dev_validated.rank
+            and _ALLOW_LEDGER_VERIFIED.get() is not _LEDGER_VERIFIED_TOKEN
+        ):
+            raise ClaimError(
+                f"LedgerRecord cannot be constructed directly with capability_state "
+                f"{cap_state.value!r}; verify via CapabilityRegistry in "
+                "LedgerRecord.from_artifact_claim() or LedgerRecord.from_verified_claim()",
+                code="claim.registry_unverified",
+            )
         if self.capability is not None:
             _req_str(self.capability, "LedgerRecord.capability")
         if isinstance(self.cited_weights, str | bytes) or not isinstance(
@@ -169,7 +278,7 @@ class LedgerRecord:
         for idx, w in enumerate(self.cited_weights):
             weights.append(_req_str(w, f"LedgerRecord.cited_weights[{idx}]"))
 
-        object.__setattr__(self, "values", MappingProxyType(copied_vals))
+        object.__setattr__(self, "values", _freeze_json_value(copied_vals))
         object.__setattr__(self, "status", st)
         object.__setattr__(self, "capability_state", cap_state)
         object.__setattr__(self, "cited_weights", tuple(weights))
@@ -183,6 +292,7 @@ class LedgerRecord:
         exposure_label: str,
         capability_state: CapabilityState | None = None,
         capability: str | None = None,
+        registry: CapabilityRegistry | None = None,
     ) -> LedgerRecord:
         """Build a :class:`LedgerRecord` directly from a verified :class:`ArtifactClaim`."""
         if not isinstance(artifact_claim, ArtifactClaim):
@@ -190,27 +300,89 @@ class LedgerRecord:
                 f"artifact_claim must be ArtifactClaim, got {type(artifact_claim).__name__}",
                 code="claim.invalid",
             )
+        resolved_cap_state = _resolve_verified_capability_state(
+            capability, capability_state, registry
+        )
         # Reconstruct nested dict along artifact_claim.field_path
         parts = artifact_claim.field_path.split(".")
         nested: Any = artifact_claim.observed_value
         for part in reversed(parts):
             nested = {part: nested}
-        return cls(
-            record_id=record_id,
-            artifact_digest=artifact_claim.artifact_digest,
-            values=nested,
-            status=artifact_claim.claim.status,
-            exposure_label=exposure_label,
-            capability_state=capability_state,
-            capability=capability,
-            cited_weights=artifact_claim.cited_weights,
+        reset = _ALLOW_LEDGER_VERIFIED.set(_LEDGER_VERIFIED_TOKEN)
+        try:
+            return cls(
+                record_id=record_id,
+                artifact_digest=artifact_claim.artifact_digest,
+                values=nested,
+                status=artifact_claim.claim.status,
+                exposure_label=exposure_label,
+                capability_state=resolved_cap_state,
+                capability=capability,
+                cited_weights=artifact_claim.cited_weights,
+            )
+        finally:
+            _ALLOW_LEDGER_VERIFIED.reset(reset)
+
+    @classmethod
+    def from_verified_claim(
+        cls,
+        record_id: str,
+        claim: Claim | TwoLayerClaim,
+        *,
+        values: Mapping[str, Any],
+        exposure_label: str,
+        artifact_digest: str | None = None,
+        capability: str | None = None,
+        capability_state: CapabilityState | None = None,
+        registry: CapabilityRegistry | None = None,
+        cited_weights: Sequence[str] = (),
+    ) -> LedgerRecord:
+        """Build a :class:`LedgerRecord` from a verified ``Claim`` or ``TwoLayerClaim``."""
+        if isinstance(claim, Claim):
+            derived_status = claim.status
+            if artifact_digest is None:
+                raise ClaimError(
+                    "artifact_digest is required when building LedgerRecord from Claim",
+                    code="claim.invalid",
+                )
+            digest = artifact_digest
+        else:
+            from arah.claim.two_layer import TwoLayerClaim
+
+            if not isinstance(claim, TwoLayerClaim):
+                raise ClaimError(
+                    f"claim must be Claim or TwoLayerClaim, got {type(claim).__name__}",
+                    code="claim.invalid",
+                )
+            derived_status = claim.real_layer.status
+            digest = claim.canonical_digest() if artifact_digest is None else artifact_digest
+
+        resolved_cap_state = _resolve_verified_capability_state(
+            capability, capability_state, registry
         )
+        is_seq = isinstance(cited_weights, Sequence) and not isinstance(cited_weights, str | bytes)
+        reset = _ALLOW_LEDGER_VERIFIED.set(_LEDGER_VERIFIED_TOKEN)
+        try:
+            return cls(
+                record_id=record_id,
+                artifact_digest=digest,
+                values=values,
+                status=derived_status,
+                exposure_label=exposure_label,
+                capability_state=resolved_cap_state,
+                capability=capability,
+                cited_weights=(
+                    tuple(cited_weights) if is_seq else cited_weights  # type: ignore[arg-type]
+                ),
+            )
+        finally:
+            _ALLOW_LEDGER_VERIFIED.reset(reset)
 
     def to_json(self) -> dict[str, Any]:
         return {
             "record_id": self.record_id,
             "artifact_digest": self.artifact_digest,
-            "values": canonical_loads(canonical_dumps(dict(self.values))),
+            "values": canonical_loads(canonical_dumps(_thaw_json_value(self.values))),
             "status": self.status.value,
             "exposure_label": self.exposure_label,
             "capability_state": (
@@ -227,18 +399,27 @@ class LedgerRecord:
                 f"LedgerRecord JSON must have exact keys {sorted(_LEDGER_KEYS)}",
                 code="claim.invalid",
             )
+        raw_weights = data["cited_weights"]
+        if not isinstance(raw_weights, list):
+            raise ClaimError(
+                "LedgerRecord.cited_weights must be a list in JSON",
+                code="claim.invalid",
+            )
         st: Status = _enum(Status, data["status"], "LedgerRecord.status")
         if st in (Status.checked, Status.formal):
             st = Status.heuristic
+        cap_state = _coerce_cap_state(data["capability_state"], "LedgerRecord.capability_state")
+        if cap_state is not None and cap_state.rank >= CapabilityState.dev_validated.rank:
+            cap_state = CapabilityState.implemented_unvalidated
         return cls(
             record_id=data["record_id"],
             artifact_digest=data["artifact_digest"],
             values=data["values"],
             status=st,
             exposure_label=data["exposure_label"],
-            capability_state=data["capability_state"],
+            capability_state=cap_state,
             capability=data["capability"],
-            cited_weights=tuple(data["cited_weights"]),
+            cited_weights=tuple(raw_weights),
         )
 
 
@@ -267,12 +448,16 @@ def _disclosure_present(value: Any) -> bool:
         return value is True
     if isinstance(value, str):
         return bool(value.strip())
+    if isinstance(value, bytes | bytearray):
+        return False
     if isinstance(value, float):
         return math.isfinite(value)
     if isinstance(value, int):
         return True
-    if isinstance(value, Mapping | Sequence):
-        return len(value) > 0
+    if isinstance(value, Mapping):
+        return any(_disclosure_present(v) for v in value.values())
+    if isinstance(value, Sequence):
+        return any(_disclosure_present(v) for v in value)
     return False
 
 
@@ -319,7 +504,9 @@ class RenderedReport:
     def to_json(self) -> dict[str, Any]:
         return {
             "text": self.text,
-            "rendered_bindings": canonical_loads(canonical_dumps(dict(self.rendered_bindings))),
+            "rendered_bindings": canonical_loads(
+                canonical_dumps(_thaw_json_value(self.rendered_bindings))
+            ),
             "cited_record_ids": list(self.cited_record_ids),
             "report_digest": self.report_digest,
             "wsp12": None if self.wsp12 is None else self.wsp12.to_json(),
@@ -333,7 +520,7 @@ def _format_bound_value(value: Any) -> str:
         return f"{value:g}"
     if isinstance(value, int | str):
         return str(value)
-    return canonical_dumps(value)
+    return canonical_dumps(_thaw_json_value(value))
 
 
 class ReportGuard:
@@ -345,6 +532,7 @@ class ReportGuard:
         *,
         registry: CapabilityRegistry | None = None,
         reach_report: ReachReport | None = None,
+        aliases: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         if isinstance(records, str | bytes) or not isinstance(records, Sequence):
             raise ClaimError(
@@ -364,6 +552,7 @@ class ReportGuard:
                     f"reach_report must be ReachReport or None, got {type(reach_report).__name__}",
                     code="claim.invalid",
                 )
+        self._aliases = _validate_aliases(aliases)
         self._records: dict[str, LedgerRecord] = {}
         self._registry = registry
         self._reach_report = reach_report
@@ -413,7 +602,7 @@ class ReportGuard:
                 code="claim.report_overstated",
             )
         if self._reach_report is not None:
-            never_read = set(self._reach_report.never_read)
+            never_read = _expanded_never_read(self._reach_report, self._aliases)
             for w in rec.cited_weights:
                 if w in never_read:
                     raise ClaimError(
@@ -429,14 +618,9 @@ class ReportGuard:
                 code="claim.report_missing_record",
                 path=f"{record_id}.{field_path}",
             ) from None
-        if isinstance(val, float) and not math.isfinite(val):
-            raise ClaimError(
-                f"record {record_id!r} field {field_path!r} is non-finite ({val!r})",
-                code="claim.nonfinite",
-                path=f"{record_id}.{field_path}",
-            )
+        _assert_finite_json_value(val, f"{record_id}.{field_path}")
         binding_key = f"{record_id}.{field_path}"
-        bindings[binding_key] = val
+        bindings[binding_key] = _thaw_json_value(val)
         if record_id not in cited_order:
             cited_order.append(record_id)
         return _format_bound_value(val)
@@ -452,40 +636,31 @@ class ReportGuard:
             )
 
     def _effective_capability_state(self, rec: LedgerRecord) -> CapabilityState | None:
-        """Return live verified capability state for ``rec``, respecting registry decay."""
+        """Return live verified capability state for ``rec``, respecting registry decay.
+
+        A record with ``capability=None`` NEVER inherits unrelated capability states from
+        ``self._registry``.
+        """
         rec_state = rec.capability_state
+        if rec.capability is None:
+            return rec_state
         if self._registry is None:
             return rec_state
-        if rec.capability is not None:
-            if rec.capability not in self._registry:
-                return None
-            entry = self._registry.get(rec.capability)
-            if entry.loaded_unverified or entry.decayed_from is not None:
-                return CapabilityState.implemented_unvalidated
-            if rec_state is None:
-                return entry.state
-            return entry.state if entry.state.rank <= rec_state.rank else rec_state
-        # No explicit capability name on record: consult registry as global gate
-        if self._registry.loaded_unverified:
+        if rec.capability not in self._registry:
             return None
-        verified_states = [
-            e.state
-            for e in self._registry.entries.values()
-            if not e.loaded_unverified and e.decayed_from is None
-        ]
-        if not verified_states:
-            return None
-        best = max(verified_states, key=lambda s: s.rank)
+        entry = self._registry.get(rec.capability)
+        if entry.loaded_unverified or entry.decayed_from is not None:
+            return CapabilityState.implemented_unvalidated
         if rec_state is None:
-            return best
-        return best if best.rank <= rec_state.rank else rec_state
+            return entry.state
+        return entry.state if entry.state.rank <= rec_state.rank else rec_state
 
     def _audit_overstatement(self, full_prose: str, cited_records: Sequence[LedgerRecord]) -> None:
         if _KW_FORMAL_RE.search(full_prose) and (
             not cited_records or any(r.status is not Status.formal for r in cited_records)
         ):
             raise ClaimError(
-                "report claims 'formal' but cited records are not all Status.formal",
+                "report claims 'formal'/'proven' but cited records are not all Status.formal",
                 code="claim.report_overstated",
             )
 
@@ -501,7 +676,7 @@ class ReportGuard:
         if _KW_SEALED_HOLDOUT_RE.search(full_prose) and (
             not cited_records
             or any(
-                r.exposure_label.strip().lower() not in _SEALED_HOLDOUT_LABELS
+                _normalize_exposure_label(r.exposure_label) not in _SEALED_HOLDOUT_LABELS
                 for r in cited_records
             )
         ):
@@ -512,7 +687,10 @@ class ReportGuard:
 
         if _KW_HELD_OUT_RE.search(full_prose) and (
             not cited_records
-            or any(r.exposure_label.strip().lower() not in _HELD_OUT_LABELS for r in cited_records)
+            or any(
+                _normalize_exposure_label(r.exposure_label) not in _HELD_OUT_LABELS
+                for r in cited_records
+            )
         ):
             raise ClaimError(
                 "report claims 'held-out' but cited records have non-held-out exposure labels",
@@ -525,36 +703,29 @@ class ReportGuard:
         if _KW_COMPETITIVE_RE.search(full_prose):
             self._check_capability_claim("competitive", CapabilityState.competitive, cited_records)
 
+        if _KW_INDEPENDENTLY_VALIDATED_RE.search(full_prose):
+            self._check_capability_claim(
+                "independently validated",
+                CapabilityState.independently_validated,
+                cited_records,
+            )
+
     def _check_capability_claim(
         self,
         keyword: str,
         required: CapabilityState,
         cited_records: Sequence[LedgerRecord],
     ) -> None:
-        if cited_records:
-            states = [self._effective_capability_state(r) for r in cited_records]
-            if any(s is None or s.rank < required.rank for s in states):
-                raise ClaimError(
-                    f"report claims {keyword!r} but effective capability state is below "
-                    f"{required.value!r} (or decayed/unverified)",
-                    code="claim.report_overstated",
-                )
-            return
-        # No cited records: check registry if present, else refuse
-        if self._registry is None or self._registry.loaded_unverified:
+        if not cited_records:
             raise ClaimError(
-                f"report claims {keyword!r} with no verified capability evidence",
+                f"report claims {keyword!r} with no cited capability-bound records",
                 code="claim.report_overstated",
             )
-        verified_states = [
-            e.state
-            for e in self._registry.entries.values()
-            if not e.loaded_unverified and e.decayed_from is None
-        ]
-        if not verified_states or max(s.rank for s in verified_states) < required.rank:
+        states = [self._effective_capability_state(r) for r in cited_records]
+        if any(s is None or s.rank < required.rank for s in states):
             raise ClaimError(
-                f"report claims {keyword!r} but no verified registry capability reaches "
-                f"{required.value!r}",
+                f"report claims {keyword!r} but effective capability state is below "
+                f"{required.value!r} (or decayed/unverified)",
                 code="claim.report_overstated",
             )
 
@@ -638,7 +809,7 @@ class ReportGuard:
         )
         return RenderedReport(
             text=rendered_text,
-            rendered_bindings=MappingProxyType(bindings),
+            rendered_bindings=_freeze_json_value(bindings),
             cited_record_ids=tuple(cited_order),
             report_digest=report_digest,
             wsp12=audit,
