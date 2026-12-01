@@ -262,3 +262,20 @@ class RunnerError(ArahError):
     violated protocol invariants (codes ``run.*``)."""
 
     default_code = "run.error"
+
+
+# --- Benchmarks & hardware targets (BENCH / TGT) ---
+
+
+class BenchError(ArahError):
+    """A benchmark task, scorecard, or external WSP adapter failed or received invalid
+    inputs (codes ``bench.*``)."""
+
+    default_code = "bench.error"
+
+
+class TargetError(ArahError):
+    """A hardware target profile, roofline model, DAG live-buffer schedule, or
+    step-aware precision plan failed or received invalid inputs (codes ``tgt.*``)."""
+
+    default_code = "tgt.error"
