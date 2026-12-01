@@ -279,3 +279,30 @@ class TargetError(ArahError):
     step-aware precision plan failed or received invalid inputs (codes ``tgt.*``)."""
 
     default_code = "tgt.error"
+
+
+# --- Architecture search, cross-model transfer & compiled sources (ARCH / XFER / SRC) ---
+
+
+class ArchError(ArahError):
+    """An architecture specification, typed structural mutation, attention-geometry
+    diagnostic, shortcut router, or matched-capacity shootout failed or received
+    invalid inputs (codes ``arch.*``)."""
+
+    default_code = "arch.error"
+
+
+class XferError(ArahError):
+    """A cross-model geometry audit, Procrustes/causal-interface alignment,
+    null-space weight imprint, or residual rotation failed or received invalid
+    inputs (codes ``xfer.*``)."""
+
+    default_code = "xfer.error"
+
+
+class SourceError(ArahError):
+    """A compiled/decompiled circuit, CEGIS loop, repair-procedure library,
+    automated authoring driver, or MCP server call failed or received invalid
+    inputs (codes ``src.*``)."""
+
+    default_code = "src.error"
