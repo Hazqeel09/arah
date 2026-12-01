@@ -1167,3 +1167,97 @@ class TestAdversarialRegressions:
                 with pytest.raises(EvalError) as exc:
                     call(bad_arr)
                 assert exc.value.code == "eval.invalid"
+
+    def test_e_closure_round2_subnormal_overflow_and_zero_threshold_consistency(self) -> None:
+        # MEDIUM #1: No subnormal precision loss when max_e is huge and alpha is near 1
+        a_near1 = math.nextafter(1.0, 0.0)
+        res_pair = e_closure([1e308, 0.9999999999999999], alpha=a_near1)
+        assert res_pair.rejected_indices == (0,)
+        assert math.isfinite(res_pair.threshold)
+        _roundtrip_canonical(res_pair)
+
+        es_triple = [1e308, 1.0, 2.0]
+        res_triple = e_closure(es_triple, alpha=a_near1)
+        ctrl_triple = OnlineEController(alpha=a_near1)
+        ctrl_triple.update_many(es_triple)
+        assert res_triple.rejected_indices == (0, 2)
+        assert res_triple.rejected_indices == ctrl_triple.closure_rejected_indices()
+        _roundtrip_canonical(res_triple)
+
+        # MEDIUM #2: Tiny max_e must not downscale scale < 1 and overflow threshold to inf
+        # Threshold formula is (u_count + 1) / alpha - u_sum (2/alpha when u_count == 1).
+        res_tiny1 = e_closure([1e-308], alpha=0.05)
+        assert res_tiny1.rejected_indices == ()
+        assert math.isfinite(res_tiny1.threshold)
+        assert res_tiny1.threshold == pytest.approx(40.0, rel=1e-12)
+        assert res_tiny1.threshold == e_closure([0.0], alpha=0.05).threshold
+        _roundtrip_canonical(res_tiny1)
+
+        res_tiny2 = e_closure([1e-300], alpha=1e-10)
+        assert res_tiny2.rejected_indices == ()
+        assert math.isfinite(res_tiny2.threshold)
+        assert res_tiny2.threshold == pytest.approx(2e10, rel=1e-12)
+        assert res_tiny2.threshold == e_closure([0.0], alpha=1e-10).threshold
+        _roundtrip_canonical(res_tiny2)
+
+        # Single-hypothesis above-threshold exactness (u_count == 0 -> threshold == 1 / alpha)
+        assert e_closure([20.0], alpha=0.05).threshold == pytest.approx(20.0, rel=1e-12)
+        assert e_closure([1e10], alpha=1e-10).threshold == pytest.approx(1e10, rel=1e-12)
+
+        # LOW #6a: All-zeros fast-path threshold matches general path (k_total + 1) / alpha
+        res_zeros = e_closure([0.0, 0.0], alpha=0.05)
+        res_near_zeros = e_closure([0.0, 1e-15], alpha=0.05)
+        assert res_zeros.threshold == pytest.approx(60.0, rel=1e-12)
+        assert res_zeros.threshold == pytest.approx(res_near_zeros.threshold, rel=1e-12)
+        _roundtrip_canonical(res_zeros)
+
+    def test_certification_sample_size_ultra_small_alpha_rate_separation(self) -> None:
+        # LOW #3: alpha <= 1e-162 where (a/(1-a))^2 underflows to 0 before scaling by n_min
+        for tiny_alpha in (1e-200, 1e-300):
+            cert = certification_sample_size(tiny_alpha, 0.05)
+            assert cert.rate_separation_holds is True
+            assert cert.n_min * math.log1p(-tiny_alpha) <= math.log(0.05)
+            assert math.isfinite(cert.bretagnolle_huber_kl_floor)
+            _roundtrip_canonical(cert)
+
+    @pytest.mark.parametrize("method", ["e-gai", "e-lond", "e-lord"])
+    def test_online_controller_rejects_alpha_t_above_one(self, method: str) -> None:
+        # LOW #4: Reject custom alpha_t > 1.0 even when wealth or harmonic capacity > 1.0
+        ctrl_fresh = OnlineEController(alpha=0.8, w0=0.4, method=method)
+        with pytest.raises(EvalError) as exc:
+            ctrl_fresh.step(1.0, alpha_t=1.01)
+        assert exc.value.code == "eval.invalid"
+
+        ctrl = OnlineEController(alpha=0.8, w0=0.4, method=method)
+        # Trigger rejections so wealth > 1.0 (e-lord) or (R+1)*wealth > 1.0 (e-gai/e-lond)
+        for _ in range(4):
+            res = ctrl.step(100.0, alpha_t=0.05)
+            assert res.rejected is True
+        if method == "e-lord":
+            assert ctrl.wealth > 1.0
+        else:
+            assert (ctrl.n_rejections + 1) * ctrl.wealth > 1.0
+
+        with pytest.raises(EvalError) as exc:
+            ctrl.step(10.0, alpha_t=1.05)
+        assert exc.value.code == "eval.invalid"
+
+    @pytest.mark.parametrize("method", ["e-gai", "e-lond"])
+    def test_online_controller_wealth_no_ulp_absorption_stall(self, method: str) -> None:
+        # LOW #5: Repeated sub-half-ULP alpha_t steps must still deplete _wealth via Neumaier sum
+        ctrl = OnlineEController(alpha=0.05, method=method)
+        n_steps = 10_000
+        tiny_alpha = 3e-18
+        for _ in range(n_steps):
+            ctrl.step(0.0, alpha_t=tiny_alpha)
+        expected_spent = n_steps * tiny_alpha
+        assert ctrl.harmonic_alpha_spent == pytest.approx(expected_spent, rel=1e-12)
+        assert ctrl.wealth < ctrl.w0
+        assert ctrl.wealth == pytest.approx(ctrl.w0 - expected_spent, rel=0.0, abs=1e-17)
+        assert ctrl.invariant_holds is True
+
+    def test_combine_evalues_mixture_ignores_zero_weight_extreme_evalues(self) -> None:
+        # LOW #6b: Zero-weight 1e308 must not distort scaling or cause 0*inf NaN for 1e-308
+        assert combine_evalues_mixture([1e308, 1e-308], weights=[0.0, 1.0]) == 1e-308
+        assert combine_evalues_mixture([1e-308, 1e308], weights=[1.0, 0.0]) == 1e-308
+        assert combine_evalues_mixture([1e308, 0.0], weights=[0.0, 1.0]) == 0.0

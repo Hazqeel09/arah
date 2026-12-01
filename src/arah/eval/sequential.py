@@ -483,8 +483,8 @@ def combine_evalues_mixture(
     """
     es = _float_sequence(e_values, "e_values", non_empty=True, non_negative=True)
     k = len(es)
-    max_e = max(es)
     if weights is None:
+        max_e = max(es)
         if max_e == 0.0:
             return 0.0
         scale = _pow2_scale(max_e)
@@ -498,13 +498,17 @@ def combine_evalues_mixture(
             f"convex mixture weights must sum to 1.0 (got {w_sum!r})",
             hint="normalize weights so sum(weights) == 1 before combining e-values",
         )
+    active = [(w, e) for w, e in zip(ws, es, strict=True) if w > 0.0]
+    if not active:
+        return 0.0
+    max_e = max(e for _, e in active)
     if max_e == 0.0:
         return 0.0
     scale = _pow2_scale(max_e)
     return (
         min(
             sys.float_info.max,
-            math.fsum(w * (e / scale) for w, e in zip(ws, es, strict=True)) * scale,
+            math.fsum(w * (e / scale) for w, e in active) * scale,
         )
         + 0.0
     )
@@ -753,18 +757,22 @@ def e_closure(e_values: Sequence[float], alpha: float = 0.05) -> EClosureResult:
     k_total = len(es)
     max_e = max(es)
     if max_e == 0.0:
+        inv_a = 1.0 / a
+        thresh = ((k_total + 1) * inv_a) + 0.0 if math.isfinite(inv_a) else math.inf
         return EClosureResult(
             closed_e_values=tuple(0.0 for _ in range(k_total)),
             rejected_indices=(),
             n_hypotheses=k_total,
             alpha=a,
-            threshold=(k_total / a) + 0.0,
+            threshold=thresh,
             fwer_bound=a,
             dependence="arbitrary",
         )
 
-    # Power-of-2 rescaling keeps scaled values in [0, 2) with exact mantissas and zero overflow
-    scale = _pow2_scale(max_e)
+    # Downscale only when max_e > 2**512 (keeping 1 <= scale <= 2**512) so 1/scale >= 2**-512
+    # stays normal with full 53-bit precision and max_e/scale <= 2**512 never overflows prefix sums.
+    _, exp = math.frexp(max_e)
+    scale = math.ldexp(1.0, max(0, exp - 512))
     order = sorted(range(k_total), key=lambda idx: (es[idx], idx))
     sorted_scaled = [es[idx] / scale for idx in order]
     prefix_scaled = [0.0] * (k_total + 1)
@@ -988,6 +996,8 @@ class OnlineEController:
                 spend = self.next_alpha()
             else:
                 spend = _nonneg_float(alpha_t, "alpha_t")
+                if spend > 1.0:
+                    raise _invalid(f"alpha_t ({spend}) must be <= 1.0")
                 if spend > self._wealth + 1e-15:
                     raise _invalid(
                         f"alpha_t ({spend}) exceeds current available wealth ({self._wealth})",
@@ -1003,6 +1013,8 @@ class OnlineEController:
                     self._gai_gamma_used = min(1.0, self._gai_gamma_used + g_k)
             else:
                 spend = _nonneg_float(alpha_t, "alpha_t")
+                if spend > 1.0:
+                    raise _invalid(f"alpha_t ({spend}) must be <= 1.0")
                 if spend / r_mult > self._wealth + 1e-15:
                     raise _invalid(
                         f"alpha_t ({spend}) exceeds current harmonic capacity "
@@ -1019,9 +1031,12 @@ class OnlineEController:
         threshold = (1.0 / spend) if spend > 0.0 else math.inf
         rejected = spend > 0.0 and e_val >= threshold
 
-        self._wealth = max(0.0, self._wealth - wealth_deduct)
         self._add_spent(spend)
         self._add_harmonic_spent(harmonic_cost)
+        if self._method == "e-lord":
+            self._wealth = max(0.0, self._wealth - wealth_deduct)
+        else:
+            self._wealth = max(0.0, self._w0 - self.harmonic_alpha_spent)
 
         payout = 0.0
         if rejected:
@@ -1656,11 +1671,13 @@ def certification_sample_size(alpha: float, delta: float) -> CertificationPower:
         log_1m2a = math.log1p(-2.0 * a)
         doubled_tail = math.exp(n_min * log_1m2a) + 0.0
         # Exact log-space rate separation: n_min * log(1 - 2a) < 2 * log(d), using the exact
-        # algebraic excess log((1 - 2a)/(1 - a)^2) = log1p(-(a/(1-a))^2) when 2a^2 < ULP(2a)
-        log_excess = math.log1p(-((a / (1.0 - a)) ** 2))
+        # algebraic excess log((1 - 2a)/(1 - a)^2) = log1p(-(a/(1-a))^2) without squaring r
+        # before scaling by n_min when a <= 1e-162.
+        r = a / (1.0 - a)
+        r_sq = r * r
+        n_log_excess = n_min * math.log1p(-r_sq) if r_sq > 0.0 else -(n_min * r) * r
         rate_sep = (n_min * log_1m2a) < (2.0 * log_d) or (
-            n_min * log_1ma <= log_d
-            and (2.0 * (n_min * log_1ma - log_d) + n_min * log_excess) < 0.0
+            n_min * log_1ma <= log_d and (2.0 * (n_min * log_1ma - log_d) + n_log_excess) < 0.0
         )
         kl_double = _binary_kl(a, 2.0 * a)
         if d < 0.5 and kl_double > 0.0:
