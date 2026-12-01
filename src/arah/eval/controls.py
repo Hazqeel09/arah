@@ -47,6 +47,7 @@ ControlVerdict = Literal["beat_controls", "no_fix_found", "not_significant", "in
 
 _CONTROL_INVALID = "eval.control_invalid"
 _MAX_SEED = (1 << 63) - 1
+_MEAN_DOWNSCALE_THRESHOLD = math.ldexp(1.0, 512)
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -54,12 +55,6 @@ _MAX_SEED = (1 << 63) - 1
 
 def _canonical_zero(x: float) -> float:
     return 0.0 if x == 0.0 else x
-
-
-def _pow2_scale(max_abs: float) -> float:
-    _, exp = math.frexp(max_abs)
-    clamped = max(-1022, min(1023, exp - 1))
-    return math.ldexp(1.0, clamped)
 
 
 def _finite_float(value: object, name: str) -> float:
@@ -123,8 +118,11 @@ def _exact_mean(xs: Sequence[float]) -> float:
     max_abs = max(abs(x) for x in xs)
     if max_abs == 0.0:
         return 0.0
-    scale = _pow2_scale(max_abs)
-    return _canonical_zero((math.fsum(x / scale for x in xs) / len(xs)) * scale)
+    if max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+        _, exp = math.frexp(max_abs)
+        scale = math.ldexp(1.0, max(0, exp - 512))
+        return _canonical_zero((math.fsum(x / scale for x in xs) / len(xs)) * scale)
+    return _canonical_zero(math.fsum(xs) / len(xs))
 
 
 def _normalize_control_scores(
@@ -139,13 +137,14 @@ def _normalize_control_scores(
                 "matched_control_scores must contain at least one control arm",
                 code=_CONTROL_INVALID,
             )
-        out: dict[str, list[float]] = {}
-        for k in sorted(matched_control_scores):
-            if not isinstance(k, str) or not k:
+        for raw_k in matched_control_scores:
+            if not isinstance(raw_k, str) or not raw_k.strip():
                 raise EvalError(
-                    f"matched_control_scores keys must be non-empty str, got {k!r}",
+                    f"matched_control_scores keys must be non-empty str, got {raw_k!r}",
                     code=_CONTROL_INVALID,
                 )
+        out: dict[str, list[float]] = {}
+        for k in sorted(matched_control_scores):
             seq = _float_sequence(matched_control_scores[k], f"matched_control_scores[{k!r}]")
             if len(seq) != expected_len:
                 raise EvalError(
@@ -276,9 +275,11 @@ def matched_random_overlay(
             code=_CONTROL_INVALID,
         )
 
-    src_norm = float(torch.linalg.vector_norm(src).item())
-    if src_norm == 0.0:
+    max_abs = float(src.abs().max().item())
+    if max_abs == 0.0:
         return torch.zeros(src.shape, dtype=tensor.dtype, device=tensor.device)
+
+    scaled_norm = float(torch.linalg.vector_norm(src / max_abs).item())
 
     gen = torch.Generator(device="cpu")
     gen.manual_seed(_derive_seed(s, f"overlay:{tuple(src.shape)}"))
@@ -289,13 +290,24 @@ def matched_random_overlay(
         while z_norm == 0.0:
             z = torch.randn(src.shape, generator=gen, dtype=torch.float64)
             z_norm = float(torch.linalg.vector_norm(z).item())
-        out = z * (src_norm / z_norm)
+        out = ((z / z_norm) * scaled_norm) * max_abs
     else:
-        rms = src_norm / math.sqrt(float(src.numel()))
+        scaled_rms = scaled_norm / math.sqrt(float(src.numel()))
         z = torch.randn(src.shape, generator=gen, dtype=torch.float64)
-        out = z * rms
+        out = (z * scaled_rms) * max_abs
 
-    return out.to(device=tensor.device, dtype=tensor.dtype)
+    if not bool(torch.isfinite(out).all().item()):
+        raise EvalError(
+            f"matched random overlay overflowed float64 for dtype {tensor.dtype}",
+            code=_CONTROL_INVALID,
+        )
+    out_cast = out.to(device=tensor.device, dtype=tensor.dtype)
+    if not bool(torch.isfinite(out_cast).all().item()):
+        raise EvalError(
+            f"matched random overlay overflowed target dtype {tensor.dtype}",
+            code=_CONTROL_INVALID,
+        )
+    return out_cast
 
 
 def whole_model_controls(model: nn.Module, *, seed: int = 0) -> dict[str, nn.Module]:
@@ -309,7 +321,9 @@ def whole_model_controls(model: nn.Module, *, seed: int = 0) -> dict[str, nn.Mod
     s = _check_seed(seed)
 
     for name, param in model.named_parameters():
-        if param.is_floating_point() and not bool(torch.isfinite(param.detach()).all().item()):
+        if (param.is_floating_point() or param.is_complex()) and not bool(
+            torch.isfinite(param.detach()).all().item()
+        ):
             raise EvalError(
                 f"model parameter {name!r} contains non-finite values (NaN or Inf)",
                 code=_CONTROL_INVALID,
@@ -321,10 +335,18 @@ def whole_model_controls(model: nn.Module, *, seed: int = 0) -> dict[str, nn.Mod
 
     with torch.no_grad():
         for idx, (name, param) in enumerate(random_model.named_parameters()):
-            if param.is_floating_point() and param.numel() > 0:
+            if param.numel() == 0:
+                continue
+            if param.is_floating_point():
                 p_seed = _derive_seed(s, f"random:{idx}:{name}")
                 overlay = matched_random_overlay(param.data, seed=p_seed, preserve_norm=True)
                 param.data.copy_(overlay)
+            elif param.is_complex():
+                p_seed = _derive_seed(s, f"random:{idx}:{name}")
+                real_view = torch.view_as_real(param.detach())
+                overlay_real = matched_random_overlay(real_view, seed=p_seed, preserve_norm=True)
+                overlay_complex = torch.view_as_complex(overlay_real.contiguous())
+                param.data.copy_(overlay_complex)
 
         for idx, (name, param) in enumerate(shuffled_model.named_parameters()):
             if param.numel() > 1:
@@ -516,7 +538,9 @@ def evaluate_edit_against_controls(
         ctrl_max_es.append(_finite_e_for_bonferroni(eproc_c.max_e_value))
 
     bonf = e_bonferroni(ctrl_max_es, alpha=a)
-    beats_all_ctrl = bonf.n_rejected == len(controls)
+    beats_all_ctrl = (bonf.n_rejected == len(controls)) and all(
+        g > 0.0 for g in ctrl_gains.values()
+    )
 
     marg_inf: float | None = None
     inf_eproc: EProcessResult | None = None

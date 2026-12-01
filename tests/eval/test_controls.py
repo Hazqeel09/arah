@@ -95,6 +95,39 @@ class TestMatchedRandomOverlay:
         with pytest.raises(EvalError):
             matched_random_overlay(torch.tensor([1.0, 2.0]), seed=10**400)
 
+    def test_extreme_scales_subnormals_and_post_cast_overflow_guard(self) -> None:
+        # 1e308 float64 (2-element): norm sqrt(2)*1e308 fits in float64 -> finite & exact norm
+        t_big64 = torch.tensor([1e308, 1e308], dtype=torch.float64)
+        out_big64 = matched_random_overlay(t_big64, seed=42, preserve_norm=True)
+        assert torch.isfinite(out_big64).all()
+        assert float(torch.linalg.vector_norm(out_big64 / 1e308).item()) == pytest.approx(
+            math.sqrt(2.0), rel=1e-12
+        )
+
+        # 1e-320 float64 subnormals: must NOT underflow to all zeros
+        t_sub = torch.tensor([1e-320, -1e-320, 1e-320], dtype=torch.float64)
+        out_sub = matched_random_overlay(t_sub, seed=7, preserve_norm=True)
+        assert torch.isfinite(out_sub).all()
+        assert torch.count_nonzero(out_sub).item() > 0
+        scale_sub = float(t_sub.abs().max().item())
+        assert float(torch.linalg.vector_norm(out_sub / scale_sub).item()) == pytest.approx(
+            math.sqrt(3.0), rel=1e-2
+        )
+        out_sub_rms = matched_random_overlay(t_sub, seed=7, preserve_norm=False)
+        assert torch.isfinite(out_sub_rms).all()
+        assert torch.count_nonzero(out_sub_rms).item() > 0
+
+        # Huge float64, float32 (3e38), and float16 (50000) where random spike exceeds dtype max
+        # must raise EvalError(code='eval.control_invalid') instead of returning Inf/NaN
+        for huge in (
+            torch.full((100,), 1e308, dtype=torch.float64),
+            torch.full((100,), 3e38, dtype=torch.float32),
+            torch.full((100,), 50000.0, dtype=torch.float16),
+        ):
+            with pytest.raises(EvalError) as exc:
+                matched_random_overlay(huge, seed=0, preserve_norm=True)
+            assert exc.value.code == "eval.control_invalid"
+
 
 class TestWholeModelControls:
     def test_random_shuffled_zeroed_without_mutating_source(self) -> None:
@@ -138,6 +171,54 @@ class TestWholeModelControls:
             whole_model_controls("not-a-model")  # type: ignore[arg-type]
         with pytest.raises(EvalError):
             whole_model_controls(nn.Linear(2, 2), seed=False)  # type: ignore[arg-type]
+
+    def test_whole_model_controls_handles_complex_parameters(self) -> None:
+        class _ComplexModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w_c64 = nn.Parameter(
+                    torch.tensor([1.0 + 2.0j, -3.0 + 0.5j, 0.25 - 1.5j, 2.0 + 1.0j])
+                )
+                self.w_c128 = nn.Parameter(
+                    torch.tensor([0.5 - 0.5j, 1.5 + 2.5j], dtype=torch.complex128)
+                )
+
+        model = _ComplexModel()
+        snap = {k: v.detach().clone() for k, v in model.named_parameters()}
+        ctrls = whole_model_controls(model, seed=19)
+
+        # Source untouched
+        for k, p in model.named_parameters():
+            assert torch.equal(p.detach(), snap[k])
+
+        # Random control generates matched complex weights (never leaves them unchanged)
+        for k, p in ctrls["random"].named_parameters():
+            assert p.dtype == snap[k].dtype
+            assert p.shape == snap[k].shape
+            assert torch.isfinite(p).all()
+            assert not torch.equal(p, snap[k])
+            assert float(torch.linalg.vector_norm(p).item()) == pytest.approx(
+                float(torch.linalg.vector_norm(snap[k]).item()), rel=1e-5
+            )
+
+        # Zeroed control zeroes complex parameters
+        for p in ctrls["zeroed"].parameters():
+            assert torch.count_nonzero(p).item() == 0
+
+        # Non-finite complex parameter (NaN or Inf) is refused cleanly
+        bad_model = _ComplexModel()
+        with torch.no_grad():
+            bad_model.w_c64[0] = complex(math.nan, 1.0)
+        with pytest.raises(EvalError) as exc:
+            whole_model_controls(bad_model, seed=0)
+        assert exc.value.code == "eval.control_invalid"
+
+        bad_inf = _ComplexModel()
+        with torch.no_grad():
+            bad_inf.w_c128[1] = complex(1.0, math.inf)
+        with pytest.raises(EvalError) as exc2:
+            whole_model_controls(bad_inf, seed=0)
+        assert exc2.value.code == "eval.control_invalid"
 
 
 class TestEvaluateEditAgainstControls:
@@ -269,6 +350,34 @@ class TestEvaluateEditAgainstControls:
         ctrl_mat = np.full((2, 60), 0.15, dtype=np.float64)
         res_2d = evaluate_edit_against_controls([0.1] * 60, [0.8] * 60, ctrl_mat)  # type: ignore[arg-type]
         assert res_2d.verdict == "beat_controls"
+
+    def test_mixed_type_control_keys_raise_eval_error_not_type_error(self) -> None:
+        with pytest.raises(EvalError) as exc:
+            evaluate_edit_against_controls(
+                [0.1, 0.2],
+                [0.5, 0.6],
+                {"random": [0.1, 0.2], 1: [0.1, 0.2]},  # type: ignore[dict-item]
+            )
+        assert exc.value.code == "eval.control_invalid"
+
+        with pytest.raises(EvalError) as exc_ws:
+            evaluate_edit_against_controls([0.1, 0.2], [0.5, 0.6], {"   ": [0.1, 0.2]})
+        assert exc_ws.value.code == "eval.control_invalid"
+
+    def test_beats_all_controls_false_when_mean_gain_nonpositive_despite_early_spike(self) -> None:
+        # Early positive prefix drives max_e_value above 1/alpha, but negative suffix drags
+        # final control mean gain <= 0: beats_all_controls MUST be False and verdict no_fix_found.
+        n_pos = 30
+        n_neg = 40
+        n = n_pos + n_neg
+        base = [0.0] * n
+        edit = [0.9] * n_pos + [-0.9] * n_neg
+        ctrl = [0.0] * n
+        res = evaluate_edit_against_controls(base, edit, {"ctrl": ctrl}, alpha=0.05)
+        assert res.control_bonferroni.n_rejected == 1
+        assert res.control_mean_gains["ctrl"] < 0.0
+        assert res.beats_all_controls is False
+        assert res.verdict == "no_fix_found"
 
 
 def test_controls_off_posix_import() -> None:

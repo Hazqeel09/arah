@@ -259,6 +259,90 @@ class TestSummarizePanel:
                 [0.1] * 4, [0.2] * 4, item_ids=other, exposure_ledger=led, dataset_ref=ref
             )
 
+    def test_dataset_ref_length_ledger_requirement_and_role_enforcement(self) -> None:
+        digests = [item_digest(f"ref-{i}".encode()) for i in range(6)]
+        eval_ref = DatasetRef.of("eval_set", "evaluation", digests)
+        holdout_ref = DatasetRef.of("holdout_set", "holdout", digests)
+        cal_ref = DatasetRef.of("cal_set", "calibration", digests)
+        sel_ref = DatasetRef.of("sel_set", "selection", digests)
+
+        # dataset_ref without exposure_ledger must be rejected
+        with pytest.raises(EvalError) as exc_no_ledger:
+            summarize_panel([0.2] * 6, [0.5] * 6, min_power_n=5, dataset_ref=eval_ref)
+        assert exc_no_ledger.value.code == "eval.invalid"
+
+        # dataset_ref length mismatch must be rejected even when item_ids is omitted
+        led_eval = ExposureLedger()
+        led_eval.register(eval_ref, digests)
+        with pytest.raises(EvalError) as exc_len:
+            summarize_panel(
+                [0.2] * 4, [0.5] * 4, min_power_n=2, exposure_ledger=led_eval, dataset_ref=eval_ref
+            )
+        assert exc_len.value.code == "eval.invalid"
+
+        # Evaluation and holdout roles allow generalization when unexposed
+        s_eval = summarize_panel(
+            [0.2] * 6, [0.5] * 6, min_power_n=5, exposure_ledger=led_eval, dataset_ref=eval_ref
+        )
+        assert s_eval.can_claim_generalization is True
+
+        led_holdout = ExposureLedger()
+        led_holdout.register(holdout_ref, digests)
+        s_holdout = summarize_panel(
+            [0.2] * 6,
+            [0.5] * 6,
+            min_power_n=5,
+            exposure_ledger=led_holdout,
+            dataset_ref=holdout_ref,
+        )
+        assert s_holdout.can_claim_generalization is True
+
+        # Calibration and selection roles NEVER allow generalization claims
+        for non_eval_ref in (cal_ref, sel_ref):
+            led = ExposureLedger()
+            led.register(non_eval_ref, digests)
+            s_non_eval = summarize_panel(
+                [0.2] * 6,
+                [0.5] * 6,
+                min_power_n=5,
+                exposure_ledger=led,
+                dataset_ref=non_eval_ref,
+            )
+            assert s_non_eval.can_claim_generalization is False
+
+            # Even without passing dataset_ref explicitly, registered non-eval panel blocks claim
+            s_by_ids = summarize_panel(
+                [0.2] * 6,
+                [0.5] * 6,
+                item_ids=digests,
+                min_power_n=5,
+                exposure_ledger=led,
+            )
+            assert s_by_ids.can_claim_generalization is False
+
+    def test_top_contributor_share_overflow_and_exact_mean_precision(self) -> None:
+        # Near-cancelling deltas that overflow top_contributor_share to inf must raise EvalError
+        with pytest.raises(EvalError) as exc:
+            summarize_panel([0.0, 1.0, 0.0], [1.0, 0.0, 1e-310], min_power_n=1)
+        assert exc.value.code == "eval.invalid"
+
+        # _exact_mean downscales only above 2**512, preserving small residuals
+        s1 = summarize_panel([0.0, 0.0, 0.0], [1e100, -1e100, 3e-100], min_power_n=1)
+        assert s1.mean_delta == pytest.approx(1e-100)
+        assert math.isfinite(s1.top_contributor_share)
+        canonical_dumps(s1.to_json())
+
+        # Above 2**512 (1e308), downscale by ldexp(1.0, exp - 512) still preserves 1e-100 residuals
+        s2 = summarize_panel([1e308, -1e308, 3e-100], [1e308, -1e308, 3e-100], min_power_n=1)
+        assert s2.mean_baseline == pytest.approx(1e-100)
+        assert s2.mean_candidate == pytest.approx(1e-100)
+        canonical_dumps(s2.to_json())
+
+        s3 = summarize_panel([0.0, 0.0, 0.0], [1e308, -1e308, 3e100], min_power_n=1)
+        assert s3.mean_delta == pytest.approx(1e100)
+        assert math.isfinite(s3.top_contributor_share)
+        canonical_dumps(s3.to_json())
+
 
 class TestSolvabilityAndBestOfK:
     def test_exact_decomposition_and_selector_bottleneck(self) -> None:
@@ -346,6 +430,63 @@ class TestSolvabilityAndBestOfK:
             summarize_solvability_and_capture([0.5], [0.8], [0.2], threshold=0.4)
         with pytest.raises(EvalError):
             summarize_solvability_and_capture([1.2], [0.8], [0.2], threshold=0.4, max_score=1.0)
+
+    def test_solvability_enforces_exact_bounds_and_checks_overflows(self) -> None:
+        # Exact barrier bounds with zero 1e-12 slack
+        with pytest.raises(EvalError) as exc1:
+            summarize_solvability_and_capture(
+                [1.0 + 5e-13], [0.5], [0.2], threshold=0.5, max_score=1.0
+            )
+        assert exc1.value.code == "eval.invalid"
+
+        with pytest.raises(EvalError) as exc2:
+            summarize_solvability_and_capture(
+                [0.5], [0.5 + 5e-13], [0.2], threshold=0.5, max_score=1.0
+            )
+        assert exc2.value.code == "eval.invalid"
+
+        with pytest.raises(EvalError) as exc3:
+            summarize_solvability_and_capture(
+                [0.5], [0.4], [0.5 + 5e-13], threshold=0.5, max_score=1.0
+            )
+        assert exc3.value.code == "eval.invalid"
+
+        # Overflow on oracle[i] - random[i]
+        with pytest.raises(EvalError) as exc_ov1:
+            summarize_solvability_and_capture(
+                [1e308], [0.0], [-1e308], threshold=0.0, max_score=1e308
+            )
+        assert exc_ov1.value.code == "eval.invalid"
+
+        # Overflow on per-item (selected[i] - random[i]) / spread_i
+        with pytest.raises(EvalError) as exc_ov2:
+            summarize_solvability_and_capture(
+                [1e-308], [-1e100], [0.0], threshold=0.0, max_score=1.0
+            )
+        assert exc_ov2.value.code == "eval.invalid"
+
+        # Overflow specifically on pooled (solv_s - solv_r) / solv_spread while per-item is finite
+        with pytest.raises(EvalError) as exc_ov3:
+            summarize_solvability_and_capture(
+                [1e-308, 0.0], [0.0, -1e100], [0.0, 0.0], threshold=0.0, max_score=1.0
+            )
+        assert exc_ov3.value.code == "eval.invalid"
+
+        # Overflow on 2.0 * scorer_eps
+        with pytest.raises(EvalError) as exc_ov4:
+            summarize_solvability_and_capture(
+                [0.9], [0.5], [0.2], threshold=0.5, max_score=1.0, scorer_eps=1e308
+            )
+        assert exc_ov4.value.code == "eval.invalid"
+
+    def test_best_of_k_sandwich_tiny_p_avoids_spurious_reciprocal_overflow(self) -> None:
+        # 1.0 / 5e-309 overflows float64, but -math.log(0.9) / 5e-309 is finite (~2.1e307)
+        sw = best_of_k_sample_sandwich(5e-309, 0.9)
+        assert math.isfinite(sw.lower)
+        assert math.isfinite(sw.k_star)
+        assert math.isfinite(sw.upper)
+        assert sw.lower <= sw.k_star <= sw.upper
+        canonical_dumps(sw.to_json())
 
     def test_worse_than_random_selector_reports_negative_capture(self) -> None:
         res = summarize_solvability_and_capture(
@@ -474,6 +615,50 @@ class TestSummarizeCalibration:
             summarize_calibration({"p": {"confidences": [True, False], "outcomes": [1, 0]}})
         with pytest.raises(EvalError):
             summarize_calibration({"p": {"confidences": [0.5, 0.5], "outcomes": [True, False]}})
+
+    def test_calibration_mixed_type_keys_and_sparse_ece_bins(self) -> None:
+        # Mixed-type keys in panels and nuisances must raise EvalError (never raw TypeError)
+        with pytest.raises(EvalError) as exc_p:
+            summarize_calibration(
+                {
+                    "a": {"confidences": [0.2, 0.8], "outcomes": [0, 1]},
+                    1: {"confidences": [0.2, 0.8], "outcomes": [0, 1]},  # type: ignore[dict-item]
+                }
+            )
+        assert exc_p.value.code == "eval.calibration_invalid"
+
+        with pytest.raises(EvalError) as exc_n:
+            summarize_calibration(
+                {
+                    "a": {
+                        "confidences": [0.2, 0.8],
+                        "outcomes": [0, 1],
+                        "nuisances": {"len": [1, 2], 1: [3, 4]},
+                    }
+                }
+            )
+        assert exc_n.value.code == "eval.calibration_invalid"
+
+        # Whitespace-only panel and nuisance keys rejected
+        with pytest.raises(EvalError):
+            summarize_calibration({"   ": {"confidences": [0.2, 0.8], "outcomes": [0, 1]}})
+        with pytest.raises(EvalError):
+            summarize_calibration(
+                {
+                    "a": {
+                        "confidences": [0.2, 0.8],
+                        "outcomes": [0, 1],
+                        "nuisances": {"   ": [1, 2]},
+                    }
+                }
+            )
+
+        # Sparse ECE handles maximum n_bins=1_000_000 in O(n) without O(n_bins) allocation
+        res = summarize_calibration(
+            {"p": {"confidences": [0.1, 0.9], "outcomes": [0, 1]}},
+            n_bins=1_000_000,
+        )
+        assert res.panels["p"].ece == pytest.approx(0.1)
 
 
 def test_panels_off_posix_import() -> None:

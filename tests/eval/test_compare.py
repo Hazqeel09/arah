@@ -200,6 +200,57 @@ class TestProtectedMetricRegistry:
             reg.register("custom_margin", lambda a, b: a + b)
         assert exc.value.code == "eval.protected_metric"
 
+    def test_case_and_whitespace_variants_cannot_bypass_protected_metrics(self) -> None:
+        reg = ProtectedMetricRegistry()
+        acc_digest = reg.digest_for("accuracy")
+        auroc_digest = reg.digest_for("auroc")
+
+        for variant in ("ACCURACY", " Accuracy ", "\taccuracy\n", "  AuRoC  "):
+            assert reg.is_registered(variant) is True
+            assert reg.is_protected(variant) is True
+        assert reg.is_registered("") is False
+        assert reg.is_registered("   ") is False
+        assert reg.is_protected("   ") is False
+        assert reg.is_protected(123) is False  # type: ignore[arg-type]
+
+        assert reg.digest_for("ACCURACY") == acc_digest
+        assert reg.digest_for(" Accuracy ") == acc_digest
+        assert reg.digest_for(" auroc ") == auroc_digest
+
+        for spoof in ("ACCURACY", " Accuracy ", " auroc ", "\tAUROC\t"):
+            with pytest.raises(ComparisonError) as exc_reg:
+                reg.register(spoof, lambda y, p: 0.0)
+            assert exc_reg.value.code == "eval.protected_metric"
+
+            with pytest.raises(ComparisonError) as exc_res:
+                reg.resolve_digest(spoof, _hex("spoof-impl"))
+            assert exc_res.value.code == "eval.protected_metric"
+
+        assert reg.resolve_digest(" Accuracy ", acc_digest) == acc_digest
+        assert reg.resolve_digest(" auroc ", auroc_digest) == auroc_digest
+
+        # Custom protected metric is also case/whitespace normalized
+        custom_d = reg.register(" Custom_Score ", lambda a, b: a + b, protected=True)
+        assert reg.is_protected("CUSTOM_SCORE") is True
+        assert reg.digest_for("custom_score") == custom_d
+        with pytest.raises(ComparisonError) as exc_custom:
+            reg.register("CUSTOM_SCORE", lambda a, b: a - b)
+        assert exc_custom.value.code == "eval.protected_metric"
+
+        # compare_arms cannot bypass protected registry with casing/whitespace spoofing
+        for spoof in ("ACCURACY", " Accuracy ", " auroc "):
+            a = _make_arm("a", metric_name=spoof, metric_impl_digest=_hex("spoof-impl"))
+            b = _make_arm("b", metric_name=spoof, metric_impl_digest=_hex("spoof-impl"))
+            with pytest.raises(ComparisonError) as exc_cmp:
+                compare_arms([a, b], registry=reg)
+            assert exc_cmp.value.code == "eval.protected_metric"
+
+        # Valid canonical digest works across case/whitespace variants and normalizes metric_name
+        a_ok = _make_arm("a", metric_name="accuracy", metric_impl_digest=acc_digest)
+        b_ok = _make_arm("b", metric_name=" Accuracy ", metric_impl_digest=acc_digest)
+        res = compare_arms([a_ok, b_ok], registry=reg)
+        assert res.metric_name == "accuracy"
+
 
 class TestPipelineRoles:
     def test_self_judging_detection_and_isolation(self) -> None:
@@ -220,6 +271,37 @@ class TestPipelineRoles:
         with pytest.raises(ComparisonError) as exc2:
             self_rerank.check_isolation()
         assert exc2.value.code == "eval.self_judging"
+
+    def test_whitespace_padded_self_judging_and_blank_strings_rejected(self) -> None:
+        padded_judge = PipelineRoles(generator="gen-1", judge=" gen-1 ")
+        assert padded_judge.self_judging is True
+        with pytest.raises(ComparisonError) as exc:
+            padded_judge.check_isolation()
+        assert exc.value.code == "eval.self_judging"
+
+        padded_reranker = PipelineRoles(generator=" gen-1 ", reranker="gen-1\t")
+        assert padded_reranker.self_judging is True
+        with pytest.raises(ComparisonError) as exc2:
+            padded_reranker.check_isolation()
+        assert exc2.value.code == "eval.self_judging"
+
+        a = _make_arm("a")
+        b = _make_arm("b", pipeline_roles=padded_judge)
+        with pytest.raises(ComparisonError) as exc3:
+            compare_arms([a, b])
+        assert exc3.value.code == "eval.self_judging"
+
+        # Whitespace-only strings rejected across all non-empty string validators
+        with pytest.raises(ComparisonError):
+            PipelineRoles(generator="   ")
+        with pytest.raises(ComparisonError):
+            _make_arm("   ")
+        with pytest.raises(ComparisonError):
+            _make_arm("a_cached", provenance="cached", cache_key="   \t")
+        with pytest.raises(ComparisonError):
+            _make_arm("a_metric", metric_name="  \n ")
+        with pytest.raises(ComparisonError):
+            ProtectedMetricRegistry().register("   ", lambda x: x)
 
 
 class TestCompareArms:
@@ -376,6 +458,66 @@ class TestCompareArms:
         with pytest.raises(ComparisonError) as exc_const:
             compare_arms([c, d], credit_factor="const")
         assert exc_const.value.code == "eval.compare_multifactor"
+
+    def test_mixed_type_mapping_keys_raise_comparison_error_not_type_error(self) -> None:
+        with pytest.raises(ComparisonError):
+            BenchmarkFreeze(
+                name="bench-bad-keys",
+                case_digests=(_hex("c1"),),
+                input_digests=(_hex("i1"),),
+                allowed_budgets={"a": 1, 2: 3},  # type: ignore[dict-item]
+                freeze_date="2026-12-01",
+                n_eff=10.0,
+                reuse_label="held-out",
+            )
+        with pytest.raises(ComparisonError):
+            BenchmarkFreeze(
+                name="bench-nested-bad-keys",
+                case_digests=(_hex("c1"),),
+                input_digests=(_hex("i1"),),
+                allowed_budgets={"nested": {"a": 1, 2: 3}},
+                freeze_date="2026-12-01",
+                n_eff=10.0,
+                reuse_label="held-out",
+            )
+        with pytest.raises(ComparisonError):
+            SeedRecord(
+                seed_source="src",
+                stage_seeds={"sample": 1, 2: 3},  # type: ignore[dict-item]
+                env_digest=_hex("env"),
+            )
+        with pytest.raises(ComparisonError):
+            _make_arm("bad_factors", factors={"a": 1, 2: 3})  # type: ignore[dict-item]
+
+    def test_factors_subset_cannot_hide_recorded_confounders(self) -> None:
+        a = _make_arm("a", (0.5, 0.5, 0.5), factors={"m": "m1", "prompt": "p1"})
+        b = _make_arm("b", (0.8, 0.8, 0.8), factors={"m": "m2", "prompt": "p2"})
+
+        res = compare_arms([a, b], factors=["m"])
+        assert res.varying_factors == ("m", "prompt")
+        assert res.single_factor_attributable is False
+        assert len(res.suggested_ablation_arms) >= 2
+
+        with pytest.raises(ComparisonError) as exc:
+            compare_arms([a, b], factors=["m"], credit_factor="m")
+        assert exc.value.code == "eval.compare_multifactor"
+        assert "prompt" in str(exc.value)
+
+        # Extra caller-supplied factor absent from all arms is recorded as constant
+        res_extra = compare_arms([a, b], factors=["m", "extra"])
+        assert res_extra.varying_factors == ("m", "prompt")
+        assert res_extra.constant_factors == ("extra",)
+
+    def test_exact_mean_extreme_cancellation_precision(self) -> None:
+        a = _make_arm("a", (0.0, 0.0, 0.0))
+        b = _make_arm("b", (1e100, -1e100, 3e-100))
+        res = compare_arms([a, b])
+        assert res.arm_means["b"] == pytest.approx(1e-100)
+        assert res.deltas_vs_first["b"] == pytest.approx(1e-100)
+
+        c = _make_arm("c", (1e308, -1e308, 3e-100))
+        res2 = compare_arms([a, c])
+        assert res2.arm_means["c"] == pytest.approx(1e-100)
 
 
 def test_compare_off_posix_import() -> None:

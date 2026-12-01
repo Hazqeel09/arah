@@ -63,22 +63,22 @@ _ABSENT = object()
 # --------------------------------------------------------------------------- Validation helpers
 
 
+_MEAN_DOWNSCALE_THRESHOLD = math.ldexp(1.0, 512)
+
+
 def _canonical_zero(x: float) -> float:
     return 0.0 if x == 0.0 else x
-
-
-def _pow2_scale(max_abs: float) -> float:
-    _, exp = math.frexp(max_abs)
-    clamped = max(-1022, min(1023, exp - 1))
-    return math.ldexp(1.0, clamped)
 
 
 def _exact_mean(xs: Sequence[float]) -> float:
     max_abs = max(abs(x) for x in xs)
     if max_abs == 0.0:
         return 0.0
-    scale = _pow2_scale(max_abs)
-    return _canonical_zero((math.fsum(x / scale for x in xs) / len(xs)) * scale)
+    if max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+        _, exp = math.frexp(max_abs)
+        scale = math.ldexp(1.0, max(0, exp - 512))
+        return _canonical_zero((math.fsum(x / scale for x in xs) / len(xs)) * scale)
+    return _canonical_zero(math.fsum(xs) / len(xs))
 
 
 def _check_nonempty_str(
@@ -87,7 +87,7 @@ def _check_nonempty_str(
     *,
     code: str = "eval.compare_invalid",
 ) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ComparisonError(f"{name} must be a non-empty str, got {value!r}", code=code)
     try:
         value.encode("utf-8")
@@ -97,6 +97,28 @@ def _check_nonempty_str(
             code=code,
         ) from exc
     return value
+
+
+def _normalize_metric_key(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        stripped.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return stripped.casefold()
+
+
+def _normalize_metric_name(
+    value: object,
+    name: str = "metric name",
+    *,
+    code: str = "eval.compare_metric",
+) -> str:
+    return _check_nonempty_str(value, name, code=code).strip().casefold()
 
 
 def _check_hex64(
@@ -244,14 +266,16 @@ def _freeze_json_value(
         nxt = _seen | {id(value)}
         frozen: dict[str, Any] = {}
         try:
-            for k in sorted(value):
-                key = _check_nonempty_str(k, f"{name} key", code=code)
+            validated_keys = [_check_nonempty_str(k, f"{name} key", code=code) for k in value]
+            for key in sorted(validated_keys):
                 if key == "$f":
                     raise ComparisonError(
                         f"{name} key '$f' is reserved for canonical float encoding",
                         code=code,
                     )
-                frozen[key] = _freeze_json_value(value[k], f"{name}[{key!r}]", code=code, _seen=nxt)
+                frozen[key] = _freeze_json_value(
+                    value[key], f"{name}[{key!r}]", code=code, _seen=nxt
+                )
         except RecursionError as exc:
             raise ComparisonError(f"{name} nesting is too deep", code=code) from exc
         return MappingProxyType(frozen)
@@ -437,14 +461,16 @@ class ProtectedMetricRegistry:
         return frozenset(self._entries)
 
     def is_registered(self, name: str) -> bool:
-        return isinstance(name, str) and name in self._entries
+        key = _normalize_metric_key(name)
+        return key is not None and key in self._entries
 
     def is_protected(self, name: str) -> bool:
-        return isinstance(name, str) and name in self._entries and self._entries[name][1]
+        key = _normalize_metric_key(name)
+        return key is not None and key in self._entries and self._entries[key][1]
 
     def digest_for(self, name: str) -> str:
         """Return the registered canonical implementation digest for ``name``."""
-        key = _check_nonempty_str(name, "metric name", code="eval.compare_metric")
+        key = _normalize_metric_name(name, "metric name", code="eval.compare_metric")
         entry = self._entries.get(key)
         if entry is None:
             raise ComparisonError(
@@ -462,7 +488,7 @@ class ProtectedMetricRegistry:
     ) -> str:
         """Register ``name`` with ``fn`` (callable or sha256 hex digest). Refuses overwriting
         any protected metric name with ``ComparisonError(code='eval.protected_metric')``."""
-        key = _check_nonempty_str(name, "metric name", code="eval.compare_invalid")
+        key = _normalize_metric_name(name, "metric name", code="eval.compare_invalid")
         if not isinstance(protected, bool):
             raise ComparisonError(
                 f"protected must be a bool, got {type(protected).__name__}",
@@ -491,7 +517,7 @@ class ProtectedMetricRegistry:
 
     def resolve_digest(self, name: str, impl_digest: str) -> str:
         """Verify that an arm claiming ``name`` used the registered implementation digest."""
-        key = _check_nonempty_str(name, "metric name", code="eval.compare_metric")
+        key = _normalize_metric_name(name, "metric name", code="eval.compare_metric")
         digest = _check_hex64(impl_digest, "metric_impl_digest", code="eval.compare_metric")
         entry = self._entries.get(key)
         if entry is None:
@@ -522,7 +548,9 @@ class PipelineRoles:
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "generator", _check_nonempty_str(self.generator, "PipelineRoles.generator")
+            self,
+            "generator",
+            _check_nonempty_str(self.generator, "PipelineRoles.generator").strip(),
         )
         for field_name in ("reranker", "judge", "reporter"):
             val = getattr(self, field_name)
@@ -530,7 +558,7 @@ class PipelineRoles:
                 object.__setattr__(
                     self,
                     field_name,
-                    _check_nonempty_str(val, f"PipelineRoles.{field_name}"),
+                    _check_nonempty_str(val, f"PipelineRoles.{field_name}").strip(),
                 )
 
     @property
@@ -584,11 +612,13 @@ class SeedRecord:
                 "SeedRecord.stage_seeds must be a non-empty mapping of stage -> int",
                 code="eval.compare_invalid",
             )
+        validated_stages = [
+            _check_nonempty_str(k, "SeedRecord.stage_seeds key") for k in self.stage_seeds
+        ]
         clean_seeds: dict[str, int] = {}
-        for k in sorted(self.stage_seeds):
-            stage = _check_nonempty_str(k, "SeedRecord.stage_seeds key")
+        for stage in sorted(validated_stages):
             clean_seeds[stage] = _check_int(
-                self.stage_seeds[k], f"SeedRecord.stage_seeds[{stage!r}]"
+                self.stage_seeds[stage], f"SeedRecord.stage_seeds[{stage!r}]"
             )
         env = _check_hex64(self.env_digest, "SeedRecord.env_digest")
         ess: float | None = None
@@ -659,7 +689,7 @@ class ArmRecord:
                 code="eval.compare_cached",
             )
         if self.provenance == "cached":
-            if not isinstance(self.cache_key, str) or not self.cache_key:
+            if not isinstance(self.cache_key, str) or not self.cache_key.strip():
                 raise ComparisonError(
                     f"ArmRecord {aid!r} with provenance='cached' requires a non-empty cache_key",
                     code="eval.compare_cached",
@@ -981,9 +1011,15 @@ def compare_arms(
                 code="eval.compare_cases",
             )
 
-    # Metric name and implementation digest alignment
+    # Metric name and implementation digest alignment (canonicalized for protected-metric safety)
+    ref_metric = _normalize_metric_name(
+        ref.metric_name, f"arm {ref.arm_id!r} metric_name", code="eval.compare_metric"
+    )
     for arm in arms[1:]:
-        if arm.metric_name != ref.metric_name:
+        arm_metric = _normalize_metric_name(
+            arm.metric_name, f"arm {arm.arm_id!r} metric_name", code="eval.compare_metric"
+        )
+        if arm_metric != ref_metric:
             raise ComparisonError(
                 f"arm {arm.arm_id!r} uses metric {arm.metric_name!r}, expected {ref.metric_name!r}",
                 code="eval.compare_metric",
@@ -997,7 +1033,7 @@ def compare_arms(
 
     # Protected metric registry check
     if registry is not None:
-        registry.resolve_digest(ref.metric_name, ref.metric_impl_digest)
+        registry.resolve_digest(ref_metric, ref.metric_impl_digest)
 
     # Information budget and source digest alignment
     if require_matched_info_budget:
@@ -1037,21 +1073,20 @@ def compare_arms(
         if arm.pipeline_roles is not None:
             arm.pipeline_roles.check_isolation(allow_self_judging=allow_self_judging)
 
-    # Multi-factor attribution guard
+    # Multi-factor attribution guard: always inspect the union of recorded arm.factors keys
+    # and caller-supplied factors so recorded confounders can never be silently hidden.
+    key_union: set[str] = set()
+    for arm in arms:
+        key_union.update(arm.factors.keys())
     if factors is not None:
         if isinstance(factors, str | bytes) or not isinstance(factors, Sequence):
             raise ComparisonError(
                 f"factors must be a sequence of non-empty strings, got {type(factors).__name__}",
                 code="eval.compare_invalid",
             )
-        all_factor_keys = tuple(
-            sorted({_check_nonempty_str(f, f"factors[{i}]") for i, f in enumerate(factors)})
-        )
-    else:
-        key_union: set[str] = set()
-        for arm in arms:
-            key_union.update(arm.factors.keys())
-        all_factor_keys = tuple(sorted(key_union))
+        for i, f in enumerate(factors):
+            key_union.add(_check_nonempty_str(f, f"factors[{i}]"))
+    all_factor_keys = tuple(sorted(key_union))
 
     varying_list: list[str] = []
     constant_list: list[str] = []
@@ -1116,7 +1151,7 @@ def compare_arms(
 
     return ComparisonResult(
         arm_ids=tuple(arm.arm_id for arm in arms),
-        metric_name=ref.metric_name,
+        metric_name=ref_metric,
         metric_impl_digest=ref.metric_impl_digest,
         n_cases=len(ref.case_digests),
         arm_means=MappingProxyType(arm_means),

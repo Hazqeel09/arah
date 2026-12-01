@@ -55,6 +55,7 @@ SolvabilityDiagnosis = Literal[
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _MAX_CALIBRATION_BINS = 1_000_000
+_MEAN_DOWNSCALE_THRESHOLD = math.ldexp(1.0, 512)
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -68,6 +69,13 @@ def _pow2_scale(max_abs: float) -> float:
     _, exp = math.frexp(max_abs)
     clamped = max(-1022, min(1023, exp - 1))
     return math.ldexp(1.0, clamped)
+
+
+def _downscale_factor(max_abs: float) -> float:
+    if max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+        _, exp = math.frexp(max_abs)
+        return math.ldexp(1.0, max(0, exp - 512))
+    return 1.0
 
 
 def _finite_float(value: object, name: str, *, code: str = "eval.invalid") -> float:
@@ -195,8 +203,11 @@ def _exact_mean(xs: Sequence[float]) -> float:
     max_abs = max(abs(x) for x in xs)
     if max_abs == 0.0:
         return 0.0
-    scale = _pow2_scale(max_abs)
-    return _canonical_zero((math.fsum(x / scale for x in xs) / len(xs)) * scale)
+    if max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+        _, exp = math.frexp(max_abs)
+        scale = math.ldexp(1.0, max(0, exp - 512))
+        return _canonical_zero((math.fsum(x / scale for x in xs) / len(xs)) * scale)
+    return _canonical_zero(math.fsum(xs) / len(xs))
 
 
 def _exact_median(xs: Sequence[float]) -> float:
@@ -223,8 +234,8 @@ def _sample_se(xs: Sequence[float], mean_x: float) -> float:
     if max_dev == 0.0:
         return 0.0
     ss_unit = math.fsum((d / max_dev) ** 2 for d in devs)
-    std = math.sqrt(ss_unit / (n - 1)) * (max_dev * scale)
-    return _canonical_zero(std / math.sqrt(n))
+    se = math.sqrt(ss_unit / (n * (n - 1))) * (max_dev * scale)
+    return _canonical_zero(se)
 
 
 # ----------------------------------------------------------------- Section 1: Honest Panel Summary
@@ -295,25 +306,26 @@ def _inspect_ledger_exposure(
     ledger: ExposureLedger,
     ids: tuple[str, ...],
     dataset_ref: DatasetRef | None,
-) -> tuple[int, int, str]:
-    """Return ``(exposed_items, ledger_selection_k, exposure_label)`` for ``ids``."""
+) -> tuple[int, int, str, bool]:
+    """Return ``(exposed_items, ledger_selection_k, exposure_label, role_allows_gen)``."""
     if dataset_ref is not None:
         if not isinstance(dataset_ref, DatasetRef):
             raise EvalError(
                 f"dataset_ref must be a DatasetRef, got {type(dataset_ref).__name__}",
                 code="eval.invalid",
             )
+        role_allows_gen = dataset_ref.role in ("evaluation", "holdout")
         try:
             exp = ledger.exposure(dataset_ref)
         except RoleError as exc:
             raise EvalError(str(exc), code="eval.invalid", hint=exc.hint) from exc
         if exp.exposed_items > 0:
-            return exp.exposed_items, exp.selection_k, "reused-tainted"
+            return exp.exposed_items, exp.selection_k, "reused-tainted", False
         active_labels = [lab for lab in ledger.labels(dataset_ref) if not lab.retracted]
         if active_labels:
-            return 0, exp.selection_k, active_labels[-1].label
+            return 0, exp.selection_k, active_labels[-1].label, role_allows_gen
         default_label = "fresh-to-author" if ledger.provenance == "loaded" else "session-unverified"
-        return 0, exp.selection_k, default_label
+        return 0, exp.selection_k, default_label, role_allows_gen
 
     id_set = frozenset(ids)
     exposed_set: set[str] = set()
@@ -324,14 +336,18 @@ def _inspect_ledger_exposure(
             exposed_set.update(overlap)
             k += 1 if q.candidates is None else q.candidates
     if exposed_set:
-        return len(exposed_set), k, "reused-tainted"
+        return len(exposed_set), k, "reused-tainted", False
 
     # Check whether a registered panel with matching item digest holds an unretracted label
     panel_digest = items_digest(ids)
     with ledger._lock:
-        matching_panel_names = {
-            name for name, (ref, _) in ledger._panels.items() if ref.items_digest == panel_digest
-        }
+        matching_panels = [
+            (name, ref)
+            for name, (ref, _) in ledger._panels.items()
+            if ref.items_digest == panel_digest
+        ]
+    role_allows_gen = all(ref.role in ("evaluation", "holdout") for _, ref in matching_panels)
+    matching_panel_names = {name for name, _ in matching_panels}
     if matching_panel_names:
         active = [
             lab
@@ -339,9 +355,9 @@ def _inspect_ledger_exposure(
             if lab.panel in matching_panel_names and not lab.retracted
         ]
         if active:
-            return 0, 0, active[-1].label
+            return 0, 0, active[-1].label, role_allows_gen
     default_label = "fresh-to-author" if ledger.provenance == "loaded" else "session-unverified"
-    return 0, 0, default_label
+    return 0, 0, default_label, role_allows_gen
 
 
 def summarize_panel(
@@ -374,6 +390,24 @@ def summarize_panel(
             f"exposure_ledger must be an ExposureLedger, got {type(exposure_ledger).__name__}",
             code="eval.invalid",
         )
+    if dataset_ref is not None:
+        if not isinstance(dataset_ref, DatasetRef):
+            raise EvalError(
+                f"dataset_ref must be a DatasetRef, got {type(dataset_ref).__name__}",
+                code="eval.invalid",
+            )
+        if exposure_ledger is None:
+            raise EvalError(
+                "exposure_ledger is required when dataset_ref is provided",
+                code="eval.invalid",
+                hint="pass the ExposureLedger tracking this DatasetRef so exposure is audited",
+            )
+        if n != dataset_ref.n:
+            raise EvalError(
+                f"score length ({n}) must equal dataset_ref {dataset_ref.name!r} item count "
+                f"({dataset_ref.n})",
+                code="eval.invalid",
+            )
     if exposure_ledger is not None and item_ids is None and dataset_ref is None:
         raise EvalError(
             "item_ids (or dataset_ref) is required when exposure_ledger is provided",
@@ -430,8 +464,12 @@ def summarize_panel(
         scaled_sum = 0.0
         delta_scale = 1.0
     else:
-        delta_scale = _pow2_scale(max_abs_delta)
-        scaled_sum = math.fsum(x / delta_scale for x in deltas_list)
+        delta_scale = _downscale_factor(max_abs_delta)
+        scaled_sum = (
+            math.fsum(x / delta_scale for x in deltas_list)
+            if delta_scale != 1.0
+            else math.fsum(deltas_list)
+        )
 
     if scaled_sum > 0.0:
         best_idx = 0
@@ -443,6 +481,11 @@ def summarize_panel(
         top_share = (
             _canonical_zero((best_val / delta_scale) / scaled_sum) if best_val > 0.0 else 0.0
         )
+        if not math.isfinite(top_share):
+            raise EvalError(
+                "top_contributor_share overflowed float64 due to near-cancelling deltas",
+                code="eval.invalid",
+            )
         mean_driven_by: str | None = ids[best_idx] if top_share > 0.5 else None
     else:
         top_share = 0.0
@@ -485,10 +528,12 @@ def summarize_panel(
     # Exposure ledger & selection deflation
     exposed_items = 0
     ledger_k = 0
+    role_allows_gen = dataset_ref is None or dataset_ref.role in ("evaluation", "holdout")
     if exposure_ledger is not None:
-        exposed_items, ledger_k, exposure_label = _inspect_ledger_exposure(
+        exposed_items, ledger_k, exposure_label, ledger_role_ok = _inspect_ledger_exposure(
             exposure_ledger, ids, dataset_ref
         )
+        role_allows_gen = role_allows_gen and ledger_role_ok
     elif checked_k is not None and checked_k > 1:
         exposure_label = "reused-tainted"
     else:
@@ -520,7 +565,7 @@ def summarize_panel(
         deflated_df = None
         deflated_sg = None
 
-    can_claim_gen = (exposed_items == 0) and (effective_k <= 1)
+    can_claim_gen = (exposed_items == 0) and (effective_k <= 1) and role_allows_gen
 
     # Honest verdict resolution
     if floor_violations:
@@ -612,8 +657,8 @@ def best_of_k_sample_sandwich(hit_prob: float, delta: float) -> BestOfKSampleSan
     log_inv_d = -math.log(d)
     neg_log_1mp = -math.log1p(-p)
     k_star = log_inv_d / neg_log_1mp
-    lower = ((1.0 - p) / p) * log_inv_d
-    upper = (1.0 / p) * log_inv_d
+    upper = log_inv_d / p
+    lower = upper * (1.0 - p)
     if not (math.isfinite(k_star) and math.isfinite(lower) and math.isfinite(upper)):
         raise EvalError(
             f"Best-of-K sample complexity overflows float64 for hit_prob={p!r}, delta={d!r}",
@@ -742,19 +787,18 @@ def summarize_solvability_and_capture(
     ids = _check_item_ids(item_ids, n)
 
     # Enforce exact barrier hypotheses: selected_i <= oracle_i <= max_score and random_i <= oracle_i
-    tol = 1e-12 * max(1.0, abs(m_score))
     for i, (o, s, r) in enumerate(zip(oracle, selected, random, strict=True)):
-        if o > m_score + tol:
+        if o > m_score:
             raise EvalError(
                 f"oracle_scores[{i}]={o!r} exceeds max_score={m_score!r}",
                 code="eval.invalid",
             )
-        if s > o + tol:
+        if s > o:
             raise EvalError(
                 f"selected_scores[{i}]={s!r} exceeds oracle_scores[{i}]={o!r}",
                 code="eval.invalid",
             )
-        if r > o + tol:
+        if r > o:
             raise EvalError(
                 f"random_scores[{i}]={r!r} exceeds oracle_scores[{i}]={o!r}",
                 code="eval.invalid",
@@ -792,8 +836,25 @@ def summarize_solvability_and_capture(
     per_item_captures: list[float] = []
     for i in solvable_indices:
         spread_i = oracle[i] - random[i]
+        if not math.isfinite(spread_i):
+            raise EvalError(
+                f"oracle_scores[{i}] - random_scores[{i}] overflowed float64",
+                code="eval.invalid",
+            )
         if spread_i > 0.0:
-            per_item_captures.append(_canonical_zero((selected[i] - random[i]) / spread_i))
+            lift_i = selected[i] - random[i]
+            if not math.isfinite(lift_i):
+                raise EvalError(
+                    f"selected_scores[{i}] - random_scores[{i}] overflowed float64",
+                    code="eval.invalid",
+                )
+            cap_i = lift_i / spread_i
+            if not math.isfinite(cap_i):
+                raise EvalError(
+                    f"conditional capture for item {i} overflowed float64",
+                    code="eval.invalid",
+                )
+            per_item_captures.append(_canonical_zero(cap_i))
 
     n_solv_spread = len(per_item_captures)
     cap_mean = _exact_mean(per_item_captures) if per_item_captures else None
@@ -804,11 +865,38 @@ def summarize_solvability_and_capture(
         solv_s = _exact_mean([selected[i] for i in solvable_indices])
         solv_r = _exact_mean([random[i] for i in solvable_indices])
         solv_spread = solv_o - solv_r
+        if not math.isfinite(solv_spread):
+            raise EvalError(
+                "pooled solvable generator spread overflowed float64",
+                code="eval.invalid",
+            )
         if solv_spread > 0.0:
-            cap_pooled = _canonical_zero((solv_s - solv_r) / solv_spread)
+            solv_lift = solv_s - solv_r
+            if not math.isfinite(solv_lift):
+                raise EvalError(
+                    "pooled solvable selector lift overflowed float64",
+                    code="eval.invalid",
+                )
+            raw_cap_pooled = solv_lift / solv_spread
+            if not math.isfinite(raw_cap_pooled):
+                raise EvalError(
+                    "conditional_capture_pooled overflowed float64",
+                    code="eval.invalid",
+                )
+            cap_pooled = _canonical_zero(raw_cap_pooled)
 
-    noisy_bound = _canonical_zero(2.0 * eps) if eps is not None else None
-    ident_margin = _canonical_zero(2.0 * eps) if eps is not None else None
+    if eps is not None:
+        two_eps = 2.0 * eps
+        if not math.isfinite(two_eps):
+            raise EvalError(
+                f"2 * scorer_eps overflowed float64 for scorer_eps={eps!r}",
+                code="eval.invalid",
+            )
+        noisy_bound: float | None = _canonical_zero(two_eps)
+        ident_margin: float | None = _canonical_zero(two_eps)
+    else:
+        noisy_bound = None
+        ident_margin = None
 
     # Actionable diagnosis
     if n_solvable == 0:
@@ -909,16 +997,19 @@ def _exact_spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
 def _exact_ece(confidences: Sequence[float], outcomes: Sequence[float], n_bins: int) -> float:
     """Exact equal-width Expected Calibration Error on [0, 1] with ``n_bins`` bins."""
     n = len(confidences)
-    bin_confs: list[list[float]] = [[] for _ in range(n_bins)]
-    bin_outs: list[list[float]] = [[] for _ in range(n_bins)]
+    bins: dict[int, tuple[list[float], list[float]]] = {}
     for c, y in zip(confidences, outcomes, strict=True):
         idx = min(n_bins - 1, int(c * n_bins))
-        bin_confs[idx].append(c)
-        bin_outs[idx].append(y)
-    terms: list[float] = []
-    for cs, ys in zip(bin_confs, bin_outs, strict=True):
-        if cs:
-            terms.append((len(cs) / n) * abs(_exact_mean(cs) - _exact_mean(ys)))
+        bucket = bins.get(idx)
+        if bucket is None:
+            bins[idx] = ([c], [y])
+        else:
+            bucket[0].append(c)
+            bucket[1].append(y)
+    terms = [
+        (len(cs) / n) * abs(_exact_mean(cs) - _exact_mean(ys))
+        for cs, ys in (bins[idx] for idx in sorted(bins))
+    ]
     return _canonical_zero(math.fsum(terms))
 
 
@@ -1022,7 +1113,7 @@ def summarize_calibration(
             )
 
     for raw_name in panels:
-        if not isinstance(raw_name, str) or not raw_name:
+        if not isinstance(raw_name, str) or not raw_name.strip():
             raise EvalError(
                 f"panel names must be non-empty str, got {raw_name!r}",
                 code=code,
@@ -1083,12 +1174,13 @@ def summarize_calibration(
                     f"panels[{name!r}]['nuisances'] must be a mapping when provided",
                     code=code,
                 )
-            for n_name in sorted(raw_nuisances):
-                if not isinstance(n_name, str) or not n_name:
+            for raw_n_name in raw_nuisances:
+                if not isinstance(raw_n_name, str) or not raw_n_name.strip():
                     raise EvalError(
-                        f"panels[{name!r}] nuisance key must be non-empty str, got {n_name!r}",
+                        f"panels[{name!r}] nuisance key must be non-empty str, got {raw_n_name!r}",
                         code=code,
                     )
+            for n_name in sorted(raw_nuisances):
                 n_vals = _float_sequence(
                     raw_nuisances[n_name],
                     f"panels[{name!r}]['nuisances'][{n_name!r}]",
