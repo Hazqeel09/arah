@@ -10,12 +10,16 @@ in-memory caches:
 * every tensor blob under ``objects/tensor/`` (layout, safetensors header, and in
   ``full=True`` mode a streaming re-digest of the payload);
 * ``HEAD`` and every branch ref under ``refs/heads/**`` (including hierarchical names);
+* the exposure log ref ``refs/arah/exposure`` (absent in stores that never saved one):
+  its ``arah-exposure-v1`` parent chain is walked iteratively (cycles, missing parents and
+  wrong object types are errors) and its objects count as reachable; any other entry under
+  ``refs/arah/`` is ``fsck.stray``;
 * the full reachability graph from refs and detached ``HEAD`` (iterative, cycle-safe),
   checking missing objects, wrong object types, ``store_genesis``, multi-part ``changes``
   ordering/disjointness, and required tensor blobs (pins and ``imported`` recipe nodes);
 * unreachable valid objects (reported in :attr:`FsckReport.unreachable`, not as errors);
 * warnings for leftover files in ``tmp/``, stray ``.tmp-`` ref files, and reflog
-  corruptions or mismatches under ``logs/refs/heads/**``.
+  corruptions or mismatches under ``logs/refs/heads/**`` and ``logs/refs/arah/exposure``.
 
 Every file and directory is opened relative to the store's root descriptor with
 ``O_NOFOLLOW`` / ``O_DIRECTORY`` / ``O_NONBLOCK`` and checked with ``fstat`` so symlinks
@@ -55,6 +59,7 @@ from arah.store.objects import (
     UNSUPPORTED_FORMAT,
     Changes,
     Commit,
+    ExposureObject,
     RecordObject,
     StoreObject,
     TreeObject,
@@ -88,6 +93,7 @@ _ZERO = "0" * 64
 
 _SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 _TMP_REF_RE = re.compile(rf"{_SEGMENT}\.tmp-[0-9a-f]{{16}}")
+_EXPOSURE_TMP_RE = re.compile(r"exposure\.tmp-[0-9a-f]{16}")
 _HEAD_TMP_RE = re.compile(r"HEAD\.tmp-[0-9a-f]{16}")
 
 _LINE_MAX = 64 + 1 + 64 + 1 + 20 + 1 + 4 * AUTHOR_MAX + 1 + 4 * MESSAGE_MAX + 1
@@ -630,7 +636,14 @@ def _extract_imported_digests(
 # --------------------------------------------------------------------------- reflog checking
 
 
-def _check_reflog_fd(fd: int, branch: str, path: str, ref_oid: str | None) -> list[FsckIssue]:
+def _check_reflog_fd(
+    fd: int,
+    branch: str,
+    path: str,
+    ref_oid: str | None,
+    *,
+    ref_label: str | None = None,
+) -> list[FsckIssue]:
     """Strictly check an open reflog file (always closes ``fd``) and return warnings."""
     warns: list[FsckIssue] = []
     try:
@@ -750,19 +763,21 @@ def _check_reflog_fd(fd: int, branch: str, path: str, ref_oid: str | None) -> li
             corrupt_reported = True
 
         if ref_oid is None:
+            what = f"branch {branch!r}" if ref_label is None else repr(ref_label)
             warns.append(
                 FsckIssue(
                     "fsck.reflog_mismatch",
                     path,
-                    f"reflog exists for branch {branch!r}, which has no ref",
+                    f"reflog exists for {what}, which has no ref",
                 )
             )
         elif last_new is not None and last_new != ref_oid:
+            label = f"refs/heads/{branch}" if ref_label is None else ref_label
             warns.append(
                 FsckIssue(
                     "fsck.reflog_mismatch",
                     path,
-                    f"last reflog entry points to {last_new}, but refs/heads/{branch} is {ref_oid}",
+                    f"last reflog entry points to {last_new}, but {label} is {ref_oid}",
                 )
             )
         return warns
@@ -1193,6 +1208,111 @@ def _mark_nonempty_ancestors(parts: tuple[str, ...], branch_dirs: set[str]) -> N
         branch_dirs.add("/".join(parts[:i]))
 
 
+def _scan_exposure_ref(
+    refs_fd: int,
+    valid_json: Mapping[str, StoreObject],
+    invalid_json: set[str],
+    errors: list[FsckIssue],
+    warnings: list[FsckIssue],
+    reached_json: set[str],
+) -> tuple[str | None, str | None]:
+    """Scan ``refs/arah/`` if present. Returns ``(exposure_ref_oid, exposure_root)``."""
+    arah_fd, aerr = _open_dir_ro(refs_fd, "arah")
+    if arah_fd is None:
+        if aerr == "missing":
+            return None, None
+        code = "fsck.symlink" if aerr == "symlink" else "fsck.corrupt"
+        errors.append(FsckIssue(code, "refs/arah", f"refs/arah directory problem: {aerr}"))
+        return None, None
+
+    exposure_ref_oid: str | None = None
+    exposure_root: str | None = None
+    try:
+        entries, serr = _scan_dir(arah_fd)
+        if entries is None:
+            errors.append(FsckIssue("fsck.corrupt", "refs/arah", f"cannot list refs/arah: {serr}"))
+            return None, None
+        for ename, is_link, is_dir, is_file in entries:
+            epath = f"refs/arah/{ename}"
+            if is_link:
+                errors.append(FsckIssue("fsck.symlink", epath, f"ref is a symlink: {epath}"))
+                continue
+            if is_file and _EXPOSURE_TMP_RE.fullmatch(ename):
+                warnings.append(
+                    FsckIssue(
+                        "fsck.tmp_leftover",
+                        epath,
+                        f"leftover temporary ref file: {epath}",
+                    )
+                )
+                continue
+            if ename != "exposure":
+                errors.append(FsckIssue("fsck.stray", epath, f"stray entry in refs/arah/: {epath}"))
+                continue
+            if is_dir or not is_file:
+                errors.append(
+                    FsckIssue("fsck.corrupt", epath, f"ref is not a regular file: {epath}")
+                )
+                continue
+            fd, ferr = _open_reg_ro(arah_fd, ename)
+            if fd is None:
+                code = "fsck.symlink" if ferr == "symlink" else "fsck.bad_ref"
+                errors.append(FsckIssue(code, epath, f"cannot open ref {epath}: {ferr}"))
+                continue
+            data, read_err = _read_fd_bounded(fd, _SMALL)
+            if data is None:
+                errors.append(
+                    FsckIssue("fsck.bad_ref", epath, f"cannot read ref {epath}: {read_err}")
+                )
+                continue
+            try:
+                text = data.decode("ascii")
+            except UnicodeDecodeError:
+                errors.append(
+                    FsckIssue("fsck.bad_ref", epath, "refs/arah/exposure is not ASCII hex")
+                )
+                continue
+            if not (text.endswith("\n") and HEX64_RE.fullmatch(text[:-1])):
+                errors.append(
+                    FsckIssue(
+                        "fsck.bad_ref",
+                        epath,
+                        "refs/arah/exposure must hold a 64-hex exposure object id, "
+                        f"got {text[:80]!r}",
+                    )
+                )
+                continue
+            oid = text[:-1]
+            exposure_ref_oid = oid
+            if oid in valid_json:
+                obj = valid_json[oid]
+                if isinstance(obj, ExposureObject):
+                    exposure_root = oid
+                else:
+                    reached_json.add(oid)
+                    errors.append(
+                        FsckIssue(
+                            "fsck.wrong_type",
+                            epath,
+                            f"refs/arah/exposure points to {oid}, which is a "
+                            f"{type(obj).__name__}, not an ExposureObject",
+                        )
+                    )
+            elif oid in invalid_json:
+                reached_json.add(oid)
+            else:
+                errors.append(
+                    FsckIssue(
+                        "fsck.dangling_ref",
+                        epath,
+                        f"refs/arah/exposure points to missing exposure object {oid}",
+                    )
+                )
+    finally:
+        os.close(arah_fd)
+    return exposure_ref_oid, exposure_root
+
+
 def _scan_refs_and_head(
     root_fd: int,
     valid_json: Mapping[str, StoreObject],
@@ -1200,12 +1320,15 @@ def _scan_refs_and_head(
     errors: list[FsckIssue],
     warnings: list[FsckIssue],
     reached_json: set[str],
-) -> tuple[dict[str, str], set[str]]:
-    """Scan ``refs/heads/**`` and ``HEAD``. Returns ``(branches, root_commits)``."""
+) -> tuple[dict[str, str], set[str], str | None, str | None]:
+    """Scan ``refs/heads/**``, ``refs/arah/exposure``, and ``HEAD``. Returns
+    ``(branches, root_commits, exposure_ref_oid, exposure_root)``."""
     branches: dict[str, str] = {}
     ref_files: set[str] = set()
     branch_dirs: set[str] = set()
     root_commits: set[str] = set()
+    exposure_ref_oid: str | None = None
+    exposure_root: str | None = None
 
     refs_fd, rerr = _open_dir_ro(root_fd, "refs")
     if refs_fd is None:
@@ -1367,6 +1490,9 @@ def _scan_refs_and_head(
                             os.close(dfd)
                 finally:
                     os.close(heads_fd)
+            exposure_ref_oid, exposure_root = _scan_exposure_ref(
+                refs_fd, valid_json, invalid_json, errors, warnings, reached_json
+            )
         finally:
             os.close(refs_fd)
 
@@ -1375,24 +1501,24 @@ def _scan_refs_and_head(
     if fd is None:
         code = "fsck.symlink" if herr == "symlink" else "fsck.bad_ref"
         errors.append(FsckIssue(code, "HEAD", f"HEAD problem: {herr}"))
-        return branches, root_commits
+        return branches, root_commits, exposure_ref_oid, exposure_root
 
     data, read_err = _read_fd_bounded(fd, _SMALL)
     if data is None:
         errors.append(FsckIssue("fsck.bad_ref", "HEAD", f"HEAD unreadable: {read_err}"))
-        return branches, root_commits
+        return branches, root_commits, exposure_ref_oid, exposure_root
 
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         errors.append(FsckIssue("fsck.bad_ref", "HEAD", "HEAD is not valid UTF-8"))
-        return branches, root_commits
+        return branches, root_commits, exposure_ref_oid, exposure_root
 
     if not text.endswith("\n"):
         errors.append(
             FsckIssue("fsck.bad_ref", "HEAD", f"HEAD must end with newline, got {text[:80]!r}")
         )
-        return branches, root_commits
+        return branches, root_commits, exposure_ref_oid, exposure_root
 
     body = text[:-1]
     if body.startswith(_REF_PREFIX):
@@ -1401,7 +1527,7 @@ def _scan_refs_and_head(
             check_branch(branch)
         except StoreError as e:
             errors.append(FsckIssue("fsck.bad_ref", "HEAD", f"HEAD names invalid branch: {e}"))
-            return branches, root_commits
+            return branches, root_commits, exposure_ref_oid, exposure_root
         if branch in branch_dirs:
             errors.append(
                 FsckIssue(
@@ -1460,10 +1586,92 @@ def _scan_refs_and_head(
             )
         )
 
-    return branches, root_commits
+    return branches, root_commits, exposure_ref_oid, exposure_root
 
 
 # --------------------------------------------------------------------------- reachability
+
+
+def _walk_exposure_chain(
+    exposure_root: str | None,
+    valid_json: Mapping[str, StoreObject],
+    invalid_json: set[str],
+    reached_json: set[str],
+    errors: list[FsckIssue],
+) -> None:
+    """Iteratively walk ``ExposureObject`` parents from ``exposure_root`` (cycle-safe)."""
+    if exposure_root is None:
+        return
+    visited: set[str] = set()
+    cur: str | None = exposure_root
+    expected_canon: object = None
+    first = True
+    while cur is not None:
+        if cur in visited:
+            errors.append(
+                FsckIssue(
+                    "fsck.cycle",
+                    _json_relpath(cur),
+                    f"exposure object chain contains a cycle at {cur}",
+                )
+            )
+            return
+        visited.add(cur)
+        reached_json.add(cur)
+        eobj = valid_json[cur]
+        assert isinstance(eobj, ExposureObject)
+        epath = _json_relpath(cur)
+        if first:
+            expected_canon = eobj.canonicalize
+            first = False
+        elif eobj.canonicalize != expected_canon:
+            errors.append(
+                FsckIssue(
+                    "fsck.corrupt",
+                    epath,
+                    f"exposure object {cur} changes canonicalize from {expected_canon!r} "
+                    f"to {eobj.canonicalize!r}",
+                )
+            )
+        pid = eobj.parent
+        if pid is None:
+            return
+        if pid in visited:
+            errors.append(
+                FsckIssue(
+                    "fsck.cycle",
+                    epath,
+                    f"exposure object {cur} parent {pid} forms a cycle",
+                )
+            )
+            return
+        if pid in valid_json:
+            pobj = valid_json[pid]
+            if isinstance(pobj, ExposureObject):
+                cur = pid
+            else:
+                reached_json.add(pid)
+                errors.append(
+                    FsckIssue(
+                        "fsck.wrong_type",
+                        epath,
+                        f"exposure object {cur} parent {pid} is a {type(pobj).__name__}, "
+                        "not an ExposureObject",
+                    )
+                )
+                return
+        elif pid in invalid_json:
+            reached_json.add(pid)
+            return
+        else:
+            errors.append(
+                FsckIssue(
+                    "fsck.missing_object",
+                    epath,
+                    f"exposure object {cur} references missing parent exposure object {pid}",
+                )
+            )
+            return
 
 
 def _walk_reachability(
@@ -1709,13 +1917,87 @@ def _walk_reachability(
 # --------------------------------------------------------------------------- tmp & reflogs
 
 
-def _scan_tmp_and_reflogs(
-    root_fd: int,
-    branches: Mapping[str, str],
+def _scan_exposure_reflog(
+    lrefs_fd: int,
+    exposure_ref_oid: str | None,
     errors: list[FsckIssue],
     warnings: list[FsckIssue],
 ) -> None:
-    """Warn on leftover files in ``tmp/`` and check reflogs under ``logs/refs/heads/**``."""
+    """Check reflog under ``logs/refs/arah/`` if present."""
+    larah_fd, laerr = _open_dir_ro(lrefs_fd, "arah")
+    if larah_fd is None:
+        if laerr == "symlink":
+            errors.append(
+                FsckIssue("fsck.symlink", "logs/refs/arah", "logs/refs/arah must not be a symlink")
+            )
+        elif laerr != "missing":
+            errors.append(
+                FsckIssue(
+                    "fsck.corrupt",
+                    "logs/refs/arah",
+                    f"logs/refs/arah directory problem: {laerr}",
+                )
+            )
+        return
+    try:
+        entries, serr = _scan_dir(larah_fd)
+        if entries is None:
+            warnings.append(
+                FsckIssue(
+                    "fsck.reflog_corrupt", "logs/refs/arah", f"cannot list logs/refs/arah: {serr}"
+                )
+            )
+            return
+        for ename, is_link, _is_dir, is_file in entries:
+            epath = f"logs/refs/arah/{ename}"
+            if is_link:
+                errors.append(FsckIssue("fsck.symlink", epath, f"reflog is a symlink: {epath}"))
+                continue
+            if ename != "exposure":
+                warnings.append(
+                    FsckIssue(
+                        "fsck.reflog_corrupt",
+                        epath,
+                        f"unexpected entry in logs/refs/arah/: {epath}",
+                    )
+                )
+                continue
+            if not is_file:
+                warnings.append(
+                    FsckIssue(
+                        "fsck.reflog_corrupt", epath, f"reflog is not a regular file: {epath}"
+                    )
+                )
+                continue
+            fd, ferr = _open_reg_ro(larah_fd, ename)
+            if fd is None:
+                if ferr == "symlink":
+                    errors.append(FsckIssue("fsck.symlink", epath, f"reflog is a symlink: {epath}"))
+                else:
+                    warnings.append(
+                        FsckIssue(
+                            "fsck.reflog_corrupt", epath, f"cannot open reflog {epath}: {ferr}"
+                        )
+                    )
+                continue
+            warnings.extend(
+                _check_reflog_fd(
+                    fd, "exposure", epath, exposure_ref_oid, ref_label="refs/arah/exposure"
+                )
+            )
+    finally:
+        os.close(larah_fd)
+
+
+def _scan_tmp_and_reflogs(
+    root_fd: int,
+    branches: Mapping[str, str],
+    exposure_ref_oid: str | None,
+    errors: list[FsckIssue],
+    warnings: list[FsckIssue],
+) -> None:
+    """Warn on leftover files in ``tmp/`` and check reflogs under ``logs/refs/heads/**``
+    and ``logs/refs/arah/exposure``."""
     # --- tmp/ ---
     tmp_fd, terr = _open_dir_ro(root_fd, "tmp")
     if tmp_fd is None:
@@ -1787,106 +2069,114 @@ def _scan_tmp_and_reflogs(
                             f"logs/refs/heads directory problem: {lherr}",
                         )
                     )
-                return
-            try:
-                stack: list[tuple[str, ...]] = [()]
-                while stack:
-                    parts = stack.pop()
-                    dfd, derr = _open_subpath_dir_ro(lheads_fd, parts)
-                    rel_dir = "/".join(("logs", "refs", "heads", *parts))
-                    if dfd is None:
-                        if derr == "symlink":
-                            errors.append(
-                                FsckIssue("fsck.symlink", rel_dir, f"symlink in logs/: {rel_dir}")
-                            )
-                        else:
-                            warnings.append(
-                                FsckIssue(
-                                    "fsck.reflog_corrupt",
-                                    rel_dir,
-                                    f"cannot open {rel_dir}: {derr}",
-                                )
-                            )
-                        continue
-                    try:
-                        entries, serr = _scan_dir(dfd)
-                        if entries is None:
-                            warnings.append(
-                                FsckIssue(
-                                    "fsck.reflog_corrupt",
-                                    rel_dir,
-                                    f"cannot list {rel_dir}: {serr}",
-                                )
-                            )
-                            continue
-                        subdirs: list[tuple[str, ...]] = []
-                        for ename, is_link, is_dir, is_file in entries:
-                            rel_branch = "/".join((*parts, ename))
-                            epath = f"logs/refs/heads/{rel_branch}"
-                            if is_link:
+            else:
+                try:
+                    stack: list[tuple[str, ...]] = [()]
+                    while stack:
+                        parts = stack.pop()
+                        dfd, derr = _open_subpath_dir_ro(lheads_fd, parts)
+                        rel_dir = "/".join(("logs", "refs", "heads", *parts))
+                        if dfd is None:
+                            if derr == "symlink":
                                 errors.append(
                                     FsckIssue(
-                                        "fsck.symlink", epath, f"reflog is a symlink: {epath}"
+                                        "fsck.symlink", rel_dir, f"symlink in logs/: {rel_dir}"
                                     )
                                 )
-                                continue
-                            if is_dir:
-                                if not _is_valid_branch_dir(rel_branch):
-                                    warnings.append(
-                                        FsckIssue(
-                                            "fsck.reflog_corrupt",
-                                            epath,
-                                            f"invalid reflog directory name: {rel_branch!r:.120}",
-                                        )
-                                    )
-                                    continue
-                                subdirs.append((*parts, ename))
-                                continue
-                            if not is_file:
+                            else:
                                 warnings.append(
                                     FsckIssue(
                                         "fsck.reflog_corrupt",
-                                        epath,
-                                        f"reflog is not a regular file: {epath}",
+                                        rel_dir,
+                                        f"cannot open {rel_dir}: {derr}",
                                     )
                                 )
-                                continue
-                            try:
-                                check_branch(rel_branch)
-                            except StoreError as e:
+                            continue
+                        try:
+                            entries, serr = _scan_dir(dfd)
+                            if entries is None:
                                 warnings.append(
                                     FsckIssue(
                                         "fsck.reflog_corrupt",
-                                        epath,
-                                        f"reflog name is not a valid branch: {e}",
+                                        rel_dir,
+                                        f"cannot list {rel_dir}: {serr}",
                                     )
                                 )
                                 continue
-                            fd, ferr = _open_reg_ro(dfd, ename)
-                            if fd is None:
-                                if ferr == "symlink":
+                            subdirs: list[tuple[str, ...]] = []
+                            for ename, is_link, is_dir, is_file in entries:
+                                rel_branch = "/".join((*parts, ename))
+                                epath = f"logs/refs/heads/{rel_branch}"
+                                if is_link:
                                     errors.append(
                                         FsckIssue(
                                             "fsck.symlink", epath, f"reflog is a symlink: {epath}"
                                         )
                                     )
-                                else:
+                                    continue
+                                if is_dir:
+                                    if not _is_valid_branch_dir(rel_branch):
+                                        warnings.append(
+                                            FsckIssue(
+                                                "fsck.reflog_corrupt",
+                                                epath,
+                                                "invalid reflog directory name: "
+                                                f"{rel_branch!r:.120}",
+                                            )
+                                        )
+                                        continue
+                                    subdirs.append((*parts, ename))
+                                    continue
+                                if not is_file:
                                     warnings.append(
                                         FsckIssue(
                                             "fsck.reflog_corrupt",
                                             epath,
-                                            f"cannot open reflog {epath}: {ferr}",
+                                            f"reflog is not a regular file: {epath}",
                                         )
                                     )
-                                continue
-                            warnings.extend(
-                                _check_reflog_fd(fd, rel_branch, epath, branches.get(rel_branch))
-                            )
-                        stack.extend(reversed(subdirs))
-                    finally:
-                        os.close(dfd)
-            finally:
-                os.close(lheads_fd)
+                                    continue
+                                try:
+                                    check_branch(rel_branch)
+                                except StoreError as e:
+                                    warnings.append(
+                                        FsckIssue(
+                                            "fsck.reflog_corrupt",
+                                            epath,
+                                            f"reflog name is not a valid branch: {e}",
+                                        )
+                                    )
+                                    continue
+                                fd, ferr = _open_reg_ro(dfd, ename)
+                                if fd is None:
+                                    if ferr == "symlink":
+                                        errors.append(
+                                            FsckIssue(
+                                                "fsck.symlink",
+                                                epath,
+                                                f"reflog is a symlink: {epath}",
+                                            )
+                                        )
+                                    else:
+                                        warnings.append(
+                                            FsckIssue(
+                                                "fsck.reflog_corrupt",
+                                                epath,
+                                                f"cannot open reflog {epath}: {ferr}",
+                                            )
+                                        )
+                                    continue
+                                warnings.extend(
+                                    _check_reflog_fd(
+                                        fd, rel_branch, epath, branches.get(rel_branch)
+                                    )
+                                )
+                            stack.extend(reversed(subdirs))
+                        finally:
+                            os.close(dfd)
+                finally:
+                    os.close(lheads_fd)
+            _scan_exposure_reflog(lrefs_fd, exposure_ref_oid, errors, warnings)
         finally:
             os.close(lrefs_fd)
     finally:
@@ -1926,7 +2216,7 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
         )
         reached_json: set[str] = set()
         reached_tensors: set[str] = set()
-        branches, root_commits = _scan_refs_and_head(
+        branches, root_commits, exposure_ref_oid, exposure_root = _scan_refs_and_head(
             root_fd, valid_json, invalid_json, errors, warnings, reached_json
         )
         _walk_reachability(
@@ -1940,7 +2230,8 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
             reached_tensors,
             errors,
         )
-        _scan_tmp_and_reflogs(root_fd, branches, errors, warnings)
+        _walk_exposure_chain(exposure_root, valid_json, invalid_json, reached_json, errors)
+        _scan_tmp_and_reflogs(root_fd, branches, exposure_ref_oid, errors, warnings)
 
     unreachable_json = set(valid_json) - reached_json
     unreachable_tensors = valid_tensors - reached_tensors
@@ -1950,6 +2241,7 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
     n_trees = 0
     n_records = 0
     n_changes = 0
+    n_exposures = 0
     for obj in valid_json.values():
         if isinstance(obj, Commit):
             n_commits += 1
@@ -1959,6 +2251,8 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
             n_records += 1
         elif isinstance(obj, Changes):
             n_changes += 1
+        elif isinstance(obj, ExposureObject):
+            n_exposures += 1
 
     counts = {
         "commits": n_commits,
@@ -1971,6 +2265,8 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
         "errors": len(errors),
         "warnings": len(warnings),
     }
+    if n_exposures:
+        counts["exposures"] = n_exposures
 
     return FsckReport(
         errors=tuple(errors),

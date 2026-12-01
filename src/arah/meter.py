@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import builtins
 import dis
-import fcntl
 import hashlib
 import inspect
 import io
@@ -54,15 +53,17 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
+import time
 import types
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal, Protocol, get_args
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeGuard, get_args
 
 import numpy as np
 from torch import nn
@@ -70,8 +71,20 @@ from torch.utils.hooks import RemovableHandle
 
 from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
 from arah._io import fsync_dir, write_bytes
-from arah.errors import ArahError, BudgetError, ForwardBudgetError, RoleError
+from arah.errors import (
+    ArahError,
+    BudgetError,
+    ForwardBudgetError,
+    RoleError,
+    StoreConflictError,
+    StoreCorruptError,
+    StoreError,
+    UnsupportedPlatformError,
+)
 from arah.recipe.cost import check_count
+
+if TYPE_CHECKING:
+    from arah.store.repo import Store
 
 __all__ = [
     "DECISION_KINDS",
@@ -120,6 +133,25 @@ _DONOR_EXPOSED = ("unknown", "claimed-none", "claimed-overlap")
 _LABELS: tuple[ExposureLabel, ...] = get_args(ExposureLabel)
 _PROVENANCES: tuple[Provenance, ...] = get_args(Provenance)
 _MAX_LISTED = 5
+_MAX_STORE_CAS_RETRIES = 64
+
+
+def _is_store(target: object) -> TypeGuard[Store]:
+    """Lazily detect a :class:`arah.store.repo.Store` without importing ``arah.store`` or
+    ``fcntl``."""
+    mod = sys.modules.get("arah.store.repo")
+    if mod is None:
+        return False
+    store_cls = getattr(mod, "Store", None)
+    return isinstance(store_cls, type) and isinstance(target, store_cls)
+
+
+def _check_store_reflog_fields(author: object, message: object) -> tuple[str, str]:
+    """Validate store reflog ``author`` and ``message`` up front without eagerly importing
+    ``arah.store`` (only called when the target is already a :class:`~arah.Store`)."""
+    from arah.store.repo import AUTHOR_MAX, MESSAGE_MAX, _field
+
+    return _field(author, "author", AUTHOR_MAX), _field(message, "message", MESSAGE_MAX)
 
 
 # --- forward budgets ---------------------------------------------------------------------
@@ -683,6 +715,12 @@ def _real(path: str | os.PathLike[str]) -> Path:
 def _flock(path: Path, *, shared: bool = False) -> Iterator[None]:
     """Hold ``fcntl.flock`` on ``<realpath>.lock``: exclusive for writers (one at a time),
     shared for readers (so a reader never sees a half-written append)."""
+    try:
+        import fcntl
+    except ImportError as e:
+        raise UnsupportedPlatformError(
+            "file-backed ExposureLedger locking needs POSIX fcntl.flock; Windows is not supported"
+        ) from e
     lock = path.with_name(path.name + ".lock")
     try:
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -868,6 +906,7 @@ class ExposureLedger:
         self._latest_events: int | None = None
         self._heads = bytearray(bytes.fromhex(self._head))  # head after 0, 1, ... events
         self._bases: dict[Path, tuple[str, int]] = {}  # per file: (head, events) last synced
+        self._store_bases: dict[tuple[int, int], tuple[str | None, int]] = {}
         self._held: Path | None = None
         self._lock = threading.RLock()
 
@@ -1481,39 +1520,149 @@ class ExposureLedger:
                 code="role.canonicalize",
             )
 
-    # -- durable file --------------------------------------------------------------------
+    # -- durable file or store -----------------------------------------------------------
 
     @classmethod
     def load(
         cls,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | Store,
         *,
         canonicalize: Canonicalizer | Callable[[bytes], bytes] | None = None,
         digest: str | None = None,
         latest: str | None = None,
     ) -> ExposureLedger:
-        """Read the hash-chained log at ``path`` (``provenance = "loaded"``), streaming it
-        under a shared lock (a concurrent writer's append is never seen half-written).
+        """Read the hash-chained exposure log from a file ``path`` or an :class:`~arah.Store`
+        (``provenance = "loaded"``).
 
-        Every line must be canonical JSON, and every block's ``prev`` must be the chain head
-        after the events before it; a broken chain, an invalid or inconsistent event (a
-        stored label is re-checked against the chain) or an incomplete last line is refused
-        (code ``role.corrupt``; see :meth:`repair` for the last case). ``canonicalize`` must
-        match the one recorded.
+        When given a file path, streams it under a shared lock (a concurrent writer's append is
+        never seen half-written). Every line must be canonical JSON, and every block's ``prev``
+        must be the chain head after the events before it; a broken chain, an invalid or
+        inconsistent event (a stored label is re-checked against the chain) or an incomplete
+        last line is refused (code ``role.corrupt``; see :meth:`repair` for the last case).
 
-        ``digest`` is the anchor: a chain head recorded outside the ledger before the first
-        decision (for example the value :meth:`save` returned, kept in a store manifest or
-        a recipe). It must be the head after some event of the chain (else ``role.corrupt``);
-        panels registered inside that prefix, before every decision, can be ``held-out``.
+        When given a :class:`~arah.Store`, walks the ``parent`` chain of ``arah-exposure-v1``
+        objects from ``refs/arah/exposure`` iteratively (cycle-safe, raising
+        :class:`~arah.errors.StoreCorruptError` on cycles or missing parents) and replays every
+        batch oldest-to-newest.
 
-        An anchor proves a *prefix*, not completeness: a file cut back to an older block
-        still contains the anchor, and the decisions after the cut are gone. ``latest`` is
-        the tail anchor that detects this: a head recorded after the last decision (the
-        value of the last :meth:`save`); it must be in the chain, else ``role.corrupt``.
+        ``canonicalize`` must match the one recorded. ``digest`` is the anchor: a chain head
+        recorded outside the ledger before the first decision (for example the value
+        :meth:`save` returned, kept in a store manifest or a recipe). It must be the head after
+        some event of the chain (else ``role.corrupt``); panels registered inside that prefix,
+        before every decision, can be ``held-out``.
+
+        An anchor proves a *prefix*, not completeness: a log cut back to an older block still
+        contains the anchor, and the decisions after the cut are gone. ``latest`` is the tail
+        anchor that detects this: a head recorded after the last decision (the value of the last
+        :meth:`save`); it must be in the chain, else ``role.corrupt``.
         """
+        if _is_store(path):
+            return cls._load_store(path, canonicalize=canonicalize, digest=digest, latest=latest)
+        if not isinstance(path, str | os.PathLike):
+            raise RoleError(
+                f"ExposureLedger.load expects a file path or Store, got {type(path).__name__}"
+            )
         p = _real(path)
         with _flock(p, shared=True):
             return cls._load(p, canonicalize=canonicalize, digest=digest, latest=latest)
+
+    @classmethod
+    def _load_store(
+        cls,
+        store: Store,
+        *,
+        canonicalize: Canonicalizer | Callable[[bytes], bytes] | None,
+        digest: str | None,
+        latest: str | None,
+    ) -> ExposureLedger:
+        """Load the exposure log from ``store`` by walking ``refs/arah/exposure``."""
+        if digest is not None:
+            _check_hex(digest, "digest")
+        if latest is not None:
+            _check_hex(latest, "latest")
+        led = cls(canonicalize=canonicalize)
+        tip = store.exposure_head()
+        if tip is None:
+            if digest is not None:
+                raise RoleError(
+                    f"the anchor digest {digest} is not in the store's exposure log "
+                    "(the store has no exposure log yet)",
+                    code="role.corrupt",
+                    path="refs/arah/exposure",
+                )
+            if latest is not None:
+                raise RoleError(
+                    f"the latest head {latest} is not in the store's exposure log "
+                    "(the store has no exposure log yet)",
+                    code="role.corrupt",
+                    path="refs/arah/exposure",
+                )
+            led._provenance = "loaded"
+            led._store_bases[store._key] = (None, 0)
+            return led
+
+        chain: list[Any] = []
+        seen: set[str] = set()
+        cur: str | None = tip
+        while cur is not None:
+            if cur in seen:
+                raise StoreCorruptError(
+                    f"exposure object chain contains a cycle at {cur}",
+                    path=cur,
+                    hint="the store's exposure log is damaged; run fsck",
+                )
+            seen.add(cur)
+            try:
+                obj = store.exposure(cur)
+            except StoreCorruptError:
+                raise
+            except StoreError as e:
+                if e.code == "store.unsupported_format":
+                    raise
+                raise StoreCorruptError(
+                    f"exposure object chain references missing or invalid object {cur}: {e}",
+                    path=cur,
+                    hint="the store's exposure log is damaged; run fsck",
+                ) from None
+            chain.append(obj)
+            cur = obj.parent
+        chain.reverse()
+
+        for obj in chain:
+            recorded = None if obj.canonicalize is None else dict(obj.canonicalize)
+            led._check_spec(recorded)
+            for entry in obj.entries:
+                try:
+                    led._apply(entry)
+                except RoleError as e:
+                    raise StoreCorruptError(
+                        f"exposure object {obj.oid} contains invalid entry: {e}",
+                        path=obj.oid,
+                        hint="the store's exposure log is damaged; run fsck",
+                    ) from None
+
+        anchor = None if digest is None else led._head_index(digest)
+        if digest is not None and anchor is None:
+            raise RoleError(
+                f"the anchor digest {digest} is not the head of any prefix of the store's "
+                "exposure chain",
+                code="role.corrupt",
+                path="refs/arah/exposure",
+            )
+        if latest is not None and led._head_index(latest) is None:
+            raise RoleError(
+                f"the latest head {latest} is not in the store's exposure chain: the log was "
+                "truncated or rewritten after it was recorded",
+                code="role.corrupt",
+                path="refs/arah/exposure",
+            )
+        led._provenance = "loaded"
+        led._anchor_events = anchor
+        led._anchor = digest
+        led._latest = latest
+        led._latest_events = None if latest is None else led._head_index(latest)
+        led._store_bases[store._key] = (tip, len(led._encs))
+        return led
 
     @classmethod
     def _load(
@@ -1601,6 +1750,18 @@ class ExposureLedger:
         or after a load's anchor blocks ``held-out`` (see :meth:`label`) unless the load's
         ``latest=`` head lies after the repair.
         """
+        if _is_store(path):
+            raise RoleError(
+                "ExposureLedger.repair only applies to file-backed JSONL ledgers; "
+                "store-backed exposure logs are atomic and verified by store.fsck()",
+                code="role.repair",
+                hint="run store.fsck() to verify a store-backed exposure log",
+            )
+        if not isinstance(path, str | os.PathLike) or not isinstance(os.fspath(path), str):
+            raise RoleError(
+                f"ExposureLedger.repair expects a text file path, got {type(path).__name__}",
+                code="role.invalid",
+            )
         p = _real(path)
         with _flock(p):
             try:
@@ -1625,7 +1786,7 @@ class ExposureLedger:
             led = cls._load(p, canonicalize=canonicalize, digest=None, latest=None, data=data[:cut])
             try:
                 complete = isinstance(json.loads(torn), dict)
-            except (UnicodeDecodeError, ValueError):
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 complete = False
             if complete:
                 # a whole block that lost only its final newline: validate it, never drop it
@@ -1664,7 +1825,7 @@ class ExposureLedger:
             raise _corrupt(p, f"line {n} is incomplete (an interrupted append)")
         try:
             doc = json.loads(raw)
-        except (UnicodeDecodeError, ValueError) as e:
+        except (UnicodeDecodeError, ValueError, RecursionError) as e:
             raise _corrupt(p, f"line {n} is not JSON: {e}") from None
         if not isinstance(doc, dict) or set(doc) != {"events", "head", "prev"}:
             raise _corrupt(p, f"line {n} is not a block of chained events")
@@ -1684,21 +1845,178 @@ class ExposureLedger:
                 p, f"line {n} is not in canonical form or its head is not its chain head"
             )
 
-    def save(self, path: str | os.PathLike[str]) -> str:
-        """Write the new events to ``path`` under the single-writer lock and return the head.
+    def save(
+        self,
+        path: str | os.PathLike[str] | Store,
+        *,
+        author: str = "arah",
+        message: str = "exposure: update",
+    ) -> str:
+        """Write the new events to ``path`` (a file path or an :class:`~arah.Store`) and
+        return the ledger chain head.
 
-        A new file is written atomically (temporary file, fsync, rename, directory fsync);
-        an existing file gets only the events it lacks, appended and fsynced. Refused (code
-        ``role.conflict``) unless the file's head (read from its tail) is the head this
-        ledger last read from or wrote to it, or, for a path it never synced, the file does
-        not exist: two writers cannot silently drop each other's records.
+        When given a file path, a new file is written atomically (temporary file, fsync,
+        rename, directory fsync); an existing file gets only the events it lacks, appended and
+        fsynced. Refused (code ``role.conflict``) unless the file's head (read from its tail)
+        is the head this ledger last read from or wrote to it, or, for a path it never synced,
+        the file does not exist: two writers cannot silently drop each other's records.
+
+        When given a :class:`~arah.Store`, writes only the unpersisted delta entries as an
+        ``arah-exposure-v1`` object pointing at the current ``refs/arah/exposure`` tip and
+        advances the ref via CAS. On concurrent writer conflict (:class:`StoreConflictError`),
+        reloads the concurrent tip, rebases local entries cleanly (preserving monotonicity and
+        retraction semantics), and retries CAS cleanly (bounded retries).
         """
+        if _is_store(path):
+            with self._lock:
+                return self._save_store(path, author=author, message=message)
+        if not isinstance(path, str | os.PathLike):
+            raise RoleError(
+                f"ExposureLedger.save expects a file path or Store, got {type(path).__name__}"
+            )
         p = _real(path)
         with self._lock:
             if self._held == p:
                 return self._write(p)
             with _flock(p):
                 return self._write(p)
+
+    def _rebase(self, merged: ExposureLedger, events: Sequence[dict[str, Any]]) -> None:
+        """Replay this ledger's unsaved ``events`` on ``merged`` (the store's newer log,
+        which already holds what another writer saved), validating each one exactly as a
+        load would. An item list or panel the other writer already recorded is not
+        recorded twice; a label is re-issued at its new place in the chain, and refused
+        (code ``role.exposed``) if the other writer's queries exposed its panel meanwhile.
+        A refusal leaves the store untouched (nothing is saved)."""
+        for e in events:
+            op = e["op"]
+            if op == "items" and e["digest"] in merged._sets:
+                continue
+            if op == "register":
+                ref = DatasetRef.from_json(e["ref"])
+                if ref.items_digest in merged._sets and not merged._check_new_panel(ref):
+                    continue  # the same panel, registered by the other writer
+            if op == "label":
+                seen = merged._panels.get(e["panel"])
+                exp = None if seen is None else merged.exposure(seen[0])
+                if exp is not None and exp.exposed_items:
+                    listed = ", ".join(exp.decisions[:_MAX_LISTED])
+                    raise RoleError(
+                        f"panel {exp.panel!r} was exposed by a concurrent writer "
+                        f"({exp.exposed_items} of {exp.n} items read by {listed}) after this "
+                        f"ledger labelled it {e['label']}; the label cannot be saved and "
+                        "nothing was saved",
+                        code="role.exposed",
+                        hint="reload the ledger from the store and label again",
+                    )
+                e = {**e, "ledger_digest": merged._head, "queries_total": len(merged._queries)}
+            try:
+                merged._apply(e)
+            except RoleError as err:
+                if err.code in {"role.sealed", "role.conflict", "role.exposed"}:
+                    raise
+                raise RoleError(
+                    f"this ledger's unsaved {op} event does not apply on top of the store's "
+                    f"newer exposure log: {err}; nothing was saved",
+                    code="role.conflict",
+                    hint="reload the ledger from the store and record it again",
+                ) from None
+
+    def _adopt(self, merged: ExposureLedger) -> None:
+        """Take over ``merged``'s history (the store's log plus this ledger's rebased events).
+        Provenance, canonicalizer and anchors stay this ledger's own; file and store bases
+        are dropped (the event order changed, so any other file or store this ledger synced
+        no longer matches it)."""
+        self._panels = merged._panels
+        self._registered_at = merged._registered_at
+        self._first_query = merged._first_query
+        self._sets = merged._sets
+        self._set_queries = merged._set_queries
+        self._queries = merged._queries
+        self._query_keys = merged._query_keys
+        self._labels = merged._labels
+        self._encs = merged._encs
+        self._head = merged._head
+        self._heads = merged._heads
+        self._repairs = merged._repairs
+        self._lossy_repairs = merged._lossy_repairs
+        self._anchor_events = None if self._anchor is None else self._head_index(self._anchor)
+        self._latest_events = None if self._latest is None else self._head_index(self._latest)
+        self._bases.clear()
+        self._store_bases.clear()
+
+    def _save_store(self, store: Store, *, author: str, message: str) -> str:
+        """Append this ledger's unsaved events to ``store`` as one ``arah-exposure-v1``
+        batch whose parent is the store's tip, and advance ``refs/arah/exposure`` by CAS.
+        When another writer moved the tip, reload the store's log, rebase the unsaved events
+        on it (:meth:`_rebase`) and try again, at most :data:`_MAX_STORE_CAS_RETRIES` times."""
+        from arah.store.objects import ExposureObject
+
+        author, message = _check_store_reflog_fields(author, message)
+        key = store._key
+        base = self._store_bases.get(key)
+        seen, synced = (None, 0) if base is None else base
+        events = [_decode_event(json.loads(enc)) for enc in self._encs[synced:]]
+        if base is not None and not events:
+            return self._head  # nothing new: no object, no ref update
+        # Fast path: the store's tip is still the one this ledger last synced with (or, for
+        # a ledger that never synced with this store, the store has no exposure log yet).
+        for attempt in range(_MAX_STORE_CAS_RETRIES + 1):
+            if attempt:
+                time.sleep(0.001 * min(attempt, 10))
+            current = store.exposure_head()
+            merged: ExposureLedger | None = None
+            if current == seen and (base is not None or current is None):
+                parent, batch = seen, events
+            else:
+                if base is None and (
+                    self._provenance != "session" or self._bases or self._store_bases
+                ):
+                    raise StoreConflictError(
+                        "this ledger already synced with another store or file and cannot be "
+                        "merged into a non-empty store it has no sync base for; saving could "
+                        "duplicate events, so nothing was saved",
+                        path="refs/arah/exposure",
+                        hint="load a fresh ledger from this store and record new events there",
+                    )
+                merged = type(self)._load_store(
+                    store, canonicalize=self._canonicalize, digest=None, latest=None
+                )
+                parent, merged_n = merged._store_bases[key]
+                mine = bytes(self._heads[synced * 32 : (synced + 1) * 32])
+                if (
+                    base is not None
+                    and bytes(merged._heads[synced * 32 : (synced + 1) * 32]) != mine
+                ):
+                    raise StoreConflictError(
+                        f"refs/arah/exposure no longer extends the log this ledger last saw "
+                        f"(chain head {mine.hex()}); merging would drop records, so nothing "
+                        "was saved",
+                        path="refs/arah/exposure",
+                        hint="the exposure log was rewound or replaced; run fsck",
+                    )
+                self._rebase(merged, events)
+                batch = [_decode_event(json.loads(enc)) for enc in merged._encs[merged_n:]]
+                if not batch and parent is not None:
+                    self._adopt(merged)  # the other writer already recorded all of it
+                    self._store_bases[key] = (parent, len(self._encs))
+                    return self._head
+            obj = ExposureObject(parent=parent, entries=batch, canonicalize=self._spec())
+            oid = store.put_exposure(obj)
+            try:
+                store.update_exposure_ref(parent, oid, author=author, message=message)
+            except StoreConflictError:
+                continue
+            if merged is not None:
+                self._adopt(merged)
+            self._store_bases[key] = (oid, len(self._encs))
+            return self._head
+        raise StoreConflictError(
+            f"refs/arah/exposure kept moving under {_MAX_STORE_CAS_RETRIES} retries; nothing "
+            "was saved",
+            path="refs/arah/exposure",
+            hint="too many concurrent writers; retry, or use ExposureLedger.locked(store)",
+        )
 
     def _write(self, p: Path) -> str:
         base = self._bases.get(p)
@@ -1742,14 +2060,29 @@ class ExposureLedger:
     @contextmanager
     def locked(
         cls,
-        path: str | os.PathLike[str],
+        path: str | os.PathLike[str] | Store,
         *,
         canonicalize: Canonicalizer | Callable[[bytes], bytes] | None = None,
         digest: str | None = None,
         latest: str | None = None,
+        author: str = "arah",
+        message: str = "exposure: update",
     ) -> Iterator[ExposureLedger]:
-        """Hold the single-writer lock on ``path``, :meth:`load` it, yield the ledger, and
-        save it when the block exits normally (nothing is saved on an exception)."""
+        """Hold the single-writer lock on ``path`` (file or :class:`~arah.Store`),
+        :meth:`load` it, yield the ledger, and save it when the block exits normally
+        (nothing is saved on an exception)."""
+        if _is_store(path):
+            author, message = _check_store_reflog_fields(author, message)
+            with path.locked():
+                led = cls._load_store(path, canonicalize=canonicalize, digest=digest, latest=latest)
+                yield led
+                with led._lock:
+                    led._save_store(path, author=author, message=message)
+            return
+        if not isinstance(path, str | os.PathLike):
+            raise RoleError(
+                f"ExposureLedger.locked expects a file path or Store, got {type(path).__name__}"
+            )
         p = _real(path)
         with _flock(p):
             led = cls._load(p, canonicalize=canonicalize, digest=digest, latest=latest)
