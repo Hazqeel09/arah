@@ -89,7 +89,12 @@ def _pos_int(value: object, name: str) -> int:
 def _nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _invalid(f"{name} must be a non-empty string, got {value!r}")
-    return value.strip()
+    s = value.strip()
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains a lone surrogate and is not valid UTF-8") from exc
+    return s
 
 
 def _str_tuple(values: object, name: str) -> tuple[str, ...]:
@@ -121,6 +126,10 @@ def _canonicalize_json_value(value: object, path: str, seen: frozenset[int] = fr
             raise _invalid(f"{path} must be finite, got {x!r}")
         return x + 0.0
     if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise _invalid(f"{path} contains a lone surrogate and is not valid UTF-8") from exc
         return str(value)
     if isinstance(value, Mapping):
         if id(value) in seen:
@@ -130,6 +139,12 @@ def _canonicalize_json_value(value: object, path: str, seen: frozenset[int] = fr
         for k, v in value.items():
             if not isinstance(k, str) or not k:
                 raise _invalid(f"{path} keys must be non-empty strings, got {k!r}")
+            try:
+                k.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise _invalid(
+                    f"{path} key {k!r} contains a lone surrogate and is not valid UTF-8"
+                ) from exc
             out_map[k] = _canonicalize_json_value(v, f"{path}[{k!r}]", inner)
         return out_map
     if isinstance(value, list | tuple):
@@ -394,13 +409,14 @@ def diagnose_capacity(
     n_min_val = None if n_min is None else _pos_int(n_min, "n_min")
 
     dof_ratio: float | None
+    dof_ratio_overflow = False
     if neff > 0.0:
         ratio = dof / neff
-        if not math.isfinite(ratio):
-            raise _invalid(
-                f"dof_count / n_eff overflows float64 for dof_count={dof!r}, n_eff={neff!r}"
-            )
-        dof_ratio = ratio + 0.0
+        if math.isfinite(ratio):
+            dof_ratio = ratio + 0.0
+        else:
+            dof_ratio = None
+            dof_ratio_overflow = True
     else:
         dof_ratio = None
 
@@ -412,6 +428,8 @@ def diagnose_capacity(
         "train_loss": tr,
         "val_loss": vl,
     }
+    if dof_ratio_overflow:
+        evidence["dof_ratio_overflow"] = True
     if loo is not None:
         evidence["loo_loss"] = loo
     if lin_p is not None:

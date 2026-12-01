@@ -248,3 +248,120 @@ class TestScalingValidation:
                 freeze_undetermined_constants=False,
                 dof_vs_neff_ratio=10**400,  # type: ignore[arg-type]
             )
+
+    def test_within_group_slope_rescaling_reproducers(self) -> None:
+        # Reproducer 1: constant 1e308 / 1e308 must yield exact 0.0 without fsum overflow
+        r_const = analyze_scaling(
+            [
+                ScalingPoint("a", 1, 10, 10.0, 1e308, 1e308),
+                ScalingPoint("b", 2, 10, 10.0, 1e308, 1e308),
+            ],
+            higher_is_better=True,
+        )
+        assert r_const.width_elasticity == 0.0
+        assert r_const.widening_helps is False
+        assert canonical_loads(r_const.canonical_json())["width_elasticity"] == 0.0
+
+        # Reproducer 2: 0 / 1.5e308 across doubling must yield exact 1.5e308
+        r_jump = analyze_scaling(
+            [
+                ScalingPoint("a", 1, 10, 10.0, 0.0, 0.0),
+                ScalingPoint("b", 2, 10, 10.0, 1.5e308, 1.5e308),
+            ],
+            higher_is_better=True,
+        )
+        assert r_jump.width_elasticity == pytest.approx(1.5e308, rel=1e-12)
+        assert r_jump.widening_helps is True
+
+        # Reproducer 3: param_count 1 vs (1 << 1000) with val_metric 0 vs 1e308 -> 1e305
+        r_wide_x = analyze_scaling(
+            [
+                ScalingPoint("a", 1, 10, 10.0, 0.0, 0.0),
+                ScalingPoint("b", 1 << 1000, 10, 10.0, 1e308, 1e308),
+            ],
+            higher_is_better=True,
+        )
+        assert r_wide_x.width_elasticity == pytest.approx(1e305, rel=1e-12)
+        assert r_wide_x.widening_helps is True
+
+        # True slope overflow (> F64_MAX) still raises CapacityError
+        with pytest.raises(CapacityError):
+            analyze_scaling(
+                [
+                    ScalingPoint("a", 1, 10, 10.0, -1.5e308, -1.5e308),
+                    ScalingPoint("b", 2, 10, 10.0, 1.5e308, 1.5e308),
+                ],
+                higher_is_better=True,
+            )
+
+    def test_dof_ledger_exact_rational_summation_no_premature_float_overflow(self) -> None:
+        ledger = DoFLedger()
+        ledger.author_choice("seed", 42, "fixed seed")
+        ledger.fitted("a", 1e308)
+        ledger.fitted("b", 1e308)
+        ledger.fitted("c", 0.5)
+
+        # True ratio > F64_MAX -> +inf, freeze=True, no OverflowError from ledger.dof
+        rep_inf = analyze_scaling(
+            [
+                ScalingPoint("p1", 100, 50, 1.0, 0.8, 0.7),
+                ScalingPoint("p2", 200, 50, 1.0, 0.9, 0.8),
+            ],
+            dof_ledger=ledger,
+        )
+        assert rep_inf.freeze_undetermined_constants is True
+        assert math.isinf(rep_inf.dof_vs_neff_ratio)
+        assert math.isinf(canonical_loads(rep_inf.canonical_json())["dof_vs_neff_ratio"])
+
+        # Exact rational division keeps finite ratio (2e308 + 1.5) / 100.0 == 2e306
+        rep_mid = analyze_scaling(
+            [
+                ScalingPoint("p1", 100, 50, 100.0, 0.8, 0.7),
+                ScalingPoint("p2", 200, 50, 100.0, 0.9, 0.8),
+            ],
+            dof_ledger=ledger,
+        )
+        assert rep_mid.freeze_undetermined_constants is True
+        assert rep_mid.dof_vs_neff_ratio == pytest.approx(2e306, rel=1e-12)
+
+        # Exact rational division keeps finite ratio (2e308 + 1.5) / 1e308 == 2.0
+        rep_fin = analyze_scaling(
+            [
+                ScalingPoint("p1", 100, 50, 1e308, 0.8, 0.7),
+                ScalingPoint("p2", 200, 50, 1e308, 0.9, 0.8),
+            ],
+            dof_ledger=ledger,
+        )
+        assert rep_fin.freeze_undetermined_constants is True
+        assert rep_fin.dof_vs_neff_ratio == pytest.approx(2.0, rel=1e-12)
+
+    def test_rejects_duplicate_scaling_point_labels(self) -> None:
+        p1 = ScalingPoint("dup", 100, 50, 50.0, 0.8, 0.7)
+        p2 = ScalingPoint(" dup ", 200, 50, 50.0, 0.9, 0.8)
+        with pytest.raises(CapacityError):
+            analyze_scaling([p1, p2])
+        with pytest.raises(CapacityError):
+            ScalingReport(
+                points=(p1, p2),
+                width_elasticity=0.1,
+                data_elasticity=None,
+                widening_helps=True,
+                more_data_helps=None,
+                bottleneck="capacity",
+                freeze_undetermined_constants=False,
+                dof_vs_neff_ratio=0.0,
+            )
+
+    def test_rejects_lone_utf16_surrogates(self) -> None:
+        surrogate = "bad\ud800str"
+        with pytest.raises(CapacityError):
+            ScalingPoint(surrogate, 100, 50, 50.0, 0.8, 0.7)
+        with pytest.raises(CapacityError):
+            PowerLawFit(
+                scale_c=1.0,
+                alpha=0.5,
+                r2=0.5,
+                n_points=3,
+                reliable=False,
+                warning=surrogate,
+            )

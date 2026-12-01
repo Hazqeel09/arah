@@ -81,10 +81,25 @@ def _open_unit_float(value: object, name: str) -> float:
     return x
 
 
+def _utf8_str(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise _invalid(f"{name} must be a str, got {type(value).__name__}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains a lone surrogate and is not valid UTF-8") from exc
+    return value
+
+
 def _nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _invalid(f"{name} must be a non-empty string, got {value!r}")
-    return value.strip()
+    s = value.strip()
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains a lone surrogate and is not valid UTF-8") from exc
+    return s
 
 
 def _prob_mapping(mapping: object, name: str) -> MappingProxyType[str, float]:
@@ -95,6 +110,8 @@ def _prob_mapping(mapping: object, name: str) -> MappingProxyType[str, float]:
     clean: dict[str, float] = {}
     for k, v in mapping.items():
         key = _nonempty_str(k, f"{name} key")
+        if key in clean:
+            raise _invalid(f"{name} contains duplicate key {key!r} after stripping whitespace")
         clean[key] = _unit_float(v, f"{name}[{key!r}]")
     return MappingProxyType(clean)
 
@@ -113,12 +130,10 @@ class Hypothesis:
     def __post_init__(self) -> None:
         n = _nonempty_str(self.name, "Hypothesis.name")
         p = _nonneg_float(self.prior_prob, "Hypothesis.prior_prob")
-        if not isinstance(self.description, str):
-            raise _invalid(
-                f"Hypothesis.description must be a str, got {type(self.description).__name__}"
-            )
+        desc = _utf8_str(self.description, "Hypothesis.description")
         object.__setattr__(self, "name", n)
         object.__setattr__(self, "prior_prob", p)
+        object.__setattr__(self, "description", desc)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -149,15 +164,12 @@ class DiagnosticExperiment:
         c = _positive_float(self.cost, "DiagnosticExperiment.cost")
         r = _open_unit_float(self.pass_rate, "DiagnosticExperiment.pass_rate")
         lik = _prob_mapping(self.likelihoods, "DiagnosticExperiment.likelihoods")
-        if not isinstance(self.description, str):
-            raise _invalid(
-                "DiagnosticExperiment.description must be a str, "
-                f"got {type(self.description).__name__}"
-            )
+        desc = _utf8_str(self.description, "DiagnosticExperiment.description")
         object.__setattr__(self, "name", n)
         object.__setattr__(self, "cost", c)
         object.__setattr__(self, "pass_rate", r)
         object.__setattr__(self, "likelihoods", lik)
+        object.__setattr__(self, "description", desc)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -293,6 +305,45 @@ def _evaluate_experiment(
     return ig_bits, post_pos, post_neg
 
 
+def _smith_order_for_experiments(exps: Sequence[DiagnosticExperiment]) -> tuple[str, ...]:
+    """Compute exact Smith cascade order via uniform power-of-2 cost rescaling."""
+    max_cost = max(e.cost for e in exps)
+    min_cost = min(e.cost for e in exps)
+    _, exp_max = math.frexp(max_cost)
+    _, exp_min = math.frexp(min_cost)
+    min_elim = min(1.0 - e.pass_rate for e in exps)
+    _, exp_elim = math.frexp(min_elim)
+
+    # Shift costs by a common power of 2 so max_cost lands in [1, 2) without rounding mantissas.
+    k_target = exp_max - 1
+    k_min = exp_max - exp_elim + len(exps).bit_length() - 1022
+    k_max = exp_min + 1073
+
+    if k_min <= k_max:
+        k = min(k_target, k_max)
+        try:
+            cascade_plan = smith_cascade_order(
+                [
+                    CascadeStage(
+                        name=e.name,
+                        cost=math.ldexp(e.cost, -k),
+                        pass_rate=e.pass_rate,
+                    )
+                    for e in exps
+                ]
+            )
+        except EvalError as exc:
+            raise _invalid(f"failed to compute Smith cascade order: {exc}") from exc
+        return tuple(stage.name for stage in cascade_plan.stages)
+
+    # Fallback only if cost span + (1 - pass_rate) span exceeds the entire float64 exponent range.
+    ordered = sorted(
+        exps,
+        key=lambda e: math.log(e.cost) - math.log1p(-e.pass_rate),
+    )
+    return tuple(e.name for e in ordered)
+
+
 # --- planner entry point -----------------------------------------------------------------
 
 
@@ -361,17 +412,20 @@ def plan_diagnostic_experiment(
     min_ig = _nonneg_float(min_info_gain_bits, "min_info_gain_bits")
 
     # Lean-verified Smith cascade ordering over all candidate filters
-    try:
-        cascade_plan = smith_cascade_order(
-            [CascadeStage(name=e.name, cost=e.cost, pass_rate=e.pass_rate) for e in exps]
-        )
-    except EvalError as exc:
-        raise _invalid(f"failed to compute Smith cascade order: {exc}") from exc
-    smith_order = tuple(stage.name for stage in cascade_plan.stages)
+    smith_order = _smith_order_for_experiments(exps)
 
     # Evaluate every candidate experiment's exact mutual information and Lean-verified VoI gate
     evaluated: list[
-        tuple[DiagnosticExperiment, float, float, bool, float, dict[str, float], dict[str, float]]
+        tuple[
+            DiagnosticExperiment,
+            float,
+            float,
+            float,
+            bool,
+            float,
+            dict[str, float],
+            dict[str, float],
+        ]
     ] = []
     voi_upper_ref = 0.0
     for e in exps:
@@ -381,15 +435,33 @@ def plan_diagnostic_experiment(
         except EvalError as exc:
             raise _invalid(f"failed to compute VoI stopping bound: {exc}") from exc
         voi_upper_ref = voi_res.voi_upper + 0.0
+        log_eff = (math.log(ig_bits) - math.log(e.cost)) if ig_bits > 0.0 else -math.inf
         ig_per_cost = ig_bits / e.cost
         if not math.isfinite(ig_per_cost):
             ig_per_cost = math.inf
         evaluated.append(
-            (e, ig_bits, ig_per_cost, voi_res.should_stop, voi_res.voi_upper, post_pos, post_neg)
+            (
+                e,
+                ig_bits,
+                log_eff,
+                ig_per_cost,
+                voi_res.should_stop,
+                voi_res.voi_upper,
+                post_pos,
+                post_neg,
+            )
         )
 
     prior_entropy = _entropy_bits(list(priors.values()))
-    if prior_entropy < min_ig:
+    if prior_entropy == 0.0 or prior_entropy < min_ig:
+        stop_rationale = (
+            "Prior is already certain (H(H)=0.0000 bits); stop."
+            if prior_entropy == 0.0
+            else (
+                f"Prior uncertainty is already below threshold "
+                f"(H(H)={prior_entropy:.4f} bits < min_info_gain_bits={min_ig:g}); stop."
+            )
+        )
         return ExperimentRecommendation(
             action="stop",
             recommended_experiment=None,
@@ -398,13 +470,10 @@ def plan_diagnostic_experiment(
             smith_ordered_cascade=smith_order,
             posterior_if_positive=priors,
             posterior_if_negative=priors,
-            rationale=(
-                f"Prior uncertainty is already below threshold "
-                f"(H(H)={prior_entropy:.4f} bits < min_info_gain_bits={min_ig:g}); stop."
-            ),
+            rationale=stop_rationale,
         )
 
-    affordable = [row for row in evaluated if not row[3]]
+    affordable = [row for row in evaluated if not row[4]]
     if not affordable:
         min_cost = min(e.cost for e in exps)
         return ExperimentRecommendation(
@@ -441,10 +510,14 @@ def plan_diagnostic_experiment(
             ),
         )
 
-    # Select highest info gain per unit cost; deterministic tie-breakers
-    best_exp, best_ig, best_ig_per_cost, _, best_voi, best_pos, best_neg = min(
+    # Select highest info gain per unit cost via log-efficiency; deterministic tie-breakers
+    best_exp, best_ig, best_log_eff, best_ig_per_cost, _, best_voi, best_pos, best_neg = min(
         viable,
         key=lambda row: (-row[2], -row[1], row[0].cost, row[0].name),
+    )
+
+    eff_display = (
+        f"{best_ig_per_cost:.4g}" if math.isfinite(best_ig_per_cost) else f"exp({best_log_eff:.4g})"
     )
 
     return ExperimentRecommendation(
@@ -457,7 +530,7 @@ def plan_diagnostic_experiment(
         posterior_if_negative=best_neg,
         rationale=(
             f"Run {best_exp.name!r}: maximizes expected Shannon info gain per unit cost "
-            f"({best_ig:.4f} bits / cost {best_exp.cost:g} = {best_ig_per_cost:.4g} bits/cost) "
+            f"({best_ig:.4f} bits / cost {best_exp.cost:g} = {eff_display} bits/cost) "
             f"within VoI ceiling ({best_voi:.6g} > {best_exp.cost:g})."
         ),
     )

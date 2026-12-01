@@ -363,6 +363,89 @@ class TestDiagnoseValidation:
         assert isinstance(diag.evidence["data_starved_triggers"], tuple)
         assert canonical_loads(diag.canonical_json())["freeze_constants"] is True
 
+    def test_dof_ratio_overflow_diagnoses_data_starved_cleanly(self) -> None:
+        diag = diagnose_capacity(
+            train_loss=0.1,
+            val_loss=0.2,
+            n_eff=1e-308,
+            dof_count=10,
+        )
+        assert diag.verdict is CapacityVerdict.DATA_STARVED
+        assert diag.dof_ratio is None
+        assert diag.evidence["dof_ratio"] is None
+        assert diag.evidence["dof_ratio_overflow"] is True
+        assert diag.freeze_constants is True
+        loaded = canonical_loads(diag.canonical_json())
+        assert loaded["verdict"] == "data_starved"
+        assert loaded["dof_ratio"] is None
+        assert loaded["evidence"]["dof_ratio_overflow"] is True
+
+    def test_rejects_lone_utf16_surrogates(self) -> None:
+        surrogate = "bad\ud800str"
+        with pytest.raises(CapacityError):
+            diagnose_capacity(
+                train_loss=0.1,
+                val_loss=0.2,
+                n_eff=10.0,
+                dof_count=1,
+                probe_class_scope=surrogate,
+            )
+        with pytest.raises(CapacityError):
+            CapacityDiagnosis(
+                verdict=CapacityVerdict.DATA_STARVED,
+                probe_class_scope=surrogate,
+                evidence={},
+                competing_hypotheses=(),
+                recommended_actions=(),
+                editability_score=None,
+                dof_ratio=None,
+                freeze_constants=True,
+            )
+        with pytest.raises(CapacityError):
+            CapacityDiagnosis(
+                verdict=CapacityVerdict.UNRESOLVED_COMPETING_HYPOTHESES,
+                probe_class_scope="linear",
+                evidence={},
+                competing_hypotheses=(surrogate,),
+                recommended_actions=(),
+                editability_score=None,
+                dof_ratio=None,
+                freeze_constants=False,
+            )
+        with pytest.raises(CapacityError):
+            CapacityDiagnosis(
+                verdict=CapacityVerdict.DATA_STARVED,
+                probe_class_scope="linear",
+                evidence={},
+                competing_hypotheses=(),
+                recommended_actions=(surrogate,),
+                editability_score=None,
+                dof_ratio=None,
+                freeze_constants=True,
+            )
+        with pytest.raises(CapacityError):
+            CapacityDiagnosis(
+                verdict=CapacityVerdict.DATA_STARVED,
+                probe_class_scope="linear",
+                evidence={"note": surrogate},
+                competing_hypotheses=(),
+                recommended_actions=(),
+                editability_score=None,
+                dof_ratio=None,
+                freeze_constants=True,
+            )
+        with pytest.raises(CapacityError):
+            CapacityDiagnosis(
+                verdict=CapacityVerdict.DATA_STARVED,
+                probe_class_scope="linear",
+                evidence={surrogate: 1},
+                competing_hypotheses=(),
+                recommended_actions=(),
+                editability_score=None,
+                dof_ratio=None,
+                freeze_constants=True,
+            )
+
 
 def test_off_posix_lazy_cap_import() -> None:
     """Verify arah.cap is PEP 562 lazy and off-POSIX safe (fcntl=None, zero eager imports)."""

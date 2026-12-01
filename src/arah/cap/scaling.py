@@ -126,10 +126,25 @@ def _nonneg_dof(value: object, name: str) -> int | float:
     raise _invalid(f"{name} must be a nonnegative int or finite float, got {type(value).__name__}")
 
 
+def _utf8_str(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise _invalid(f"{name} must be a str, got {type(value).__name__}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains a lone surrogate and is not valid UTF-8") from exc
+    return value
+
+
 def _nonempty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise _invalid(f"{name} must be a non-empty string, got {value!r}")
-    return value.strip()
+    s = value.strip()
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains a lone surrogate and is not valid UTF-8") from exc
+    return s
 
 
 def _positive_float_sequence(values: object, name: str) -> list[float]:
@@ -227,6 +242,11 @@ class ScalingReport:
         pts = tuple(self.points)
         if not pts or not all(isinstance(p, ScalingPoint) for p in pts):
             raise _invalid("ScalingReport.points must be a non-empty sequence of ScalingPoint")
+        seen_labels: set[str] = set()
+        for pt in pts:
+            if pt.label in seen_labels:
+                raise _invalid(f"duplicate ScalingPoint.label {pt.label!r}")
+            seen_labels.add(pt.label)
         w_el = (
             None
             if self.width_elasticity is None
@@ -309,8 +329,8 @@ class PowerLawFit:
             raise _invalid(f"PowerLawFit.n_points must be >= 3, got {n}")
         if not isinstance(self.reliable, bool):
             raise _invalid("PowerLawFit.reliable must be a bool")
-        if self.warning is not None and not isinstance(self.warning, str):
-            raise _invalid("PowerLawFit.warning must be a str or None")
+        if self.warning is not None:
+            _utf8_str(self.warning, "PowerLawFit.warning")
 
         object.__setattr__(self, "scale_c", c)
         object.__setattr__(self, "alpha", a)
@@ -351,26 +371,44 @@ def _within_group_log2_slope(
     groups: dict[int, list[tuple[int, float]]],
 ) -> float | None:
     """Pooled within-group OLS slope of oriented validation score against ``log2(x)``."""
-    num_terms: list[float] = []
-    den_terms: list[float] = []
+    valid_groups: list[tuple[list[float], list[float]]] = []
+    max_abs_y = 0.0
     for pairs in groups.values():
         xs = [math.log2(x) for x, _ in pairs]
-        ys = [y for _, y in pairs]
         if len(set(xs)) < 2:
             continue
+        ys = [y for _, y in pairs]
+        valid_groups.append((xs, ys))
+        for y in ys:
+            ay = abs(y)
+            if ay > max_abs_y:
+                max_abs_y = ay
+
+    if not valid_groups:
+        return None
+    if max_abs_y == 0.0:
+        return 0.0
+
+    _, exp = math.frexp(max_abs_y)
+    y_scale = math.ldexp(1.0, max(-1022, min(1023, exp - 1)))
+
+    num_scaled: list[float] = []
+    den_terms: list[float] = []
+    for xs, ys in valid_groups:
+        ys_scaled = [y / y_scale for y in ys]
         k = float(len(xs))
         mx = math.fsum(xs) / k
-        my = math.fsum(ys) / k
-        for x, y in zip(xs, ys, strict=True):
+        my = math.fsum(ys_scaled) / k
+        for x, y_s in zip(xs, ys_scaled, strict=True):
             dx = x - mx
-            dy = y - my
-            num_terms.append(dx * dy)
+            dy = y_s - my
+            num_scaled.append(dx * dy)
             den_terms.append(dx * dx)
 
     den = math.fsum(den_terms)
     if den <= 0.0:
         return None
-    slope = math.fsum(num_terms) / den
+    slope = (math.fsum(num_scaled) / den) * y_scale
     if not math.isfinite(slope):
         raise _invalid("computed scaling elasticity overflowed float64")
     return slope + 0.0
@@ -394,11 +432,15 @@ def analyze_scaling(
     pts = list(points)
     if not pts:
         raise _invalid("points must be non-empty")
+    seen_labels: set[str] = set()
     for idx, pt in enumerate(pts):
         if not isinstance(pt, ScalingPoint):
             raise _invalid(
                 f"points[{idx}] must be a ScalingPoint, got {type(pt).__name__}",
             )
+        if pt.label in seen_labels:
+            raise _invalid(f"duplicate ScalingPoint.label {pt.label!r}")
+        seen_labels.add(pt.label)
     if not isinstance(higher_is_better, bool):
         raise _invalid(
             f"higher_is_better must be a bool, got {type(higher_is_better).__name__}",
@@ -413,8 +455,11 @@ def analyze_scaling(
             raise _invalid(
                 f"dof_ledger must be a DoFLedger or None, got {type(dof_ledger).__name__}",
             )
-        ledger_dof_val = dof_ledger.dof
-        ledger_dof_exact = Fraction(ledger_dof_val)
+        doc = dof_ledger.to_json()
+        ledger_dof_exact = Fraction(len(doc["author_choices"])) + sum(
+            (Fraction(f["df"]) for f in doc["fitted"]),
+            Fraction(0),
+        )
 
     sign = 1.0 if higher_is_better else -1.0
     by_n: dict[int, list[tuple[int, float]]] = defaultdict(list)
@@ -463,7 +508,7 @@ def analyze_scaling(
         dof_ratio = math.inf if effective_dof_exact > 0 else 0.0
     else:
         try:
-            ratio = float(effective_dof_exact) / n_eff_adj
+            ratio = float(effective_dof_exact / n_eff_adj_exact)
         except OverflowError:
             ratio = math.inf
         dof_ratio = (ratio + 0.0) if math.isfinite(ratio) else math.inf

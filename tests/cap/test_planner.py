@@ -301,3 +301,106 @@ class TestPlannerValidation:
                 posterior_if_negative={"h1": 0.5, "h2": 0.5},
                 rationale="inconsistent",
             )
+
+    def test_log_efficiency_ranking_when_ig_over_cost_exceeds_f64_max(self) -> None:
+        hyps = [Hypothesis("h1", 0.5, "a"), Hypothesis("h2", 0.5, "b")]
+        # e1: IG = 1.0 bit, cost = 5e-309 -> IG/cost = 2e308 (overflows float64)
+        e1 = DiagnosticExperiment("e1", 5e-309, 0.5, {"h1": 1.0, "h2": 0.0})
+        # e2: IG ~ 0.50 bit, cost = 1e-320 -> IG/cost ~ 5e319 (overflows float64, 10^11x better)
+        e2 = DiagnosticExperiment("e2", 1e-320, 0.5, {"h1": 0.89, "h2": 0.11})
+        for order in ([e1, e2], [e2, e1]):
+            rec = plan_diagnostic_experiment(hyps, order, prior_sigma=0.1, obs_noise_tau=0.05)
+            assert rec.action == "run_experiment"
+            assert rec.recommended_experiment == "e2"
+            assert rec.expected_info_gain_bits == pytest.approx(0.50, abs=0.02)
+            assert canonical_loads(rec.canonical_json())["recommended_experiment"] == "e2"
+
+        # Zero-IG experiment gets -inf log-efficiency and loses to any positive-IG experiment
+        e_zero = DiagnosticExperiment("e_zero", 1e-320, 0.5, {"h1": 0.5, "h2": 0.5})
+        e_pos = DiagnosticExperiment("e_pos", 1e-3, 0.5, {"h1": 0.8, "h2": 0.2})
+        rec2 = plan_diagnostic_experiment(
+            hyps, [e_zero, e_pos], min_info_gain_bits=0.0, prior_sigma=0.1, obs_noise_tau=0.05
+        )
+        assert rec2.action == "run_experiment"
+        assert rec2.recommended_experiment == "e_pos"
+
+    def test_prob_mapping_rejects_colliding_keys_after_strip(self) -> None:
+        with pytest.raises(CapacityError):
+            DiagnosticExperiment("e1", 0.01, 0.5, {"h1": 0.1, " h1 ": 0.9})
+        with pytest.raises(CapacityError):
+            ExperimentRecommendation(
+                action="stop",
+                recommended_experiment=None,
+                expected_info_gain_bits=0.0,
+                voi_upper=0.0,
+                smith_ordered_cascade=("e1",),
+                posterior_if_positive={"h1": 0.1, " h1 ": 0.9},
+                posterior_if_negative={"h1": 1.0},
+                rationale="dup key",
+            )
+
+    def test_certain_prior_stops_even_with_zero_min_info_gain(self) -> None:
+        hyps = [Hypothesis("h1", 1.0, "certain"), Hypothesis("h2", 0.0, "impossible")]
+        exps = [DiagnosticExperiment("probe", 0.001, 0.5, {"h1": 0.9, "h2": 0.1})]
+        rec = plan_diagnostic_experiment(hyps, exps, min_info_gain_bits=0.0)
+        assert rec.action == "stop"
+        assert rec.recommended_experiment is None
+        assert rec.expected_info_gain_bits == 0.0
+
+        # Single hypothesis is also certain (H(H) == 0.0)
+        rec_single = plan_diagnostic_experiment(
+            [Hypothesis("only", 1.0)],
+            [DiagnosticExperiment("probe", 0.001, 0.5, {"only": 0.8})],
+            min_info_gain_bits=0.0,
+        )
+        assert rec_single.action == "stop"
+        assert rec_single.recommended_experiment is None
+
+    def test_smith_cascade_order_rescales_extreme_costs(self) -> None:
+        hyps = [Hypothesis("h1", 0.5), Hypothesis("h2", 0.5)]
+        # Both have cost=1e308; without rescaling both ratios overflow to +inf
+        # Exact ratios: lo_pass = 1e308 / 0.5 < hi_pass = 1e308 / 0.1
+        hi_pass = DiagnosticExperiment("hi_pass", 1e308, 0.9, {"h1": 0.9, "h2": 0.1})
+        lo_pass = DiagnosticExperiment("lo_pass", 1e308, 0.5, {"h1": 0.9, "h2": 0.1})
+        rec = plan_diagnostic_experiment(hyps, [hi_pass, lo_pass])
+        assert rec.smith_ordered_cascade == ("lo_pass", "hi_pass")
+
+        # Also test full-range mixed extreme costs (subnormal alongside 1e308)
+        tiny = DiagnosticExperiment("tiny", 5e-324, 0.9, {"h1": 0.9, "h2": 0.1})
+        rec_mixed = plan_diagnostic_experiment(hyps, [hi_pass, lo_pass, tiny])
+        assert rec_mixed.smith_ordered_cascade == ("tiny", "lo_pass", "hi_pass")
+
+    def test_rejects_lone_utf16_surrogates(self) -> None:
+        surrogate = "bad\ud800str"
+        with pytest.raises(CapacityError):
+            Hypothesis(surrogate, 0.5)
+        with pytest.raises(CapacityError):
+            Hypothesis("h1", 0.5, description=surrogate)
+        with pytest.raises(CapacityError):
+            DiagnosticExperiment(surrogate, 0.01, 0.5, {"h1": 0.5})
+        with pytest.raises(CapacityError):
+            DiagnosticExperiment("e1", 0.01, 0.5, {surrogate: 0.5})
+        with pytest.raises(CapacityError):
+            DiagnosticExperiment("e1", 0.01, 0.5, {"h1": 0.5}, description=surrogate)
+        with pytest.raises(CapacityError):
+            ExperimentRecommendation(
+                action="stop",
+                recommended_experiment=None,
+                expected_info_gain_bits=0.0,
+                voi_upper=0.0,
+                smith_ordered_cascade=("e1",),
+                posterior_if_positive={"h1": 1.0},
+                posterior_if_negative={"h1": 1.0},
+                rationale=surrogate,
+            )
+        with pytest.raises(CapacityError):
+            ExperimentRecommendation(
+                action="stop",
+                recommended_experiment=None,
+                expected_info_gain_bits=0.0,
+                voi_upper=0.0,
+                smith_ordered_cascade=(surrogate,),
+                posterior_if_positive={"h1": 1.0},
+                posterior_if_negative={"h1": 1.0},
+                rationale="ok",
+            )
