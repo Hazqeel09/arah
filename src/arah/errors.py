@@ -238,4 +238,3 @@ class ComparisonError(EvalError):
     ``eval.compare*``)."""
 
     default_code = "eval.compare"
-
