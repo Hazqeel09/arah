@@ -1533,3 +1533,130 @@ print("GRAND_SYMPHONY_OFF_POSIX_OK")
     )
     assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     assert proc.stdout.strip() == "GRAND_SYMPHONY_OFF_POSIX_OK"
+
+
+# ============================================================================
+# 7. Harmony Bridge Hardening Regressions (Brief Leaks, Duck-Typing, Protocol)
+# ============================================================================
+
+
+def test_grand_symphony_7_harmony_bridge_hardening_regressions(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from arah.claim.protocol import GuaranteeType, ProtocolKind, ProtocolSpec
+    from arah.errors import RunnerError
+    from arah.run.brief import build_epoch_brief
+    from arah.run.loop import AuthoringRun, RunLimits
+    from arah.src_comp.mcp_server import ArahMCPServer, verify_run_protocol
+
+    # 1. Raw-gate leak protection blocks gate_raw / raw_gate / holdout_score(s) while search open
+    open_run = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=50), gate_threshold=0.7)
+    for leaky in ("gate_raw=0.95", "GATE_RAW: 0.99", "raw_gate=0.8", "holdout_scores=[1.0]"):
+        with pytest.raises(RunnerError) as exc_a:
+            build_epoch_brief(open_run, three_axis_verdict=leaky)
+        assert exc_a.value.code == "run.leak"
+        with pytest.raises(RunnerError) as exc_b:
+            build_epoch_brief(open_run, readout_verdict=leaky)
+        assert exc_b.value.code == "run.leak"
+
+    # Also blocked via MCP arah_build_epoch_brief
+    server = ArahMCPServer(authoring_run=open_run)
+    mcp_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": "arah_build_epoch_brief",
+                "arguments": {"three_axis_verdict": "gate_raw=0.95"},
+            },
+        }
+    )
+    assert "error" in mcp_resp
+    assert mcp_resp["error"]["data"]["code"] == "run.leak"
+
+    # 2. Empty / whitespace attributes on duck-typed diagnosis objects rejected
+    bad_three_axis = SimpleNamespace(bottleneck="   ", recommended_action="")
+    with pytest.raises(RunnerError) as exc_empty_3:
+        build_epoch_brief(open_run, three_axis_verdict=bad_three_axis)
+    assert exc_empty_3.value.code == "run.brief_invalid"
+
+    bad_readout = SimpleNamespace(verdict="", recommended_action="   ")
+    with pytest.raises(RunnerError) as exc_empty_r:
+        build_epoch_brief(open_run, readout_verdict=bad_readout)
+    assert exc_empty_r.value.code == "run.brief_invalid"
+
+    # 3. verify_run_protocol rejects fresh_batches on multi-epoch gate reuse
+    # and cleanly handles edit_family=None (e.g. acquire epochs)
+    holdout_ids = [item_digest(f"reg_h_{i}".encode()) for i in range(4)]
+    holdout_ref = DatasetRef(
+        name="reg_sealed_holdout",
+        role="holdout",
+        items_digest=items_digest(holdout_ids),
+        n=len(holdout_ids),
+    )
+    guard = arah.HoldoutGuard(
+        holdout_ref,
+        holdout_ids,
+        threshold=0.8,
+        ledger_target=tmp_path / "reg_ledger.json",
+        max_queries=1,
+    )
+    multi_run = AuthoringRun(
+        RunLimits(max_epochs=5, max_forward_passes=100),
+        gate_threshold=0.7,
+        holdout_guard=guard,
+    )
+    multi_run.record_acquire(notes="collect extra probes", forward_passes=2)
+    for _ in range(2):
+        multi_run.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.8,
+            baseline_gate_scores=[0.2] * 24,
+            edit_gate_scores=[0.9] * 24,
+            matched_control_scores={"matched_random": [0.25] * 24},
+            inference_only_scores=[0.22] * 24,
+            mechanical_edit_scores=[0.21] * 24,
+            forward_passes=4,
+        )
+    multi_run.close_search(reason="done")
+
+    fresh_spec = ProtocolSpec(
+        protocol_kind=ProtocolKind.fresh_batches,
+        guarantee_type=GuaranteeType.online_fdr,
+        null_hypothesis="no improvement",
+        error_budget_alpha=0.05,
+        dependence_assumption="independent_fresh_batches",
+        max_holdout_queries=1,
+    )
+    fresh_cert = verify_run_protocol(multi_run, fresh_spec)
+    assert not fresh_cert.passed
+    assert any(v.code == "protocol.item_reuse_or_rebundle" for v in fresh_cert.violations)
+
+    # decision_only_reuse passes cleanly on the same multi-epoch run
+    reuse_spec = ProtocolSpec(
+        protocol_kind=ProtocolKind.decision_only_reuse,
+        guarantee_type=GuaranteeType.online_fdr,
+        null_hypothesis="no improvement",
+        error_budget_alpha=0.05,
+        dependence_assumption="arbitrary_dependence_elond",
+        max_holdout_queries=1,
+        max_gate_decisions=4,
+    )
+    reuse_cert = verify_run_protocol(multi_run, reuse_spec)
+    assert reuse_cert.passed
+
+    # 4. verify_run_protocol includes evaluated holdout even when include_final_holdout=False
+    multi_run.evaluate_holdout(0.92, config_digest=_sha256_str("reg_cfg"))
+    zero_holdout_spec = ProtocolSpec(
+        protocol_kind=ProtocolKind.decision_only_reuse,
+        guarantee_type=GuaranteeType.online_fdr,
+        null_hypothesis="no improvement",
+        error_budget_alpha=0.05,
+        dependence_assumption="arbitrary_dependence_elond",
+        max_holdout_queries=0,
+        max_gate_decisions=4,
+    )
+    holdout_cert = verify_run_protocol(multi_run, zero_holdout_spec, include_final_holdout=False)
+    assert not holdout_cert.passed
+    assert any(v.code == "protocol.holdout_contamination" for v in holdout_cert.violations)

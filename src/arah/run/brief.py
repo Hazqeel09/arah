@@ -39,8 +39,11 @@ _FORBIDDEN_RAW_GATE_KEYS = frozenset(
         "edit_gate_scores",
         "gate_delta",
         "gate_deltas",
+        "gate_raw",
         "gate_score",
         "gate_scores",
+        "holdout_score",
+        "holdout_scores",
         "item_scores",
         "marginal_gain_over_inference_only",
         "marginal_gain_over_mechanical",
@@ -49,6 +52,7 @@ _FORBIDDEN_RAW_GATE_KEYS = frozenset(
         "per_item_gate_deltas",
         "per_item_gate_scores",
         "per_item_scores",
+        "raw_gate",
         "raw_gate_delta",
         "raw_gate_deltas",
         "raw_gate_mean",
@@ -168,7 +172,9 @@ def _coerce_diagnostic_verdict(
         action = val_any.recommended_action
         if not isinstance(bottleneck, str) or not isinstance(action, str):
             raise _invalid(f"{name} must provide str bottleneck and recommended_action")
-        text = f"{bottleneck} -> {action}"
+        if not bottleneck.strip() or not action.strip():
+            raise _invalid(f"{name} must provide non-empty bottleneck and recommended_action")
+        text = f"{bottleneck.strip()} -> {action.strip()}"
     elif kind == "readout" and hasattr(value, "verdict") and hasattr(value, "recommended_action"):
         val_any = value
         verdict = val_any.verdict
@@ -176,7 +182,9 @@ def _coerce_diagnostic_verdict(
         action = val_any.recommended_action
         if not isinstance(verdict_str, str) or not isinstance(action, str):
             raise _invalid(f"{name} must provide str verdict and recommended_action")
-        text = f"{verdict_str} -> {action}"
+        if not verdict_str.strip() or not action.strip():
+            raise _invalid(f"{name} must provide non-empty verdict and recommended_action")
+        text = f"{verdict_str.strip()} -> {action.strip()}"
     else:
         raise _invalid(f"{name} must be a str, compatible diagnosis object, or None")
 

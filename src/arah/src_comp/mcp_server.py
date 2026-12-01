@@ -11,7 +11,7 @@ Provides:
   and stops cleanly on ``target_metric``, ``voi_stopping_bound``, ``"stop"``, or ``RunLimits``
   exhaustion.
 * :class:`ArahMCPServer` — zero-dependency, sandboxed JSON-RPC 2.0 / MCP tool server exposing
-  nine real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
+  twelve real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
   UTF-8 and finite-number checks, bounded request/response payloads, zero ``eval``/``exec`` or
   shell execution, and structured JSON-RPC error mapping.
 
@@ -238,6 +238,10 @@ def verify_run_protocol(
         _check_utf8_str(d, f"holdout_item_digests[{i}]") for i, d in enumerate(holdout_item_digests)
     )
 
+    gate_panel_digest = f"{prefix}_gate_panel"
+    while gate_panel_digest in digests_tuple:
+        gate_panel_digest = f"{gate_panel_digest}_distinct"
+
     summary = run.summary()
     steps: list[ProtocolStep] = []
     n_epochs = len(summary.epochs)
@@ -256,11 +260,12 @@ def verify_run_protocol(
         for idx, ep in enumerate(summary.epochs):
             is_last = idx == n_epochs - 1
             gate_dec = ep.gate_decision
+            step_action = f"propose_{ep.edit_family}" if ep.edit_family is not None else ep.action
             steps.append(
                 ProtocolStep(
                     step_id=f"{prefix}_ep{ep.epoch}_author_practice",
                     actor=ActorRole.author,
-                    action=f"propose_{ep.edit_family}",
+                    action=step_action,
                     reads=(InfoChannel.practice,),
                     panel_id=f"{prefix}_practice",
                     artifact_frozen=(
@@ -278,6 +283,7 @@ def verify_run_protocol(
                         reads=(InfoChannel.gate_raw,),
                         writes=(InfoChannel.gate_decision,),
                         panel_id=f"{prefix}_gate",
+                        item_digests=(gate_panel_digest,),
                     )
                 )
                 steps.append(
@@ -286,11 +292,13 @@ def verify_run_protocol(
                         actor=ActorRole.author,
                         action=f"observe_decision_{gate_dec.decision}",
                         reads=(InfoChannel.gate_decision,),
+                        panel_id=f"{prefix}_gate",
+                        item_digests=(gate_panel_digest,),
                         artifact_frozen=summary.search_closed if is_last else False,
                     )
                 )
 
-    if include_holdout:
+    if include_holdout or summary.holdout_decision is not None:
         steps.append(
             ProtocolStep(
                 step_id=f"{prefix}_final_holdout",
@@ -1057,7 +1065,7 @@ class ArahMCPServer:
             )
         return resp
 
-    # ------------------------------------------------------------------ Built-in 9 arah tools
+    # ------------------------------------------------------------------ Built-in 12 arah tools
 
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
