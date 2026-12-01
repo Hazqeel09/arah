@@ -238,3 +238,27 @@ class ComparisonError(EvalError):
     ``eval.compare*``)."""
 
     default_code = "eval.compare"
+
+
+# --- Located feedback, capacity diagnostics & authoring runner (FB / CAP / RUN) ---
+
+
+class FeedbackError(ArahError):
+    """A located-feedback ablation, closed-form solver, or active-probe step failed or
+    received invalid inputs (codes ``fb.*``)."""
+
+    default_code = "fb.error"
+
+
+class CapacityError(ArahError):
+    """A capacity diagnosis, scaling analysis, or diagnostic experiment plan failed or
+    received invalid inputs (codes ``cap.*``)."""
+
+    default_code = "cap.error"
+
+
+class RunnerError(ArahError):
+    """An authoring run, exploratory branch, brief, or behavioral bisect failed or
+    violated protocol invariants (codes ``run.*``)."""
+
+    default_code = "run.error"
