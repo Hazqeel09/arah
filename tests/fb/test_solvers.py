@@ -1,0 +1,645 @@
+"""Tests for closed-form gradient-free weight solvers: Woodbury/PRESS ridge_fit,
+AlphaEdit null_space_fit, and exact rational exact_rational_ridge_fit (src/arah/fb/solvers.py)."""
+
+from __future__ import annotations
+
+import math
+import warnings
+from fractions import Fraction
+
+import numpy as np
+import pytest
+import torch
+
+from arah._canonical import canonical_dumps
+from arah.errors import FeedbackError
+from arah.eval.shift import linear_smoother_null_r2
+from arah.fb.solvers import (
+    ExactRationalFitResult,
+    NullSpaceFitResult,
+    RidgeFitResult,
+    exact_rational_ridge_fit,
+    null_space_fit,
+    ridge_fit,
+)
+
+
+def _brute_force_loo_mse(x: np.ndarray, y: np.ndarray, lam: float, fit_intercept: bool) -> float:
+    """Reference O(n) retraining LOO MSE to verify closed-form PRESS identity."""
+    n = x.shape[0]
+    y2 = y[:, None] if y.ndim == 1 else y
+    sq_errs: list[float] = []
+    for i in range(n):
+        mask = np.ones(n, dtype=bool)
+        mask[i] = False
+        xi, yi = x[mask], y2[mask]
+        if fit_intercept:
+            xm = xi.mean(axis=0, keepdims=True)
+            ym = yi.mean(axis=0, keepdims=True)
+            xc = xi - xm
+            yc = yi - ym
+            w = np.linalg.solve(xc.T @ xc + lam * np.eye(x.shape[1]), xc.T @ yc)
+            pred = (x[i : i + 1] - xm) @ w + ym
+        else:
+            w = np.linalg.solve(xi.T @ xi + lam * np.eye(x.shape[1]), xi.T @ yi)
+            pred = x[i : i + 1] @ w
+        sq_errs.append(float(np.mean((y2[i : i + 1] - pred) ** 2)))
+    return float(np.mean(sq_errs))
+
+
+def test_ridge_fit_primal_dual_woodbury_and_exact_loo() -> None:
+    rng = np.random.default_rng(123)
+
+    # 1. Primal regime (n > d), multi-output, without & with intercept
+    x_primal = rng.normal(size=(24, 5))
+    w_true = rng.normal(size=(5, 2))
+    y_primal = x_primal @ w_true + np.array([[1.5, -0.75]]) + 0.1 * rng.normal(size=(24, 2))
+
+    for fit_intercept in (False, True):
+        lam = 0.7
+        res = ridge_fit(
+            x_primal, y_primal, lambdas=[lam], auto_loo=True, fit_intercept=fit_intercept
+        )
+        assert isinstance(res, RidgeFitResult)
+        assert res.solver_branch == "primal"
+        assert res.weights.requires_grad is False
+        assert res.loo_mse is not None
+
+        ref_loo = _brute_force_loo_mse(x_primal, y_primal, lam, fit_intercept)
+        assert res.loo_mse == pytest.approx(ref_loo, rel=1e-10, abs=1e-12)
+
+        # Verify hat matrix null R^2 matches linear_smoother_null_r2 directly
+        if fit_intercept:
+            xc = x_primal - x_primal.mean(axis=0, keepdims=True)
+            h_mat = xc @ np.linalg.solve(xc.T @ xc + lam * np.eye(5), xc.T) + (
+                np.ones((24, 24)) / 24.0
+            )
+        else:
+            h_mat = x_primal @ np.linalg.solve(x_primal.T @ x_primal + lam * np.eye(5), x_primal.T)
+        assert res.null_r2_floor == pytest.approx(linear_smoother_null_r2(h_mat), rel=1e-11)
+        assert res.effective_dof == pytest.approx(float(np.trace(h_mat)), rel=1e-11)
+
+    # 2. Dual Woodbury regime (n < d), 1-D Y
+    x_dual = rng.normal(size=(10, 30))
+    y_dual = rng.normal(size=(10,))
+    lam_d = 1.25
+    res_dual = ridge_fit(
+        torch.tensor(x_dual, requires_grad=True),
+        torch.tensor(y_dual, requires_grad=True),
+        lambdas=[lam_d],
+        auto_loo=True,
+        fit_intercept=False,
+    )
+    assert res_dual.solver_branch == "dual_woodbury"
+    assert res_dual.weights.shape == (30,)
+    assert res_dual.weights.requires_grad is False
+    # Check Woodbury identity: (X^T X + lam I)^{-1} X^T y == X^T (X X^T + lam I)^{-1} y
+    w_ref_dual = x_dual.T @ np.linalg.solve(x_dual @ x_dual.T + lam_d * np.eye(10), y_dual)
+    np.testing.assert_allclose(res_dual.weights.numpy(), w_ref_dual, rtol=1e-11, atol=1e-12)
+    ref_loo_dual = _brute_force_loo_mse(x_dual, y_dual, lam_d, fit_intercept=False)
+    assert res_dual.loo_mse == pytest.approx(ref_loo_dual, rel=1e-10, abs=1e-12)
+    assert canonical_dumps(res_dual.to_json())
+
+
+def test_ridge_fit_auto_loo_selects_optimal_lambda_and_obeys_lean_monotonicity() -> None:
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(40, 12))
+    w_true = np.array([1.0, -0.5] + [0.0] * 10)
+    y = x @ w_true + 0.5 * rng.normal(size=(40,))
+
+    grid = [1e-4, 1e-2, 1.0, 10.0, 100.0, 1e4]
+    res = ridge_fit(x, y, lambdas=grid, auto_loo=True)
+    assert res.loo_mse is not None
+    # Verify chosen lambda achieves exact min LOO across the grid
+    valid_loos = [v for v in res.candidate_loo_mses if v is not None]
+    assert res.loo_mse == pytest.approx(min(valid_loos), rel=1e-12)
+    # Default grid (lambdas=None) works cleanly too
+    res_auto = ridge_fit(x, y, auto_loo=True)
+    assert res_auto.loo_mse is not None
+    assert res_auto.loo_mse <= res.loo_mse + 1e-2
+
+    # Lean RidgeCapacity.lean Theorem 3: effective_dof & ||w||_2 monotonically non-increasing in lam
+    r_small = ridge_fit(x, y, lambdas=[0.1], auto_loo=False)
+    r_large = ridge_fit(x, y, lambdas=[10.0], auto_loo=False)
+    assert 0.0 <= r_large.effective_dof <= r_small.effective_dof <= 12.0 + 1e-12
+    assert (
+        float(torch.linalg.vector_norm(r_large.weights))
+        <= float(torch.linalg.vector_norm(r_small.weights)) + 1e-12
+    )
+
+    # Lean RidgeCapacity.lean Theorem 1: exact quadratic excess at wHat
+    w_hat = r_small.weights.numpy()
+    delta = rng.normal(size=(12,))
+    w_pert = w_hat + delta
+    j_hat = float(np.sum((x @ w_hat - y) ** 2) + 0.1 * np.sum(w_hat**2))
+    j_pert = float(np.sum((x @ w_pert - y) ** 2) + 0.1 * np.sum(w_pert**2))
+    excess = float(np.sum((x @ delta) ** 2) + 0.1 * np.sum(delta**2))
+    assert j_pert == pytest.approx(j_hat + excess, rel=1e-11)
+
+
+def test_null_space_fit_exact_alphaedit_and_tikhonov_and_drift_guard() -> None:
+    rng = np.random.default_rng(99)
+    # Case 1: Exact null space exists (d_in=10, m_preserve=4 -> null_rank=6, m_edit=3)
+    k_preserve = rng.normal(size=(10, 4))
+    k_edit = rng.normal(size=(10, 3))
+    r_target = rng.normal(size=(5, 3))
+
+    res_null = null_space_fit(k_edit, r_target, k_preserve, lam=1.0, eps=1e-10)
+    assert isinstance(res_null, NullSpaceFitResult)
+    assert res_null.null_projection_rank == 6
+    assert res_null.used_exact_null_projection is True
+    assert res_null.delta_w.shape == (5, 10)
+    assert res_null.delta_w.requires_grad is False
+    # AlphaEdit zero-drift guarantee on preserved keys!
+    assert res_null.preserve_drift_fro < 1e-11
+    assert res_null.preserve_drift_max < 1e-11
+    # Edit target is solved accurately in the 6D null space for 3 edit keys!
+    assert res_null.edit_relative_residual < 1e-6
+    assert canonical_dumps(res_null.to_json())
+
+    # Case 2: Full-rank K_preserve (d_in=6, m_preserve=12 -> null_rank=0, Tikhonov branch)
+    k_pres_full = rng.normal(size=(6, 12))
+    k_edit_full = rng.normal(size=(6, 3))
+    r_tgt_full = rng.normal(size=(4, 3))
+
+    res_lo = null_space_fit(k_edit_full, r_tgt_full, k_pres_full, lam=0.1, eps=1e-6)
+    res_hi = null_space_fit(k_edit_full, r_tgt_full, k_pres_full, lam=100.0, eps=1e-6)
+    assert res_lo.null_projection_rank == 0
+    assert res_lo.used_exact_null_projection is False
+    assert res_hi.preserve_drift_fro < res_lo.preserve_drift_fro
+
+    # Verify exact closed-form normal equation on Tikhonov branch
+    gram = k_edit_full @ k_edit_full.T + 0.1 * (k_pres_full @ k_pres_full.T) + 1e-6 * np.eye(6)
+    dw_ref = (r_tgt_full @ k_edit_full.T) @ np.linalg.inv(gram)
+    np.testing.assert_allclose(res_lo.delta_w.numpy(), dw_ref, rtol=1e-10, atol=1e-12)
+
+    # Case 3: max_null_drift enforcement raises fb.null_drift_exceeded
+    with pytest.raises(FeedbackError) as exc_drift:
+        null_space_fit(k_edit_full, r_tgt_full, k_pres_full, lam=0.1, max_null_drift=1e-6)
+    assert exc_drift.value.code == "fb.null_drift_exceeded"
+
+    # Case 4: auto_loo=True works on both branches
+    res_null_loo = null_space_fit(k_edit, r_target, k_preserve, lam=1.0, auto_loo=True)
+    assert res_null_loo.preserve_drift_fro < 1e-11
+    res_tik_loo = null_space_fit(k_edit_full, r_tgt_full, k_pres_full, lam=1.0, auto_loo=True)
+    assert res_tik_loo.delta_w.shape == (4, 6)
+
+
+def test_exact_rational_ridge_fit_exact_q_and_ill_conditioned_hilbert() -> None:
+    # 1. Exact rational fit on dyadic data with non-trivial rational solution
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 1.0]], dtype=torch.float32)
+    y = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+    lam = 0.5
+
+    res = exact_rational_ridge_fit(x, y, lam=lam, target_dtype=torch.float32)
+    assert isinstance(res, ExactRationalFitResult)
+    assert res.weights.dtype == torch.float32
+    assert res.weights.shape == (2,)
+    assert len(res.certificate_digest) == 64
+
+    # Check exact normal equations A W = B in Q with ZERO error!
+    x_q = [[Fraction(float(x[i, j])) for j in range(2)] for i in range(3)]
+    y_q = [Fraction(float(y[i])) for i in range(3)]
+    lam_q = Fraction(lam)
+    w_q = [Fraction(res.exact_weights_num[j], res.exact_weights_den[j]) for j in range(2)]
+    for k in range(2):
+        lhs = (
+            sum(x_q[i][k] * sum(x_q[i][j] * w_q[j] for j in range(2)) for i in range(3))
+            + lam_q * w_q[k]
+        )
+        rhs = sum(x_q[i][k] * y_q[i] for i in range(3))
+        assert lhs == rhs
+
+    # Check exact rational residual squared certificate!
+    res_sq_expected = sum(
+        (sum(x_q[i][j] * w_q[j] for j in range(2)) - y_q[i]) ** 2 for i in range(3)
+    )
+    assert Fraction(res.exact_residual_sq_num, res.exact_residual_sq_den) == res_sq_expected
+
+    # 2. Ill-conditioned dyadic Hilbert-like matrix: exact recovery with zero float drift
+    # Use powers of 1/2^k and 1/(2k+1)-free dyadic Vandermonde [1, 1/2, 1/4, ...]
+    n_dim = 6
+    pts = [Fraction(k, 8) for k in range(n_dim)]
+    v_mat = [[float(p**j) for j in range(n_dim)] for p in pts]
+    w_exact_true = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0]
+    y_exact = [sum(v_mat[i][j] * w_exact_true[j] for j in range(n_dim)) for i in range(n_dim)]
+    res_v = exact_rational_ridge_fit(v_mat, y_exact, lam=0.0, target_dtype=torch.float64)
+    assert res_v.exact_residual_sq_num == 0
+    assert res_v.exact_residual_sq_den == 1
+    for j in range(n_dim):
+        assert Fraction(res_v.exact_weights_num[j], res_v.exact_weights_den[j]) == Fraction(
+            w_exact_true[j]
+        )
+
+    # 3. Single rounding to bfloat16 (no double rounding!)
+    # Construct 1x1 exact solve: 3 * w = 1 -> w = 1/3; cast to bfloat16 matches exact nearest
+    res_bf = exact_rational_ridge_fit([[3.0]], [1.0], lam=0.0, target_dtype=torch.bfloat16)
+    assert res_bf.weights.dtype == torch.bfloat16
+    assert res_bf.exact_weights_num == (1,)
+    assert res_bf.exact_weights_den == (3,)
+    assert res_bf.float_cast_gap.max_abs > 0.0
+    assert canonical_dumps(res_bf.to_json())
+
+    # 3b. Double-rounding trap: exact w = 1 + 2^-8 + 2^-60
+    # Double rounding via float64 -> bfloat16 wrongly yields 1.0; single rounding yields 1 + 2^-7!
+    res_no_dr = exact_rational_ridge_fit(
+        [[1 << 60]],
+        [(1 << 60) + (1 << 52) + 1],
+        lam=0,
+        target_dtype=torch.bfloat16,
+    )
+    assert float(res_no_dr.weights[0].to(torch.float64).item()) == 1.0 + 2.0**-7
+    assert res_no_dr.exact_weights_num == ((1 << 60) + (1 << 52) + 1,)
+    assert res_no_dr.exact_weights_den == (1 << 60,)
+
+    # 4. max_dim guard raises fb.dim_too_large with fallback hint
+    with pytest.raises(FeedbackError) as exc_dim:
+        exact_rational_ridge_fit(np.eye(5), np.ones(5), max_dim=4)
+    assert exc_dim.value.code == "fb.dim_too_large"
+    assert "ridge_fit" in str(exc_dim.value)
+
+    # 5. Singular normal matrix raises fb.singular
+    with pytest.raises(FeedbackError) as exc_sing:
+        exact_rational_ridge_fit([[1.0, 2.0], [2.0, 4.0]], [1.0, 2.0], lam=0.0)
+    assert exc_sing.value.code == "fb.singular"
+
+    # 6. Multi-output 2-D Y in exact rational arithmetic + float16 cast
+    res_multi = exact_rational_ridge_fit(
+        [[1.0, 0.0], [0.0, 2.0], [1.0, 2.0]],
+        [[1.0, -1.0], [2.0, 0.5], [3.0, -0.5]],
+        lam=0.0,
+        target_dtype=torch.float16,
+    )
+    assert res_multi.weights.shape == (2, 2)
+    assert res_multi.weights.dtype == torch.float16
+    assert res_multi.exact_residual_sq_num == 0
+    assert res_multi.exact_weights_num == ((1, -1), (1, 1))
+    assert res_multi.exact_weights_den == ((1, 1), (1, 4))
+    assert canonical_dumps(res_multi.to_json())
+
+
+def test_null_space_fit_exact_null_flags_and_zero_canonicalization() -> None:
+    rng = np.random.default_rng(11)
+    k_p = rng.normal(size=(5, 2))  # null_rank = 3
+    k_e = rng.normal(size=(5, 2))
+    r_t = np.zeros((2, 2), dtype=np.float64) - 0.0
+
+    # exact_null=False forces Tikhonov even when exact null space exists
+    res_soft = null_space_fit(k_e, r_t, k_p, lam=1.0, exact_null=False)
+    assert res_soft.used_exact_null_projection is False
+    assert math.copysign(1.0, res_soft.edit_residual_fro) == 1.0
+    assert math.copysign(1.0, res_soft.preserve_drift_fro) == 1.0
+
+    # exact_null=True when K_preserve is full-rank raises fb.singular
+    with pytest.raises(FeedbackError) as exc_s:
+        null_space_fit(k_e, r_t, rng.normal(size=(5, 8)), exact_null=True)
+    assert exc_s.value.code == "fb.singular"
+
+
+def test_solvers_strict_validation_errors() -> None:
+    x_ok = np.eye(3, dtype=np.float64)
+    y_ok = np.ones(3, dtype=np.float64)
+
+    # ridge_fit invalid inputs
+    for bad_x in (
+        np.array(1.0),  # 0-d
+        np.array([1.0, 2.0]),  # 1-d
+        np.empty((0, 3)),  # empty
+        np.array([[True, False], [False, True]]),  # bool
+        np.array([[1.0, math.nan], [0.0, 1.0]]),  # NaN
+        np.array([[1.0, math.inf], [0.0, 1.0]]),  # Inf
+        np.array([[1.0 + 1j, 0.0], [0.0, 1.0]]),  # complex
+        [[10**400, 1.0], [0.0, 1.0]],  # overflow
+        "not_a_matrix",
+    ):
+        with pytest.raises(FeedbackError):
+            ridge_fit(bad_x, y_ok)  # type: ignore[arg-type]
+
+    with pytest.raises(FeedbackError):
+        ridge_fit(x_ok, np.ones(2))  # mismatched rows
+    with pytest.raises(FeedbackError):
+        ridge_fit(x_ok, y_ok, lambdas=[-1.0])
+    with pytest.raises(FeedbackError):
+        ridge_fit(x_ok, y_ok, lambdas=[])
+    with pytest.raises(FeedbackError):
+        ridge_fit(x_ok, y_ok, lambdas=[True])  # type: ignore[list-item]
+    with pytest.raises(FeedbackError):
+        ridge_fit(x_ok, y_ok, auto_loo="yes")  # type: ignore[arg-type]
+    with pytest.raises(FeedbackError):
+        ridge_fit(x_ok, y_ok, fit_intercept=1)  # type: ignore[arg-type]
+
+    # null_space_fit invalid inputs
+    k_e = np.eye(3, 2)
+    r_t = np.ones((2, 2))
+    k_p = np.eye(3, 1)
+    with pytest.raises(FeedbackError):
+        null_space_fit(k_e, np.ones((2, 3)), k_p)  # m_edit mismatch
+    with pytest.raises(FeedbackError):
+        null_space_fit(k_e, r_t, np.eye(4, 1))  # d_in mismatch
+    with pytest.raises(FeedbackError):
+        null_space_fit(k_e, r_t, k_p, lam=-0.5)
+    with pytest.raises(FeedbackError):
+        null_space_fit(k_e, r_t, k_p, lam=math.nan)
+    with pytest.raises(FeedbackError):
+        null_space_fit(k_e, r_t, k_p, max_null_drift=-1.0)
+    with pytest.raises(FeedbackError):
+        null_space_fit(k_e, r_t, k_p, eps=0.0)
+
+    # exact_rational_ridge_fit invalid inputs
+    with pytest.raises(FeedbackError):
+        exact_rational_ridge_fit(x_ok, y_ok, lam=-1.0)
+    with pytest.raises(FeedbackError):
+        exact_rational_ridge_fit(x_ok, y_ok, max_dim=0)
+    with pytest.raises(FeedbackError):
+        exact_rational_ridge_fit(x_ok, y_ok, max_dim=True)  # type: ignore[arg-type]
+    with pytest.raises(FeedbackError):
+        exact_rational_ridge_fit(x_ok, y_ok, target_dtype=torch.int64)
+    with pytest.raises(FeedbackError):
+        exact_rational_ridge_fit([[1.0, float("nan")], [0.0, 1.0]], [1.0, 1.0])
+
+
+def test_ridge_fit_extreme_scales_1e200_and_1e_200() -> None:
+    rng = np.random.default_rng(2026)
+    x_base = rng.normal(size=(16, 4))
+    w_base = np.array([1.5, -2.0, 0.5, 0.75], dtype=np.float64)
+    y_base = x_base @ w_base + 0.3 + 0.05 * rng.normal(size=(16,))
+
+    for scale in (1e200, 1e-200):
+        x_scaled = x_base * scale
+        for auto_loo in (True, False):
+            for fit_intercept in (False, True):
+                res = ridge_fit(
+                    x_scaled,
+                    y_base,
+                    auto_loo=auto_loo,
+                    fit_intercept=fit_intercept,
+                )
+                assert torch.isfinite(res.weights).all()
+                assert math.isfinite(res.train_mse)
+                assert math.isfinite(res.best_lambda)
+                assert res.loo_mse is not None
+                assert math.isfinite(res.loo_mse)
+                assert all(math.isfinite(v) for v in res.candidate_lambdas)
+                if fit_intercept:
+                    assert res.intercept is not None
+                    assert torch.isfinite(res.intercept).all()
+                    preds = x_scaled @ res.weights.numpy() + float(res.intercept.item())
+                else:
+                    preds = x_scaled @ res.weights.numpy()
+                assert float(np.mean((preds - y_base) ** 2)) < 0.25
+                assert canonical_dumps(res.to_json())
+
+    # Dual regime (n < d) at 1e200 and 1e-200 with auto_loo=True & False
+    x_dual_base = rng.normal(size=(6, 12))
+    y_dual_base = rng.normal(size=(6,))
+    for scale in (1e200, 1e-200):
+        for auto_loo in (True, False):
+            res_d = ridge_fit(x_dual_base * scale, y_dual_base, auto_loo=auto_loo)
+            assert res_d.solver_branch == "dual_woodbury"
+            assert torch.isfinite(res_d.weights).all()
+            assert math.isfinite(res_d.train_mse)
+            assert res_d.loo_mse is not None
+            assert math.isfinite(res_d.loo_mse)
+
+    # Zero-scale X (all zeros and constant X with fit_intercept=True)
+    res_zero = ridge_fit(np.zeros((6, 3)), y_dual_base, auto_loo=True, fit_intercept=True)
+    assert torch.all(res_zero.weights == 0.0)
+    assert res_zero.intercept is not None
+    assert float(res_zero.intercept.item()) == pytest.approx(float(np.mean(y_dual_base)))
+
+    # Genuine weight overflow raises fb.overflow cleanly (never NaN/Inf)
+    with pytest.raises(FeedbackError) as exc_ovf:
+        ridge_fit(
+            np.eye(4, dtype=np.float64) * 1e-200,
+            np.ones(4, dtype=np.float64) * 1e200,
+            lambdas=[0.0],
+            auto_loo=False,
+        )
+    assert exc_ovf.value.code == "fb.overflow"
+
+
+def test_ridge_fit_intercept_centering_null_mode_when_n_leq_d() -> None:
+    rng = np.random.default_rng(77)
+    # Counterexample: X shape (5, 10) with lam=1e-40 and fit_intercept=True
+    x = rng.normal(size=(5, 10))
+    y = rng.normal(size=(5,))
+    res = ridge_fit(x, y, lambdas=[1e-40], auto_loo=False, fit_intercept=True)
+    assert res.effective_dof <= 5.0
+    assert res.null_r2_floor <= 1.0
+    assert res.hat_diag_max <= 1.0
+    assert torch.isfinite(res.weights).all()
+    assert res.intercept is not None
+    assert torch.isfinite(res.intercept).all()
+
+    # Square n == d rank-deficient matrix with tiny lam and fit_intercept=True
+    x_sq = rng.normal(size=(6, 2)) @ rng.normal(size=(2, 6))
+    y_sq = rng.normal(size=(6,))
+    res_sq = ridge_fit(x_sq, y_sq, lambdas=[1e-40], auto_loo=False, fit_intercept=True)
+    assert res_sq.effective_dof <= 6.0
+    assert res_sq.null_r2_floor <= 1.0
+
+    # Single sample n == 1 with fit_intercept=True
+    res_one = ridge_fit(
+        [[1.0, 2.0, 3.0]], [4.0], lambdas=[1e-40], auto_loo=False, fit_intercept=True
+    )
+    assert res_one.effective_dof <= 1.0
+    assert res_one.null_r2_floor <= 1.0
+
+
+def test_null_space_fit_extreme_scale_auto_loo_nan_guard_and_zero_col_preserve() -> None:
+    rng = np.random.default_rng(314)
+
+    # 1. Extreme scale 1e200 inputs on both exact-null and full-rank Tikhonov branches
+    k_e_200 = rng.normal(size=(6, 2)) * 1e200
+    r_t_1 = rng.normal(size=(3, 2))
+    k_p_null_200 = rng.normal(size=(6, 2)) * 1e200
+    k_p_full_200 = rng.normal(size=(6, 10)) * 1e200
+
+    res_null_200 = null_space_fit(k_e_200, r_t_1, k_p_null_200, lam=1.0, eps=1e-8)
+    assert torch.isfinite(res_null_200.delta_w).all()
+    assert math.isfinite(res_null_200.edit_residual_fro)
+    assert math.isfinite(res_null_200.preserve_drift_fro)
+    assert res_null_200.preserve_drift_fro < 1e-10
+    assert res_null_200.edit_relative_residual < 1e-6
+    assert canonical_dumps(res_null_200.to_json())
+
+    res_tik_200 = null_space_fit(k_e_200, r_t_1, k_p_full_200, lam=1.0, eps=1e-8)
+    assert res_tik_200.used_exact_null_projection is False
+    assert torch.isfinite(res_tik_200.delta_w).all()
+    assert math.isfinite(res_tik_200.edit_residual_fro)
+    assert math.isfinite(res_tik_200.preserve_drift_fro)
+    assert canonical_dumps(res_tik_200.to_json())
+
+    # 2. lam=1e307 with auto_loo=True skips overflowing cand_l candidates cleanly
+    k_e_std = rng.normal(size=(5, 3))
+    r_t_std = rng.normal(size=(2, 3))
+    k_p_std = rng.normal(size=(5, 8))
+    res_huge_lam = null_space_fit(k_e_std, r_t_std, k_p_std, lam=1e307, auto_loo=True)
+    assert torch.isfinite(res_huge_lam.delta_w).all()
+    assert math.isfinite(res_huge_lam.lam)
+    assert math.isfinite(res_huge_lam.preserve_drift_fro)
+
+    # 3. Genuine overflow raises fb.overflow and NEVER returns NaN or bypasses max_null_drift
+    with pytest.raises(FeedbackError) as exc_ovf:
+        null_space_fit(
+            np.eye(3, dtype=np.float64) * 1e-100,
+            np.eye(3, dtype=np.float64) * 1e250,
+            np.eye(3, dtype=np.float64) * 1e-100,
+            lam=1.0,
+            eps=1e-300,
+            exact_null=False,
+            max_null_drift=1e-6,
+        )
+    assert exc_ovf.value.code == "fb.overflow"
+
+    # Large representable drift still triggers fb.null_drift_exceeded cleanly
+    with pytest.raises(FeedbackError) as exc_drift_big:
+        null_space_fit(
+            np.eye(3, dtype=np.float64) * 1e-200,
+            np.eye(3, dtype=np.float64) * 1e200,
+            np.eye(3, dtype=np.float64) * 1e-200,
+            lam=1.0,
+            eps=1e-300,
+            exact_null=False,
+            max_null_drift=1e-6,
+        )
+    assert exc_drift_big.value.code == "fb.null_drift_exceeded"
+
+    # 4. 0-column K_preserve of shape (d_in, 0) supported cleanly as unconstrained
+    k_p_empty_np = np.empty((5, 0), dtype=np.float64)
+    k_p_empty_pt = torch.empty((5, 0), dtype=torch.float64)
+    for k_p_empty in (k_p_empty_np, k_p_empty_pt):
+        for exact_flag in (None, True, False):
+            res_uncon = null_space_fit(
+                k_e_std, r_t_std, k_p_empty, lam=1.0, eps=1e-10, exact_null=exact_flag
+            )
+            assert res_uncon.null_projection_rank == 5
+            assert res_uncon.n_preserve_keys == 0
+            assert res_uncon.preserve_drift_fro == 0.0
+            assert res_uncon.preserve_drift_max == 0.0
+            assert res_uncon.edit_relative_residual < 1e-6
+            assert canonical_dumps(res_uncon.to_json())
+
+
+def test_ridge_fit_auto_loo_scale_invariance_and_zero_warnings() -> None:
+    rng = np.random.default_rng(2027)
+    x = rng.normal(size=(32, 8))
+    w_true = np.array([1.2, -0.8, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    y = x @ w_true + 0.6 * rng.normal(size=(32,))
+
+    for fit_intercept in (False, True):
+        ref = ridge_fit(x, y, auto_loo=True, fit_intercept=fit_intercept)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res_tiny = ridge_fit(x * 1e-200, y * 1e-200, auto_loo=True, fit_intercept=fit_intercept)
+            res_mid = ridge_fit(x * 1e100, y * 1e100, auto_loo=True, fit_intercept=fit_intercept)
+            with pytest.raises(FeedbackError) as exc_ovf:
+                ridge_fit(x * 1e200, y * 1e200, auto_loo=True, fit_intercept=fit_intercept)
+            assert exc_ovf.value.code == "fb.overflow"
+            # Zero target at 1e200 X succeeds cleanly with zero warnings
+            res_z = ridge_fit(
+                x * 1e200, np.zeros_like(y), auto_loo=True, fit_intercept=fit_intercept
+            )
+            assert torch.all(res_z.weights == 0.0)
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warns == [], f"Unexpected RuntimeWarnings: {runtime_warns}"
+        np.testing.assert_allclose(
+            res_tiny.weights.numpy(), ref.weights.numpy(), rtol=1e-10, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            res_mid.weights.numpy(), ref.weights.numpy(), rtol=1e-10, atol=1e-12
+        )
+
+
+def test_null_space_fit_all_1e200_and_tikhonov_jacobi_up_basis_large_lam() -> None:
+    rng = np.random.default_rng(2028)
+
+    # 1. K_e, R_t, K_p ALL at 1e200 with auto_loo=False and auto_loo=True
+    #    on both rank-deficient (exact-null) and full-rank (Tikhonov) K_p: zero warnings!
+    k_e = rng.normal(size=(6, 3))
+    r_t = rng.normal(size=(2, 3))
+    k_p_null = rng.normal(size=(6, 2))
+    k_p_full = rng.normal(size=(6, 10))
+
+    # Reference solutions on unscaled matrices with eps=1e-300 (since 1e-8 / 1e400 == 0)
+    ref_null = null_space_fit(k_e, r_t, k_p_null, lam=1.0, eps=1e-300, auto_loo=False)
+    gram_full = k_e @ k_e.T + 1.0 * (k_p_full @ k_p_full.T)
+    ref_full_dw = (r_t @ k_e.T) @ np.linalg.inv(gram_full)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for auto_loo in (False, True):
+            res_null = null_space_fit(
+                k_e * 1e200, r_t * 1e200, k_p_null * 1e200, lam=1.0, eps=1e-8, auto_loo=auto_loo
+            )
+            assert res_null.used_exact_null_projection is True
+            assert torch.isfinite(res_null.delta_w).all()
+            assert math.isfinite(res_null.edit_residual_fro)
+            assert math.isfinite(res_null.edit_relative_residual)
+            assert math.isfinite(res_null.preserve_drift_fro)
+            assert res_null.preserve_drift_fro / (1e200 * float(np.linalg.norm(k_p_null))) < 1e-12
+            if not auto_loo:
+                np.testing.assert_allclose(
+                    res_null.delta_w.numpy(), ref_null.delta_w.numpy(), rtol=1e-10, atol=1e-12
+                )
+            assert canonical_dumps(res_null.to_json())
+
+            res_full = null_space_fit(
+                k_e * 1e200, r_t * 1e200, k_p_full * 1e200, lam=1.0, eps=1e-8, auto_loo=auto_loo
+            )
+            assert res_full.used_exact_null_projection is False
+            assert torch.isfinite(res_full.delta_w).all()
+            assert math.isfinite(res_full.edit_residual_fro)
+            assert math.isfinite(res_full.preserve_drift_fro)
+            if not auto_loo:
+                np.testing.assert_allclose(
+                    res_full.delta_w.numpy(), ref_full_dw, rtol=1e-10, atol=1e-12
+                )
+            assert canonical_dumps(res_full.to_json())
+
+        # 2. Exact reproducer for Tikhonov exact_null=False at lam=1e307: no null-space truncation!
+        k_e_rep = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]], dtype=np.float64)
+        r_t_rep = np.array([[2.0, 3.0]], dtype=np.float64)
+        k_p_rep = np.array([[0.0], [0.0], [1.0]], dtype=np.float64)
+        eps_rep = 1e-8
+        res_rep = null_space_fit(
+            k_e_rep,
+            r_t_rep,
+            k_p_rep,
+            lam=1e307,
+            eps=eps_rep,
+            exact_null=False,
+            auto_loo=False,
+        )
+        expected_rep = np.array([[2.0 / (1.0 + eps_rep), 3.0 / (1.0 + eps_rep), 0.0]])
+        np.testing.assert_allclose(res_rep.delta_w.numpy(), expected_rep, rtol=1e-12, atol=1e-12)
+        assert res_rep.preserve_drift_fro == 0.0
+
+        # 3. Non-orthogonal K_e / K_p at lam=1e35 and lam=1e307 with exact_null=False
+        ref_exact = null_space_fit(k_e, r_t, k_p_null, lam=1.0, eps=1e-8, exact_null=True)
+        for big_lam in (1e35, 1e307):
+            res_nonorth = null_space_fit(
+                k_e, r_t, k_p_null, lam=big_lam, eps=1e-8, exact_null=False, auto_loo=False
+            )
+            assert res_nonorth.used_exact_null_projection is False
+            np.testing.assert_allclose(
+                res_nonorth.delta_w.numpy(), ref_exact.delta_w.numpy(), rtol=1e-10, atol=1e-10
+            )
+            assert res_nonorth.preserve_drift_fro < 1e-12
+
+        # 4. In-range K_e at lam=1e35 retains exact 2 / (1 + lam + eps) amplitude
+        res_inrange = null_space_fit(
+            np.array([[0.0], [0.0], [1.0]], dtype=np.float64),
+            np.array([[2.0]], dtype=np.float64),
+            k_p_rep,
+            lam=1e35,
+            eps=1e-8,
+            exact_null=False,
+            auto_loo=False,
+        )
+        assert float(res_inrange.delta_w[0, 2].item()) == pytest.approx(
+            2.0 / (1.0 + 1e35 + 1e-8), rel=1e-12
+        )
+
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warns == [], f"Unexpected RuntimeWarnings: {runtime_warns}"
