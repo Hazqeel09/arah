@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -73,9 +74,14 @@ def _check_finite_float(
     exc_cls: type[EvalError] = ShiftError,
     code: str = "eval.shift_invalid",
 ) -> float:
-    if isinstance(value, bool | np.bool_) or not isinstance(value, int | float | np.number):
+    if isinstance(value, bool | np.bool_) or not isinstance(
+        value, int | float | np.integer | np.floating
+    ):
         raise exc_cls(f"{what} must be a finite real number, got {value!r}", code=code)
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise exc_cls(f"{what} overflows float64, got {value!r}", code=code) from exc
     if not math.isfinite(out):
         raise exc_cls(f"{what} must be finite, got {value!r}", code=code)
     return out
@@ -96,8 +102,22 @@ def _check_pos_int(
     return out
 
 
-def _check_1d_float_array(
-    values: ArrayLike,
+def _contains_bool(obj: object) -> bool:
+    if isinstance(obj, bool | np.bool_):
+        return True
+    if isinstance(obj, np.ndarray):
+        return obj.dtype == np.bool_ or (
+            obj.dtype == object and any(_contains_bool(x) for x in obj.ravel().tolist())
+        )
+    if isinstance(obj, str | bytes):
+        return False
+    if isinstance(obj, Sequence):
+        return any(_contains_bool(x) for x in obj)
+    return False
+
+
+def _to_numeric_array(
+    values: object,
     what: str,
     *,
     exc_cls: type[EvalError] = ShiftError,
@@ -105,20 +125,39 @@ def _check_1d_float_array(
 ) -> NDArray[np.float64]:
     if isinstance(values, str | bytes):
         raise exc_cls(
-            f"{what} must be a 1D numeric sequence, got {type(values).__name__}", code=code
+            f"{what} must be a numeric array/sequence, got {type(values).__name__}", code=code
         )
-    if isinstance(values, Sequence) and any(isinstance(v, bool | np.bool_) for v in values):
+    if _contains_bool(values):
         raise exc_cls(f"{what} must not contain bool values", code=code)
-    arr = np.asarray(values)
-    if arr.dtype == np.bool_ or arr.dtype.kind in {"U", "S", "O"}:
+    try:
+        arr = np.asarray(values)
+    except (ValueError, TypeError) as exc:
         raise exc_cls(
-            f"{what} must contain finite numeric values, got dtype {arr.dtype}", code=code
+            f"{what} could not be converted to a numeric array: {exc}", code=code
+        ) from exc
+    if arr.dtype.kind not in {"i", "u", "f"}:
+        raise exc_cls(
+            f"{what} must contain finite real numeric values, got dtype {arr.dtype}", code=code
         )
-    if arr.ndim != 1 or arr.size == 0:
-        raise exc_cls(f"{what} must be a non-empty 1D array, got shape {arr.shape}", code=code)
-    out = arr.astype(np.float64, copy=False)
+    try:
+        out = arr.astype(np.float64, copy=False)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise exc_cls(f"{what} could not be converted to float64: {exc}", code=code) from exc
     if not np.all(np.isfinite(out)):
         raise exc_cls(f"{what} must contain only finite values (no NaN/Inf)", code=code)
+    return out
+
+
+def _check_1d_float_array(
+    values: ArrayLike,
+    what: str,
+    *,
+    exc_cls: type[EvalError] = ShiftError,
+    code: str = "eval.shift_invalid",
+) -> NDArray[np.float64]:
+    out = _to_numeric_array(values, what, exc_cls=exc_cls, code=code)
+    if out.ndim != 1 or out.size == 0:
+        raise exc_cls(f"{what} must be a non-empty 1D array, got shape {out.shape}", code=code)
     return out
 
 
@@ -132,10 +171,12 @@ def _check_normalized_weights(
     arr = _check_1d_float_array(weights, what, exc_cls=exc_cls, code=code)
     if np.any(arr < 0.0):
         raise exc_cls(f"{what} must be nonnegative", code=code)
-    total = math.fsum(arr.tolist())
-    if total <= 0.0:
+    max_val = float(np.max(arr))
+    if max_val <= 0.0:
         raise exc_cls(f"{what} must have strictly positive sum", code=code)
-    return arr / total
+    scaled = arr / max_val
+    total_scaled = math.fsum(scaled.tolist())
+    return scaled / total_scaled
 
 
 def _tv_and_overlap_from_pmfs(
@@ -195,6 +236,11 @@ def _classify_covariate(
         raise ShiftError(
             f"covariate {name!r} must be a non-empty sequence", code="eval.shift_covariates"
         )
+    if isinstance(values, np.ndarray) and values.ndim != 1:
+        raise ShiftError(
+            f"covariate {name!r} must be a 1D array, got shape {values.shape}",
+            code="eval.shift_invalid",
+        )
     seq = list(values)
     if not seq:
         raise ShiftError(f"covariate {name!r} must be non-empty", code="eval.shift_covariates")
@@ -221,9 +267,26 @@ def check_shift(
             "source_covariates and target_covariates must be mappings",
             code="eval.shift_covariates",
         )
-    if not source_covariates or set(source_covariates) != set(target_covariates):
+    if not source_covariates:
         raise ShiftError(
-            "source_covariates and target_covariates must be non-empty with identical keys",
+            "source_covariates and target_covariates must be non-empty",
+            code="eval.shift_covariates",
+        )
+    for k in source_covariates:
+        if not isinstance(k, str) or not k:
+            raise ShiftError(
+                f"source_covariates keys must be non-empty str, got {k!r}",
+                code="eval.shift_covariates",
+            )
+    for k in target_covariates:
+        if not isinstance(k, str) or not k:
+            raise ShiftError(
+                f"target_covariates keys must be non-empty str, got {k!r}",
+                code="eval.shift_covariates",
+            )
+    if set(source_covariates) != set(target_covariates):
+        raise ShiftError(
+            "source_covariates and target_covariates must have identical keys",
             code="eval.shift_covariates",
         )
     bins = _check_pos_int(n_bins, "n_bins")
@@ -365,25 +428,12 @@ def wasserstein1_plan_bound(
     if t < 0.0:
         raise ShiftError(f"tol must be >= 0, got {t!r}", code="eval.shift_invalid")
 
-    pi = np.asarray(plan)
-    d = np.asarray(cost_matrix)
-    if (
-        pi.dtype == np.bool_
-        or d.dtype == np.bool_
-        or pi.dtype.kind in {"U", "S", "O"}
-        or d.dtype.kind in {"U", "S", "O"}
-    ):
-        raise ShiftError("plan and cost_matrix must be numeric 2D arrays", code="eval.shift_plan")
-    pi_f = pi.astype(np.float64, copy=False)
-    d_f = d.astype(np.float64, copy=False)
+    pi_f = _to_numeric_array(plan, "plan", code="eval.shift_plan")
+    d_f = _to_numeric_array(cost_matrix, "cost_matrix", code="eval.shift_plan")
     if pi_f.ndim != 2 or d_f.ndim != 2 or pi_f.shape != d_f.shape or pi_f.size == 0:
         raise ShiftError(
             f"plan {pi_f.shape} and cost_matrix {d_f.shape} must be matching non-empty 2D arrays",
             code="eval.shift_plan",
-        )
-    if not (np.all(np.isfinite(pi_f)) and np.all(np.isfinite(d_f))):
-        raise ShiftError(
-            "plan and cost_matrix must contain only finite values", code="eval.shift_plan"
         )
     if np.any(pi_f < 0.0):
         raise ShiftError("transport plan entries must be nonnegative", code="eval.shift_plan")
@@ -484,7 +534,14 @@ def weighted_conformal_quantile(
     ``n_eff < 1 / alpha`` unless ``allow_trivial=True`` diagnostic mode is requested.
     """
     s = _check_1d_float_array(scores, "scores")
-    p = _check_normalized_weights(weights, "weights")
+    w_raw = _check_1d_float_array(weights, "weights")
+    if np.any(w_raw < 0.0):
+        raise ShiftError("weights must be nonnegative", code="eval.shift_invalid")
+    max_raw_w = float(np.max(w_raw))
+    if max_raw_w <= 0.0:
+        raise ShiftError("weights must have strictly positive sum", code="eval.shift_invalid")
+    scaled_w = w_raw / max_raw_w
+    p = scaled_w / math.fsum(scaled_w.tolist())
     if s.size != p.size:
         raise ShiftError(
             f"scores length ({s.size}) must equal weights length ({p.size})",
@@ -510,25 +567,62 @@ def weighted_conformal_quantile(
             "or pass allow_trivial=True for diagnostics only",
         )
 
-    # Exact wcpQuantile handling tied scores identically to ConformalShift.lean.
+    # Exact wcpQuantile matching ConformalShift.lean Theorem 20.1 with zero cumulative float drift:
+    # approach target quickly with float running sum, then verify the crossing boundary using exact
+    # rational Fraction arithmetic on unnormalized weights vs total_w_exact * (1 - Fraction(a)).
     order = np.argsort(s, kind="mergesort")
     s_sorted = s[order]
-    p_sorted = p[order]
-    target = 1.0 - a
+    w_sorted_list = w_raw[order].tolist()
+    p_sorted_list = p[order].tolist()
+    target_approx = 1.0 - a
+    n = int(s_sorted.size)
+    margin = max(1e-12, 8.0 * float(n) * 2.220446049250313e-16)
     quantile = float(s_sorted[-1])
 
-    cum = 0.0
+    cum_approx = 0.0
+    exact_mode = False
+    prefix_exact = Fraction(0)
+    target_exact = Fraction(0)
     i = 0
-    n = int(s_sorted.size)
     while i < n:
         val = float(s_sorted[i])
         j = i + 1
         while j < n and float(s_sorted[j]) == val:
             j += 1
-        cum += math.fsum(p_sorted[i:j].tolist())
-        if cum >= target:
-            quantile = val
-            break
+        if not exact_mode:
+            group_p = math.fsum(p_sorted_list[i:j])
+            if cum_approx + group_p >= target_approx - margin:
+                exact_mode = True
+                total_exact = sum((Fraction(x) for x in w_sorted_list), Fraction(0))
+                target_exact = total_exact * (1 - Fraction(a))
+                prefix_exact = sum((Fraction(x) for x in w_sorted_list[:i]), Fraction(0))
+                if prefix_exact >= target_exact:
+                    k = i
+                    while k > 0:
+                        prev_val = float(s_sorted[k - 1])
+                        k_start = k - 1
+                        while k_start > 0 and float(s_sorted[k_start - 1]) == prev_val:
+                            k_start -= 1
+                        prev_prefix = prefix_exact - sum(
+                            (Fraction(x) for x in w_sorted_list[k_start:k]), Fraction(0)
+                        )
+                        if prev_prefix < target_exact:
+                            quantile = prev_val
+                            break
+                        prefix_exact = prev_prefix
+                        k = k_start
+                    break
+                prefix_exact += sum((Fraction(x) for x in w_sorted_list[i:j]), Fraction(0))
+                if prefix_exact >= target_exact:
+                    quantile = val
+                    break
+            else:
+                cum_approx += group_p
+        else:
+            prefix_exact += sum((Fraction(x) for x in w_sorted_list[i:j]), Fraction(0))
+            if prefix_exact >= target_exact:
+                quantile = val
+                break
         i = j
 
     return WCPResult(
@@ -536,7 +630,7 @@ def weighted_conformal_quantile(
         alpha=a,
         ess=ess,
         coverage_lower=1.0 - a,
-        coverage_upper=1.0 - a + ess.max_weight,
+        coverage_upper=min(1.0, 1.0 - a + ess.max_weight),
         trivial_barrier_violated=trivial_violated,
         trivial_mass_lower_bound=trivial_floor,
         empirical_trivial_mass=empirical_trivial,
@@ -582,7 +676,7 @@ def wcp_weight_misspec_floor(
             if qi == 0.0:
                 kl_inf = True
                 break
-            kl_terms.append(pi * math.log(pi / qi))
+            kl_terms.append(pi * (math.log(pi) - math.log(qi)))
     kl = math.inf if kl_inf else max(0.0, math.fsum(kl_terms))
 
     tv_floor = 1.0 - a - tv
@@ -669,17 +763,12 @@ def multi_target_bayes_conflict(
     """Exact closed-form pairwise Bayes-conflict floor
     ``C(pi, y) = 0.5 * sum_{s,t} pi_s * pi_t * E[(y_s - y_t)^2]``."""
     pi = _check_normalized_weights(weights, "weights")
-    arr = np.asarray(target_values)
-    if arr.dtype == np.bool_ or arr.dtype.kind in {"U", "S", "O"}:
-        raise ShiftError("target_values must be a 2D numeric array", code="eval.shift_invalid")
-    y = arr.astype(np.float64, copy=False)
+    y = _to_numeric_array(target_values, "target_values")
     if y.ndim != 2 or y.shape[0] != pi.size or y.shape[1] == 0:
         raise ShiftError(
             f"target_values must have shape ({pi.size}, N) with N >= 1, got {y.shape}",
             code="eval.shift_invalid",
         )
-    if not np.all(np.isfinite(y)):
-        raise ShiftError("target_values must contain only finite values", code="eval.shift_invalid")
 
     if sample_weights is None:
         p0 = np.full(y.shape[1], 1.0 / float(y.shape[1]), dtype=np.float64)
@@ -730,6 +819,11 @@ def cluster_leakage_diagnostic(
     ):
         raise ShiftError(
             "cluster_sizes must be a non-empty sequence of positive ints",
+            code="eval.shift_invalid",
+        )
+    if isinstance(cluster_sizes, np.ndarray) and cluster_sizes.ndim != 1:
+        raise ShiftError(
+            f"cluster_sizes must be a 1D array of positive ints, got shape {cluster_sizes.shape}",
             code="eval.shift_invalid",
         )
     sizes = [_check_pos_int(m, "cluster size") for m in cluster_sizes]
@@ -848,16 +942,11 @@ class ApplicabilityEnvelope:
 
 
 def _as_2d_points(points: ArrayLike, what: str) -> NDArray[np.float64]:
-    arr = np.asarray(points)
-    if arr.dtype == np.bool_ or arr.dtype.kind in {"U", "S", "O"}:
-        raise ShiftError(f"{what} must be numeric when dist_fn is None", code="eval.shift_invalid")
-    out = arr.astype(np.float64, copy=False)
+    out = _to_numeric_array(points, what)
     if out.ndim == 1:
         out = out[:, None]
     if out.ndim != 2 or out.shape[0] == 0 or out.shape[1] == 0:
         raise ShiftError(f"{what} must be a non-empty 1D or 2D array", code="eval.shift_invalid")
-    if not np.all(np.isfinite(out)):
-        raise ShiftError(f"{what} must contain only finite values", code="eval.shift_invalid")
     return out
 
 
@@ -897,8 +986,19 @@ def mcshane_whitney_envelope(
     else:
         if not callable(dist_fn):
             raise ShiftError("dist_fn must be callable", code="eval.shift_invalid")
-        xt_list = list(x_train)  # type: ignore[arg-type]
-        xq_list = list(x_query)  # type: ignore[arg-type]
+        if isinstance(x_train, str | bytes) or isinstance(x_query, str | bytes):
+            raise ShiftError(
+                "x_train and x_query must be sequences of points, not bare str/bytes",
+                code="eval.shift_invalid",
+            )
+        try:
+            xt_list = list(x_train)  # type: ignore[arg-type]
+            xq_list = list(x_query)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise ShiftError(
+                f"x_train and x_query must be iterable when dist_fn is provided: {exc}",
+                code="eval.shift_invalid",
+            ) from exc
         if len(xt_list) != n or not xq_list:
             raise ShiftError(
                 "x_train must match y_train length and x_query must be non-empty",
@@ -939,6 +1039,14 @@ def mcshane_whitney_envelope(
 
     lower = np.max(y[None, :] - lip * d_query, axis=1)
     upper = np.min(y[None, :] + lip * d_query, axis=1)
+    query_inversion = float(np.max(lower - upper))
+    if query_inversion > 1e-12 * scale:
+        raise ShiftError(
+            f"envelope inverted at query point(s) by {query_inversion:.6g} "
+            "(dist_fn violates triangle inequality / pseudometric axioms)",
+            code="eval.lipschitz_inconsistent",
+            hint="ensure dist_fn satisfies the triangle inequality d(x, y) <= d(x, z) + d(z, y)",
+        )
     # Guard against tiny numerical inversion (~1e-16) at exact training points
     upper = np.maximum(upper, lower)
     midpoint = 0.5 * (lower + upper)
@@ -992,17 +1100,16 @@ def ranking_envelopes(
 
     roc_lo = 0.5 * (1.0 + delta)
     roc_hi = 0.5 + delta - 0.5 * delta * delta
-    pr_lo = pi / (1.0 - (1.0 - pi) * delta)
+    denom = (1.0 - delta) + pi * delta
+    pr_lo = 1.0 if delta == 1.0 else pi / denom
     if delta == 0.0:
         pr_hi = pi
     elif delta == 1.0:
         pr_hi = 1.0
     else:
-        pr_hi = (
-            delta
-            + pi * (1.0 - delta)
-            + pi * (1.0 - pi) * delta * math.log((1.0 - (1.0 - pi) * delta) / (pi * delta))
-        )
+        log_term = math.log(denom) - math.log(pi) - math.log(delta)
+        pr_hi = delta + pi * (1.0 - delta) + pi * (1.0 - pi) * delta * log_term
+        pr_hi = min(1.0, max(pr_lo, pr_hi))
 
     checked_chi: float | None = None
     ef_hi: float | None = None
@@ -1078,9 +1185,9 @@ def goodhart_chi2_bound(
                     code="eval.shift_support",
                 )
             continue
-        chi2_terms.append(pi * ((qi / pi - 1.0) ** 2))
+        chi2_terms.append((qi - pi) * (qi / pi - 1.0))
         if qi > 0.0:
-            kl_terms.append(qi * math.log(qi / pi))
+            kl_terms.append(qi * (math.log(qi) - math.log(pi)))
 
     chi2 = max(0.0, math.fsum(chi2_terms))
     kl = max(0.0, math.fsum(kl_terms))

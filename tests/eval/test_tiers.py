@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -368,9 +370,16 @@ def test_gate_feedback_is_strictly_coarse() -> None:
     assert fb_bucket.bucket == "[0.75, 0.9)"
     assert "0.83" not in fb_bucket.bucket
 
-    # Lower-is-better metric (e.g. error rate)
-    assert gate_feedback(0.03, 0.05, higher_is_better=False).decision == "pass"
-    assert gate_feedback(0.08, 0.05, higher_is_better=False).decision == "fail"
+    # Lower-is-better metric (e.g. error rate): bucket wording matches actual score vs threshold
+    fb_low_pass = gate_feedback(0.03, 0.05, higher_is_better=False)
+    assert fb_low_pass.decision == "pass"
+    assert fb_low_pass.bucket == "below_threshold"
+    fb_low_fail = gate_feedback(0.08, 0.05, higher_is_better=False)
+    assert fb_low_fail.decision == "fail"
+    assert fb_low_fail.bucket == "above_threshold"
+    fb_low_inc = gate_feedback(0.05, 0.05, higher_is_better=False, inconclusive_band=0.01)
+    assert fb_low_inc.decision == "inconclusive"
+    assert fb_low_inc.bucket == "near_threshold"
 
     with pytest.raises(HoldoutError):
         gate_feedback(float("nan"), 0.5)
@@ -702,3 +711,312 @@ def test_holdout_guard_claimed_overlap_never_sealed_and_canonical_receipts(tmp_p
     assert canonical_loads(raw_dec) == d1.to_json()
     raw_rec = canonical_dumps(guard.history[0].to_json())
     assert canonical_loads(raw_rec) == guard.history[0].to_json()
+
+
+# --- Regression tests for Fix Round 1 ----------------------------------------------------
+
+
+def test_holdout_guard_item_level_exposure_blocks_subsets_supersets_and_later_reuse() -> None:
+    items = _make_items(25)
+    ids = [it.digest for it in items]
+    holdout_ids = ids[:15]
+    extra_ids = ids[15:]
+    holdout_ref = DatasetRef.of("orig_holdout", "holdout", holdout_ids)
+
+    ledger = ExposureLedger()
+    guard = HoldoutGuard(holdout_ref, holdout_ids, threshold=0.5, ledger=ledger, max_queries=3)
+    d1 = guard.evaluate(0.8, config_digest="cfg-1")
+    assert d1.passed is True
+
+    # Item-level query is recorded in the ledger after query 1
+    exp = ledger.exposure(holdout_ref)
+    assert exp.exposed_items == len(holdout_ids)
+    assert exp.queries == 1
+    assert any(
+        q.decision == f"holdout-guard:{holdout_ref.items_digest}:0:cfg-1"
+        and q.unseal == "holdout-guard-eval:cfg-1"
+        for q in ledger.queries
+    )
+
+    # Direct ExposureLedger.label on a renamed panel of those items is refused
+    renamed_ref = DatasetRef.of("renamed_holdout", "holdout", holdout_ids)
+    ledger.register(renamed_ref, holdout_ids)
+    with pytest.raises(RoleError) as re_exc:
+        ledger.label(renamed_ref)
+    assert re_exc.value.code == "role.exposed"
+
+    # Re-bundled SUBSET panel MUST be rejected as external exposure even with max_queries=5
+    subset_ids = holdout_ids[:5]
+    subset_ref = DatasetRef.of("subset_holdout", "holdout", subset_ids)
+    sub_guard = HoldoutGuard(subset_ref, subset_ids, threshold=0.5, ledger=ledger, max_queries=5)
+    with pytest.raises(HoldoutError) as ei_sub:
+        sub_guard.evaluate(0.9, config_digest="cfg-sub")
+    assert ei_sub.value.code == "eval.holdout_exposed"
+    # Audit mode still works and marks reused-tainted
+    sub_audit = sub_guard.evaluate(0.9, config_digest="cfg-sub-audit", audit=True)
+    assert sub_audit.exposure_label == "reused-tainted"
+
+    # Re-bundled SUPERSET panel MUST be rejected as external exposure even with max_queries=5
+    superset_ids = [*holdout_ids, *extra_ids]
+    superset_ref = DatasetRef.of("superset_holdout", "holdout", superset_ids)
+    sup_guard = HoldoutGuard(
+        superset_ref, superset_ids, threshold=0.5, ledger=ledger, max_queries=5
+    )
+    with pytest.raises(HoldoutError) as ei_sup:
+        sup_guard.evaluate(0.9, config_digest="cfg-sup")
+    assert ei_sup.value.code == "eval.holdout_exposed"
+
+    # Later external decision touching an item blocks remaining queries on a max_queries=3 guard
+    ledger2 = ExposureLedger()
+    h2_ref = DatasetRef.of("h2", "holdout", holdout_ids)
+    g2 = HoldoutGuard(h2_ref, holdout_ids, threshold=0.5, ledger=ledger2, max_queries=3)
+    g2.evaluate(0.8, config_digest="q1")
+    sel_ref = DatasetRef.of("later_sel", "selection", [holdout_ids[0], *extra_ids])
+    ledger2.register(sel_ref, [holdout_ids[0], *extra_ids])
+    ledger2.query(
+        sel_ref, decision="later-tuning", n_items=sel_ref.n, kind="tuning", unseal="leak-test"
+    )
+    with pytest.raises(HoldoutError) as ei_later:
+        g2.evaluate(0.9, config_digest="q2")
+    assert ei_later.value.code == "eval.holdout_exposed"
+
+
+def test_holdout_guard_max_queries_persists_across_file_and_store_reloads_and_renames(
+    tmp_path: Path,
+) -> None:
+    items = _make_items(60)
+    ids = [it.digest for it in items]
+    ref_v1 = DatasetRef.of("panel_v1", "holdout", ids)
+    ref_v2 = DatasetRef.of("panel_v2_renamed", "holdout", ids)
+    ref_v3 = DatasetRef.of("panel_v3_renamed", "holdout", ids)
+    donor = _DonorExposure(
+        exposed="claimed-none",
+        training_cutoff="2025-12-31",
+        evidence="post-cutoff benchmark",
+    )
+
+    # 1) File-backed ledger with max_queries=2 across reloads AND panel renames
+    ledger_path = tmp_path / "max_q2.jsonl"
+    init = ExposureLedger()
+    init.register(ref_v1, ids)
+    anchor = init.save(ledger_path)
+
+    l1 = ExposureLedger.load(ledger_path, digest=anchor)
+    g1 = HoldoutGuard(
+        ref_v1,
+        ids,
+        threshold=0.7,
+        ledger=l1,
+        ledger_target=ledger_path,
+        max_queries=2,
+        donor_exposure=donor,
+        earliest_item_date="2026-02-01",
+    )
+    d1 = g1.evaluate(0.8, config_digest="run-1")
+    assert d1.exposure_label == "held-out"
+    assert g1.queries_used == 1
+    assert g1.remaining_queries == 1
+
+    # Reload and rename panel: query 2 is allowed (reused-tainted) and persisted!
+    l2 = ExposureLedger.load(ledger_path, digest=anchor)
+    g2 = HoldoutGuard(
+        ref_v2,
+        ids,
+        threshold=0.7,
+        ledger=l2,
+        ledger_target=ledger_path,
+        max_queries=2,
+        donor_exposure=donor,
+        earliest_item_date="2026-02-01",
+    )
+    assert g2.queries_used == 1
+    assert g2.remaining_queries == 1
+    d2 = g2.evaluate(0.6, config_digest="run-2")
+    assert d2.exposure_label == "reused-tainted"
+    assert d2.verdict == "fail"
+    assert g2.queries_used == 2
+    assert g2.remaining_queries == 0
+
+    # Reload again under original OR renamed panel: 3rd evaluation MUST be refused!
+    l3 = ExposureLedger.load(ledger_path, digest=anchor)
+    g3 = HoldoutGuard(
+        ref_v3,
+        ids,
+        threshold=0.7,
+        ledger=l3,
+        ledger_target=ledger_path,
+        max_queries=2,
+    )
+    assert g3.queries_used == 2
+    assert g3.remaining_queries == 0
+    with pytest.raises(HoldoutError) as ei_file:
+        g3.evaluate(0.9, config_digest="run-3")
+    assert ei_file.value.code == "eval.holdout_exposed"
+
+    # Audit query also persists across reloads
+    d3_audit = g3.evaluate(0.9, config_digest="run-3-audit", audit=True)
+    assert d3_audit.exposure_label == "reused-tainted"
+    l4 = ExposureLedger.load(ledger_path, digest=anchor)
+    g4 = HoldoutGuard(ref_v1, ids, threshold=0.7, ledger=l4, max_queries=2)
+    assert g4.queries_used == 3
+
+    # 2) Store-backed ledger with max_queries=2 across reloads
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    store = Store.init(store_dir)
+    s_init = ExposureLedger()
+    s_init.register(ref_v1, ids)
+    s_anchor = s_init.save(store, author="tester", message="init")
+
+    sl1 = ExposureLedger.load(store, digest=s_anchor)
+    sg1 = HoldoutGuard(
+        ref_v1,
+        ids,
+        threshold=0.7,
+        ledger=sl1,
+        ledger_target=store,
+        max_queries=2,
+        donor_exposure=donor,
+        earliest_item_date="2026-02-01",
+    )
+    sd1 = sg1.evaluate(0.85, config_digest="store-1")
+    assert sd1.exposure_label == "held-out"
+
+    sl2 = ExposureLedger.load(store, digest=s_anchor)
+    sg2 = HoldoutGuard(
+        ref_v2,
+        ids,
+        threshold=0.7,
+        ledger=sl2,
+        ledger_target=store,
+        max_queries=2,
+    )
+    assert sg2.queries_used == 1
+    sd2 = sg2.evaluate(0.65, config_digest="store-2")
+    assert sd2.exposure_label == "reused-tainted"
+
+    sl3 = ExposureLedger.load(store, digest=s_anchor)
+    sg3 = HoldoutGuard(ref_v1, ids, threshold=0.7, ledger=sl3, ledger_target=store, max_queries=2)
+    assert sg3.queries_used == 2
+    with pytest.raises(HoldoutError) as ei_store:
+        sg3.evaluate(0.95, config_digest="store-3")
+    assert ei_store.value.code == "eval.holdout_exposed"
+
+
+def test_certification_power_extreme_alpha_and_huge_n_no_hang_or_overflow() -> None:
+    # Extreme tiny alpha where ratio overflows float64 -> HoldoutError("eval.holdout_invalid")
+    with pytest.raises(HoldoutError) as ei:
+        certification_power(10, alpha=1e-309, delta=0.05)
+    assert ei.value.code == "eval.holdout_invalid"
+
+    # alpha=1e-30 must return instantaneously (no infinite loop when n_min >= 2^52)
+    t0 = time.perf_counter()
+    cp = certification_power(10, alpha=1e-30, delta=0.05)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0
+    assert cp.n_min > (1 << 52)
+    assert cp.powered is False
+
+    # Huge n_items must not raise raw OverflowError in math.exp(n * log_1ma)
+    cp_huge = certification_power(10**400, alpha=0.05, delta=0.05)
+    assert cp_huge.achieved_tail == 0.0
+    assert cp_huge.powered is True
+
+
+def test_tiers_negative_zero_canonical_and_strict_input_validation() -> None:
+    # -0.0 normalizes to +0.0 everywhere so canonical JSON matches +0.0 identically
+    it_neg = TierItem.from_bytes("z", b"zero", timestamp=-0.0, covariates={"v": -0.0})
+    it_pos = TierItem.from_bytes("z", b"zero", timestamp=0.0, covariates={"v": 0.0})
+    assert math.copysign(1.0, float(it_neg.timestamp)) > 0.0  # type: ignore[arg-type]
+    assert math.copysign(1.0, float(it_neg.covariates["v"])) > 0.0
+    assert canonical_dumps(it_neg.to_json()) == canonical_dumps(it_pos.to_json())
+
+    ref = DatasetRef.of("zero_holdout", "holdout", [it_neg.digest])
+    guard = HoldoutGuard(ref, [it_neg.digest], threshold=-0.0, inconclusive_band=-0.0)
+    dec = guard.evaluate(-0.0, config_digest="neg-zero")
+    assert math.copysign(1.0, dec.threshold) > 0.0
+    assert canonical_loads(canonical_dumps(dec.to_json())) == dec.to_json()
+
+    # Huge int overflow raises HoldoutError (not raw OverflowError)
+    with pytest.raises(HoldoutError) as ei_ov:
+        gate_feedback(10**400, 0.5)  # type: ignore[arg-type]
+    assert ei_ov.value.code == "eval.holdout_invalid"
+
+    # Bad earliest_item_date and donor_exposure raise HoldoutError("eval.holdout_invalid")
+    with pytest.raises(HoldoutError) as ei_date:
+        HoldoutGuard(ref, [it_neg.digest], threshold=0.5, earliest_item_date="not-a-date")
+    assert ei_date.value.code == "eval.holdout_invalid"
+    with pytest.raises(HoldoutError) as ei_date2:
+        HoldoutGuard(ref, [it_neg.digest], threshold=0.5, earliest_item_date="2025-02-30")
+    assert ei_date2.value.code == "eval.holdout_invalid"
+    with pytest.raises(HoldoutError) as ei_donor:
+        HoldoutGuard(
+            ref,
+            [it_neg.digest],
+            threshold=0.5,
+            donor_exposure=_DonorExposure(exposed="bogus"),
+        )
+    assert ei_donor.value.code == "eval.holdout_invalid"
+    with pytest.raises(HoldoutError) as ei_cutoff:
+        HoldoutGuard(
+            ref,
+            [it_neg.digest],
+            threshold=0.5,
+            donor_exposure=_DonorExposure(exposed="claimed-none", training_cutoff="bad-date"),
+        )
+    assert ei_cutoff.value.code == "eval.holdout_invalid"
+
+    # Non-iterable and bad-element inputs raise HoldoutError (never raw TypeError/AttributeError)
+    items = _make_items(8)
+    split = split_tiers(items, seed=0)
+    with pytest.raises(HoldoutError):
+        split_tiers(123)  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        split_tiers(items, cluster_by="")
+    with pytest.raises(HoldoutError):
+        claimable_scope_for_items(123)  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        claimable_scope_for_items("abc")  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        claimable_scope_for_items(["not-an-item"])  # type: ignore[list-item]
+    with pytest.raises(HoldoutError):
+        FoldSplit(
+            fold_id="f0",
+            group_by="cluster_id",
+            held_out_group="c0",
+            train=("bad",),  # type: ignore[arg-type]
+            test=(items[0],),
+            claimable_scope=("generator:g0",),
+        )
+    with pytest.raises(HoldoutError):
+        FoldSplit(
+            fold_id="f0",
+            group_by="cluster_id",
+            held_out_group="c0",
+            train=(items[0],),
+            test=[items[1]],  # type: ignore[arg-type]
+            claimable_scope=("generator:g0",),
+        )
+    with pytest.raises(HoldoutError):
+        FoldSplit(
+            fold_id="f0",
+            group_by="cluster_id",
+            held_out_group="c0",
+            train=(items[0],),
+            test=(items[1],),
+            claimable_scope=(),
+        )
+    with pytest.raises(HoldoutError):
+        clustered_leave_one_out(123)  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        clustered_leave_one_out("abc")  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        check_single_split_panel(123, split)  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        gate_feedback(0.5, 0.5, bucket_edges=123)  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        gate_feedback(0.5, 0.5, bucket_edges="12")  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        HoldoutGuard(ref, 123, threshold=0.5)  # type: ignore[arg-type]
+    with pytest.raises(HoldoutError):
+        HoldoutGuard(ref, "abc", threshold=0.5)

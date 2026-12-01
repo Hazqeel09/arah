@@ -16,6 +16,7 @@ import secrets
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -80,6 +81,8 @@ HoldoutExposureLabel = Literal[
 ]
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DONOR_EXPOSED = ("unknown", "claimed-none", "claimed-overlap")
 _SPLIT_VERSION = "arah-tier-split-v1"
 _FOLD_VERSION = "arah-fold-split-v1"
 _GROUPS_VERSION = "arah-tier-groups-v1"
@@ -108,10 +111,51 @@ def _check_hex64(value: object, what: str, *, code: str = "eval.holdout_invalid"
 def _check_finite_float(value: object, what: str, *, code: str = "eval.holdout_invalid") -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise HoldoutError(f"{what} must be a finite real number, got {value!r}", code=code)
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise HoldoutError(f"{what} overflows float64, got {value!r}", code=code) from exc
     if not math.isfinite(out):
         raise HoldoutError(f"{what} must be finite, got {value!r}", code=code)
-    return out
+    return 0.0 if out == 0.0 else out
+
+
+def _check_iso_date(value: object, what: str, *, code: str = "eval.holdout_invalid") -> str:
+    if isinstance(value, str) and _ISO_DATE.fullmatch(value):
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            return value
+    raise HoldoutError(
+        f"{what} must be a valid ISO date string YYYY-MM-DD, got {value!r}",
+        code=code,
+    )
+
+
+def _check_donor_exposure(
+    donor_exposure: DonorExposureLike | None,
+    *,
+    code: str = "eval.holdout_invalid",
+) -> None:
+    if donor_exposure is None:
+        return
+    exposed = getattr(donor_exposure, "exposed", None)
+    raw_cutoff = getattr(donor_exposure, "training_cutoff", None)
+    evidence = getattr(donor_exposure, "evidence", None)
+    if exposed not in _DONOR_EXPOSED:
+        raise HoldoutError(
+            f"donor_exposure.exposed must be one of {', '.join(_DONOR_EXPOSED)}, got {exposed!r}",
+            code=code,
+        )
+    if raw_cutoff is not None:
+        _check_iso_date(raw_cutoff, "donor_exposure.training_cutoff", code=code)
+    if evidence is not None and not isinstance(evidence, str):
+        raise HoldoutError(
+            f"donor_exposure.evidence must be a str or None, got {evidence!r}",
+            code=code,
+        )
 
 
 def _check_int(value: object, what: str, *, code: str = "eval.holdout_invalid") -> int:
@@ -448,9 +492,17 @@ def split_tiers(
     and near-duplicate similarity enforcement."""
     if isinstance(items, str | bytes):
         raise HoldoutError("items must be an iterable of TierItem", code="eval.holdout_invalid")
-    item_list = list(items)
+    try:
+        item_list = list(items)
+    except TypeError as exc:
+        raise HoldoutError(
+            f"items must be an iterable of TierItem, got {type(items).__name__}",
+            code="eval.holdout_invalid",
+        ) from exc
     if not item_list:
         raise HoldoutError("split_tiers requires at least one item", code="eval.holdout_invalid")
+    if cluster_by is not None and not callable(cluster_by):
+        _check_nonempty_str(cluster_by, "cluster_by")
     seen_digests: set[str] = set()
     for it in item_list:
         if not isinstance(it, TierItem):
@@ -615,7 +667,25 @@ def claimable_scope_for_items(items: Iterable[TierItem]) -> tuple[str, ...]:
     An item set validated on a single generator receives ``("generator:<id>",)`` until validated
     across multiple generators (which upgrades to ``("cross-generator", "generator:<id1>", ...)``).
     """
-    gens = sorted({it.generator_id for it in items if it.generator_id is not None})
+    if isinstance(items, str | bytes):
+        raise HoldoutError("items must be an iterable of TierItem", code="eval.holdout_invalid")
+    try:
+        item_list = list(items)
+    except TypeError as exc:
+        raise HoldoutError(
+            f"items must be an iterable of TierItem, got {type(items).__name__}",
+            code="eval.holdout_invalid",
+        ) from exc
+    gens_set: set[str] = set()
+    for it in item_list:
+        if not isinstance(it, TierItem):
+            raise HoldoutError(
+                f"claimable_scope_for_items expects TierItem elements, got {type(it).__name__}",
+                code="eval.holdout_invalid",
+            )
+        if it.generator_id is not None:
+            gens_set.add(it.generator_id)
+    gens = sorted(gens_set)
     if not gens:
         return ("unspecified-generator",)
     if len(gens) == 1:
@@ -639,8 +709,39 @@ class FoldSplit:
         _check_nonempty_str(self.fold_id, "FoldSplit.fold_id")
         _check_nonempty_str(self.group_by, "FoldSplit.group_by")
         _check_nonempty_str(self.held_out_group, "FoldSplit.held_out_group")
-        train_digests = {it.digest for it in self.train}
-        test_digests = {it.digest for it in self.test}
+        if not isinstance(self.train, tuple):
+            raise HoldoutError(
+                f"FoldSplit.train must be a tuple[TierItem, ...], got {type(self.train).__name__}",
+                code="eval.holdout_invalid",
+            )
+        if not isinstance(self.test, tuple):
+            raise HoldoutError(
+                f"FoldSplit.test must be a tuple[TierItem, ...], got {type(self.test).__name__}",
+                code="eval.holdout_invalid",
+            )
+        if not isinstance(self.claimable_scope, tuple) or not self.claimable_scope:
+            raise HoldoutError(
+                "FoldSplit.claimable_scope must be a non-empty tuple[str, ...]",
+                code="eval.holdout_invalid",
+            )
+        for sc in self.claimable_scope:
+            _check_nonempty_str(sc, "FoldSplit.claimable_scope entry")
+        train_digests: set[str] = set()
+        for it in self.train:
+            if not isinstance(it, TierItem):
+                raise HoldoutError(
+                    f"FoldSplit.train expects TierItem elements, got {type(it).__name__}",
+                    code="eval.holdout_invalid",
+                )
+            train_digests.add(it.digest)
+        test_digests: set[str] = set()
+        for it in self.test:
+            if not isinstance(it, TierItem):
+                raise HoldoutError(
+                    f"FoldSplit.test expects TierItem elements, got {type(it).__name__}",
+                    code="eval.holdout_invalid",
+                )
+            test_digests.add(it.digest)
         if not train_digests.isdisjoint(test_digests):
             raise HoldoutError(
                 f"fold {self.fold_id!r} has overlapping items between train and test",
@@ -667,7 +768,15 @@ def clustered_leave_one_out(
 ) -> tuple[FoldSplit, ...]:
     """Generate deterministic leave-one-group-out folds (LOFO/LOGO) with ``claimable_scope``."""
     _check_nonempty_str(group_by, "group_by")
-    item_list = list(items)
+    if isinstance(items, str | bytes):
+        raise HoldoutError("items must be a sequence of TierItem", code="eval.holdout_invalid")
+    try:
+        item_list = list(items)
+    except TypeError as exc:
+        raise HoldoutError(
+            f"items must be an iterable of TierItem, got {type(items).__name__}",
+            code="eval.holdout_invalid",
+        ) from exc
     if not item_list:
         raise HoldoutError(
             "clustered_leave_one_out requires non-empty items", code="eval.holdout_invalid"
@@ -748,13 +857,21 @@ def check_single_split_panel(
             f"split must be a TierSplit, got {type(split).__name__}",
             code="eval.holdout_invalid",
         )
+    try:
+        entries = list(panel_items)
+    except TypeError as exc:
+        raise HoldoutError(
+            f"panel_items must be an iterable of TierItem or sha256 digests, "
+            f"got {type(panel_items).__name__}",
+            code="eval.holdout_invalid",
+        ) from exc
     digest_to_tier: dict[str, TierName] = {
         it.digest: name for name in TIERS for it in split.tier(name)
     }
 
     tiers_found: set[TierName] = set()
     count = 0
-    for entry in panel_items:
+    for entry in entries:
         count += 1
         d = entry.digest if isinstance(entry, TierItem) else _check_hex64(entry, "panel item")
         tier_name = digest_to_tier.get(d)
@@ -824,13 +941,26 @@ def gate_feedback(
         decision = "pass" if diff >= 0.0 else "fail"
 
     if bucket_edges is None:
-        bucket = (
-            "above_threshold"
-            if decision == "pass"
-            else ("below_threshold" if decision == "fail" else "near_threshold")
-        )
+        if decision == "inconclusive":
+            bucket = "near_threshold"
+        elif higher_is_better:
+            bucket = "above_threshold" if decision == "pass" else "below_threshold"
+        else:
+            bucket = "below_threshold" if decision == "pass" else "above_threshold"
     else:
-        edges = [_check_finite_float(e, "bucket edge") for e in bucket_edges]
+        if isinstance(bucket_edges, str | bytes):
+            raise HoldoutError(
+                "bucket_edges must be a non-empty sequence of strictly increasing finite floats",
+                code="eval.holdout_invalid",
+            )
+        try:
+            raw_edges = list(bucket_edges)
+        except TypeError as exc:
+            raise HoldoutError(
+                "bucket_edges must be a non-empty sequence of strictly increasing finite floats",
+                code="eval.holdout_invalid",
+            ) from exc
+        edges = [_check_finite_float(e, "bucket edge") for e in raw_edges]
         if not edges or any(edges[i] >= edges[i + 1] for i in range(len(edges) - 1)):
             raise HoldoutError(
                 "bucket_edges must be a non-empty sequence of strictly increasing finite floats",
@@ -894,12 +1024,33 @@ def certification_power(
         raise HoldoutError(f"delta must lie in (0, 1), got {d!r}", code="eval.holdout_invalid")
 
     log_1ma = math.log1p(-a)
-    n_min = math.ceil(math.log(d) / log_1ma)
-    while math.exp(n_min * log_1ma) > d:
-        n_min += 1
-    while n_min > 1 and math.exp((n_min - 1) * log_1ma) <= d:
-        n_min -= 1
-    achieved_tail = math.exp(n * log_1ma)
+    if log_1ma == 0.0 or not math.isfinite(log_1ma):
+        raise HoldoutError(
+            f"alpha={a!r} is too extreme to compute certification power",
+            code="eval.holdout_invalid",
+        )
+    ratio = math.log(d) / log_1ma
+    if not math.isfinite(ratio):
+        raise HoldoutError(
+            f"certification sample size overflows float64 for alpha={a!r}, delta={d!r}",
+            code="eval.holdout_invalid",
+        )
+    n_min = max(1, math.ceil(ratio))
+    if n_min < (1 << 52):
+        for _ in range(8):
+            if math.exp(n_min * log_1ma) > d:
+                n_min += 1
+            else:
+                break
+        for _ in range(8):
+            if n_min > 1 and math.exp((n_min - 1) * log_1ma) <= d:
+                n_min -= 1
+            else:
+                break
+    try:
+        achieved_tail = math.exp(n * log_1ma)
+    except OverflowError:
+        achieved_tail = 0.0
     return CertificationPower(
         alpha=a,
         delta=d,
@@ -1029,6 +1180,10 @@ class HoldoutGuard:
                 code="eval.holdout_invalid",
             )
 
+        _check_donor_exposure(donor_exposure)
+        if earliest_item_date is not None:
+            _check_iso_date(earliest_item_date, "earliest_item_date")
+
         self._power = certification_power(holdout_ref.n, alpha=alpha, delta=delta)
         self._alpha = self._power.alpha
         self._delta = self._power.delta
@@ -1047,8 +1202,19 @@ class HoldoutGuard:
             )
         self._ledger = ledger
 
+        if isinstance(item_ids, str | bytes):
+            raise HoldoutError(
+                "item_ids must be an iterable of sha256 digests, not a single str/bytes",
+                code="eval.holdout_invalid",
+            )
         try:
             item_list = list(item_ids)
+        except TypeError as exc:
+            raise HoldoutError(
+                f"item_ids must be an iterable of sha256 digests, got {type(item_ids).__name__}",
+                code="eval.holdout_invalid",
+            ) from exc
+        try:
             self._ledger.register(holdout_ref, item_list)
         except RoleError as exc:
             raise HoldoutError(str(exc), code="eval.holdout_mismatch") from exc
@@ -1113,11 +1279,42 @@ class HoldoutGuard:
         """Maximum allowed holdout queries (default 1)."""
         return self._max_queries
 
+    def _ledger_query_counts(self) -> tuple[int, int, tuple[str, ...]]:
+        """Inspect ``self._ledger.queries`` touching ``self._item_ids``.
+
+        Returns ``(own_queries, external_exposed_items, external_decisions)``:
+        - *own holdout queries* match ``holdout-guard:{self._holdout_digest}:...`` on the exact
+          same ``self._item_ids`` set (so renamed panels sharing the exact item set count toward
+          ``max_queries`` across reloads).
+        - *external exposure* is any other query touching any item of ``self._item_ids`` (including
+          prior decisions, later external queries, or holdout-guard queries on a subset/superset).
+        """
+        own_prefix = f"holdout-guard:{self._holdout_digest}:"
+        own_queries = 0
+        ext_items: set[str] = set()
+        ext_decisions: set[str] = set()
+        for q in self._ledger.queries:
+            overlap = q.items & self._item_ids
+            if not overlap:
+                continue
+            if (
+                q.decision.startswith(own_prefix)
+                and q.items == self._item_ids
+                and q.unseal is not None
+                and q.unseal.startswith("holdout-guard-eval:")
+            ):
+                own_queries += 1
+            else:
+                ext_items.update(overlap)
+                ext_decisions.add(q.decision)
+        return own_queries, len(ext_items), tuple(sorted(ext_decisions))
+
     @property
     def queries_used(self) -> int:
         """Total queries observed (locally or persisted in the ledger)."""
         with self._lock:
-            return max(self._queries_used, len(self._ledger.labels(self._holdout_ref)))
+            own_queries, _, _ = self._ledger_query_counts()
+            return max(self._queries_used, own_queries, len(self._ledger.labels(self._holdout_ref)))
 
     @property
     def remaining_queries(self) -> int:
@@ -1165,18 +1362,18 @@ class HoldoutGuard:
             raise HoldoutError("audit must be a bool", code="eval.holdout_invalid")
 
         with self._lock:
-            exp = self._ledger.exposure(self._holdout_ref)
+            own_queries, ext_exposed_items, ext_decisions = self._ledger_query_counts()
             prior_labels = self._ledger.labels(self._holdout_ref)
-            prior_queries = max(self._queries_used, len(prior_labels))
+            prior_queries = max(self._queries_used, own_queries, len(prior_labels))
 
-            exposed_before = exp.exposed_items > 0
+            exposed_before = ext_exposed_items > 0
             budget_spent = prior_queries >= self._max_queries
 
             if exposed_before and not audit:
                 raise HoldoutError(
                     f"holdout panel {self._holdout_ref.name!r} is tainted: "
-                    f"{exp.exposed_items} of {exp.n} item(s) were previously exposed to "
-                    f"decisions {exp.decisions!r}",
+                    f"{ext_exposed_items} of {self._holdout_ref.n} item(s) were previously "
+                    f"exposed to decisions {ext_decisions!r}",
                     code="eval.holdout_exposed",
                     hint="evaluate on genuinely unexposed holdout items or pass audit=True to "
                     "record a reused-tainted audit decision",
@@ -1202,11 +1399,27 @@ class HoldoutGuard:
                         earliest_item_date=self._earliest_item_date,
                     )
                 except RoleError as exc:
-                    raise HoldoutError(str(exc), code="eval.holdout_exposed") from exc
+                    err_code = (
+                        "eval.holdout_exposed"
+                        if exc.code == "role.exposed"
+                        else "eval.holdout_invalid"
+                    )
+                    raise HoldoutError(str(exc), code=err_code) from exc
                 role_label_val = issued.label
                 exposure_label = issued.label
-                if self._ledger_target is not None:
-                    self._ledger.save(self._ledger_target)
+
+            # Record item-level exposure in the ledger on EVERY query (first, subsequent, audit)
+            # so renamed panels, re-bundled subsets/supersets, and reloads all see the query.
+            seq = prior_queries
+            self._ledger.query(
+                self._holdout_ref,
+                decision=f"holdout-guard:{self._holdout_digest}:{seq}:{cfg}",
+                n_items=self._holdout_ref.n,
+                kind="selection",
+                unseal=f"holdout-guard-eval:{cfg}",
+            )
+            if self._ledger_target is not None:
+                self._ledger.save(self._ledger_target)
 
             verdict: GateDecision
             passed: bool | None
@@ -1266,5 +1479,5 @@ class HoldoutGuard:
                 audit_mode=audit,
             )
             self._history.append(receipt)
-            self._queries_used += 1
+            self._queries_used = prior_queries + 1
             return decision

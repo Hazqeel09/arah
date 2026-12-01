@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import subprocess
 import sys
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -598,3 +599,192 @@ def test_lean_attainment_witnesses_and_randomized_properties() -> None:
     eq_base = simpson_reversal_check(0.1, 0.2, 0.5, 0.5, p_treat_s1=0.9, p_ctrl_s1=0.1)
     assert eq_base.reversed is False
     assert math.isinf(eq_base.imbalance_threshold)
+
+
+# --- Regression tests for Fix Round 1 ----------------------------------------------------
+
+
+def test_weighted_conformal_quantile_exact_no_float_drift_and_clamped_upper() -> None:
+    # Exact boundary cases where naive float += drifted by +1, violating Theorem 20.1
+    for n, alpha, expected in [
+        (20, 0.5, 10.0),
+        (10, 0.1, 9.0),
+        (10, 0.2, 8.0),
+        (30, 0.5, 15.0),
+    ]:
+        scores = [float(i) for i in range(1, n + 1)]
+        weights = [1.0] * n
+        res = weighted_conformal_quantile(scores, weights, alpha, allow_trivial=True)
+        assert res.quantile == expected, f"n={n}, alpha={alpha}: got {res.quantile} != {expected}"
+        assert res.coverage_upper <= 1.0
+
+    # Tied scores and non-dyadic float weights (e.g. 0.3) at exact crossing boundary
+    tied_scores = [1.0] * 5 + [2.0] * 5 + [3.0] * 10
+    tied_weights = [0.3] * 20
+    res_tied = weighted_conformal_quantile(tied_scores, tied_weights, alpha=0.5)
+    assert res_tied.quantile == 2.0
+
+    # Unnormalized huge weights [1e308, ...] do not overflow
+    huge_res = weighted_conformal_quantile(
+        [float(i) for i in range(1, 21)], [1e308] * 20, alpha=0.5
+    )
+    assert huge_res.quantile == 10.0
+
+    # Cross-check against pure Fraction oracle across randomized tied and untied weights
+    rng = np.random.default_rng(1234)
+    for _ in range(30):
+        n = int(rng.integers(5, 40))
+        scores = rng.choice([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], size=n)
+        weights = rng.uniform(0.01, 2.0, size=n)
+        alpha = float(rng.choice([0.1, 0.2, 0.25, 0.5]))
+        res = weighted_conformal_quantile(scores, weights, alpha, allow_trivial=True)
+
+        total_f = sum((Fraction(float(w)) for w in weights), Fraction(0))
+        target_f = total_f * (1 - Fraction(alpha))
+        oracle = float(np.max(scores))
+        for candidate in sorted({float(x) for x in scores}):
+            mass = sum(
+                (
+                    Fraction(float(w))
+                    for s, w in zip(scores, weights, strict=True)
+                    if s <= candidate
+                ),
+                Fraction(0),
+            )
+            if mass >= target_f:
+                oracle = candidate
+                break
+        assert res.quantile == oracle
+
+    # LOW #2: WCPResult.coverage_upper must always be clamped to <= 1.0
+    diag = weighted_conformal_quantile(
+        [1.0, 2.0, 3.0, 4.0], [0.8, 0.1, 0.05, 0.05], alpha=0.1, allow_trivial=True
+    )
+    assert diag.coverage_upper == 1.0
+
+
+@pytest.mark.parametrize(
+    ("delta", "pi"),
+    [
+        (1.0, 1e-17),
+        (1.0, 1e-300),
+        (1.0 - 1e-15, 1e-15),
+        (1e-200, 1e-200),
+    ],
+)
+def test_ranking_envelopes_extreme_values_no_zero_division_or_cancellation(
+    delta: float, pi: float
+) -> None:
+    env = ranking_envelopes(delta, pi, top_chi=0.05)
+    assert math.isfinite(env.roc_auc_lower)
+    assert math.isfinite(env.roc_auc_upper)
+    assert math.isfinite(env.pr_auc_lower)
+    assert math.isfinite(env.pr_auc_upper)
+    assert 0.5 <= env.roc_auc_lower <= env.roc_auc_upper <= 1.0
+    assert pi - 1e-15 <= env.pr_auc_lower <= env.pr_auc_upper <= 1.0
+    if delta == 1.0:
+        assert env.pr_auc_lower == 1.0
+        assert env.pr_auc_upper == 1.0
+
+
+def test_goodhart_and_wcp_misspec_extreme_tail_no_overflow() -> None:
+    p0 = [1.0 - 1e-200, 1e-200]
+    q = [0.5, 0.5]
+    gb = goodhart_chi2_bound(q, p0, error_std=1.0)
+    assert math.isfinite(gb.chi2)
+    assert math.isfinite(gb.kl)
+    assert math.isfinite(gb.chi2_gap_bound)
+    assert math.isfinite(gb.subgaussian_kl_bound)
+    assert gb.chi2 == pytest.approx(2.5e199, rel=1e-12)
+    assert gb.catastrophic_kl_risk is True
+
+    fl = wcp_weight_misspec_floor(q, p0, alpha=0.1)
+    assert math.isfinite(fl.kl)
+    assert math.isfinite(fl.pinsker_floor)
+    assert math.isfinite(fl.bretagnolle_huber_floor)
+
+    # Even smaller p_est where pi / qi overflows float64, math.log(pi) - math.log(qi) stays finite
+    fl_tiny = wcp_weight_misspec_floor([0.5, 0.5], [1.0 - 1e-315, 1e-315], alpha=0.1)
+    assert math.isfinite(fl_tiny.kl)
+    assert math.isfinite(fl_tiny.pinsker_floor)
+
+
+def test_mcshane_whitney_rejects_non_metric_dist_fn_envelope_inversion() -> None:
+    # Pairwise training distances satisfy |y_0 - y_1| = 2 <= 1 * 2,
+    # but query point z=1 violates triangle inequality: d(1, 0) + d(1, 2) = 0.2 < d(0, 2) = 2.0!
+    def bad_dist(a: float, b: float) -> float:
+        if {a, b} == {0.0, 2.0}:
+            return 2.0
+        if a == b:
+            return 0.0
+        return 0.1
+
+    with pytest.raises(ShiftError) as ei:
+        mcshane_whitney_envelope([0.0, 2.0], [0.0, 2.0], [1.0], lipschitz=1.0, dist_fn=bad_dist)
+    assert ei.value.code == "eval.lipschitz_inconsistent"
+
+
+def test_shift_strict_validation_complex_nested_bool_ragged_huge_int_bad_keys() -> None:
+    # Complex scalars rejected
+    with pytest.raises(ShiftError):
+        tv_risk_shift_envelope(0.5 + 0.0j, 0.0, 1.0)  # type: ignore[arg-type]
+    with pytest.raises(ShiftError):
+        ranking_envelopes(np.complex128(0.5 + 0.1j), 0.2)  # type: ignore[arg-type]
+    with pytest.raises(ShiftError):
+        surrogate_paradox_check(1 + 0j, 0.5)  # type: ignore[arg-type]
+
+    # Huge int overflow rejected cleanly with ShiftError (not OverflowError)
+    with pytest.raises(ShiftError):
+        tv_risk_shift_envelope(0.5, 0.0, 10**400)  # type: ignore[arg-type]
+    with pytest.raises(ShiftError):
+        kish_ess([10**400, 1.0])
+
+    # Complex 1D and 2D arrays rejected
+    with pytest.raises(ShiftError):
+        kish_ess([1.0 + 2.0j, 3.0 + 4.0j])
+    with pytest.raises(ShiftError):
+        wasserstein1_plan_bound([[0.5 + 0j, 0.0], [0.0, 0.5]], [[0.0, 1.0], [1.0, 0.0]], 1.0)
+    with pytest.raises(ShiftError):
+        multi_target_bayes_conflict([0.5, 0.5], [[1.0 + 1j, 2.0], [1.0, 2.0]])
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope([[0.0 + 1j], [1.0]], [0.0, 1.0], [[0.5]], lipschitz=1.0)
+
+    # Nested bools inside 2D sequences rejected (previously upcast silently to float64!)
+    with pytest.raises(ShiftError):
+        wasserstein1_plan_bound([[True, 0.0], [0.0, 0.0]], [[0.0, 1.0], [1.0, 0.0]], 1.0)
+    with pytest.raises(ShiftError):
+        multi_target_bayes_conflict([0.5, 0.5], [[True, 2.0], [1.0, 2.0]])
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope([[True], [1.0]], [0.0, 1.0], [[0.5]], lipschitz=1.0)
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope([[0.0], [1.0]], [0.0, 1.0], [[False]], lipschitz=1.0)
+
+    # Ragged lists rejected with ShiftError (not raw ValueError)
+    with pytest.raises(ShiftError):
+        wasserstein1_plan_bound([[0.5, 0.5], [0.0]], [[0.0, 1.0], [1.0, 0.0]], 1.0)
+    with pytest.raises(ShiftError):
+        multi_target_bayes_conflict([0.5, 0.5], [[1.0, 2.0], [1.0]])
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope([[0.0, 1.0], [1.0]], [0.0, 1.0], [[0.5, 0.5]], lipschitz=1.0)
+
+    # Bad keys in check_shift (empty str, non-str, mixed types) rejected cleanly
+    with pytest.raises(ShiftError):
+        check_shift({"": [1.0]}, {"": [1.0]})
+    with pytest.raises(ShiftError):
+        check_shift({1: [1.0]}, {1: [1.0]})  # type: ignore[dict-item]
+    with pytest.raises(ShiftError):
+        check_shift({1: [1.0], "a": [1.0]}, {1: [1.0], "a": [1.0]})  # type: ignore[dict-item]
+
+    # Non-iterable / bare str for x_train or x_query when dist_fn is provided
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope(123, [0.0], [0.0], lipschitz=1.0, dist_fn=lambda a, b: 0.0)
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope([0.0], [0.0], None, lipschitz=1.0, dist_fn=lambda a, b: 0.0)
+    with pytest.raises(ShiftError):
+        mcshane_whitney_envelope("ab", [0.0, 1.0], ["a"], lipschitz=1.0, dist_fn=lambda a, b: 0.0)
+
+    # 0-D numpy arrays rejected cleanly
+    with pytest.raises(ShiftError):
+        cluster_leakage_diagnostic(np.array(5), 0.2)  # type: ignore[arg-type]
+    with pytest.raises(ShiftError):
+        check_shift({"x": np.array(1.0)}, {"x": np.array(2.0)})  # type: ignore[dict-item]
