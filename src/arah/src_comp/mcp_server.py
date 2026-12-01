@@ -11,7 +11,7 @@ Provides:
   and stops cleanly on ``target_metric``, ``voi_stopping_bound``, ``"stop"``, or ``RunLimits``
   exhaustion.
 * :class:`ArahMCPServer` — zero-dependency, sandboxed JSON-RPC 2.0 / MCP tool server exposing
-  nine real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
+  twelve real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
   UTF-8 and finite-number checks, bounded request/response payloads, zero ``eval``/``exec`` or
   shell execution, and structured JSON-RPC error mapping.
 
@@ -30,6 +30,7 @@ from arah.errors import ArahError, BudgetError, RunnerError, SourceError
 from arah.src_comp.procedures import ProcedureLibrary
 
 if TYPE_CHECKING:
+    from arah.claim.protocol import ProtocolComplianceCertificate, ProtocolSpec
     from arah.claim.report import ReportGuard
     from arah.run.brief import EpochBrief
     from arah.run.loop import AuthoringRun, RunSummary
@@ -40,6 +41,7 @@ __all__ = [
     "ArahMCPServer",
     "ToolSpec",
     "run_authoring_loop",
+    "verify_run_protocol",
 ]
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -192,6 +194,126 @@ def _format_procedure_recommendations(
     return "Matched procedures: " + "; ".join(parts)
 
 
+def verify_run_protocol(
+    run: AuthoringRun,
+    protocol_spec: ProtocolSpec,
+    *,
+    include_final_holdout: bool = False,
+    holdout_item_digests: Sequence[str] = (),
+    panel_prefix: str = "run",
+) -> ProtocolComplianceCertificate:
+    """Compile and verify an :class:`~arah.run.loop.AuthoringRun`'s execution transcript
+    against a declared :class:`~arah.claim.protocol.ProtocolSpec`."""
+    from arah.claim.protocol import (
+        ActorRole,
+        InfoChannel,
+        ProtocolStep,
+        compile_and_verify_protocol,
+    )
+    from arah.claim.protocol import (
+        ProtocolSpec as _ProtocolSpec,
+    )
+    from arah.run.loop import AuthoringRun as _AuthoringRun
+
+    if not isinstance(run, _AuthoringRun):
+        raise SourceError(
+            f"run must be an AuthoringRun, got {type(run).__name__}",
+            code="src.invalid",
+        )
+    if not isinstance(protocol_spec, _ProtocolSpec):
+        raise SourceError(
+            f"protocol_spec must be a ProtocolSpec, got {type(protocol_spec).__name__}",
+            code="src.invalid",
+        )
+    include_holdout = _check_bool(include_final_holdout, "include_final_holdout")
+    prefix = _check_utf8_str(panel_prefix, "panel_prefix")
+    if isinstance(holdout_item_digests, str | bytes) or not isinstance(
+        holdout_item_digests, Sequence
+    ):
+        raise SourceError(
+            "holdout_item_digests must be a sequence of non-empty strings",
+            code="src.invalid",
+        )
+    digests_tuple = tuple(
+        _check_utf8_str(d, f"holdout_item_digests[{i}]") for i, d in enumerate(holdout_item_digests)
+    )
+
+    gate_panel_digest = f"{prefix}_gate_panel"
+    while gate_panel_digest in digests_tuple:
+        gate_panel_digest = f"{gate_panel_digest}_distinct"
+
+    summary = run.summary()
+    steps: list[ProtocolStep] = []
+    n_epochs = len(summary.epochs)
+    if n_epochs == 0:
+        steps.append(
+            ProtocolStep(
+                step_id=f"{prefix}_ep0_stop",
+                actor=ActorRole.author,
+                action="stop_without_edit",
+                reads=(InfoChannel.practice,),
+                panel_id=f"{prefix}_practice",
+                artifact_frozen=summary.search_closed,
+            )
+        )
+    else:
+        for idx, ep in enumerate(summary.epochs):
+            is_last = idx == n_epochs - 1
+            gate_dec = ep.gate_decision
+            step_action = f"propose_{ep.edit_family}" if ep.edit_family is not None else ep.action
+            steps.append(
+                ProtocolStep(
+                    step_id=f"{prefix}_ep{ep.epoch}_author_practice",
+                    actor=ActorRole.author,
+                    action=step_action,
+                    reads=(InfoChannel.practice,),
+                    panel_id=f"{prefix}_practice",
+                    artifact_frozen=(
+                        summary.search_closed if is_last and gate_dec is None else False
+                    ),
+                    influences_future_proposal=True,
+                )
+            )
+            if gate_dec is not None:
+                steps.append(
+                    ProtocolStep(
+                        step_id=f"{prefix}_ep{ep.epoch}_eval_gate",
+                        actor=ActorRole.evaluator,
+                        action="gate_eval",
+                        reads=(InfoChannel.gate_raw,),
+                        writes=(InfoChannel.gate_decision,),
+                        panel_id=f"{prefix}_gate",
+                        item_digests=(gate_panel_digest,),
+                    )
+                )
+                steps.append(
+                    ProtocolStep(
+                        step_id=f"{prefix}_ep{ep.epoch}_author_decision",
+                        actor=ActorRole.author,
+                        action=f"observe_decision_{gate_dec.decision}",
+                        reads=(InfoChannel.gate_decision,),
+                        panel_id=f"{prefix}_gate",
+                        item_digests=(gate_panel_digest,),
+                        artifact_frozen=summary.search_closed if is_last else False,
+                    )
+                )
+
+    if include_holdout or summary.holdout_decision is not None:
+        steps.append(
+            ProtocolStep(
+                step_id=f"{prefix}_final_holdout",
+                actor=ActorRole.evaluator,
+                action="sealed_holdout_eval",
+                reads=(InfoChannel.holdout,),
+                panel_id=f"{prefix}_holdout",
+                item_digests=digests_tuple,
+                artifact_frozen=summary.search_closed,
+            )
+        )
+
+    return compile_and_verify_protocol(protocol_spec, tuple(steps))
+
+
 def run_authoring_loop(
     run: AuthoringRun,
     author_fn: Callable[[EpochBrief], Mapping[str, Any]],
@@ -205,6 +327,8 @@ def run_authoring_loop(
     close_on_exit: bool = True,
     brief_kwargs_fn: Callable[[AuthoringRun], Mapping[str, Any]] | None = None,
     voi_kwargs: Mapping[str, Any] | None = None,
+    protocol_spec: ProtocolSpec | None = None,
+    on_protocol_certificate: Callable[[ProtocolComplianceCertificate], None] | None = None,
 ) -> RunSummary:
     """Turnkey outer-epoch driver over :class:`~arah.run.loop.AuthoringRun`.
 
@@ -219,6 +343,10 @@ def run_authoring_loop(
        "acquire", "stop"}``.
     4. Executes inner closed-form math and matched controls locally via
        ``execute_action_fn(action_spec, brief)`` and records the epoch into ``run``.
+    5. When ``protocol_spec`` is provided, compiles and verifies the run's execution transcript
+       via :func:`verify_run_protocol`, delivering the sealed certificate to
+       ``on_protocol_certificate`` and raising :class:`~arah.errors.SourceError`
+       (``code="src.protocol_violation"``) on any violation.
     """
     from arah.run.brief import build_epoch_brief
     from arah.run.loop import AuthoringRun as _AuthoringRun
@@ -245,6 +373,19 @@ def run_authoring_loop(
     ):
         raise SourceError(
             "diagnostic_signature must be a mapping, callable, or None",
+            code="src.invalid",
+        )
+    if protocol_spec is not None:
+        from arah.claim.protocol import ProtocolSpec as _ProtocolSpec
+
+        if not isinstance(protocol_spec, _ProtocolSpec):
+            raise SourceError(
+                f"protocol_spec must be a ProtocolSpec or None, got {type(protocol_spec).__name__}",
+                code="src.invalid",
+            )
+    if on_protocol_certificate is not None and not callable(on_protocol_certificate):
+        raise SourceError(
+            "on_protocol_certificate must be callable or None",
             code="src.invalid",
         )
     iter_cap = (
@@ -304,6 +445,8 @@ def run_authoring_loop(
             top_error_regions=extra_brief.get("top_error_regions", ()),
             ulp_fragility_warnings=extra_brief.get("ulp_fragility_warnings", ()),
             capacity_diagnosis=extra_brief.get("capacity_diagnosis"),
+            three_axis_verdict=extra_brief.get("three_axis_verdict"),
+            readout_verdict=extra_brief.get("readout_verdict"),
             recommendation=rec,
             notes=" | ".join(notes_parts),
         )
@@ -466,8 +609,21 @@ def run_authoring_loop(
     if close_flag and not run.search_closed:
         if run.active_branch is not None:
             run.abort_exploratory_branch(notes=f"auto-aborted on loop exit ({stop_reason})")
-        return run.close_search(reason=stop_reason)
-    return run.summary()
+        summary = run.close_search(reason=stop_reason)
+    else:
+        summary = run.summary()
+
+    if protocol_spec is not None:
+        cert = verify_run_protocol(run, protocol_spec)
+        if on_protocol_certificate is not None:
+            on_protocol_certificate(cert)
+        if not cert.passed:
+            detail = "; ".join(f"{v.code}: {v.message}" for v in cert.violations)
+            raise SourceError(
+                f"Authoring loop violated protocol {protocol_spec.protocol_kind.value}: {detail}",
+                code="src.protocol_violation",
+            )
+    return summary
 
 
 # ------------------------------------------------------------------ 2. Sandboxed MCP Server
@@ -909,7 +1065,7 @@ class ArahMCPServer:
             )
         return resp
 
-    # ------------------------------------------------------------------ Built-in 9 arah tools
+    # ------------------------------------------------------------------ Built-in 12 arah tools
 
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
@@ -1163,6 +1319,8 @@ class ArahMCPServer:
                     top_error_regions=args.get("top_error_regions", ()),
                     ulp_fragility_warnings=args.get("ulp_fragility_warnings", ()),
                     capacity_diagnosis=args.get("capacity_diagnosis"),
+                    three_axis_verdict=args.get("three_axis_verdict"),
+                    readout_verdict=args.get("readout_verdict"),
                     notes=args.get("notes", ""),
                 )
             else:
@@ -1206,6 +1364,8 @@ class ArahMCPServer:
                     top_error_regions=tuple(args.get("top_error_regions", ())),
                     ulp_fragility_warnings=tuple(args.get("ulp_fragility_warnings", ())),
                     capacity_diagnosis=args.get("capacity_diagnosis"),
+                    three_axis_verdict=args.get("three_axis_verdict"),
+                    readout_verdict=args.get("readout_verdict"),
                     next_action=args.get("next_action", "edit"),
                     next_action_reason=args.get("next_action_reason", ""),
                     edit_family_rankings=tuple(parsed_rankings),
@@ -1236,6 +1396,8 @@ class ArahMCPServer:
                     "top_error_regions": {"type": "array"},
                     "ulp_fragility_warnings": {"type": "array"},
                     "capacity_diagnosis": {"type": ["string", "null"]},
+                    "three_axis_verdict": {"type": ["string", "null"]},
+                    "readout_verdict": {"type": ["string", "null"]},
                     "next_action": {
                         "type": "string",
                         "enum": ["edit", "explore_branch", "acquire", "stop"],
@@ -1315,4 +1477,138 @@ class ArahMCPServer:
                 "additionalProperties": False,
             },
             _tool_match_procedures,
+        )
+
+        # 10. arah_fit_noise_scaling
+        def _tool_fit_noise_scaling(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            from arah.cap.noise_scaling import (
+                NoiseScalingPoint,
+                diagnose_three_axis_bottleneck,
+                fit_noise_scaling_law,
+            )
+
+            raw_pts = args["points"]
+            if not isinstance(raw_pts, list) or not raw_pts:
+                raise SourceError("points must be a non-empty list of objects", code="src.invalid")
+            allowed_pt_keys = frozenset({"snr", "mutual_info_nats", "label", "loo_r2"})
+            pts: list[NoiseScalingPoint] = []
+            for idx, item in enumerate(raw_pts):
+                if not isinstance(item, Mapping):
+                    raise SourceError(f"points[{idx}] must be an object", code="src.invalid")
+                unknown = sorted(set(item) - allowed_pt_keys)
+                if unknown:
+                    raise SourceError(
+                        f"points[{idx}] has unknown keys: {unknown}", code="src.invalid"
+                    )
+                if "snr" not in item or "mutual_info_nats" not in item:
+                    raise SourceError(
+                        f"points[{idx}] requires 'snr' and 'mutual_info_nats'",
+                        code="src.invalid",
+                    )
+                pts.append(
+                    NoiseScalingPoint(
+                        snr=item["snr"],
+                        mutual_info_nats=item["mutual_info_nats"],
+                        label=item.get("label"),
+                        loo_r2=item.get("loo_r2"),
+                    )
+                )
+            operating_snr = args.get("operating_snr")
+            fit = fit_noise_scaling_law(pts, operating_snr=operating_snr)
+            diag_json: dict[str, Any] | None = None
+            if operating_snr is not None:
+                diag = diagnose_three_axis_bottleneck(
+                    fit,
+                    operating_snr=operating_snr,
+                    capacity_gain_per_2x=args.get("capacity_gain_per_2x"),
+                    data_gain_per_2x=args.get("data_gain_per_2x"),
+                )
+                diag_json = diag.to_json()
+            return {"fit": fit.to_json(), "three_axis_diagnosis": diag_json}
+
+        self.register_tool(
+            "arah_fit_noise_scaling",
+            "Fit the 3-axis measurement-noise scaling law I(SNR) and optionally diagnose "
+            "the 3-axis bottleneck at an operating SNR.",
+            {
+                "type": "object",
+                "properties": {
+                    "points": {"type": "array"},
+                    "operating_snr": {"type": ["number", "null"]},
+                    "capacity_gain_per_2x": {"type": ["number", "null"]},
+                    "data_gain_per_2x": {"type": ["number", "null"]},
+                },
+                "required": ["points"],
+                "additionalProperties": False,
+            },
+            _tool_fit_noise_scaling,
+        )
+
+        # 11. arah_diagnose_readout_vs_reasoning
+        def _tool_diagnose_readout_vs_reasoning(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            from arah.xfer.dark_fold import diagnose_readout_vs_reasoning
+
+            diag = diagnose_readout_vs_reasoning(
+                args["output_scores"],
+                args["native_probe_scores"],
+                args["labels"],
+                transferred_probe_scores=args.get("transferred_probe_scores"),
+                inference_only_scores=args.get("inference_only_scores"),
+                solved_threshold=args.get("solved_threshold", 0.85),
+                probe_threshold=args.get("probe_threshold", 0.7),
+                min_probe_lift=args.get("min_probe_lift", 0.05),
+            )
+            return diag.to_json()
+
+        self.register_tool(
+            "arah_diagnose_readout_vs_reasoning",
+            "Diagnose whether a task failure is a recoverable readout bottleneck vs "
+            "a genuine latent reasoning failure.",
+            {
+                "type": "object",
+                "properties": {
+                    "output_scores": {"type": "array"},
+                    "native_probe_scores": {"type": "array"},
+                    "labels": {"type": "array"},
+                    "transferred_probe_scores": {"type": ["array", "null"]},
+                    "inference_only_scores": {"type": ["array", "null"]},
+                    "solved_threshold": {"type": "number"},
+                    "probe_threshold": {"type": "number"},
+                    "min_probe_lift": {"type": "number"},
+                },
+                "required": ["output_scores", "native_probe_scores", "labels"],
+                "additionalProperties": False,
+            },
+            _tool_diagnose_readout_vs_reasoning,
+        )
+
+        # 12. arah_verify_protocol
+        def _tool_verify_protocol(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            from arah.claim.protocol import (
+                ProtocolSpec,
+                ProtocolStep,
+                compile_and_verify_protocol,
+            )
+
+            spec = ProtocolSpec.from_json(args["spec"])
+            raw_steps = args["transcript"]
+            if not isinstance(raw_steps, list):
+                raise SourceError("transcript must be a list of step objects", code="src.invalid")
+            steps = tuple(ProtocolStep.from_json(s) for s in raw_steps)
+            cert = compile_and_verify_protocol(spec, steps)
+            return cert.to_json()
+
+        self.register_tool(
+            "arah_verify_protocol",
+            "Compile and verify an experimental evaluation transcript against a ProtocolSpec.",
+            {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": "object"},
+                    "transcript": {"type": "array"},
+                },
+                "required": ["spec", "transcript"],
+                "additionalProperties": False,
+            },
+            _tool_verify_protocol,
         )

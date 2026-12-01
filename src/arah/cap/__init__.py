@@ -1,4 +1,5 @@
-"""Capacity diagnostics, controlled capacity-vs-data scaling, and diagnostic experiment planning.
+"""Capacity diagnostics, controlled capacity-vs-data scaling, 3-axis measurement-noise scaling,
+and diagnostic experiment planning.
 
 Uses PEP 562 lazy exports so importing ``arah.cap`` never eagerly loads submodules,
 ``arah.store``, ``arah.meter``, ``torch``, or POSIX-only modules (off-POSIX safe, zero
@@ -11,11 +12,26 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from arah.cap import noise_scaling
     from arah.cap.diagnose import (
         CapacityDiagnosis,
         CapacityVerdict,
         compute_editability_score,
         diagnose_capacity,
+    )
+    from arah.cap.noise_scaling import (
+        NoiseKind,
+        NoiseRegime,
+        NoiseRobustnessComparison,
+        NoiseScalingFit,
+        NoiseScalingPoint,
+        ThreeAxisAction,
+        ThreeAxisBottleneck,
+        ThreeAxisDiagnosis,
+        compare_architecture_noise_robustness,
+        diagnose_three_axis_bottleneck,
+        fit_noise_scaling_law,
+        probe_noise_scaling,
     )
     from arah.cap.planner import (
         DiagnosticExperiment,
@@ -40,18 +56,31 @@ __all__ = [
     "DiagnosticExperiment",
     "ExperimentRecommendation",
     "Hypothesis",
+    "NoiseKind",
+    "NoiseRegime",
+    "NoiseRobustnessComparison",
+    "NoiseScalingFit",
+    "NoiseScalingPoint",
     "PlannerAction",
     "PowerLawFit",
     "ScalingPoint",
     "ScalingReport",
+    "ThreeAxisAction",
+    "ThreeAxisBottleneck",
+    "ThreeAxisDiagnosis",
     "analyze_scaling",
+    "compare_architecture_noise_robustness",
     "compute_editability_score",
     "diagnose_capacity",
+    "diagnose_three_axis_bottleneck",
+    "fit_noise_scaling_law",
+    "noise_scaling",
     "plan_diagnostic_experiment",
     "power_law_extrapolation",
+    "probe_noise_scaling",
 ]
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     # diagnose
     "CapacityDiagnosis": ("arah.cap.diagnose", "CapacityDiagnosis"),
     "CapacityVerdict": ("arah.cap.diagnose", "CapacityVerdict"),
@@ -70,6 +99,26 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "Hypothesis": ("arah.cap.planner", "Hypothesis"),
     "PlannerAction": ("arah.cap.planner", "PlannerAction"),
     "plan_diagnostic_experiment": ("arah.cap.planner", "plan_diagnostic_experiment"),
+    # noise_scaling
+    "noise_scaling": ("arah.cap.noise_scaling", None),
+    "NoiseKind": ("arah.cap.noise_scaling", "NoiseKind"),
+    "NoiseRegime": ("arah.cap.noise_scaling", "NoiseRegime"),
+    "NoiseRobustnessComparison": ("arah.cap.noise_scaling", "NoiseRobustnessComparison"),
+    "NoiseScalingFit": ("arah.cap.noise_scaling", "NoiseScalingFit"),
+    "NoiseScalingPoint": ("arah.cap.noise_scaling", "NoiseScalingPoint"),
+    "ThreeAxisAction": ("arah.cap.noise_scaling", "ThreeAxisAction"),
+    "ThreeAxisBottleneck": ("arah.cap.noise_scaling", "ThreeAxisBottleneck"),
+    "ThreeAxisDiagnosis": ("arah.cap.noise_scaling", "ThreeAxisDiagnosis"),
+    "compare_architecture_noise_robustness": (
+        "arah.cap.noise_scaling",
+        "compare_architecture_noise_robustness",
+    ),
+    "diagnose_three_axis_bottleneck": (
+        "arah.cap.noise_scaling",
+        "diagnose_three_axis_bottleneck",
+    ),
+    "fit_noise_scaling_law": ("arah.cap.noise_scaling", "fit_noise_scaling_law"),
+    "probe_noise_scaling": ("arah.cap.noise_scaling", "probe_noise_scaling"),
 }
 
 
@@ -79,7 +128,7 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
     mod = importlib.import_module(mod_name)
-    value = getattr(mod, attr_name)
+    value: Any = mod if attr_name is None else getattr(mod, attr_name)
     globals()[name] = value
     return value
 

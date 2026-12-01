@@ -1,5 +1,6 @@
 """Evidence-gated claims: artifact binding, two-layer certificates, e-BH certification,
-capability registry, and report guard (CLAIM.1--CLAIM.5).
+capability registry, report guard, formal theorem adapters, provenance interop, and
+experimental protocol verification (CLAIM.1--CLAIM.7).
 
 Uses PEP 562 lazy exports so importing ``arah.claim`` never eagerly loads heavy or
 platform-specific dependencies (off-POSIX safe, zero ``arah.store`` or ``fcntl`` imports).
@@ -11,6 +12,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from arah.claim import interop, protocol, theorems
     from arah.claim.artifact import (
         ArtifactClaim,
         bind_artifact_claim,
@@ -20,6 +22,31 @@ if TYPE_CHECKING:
         FamilyCertificationResult,
         FamilyCertItem,
         certify_claim_family,
+    )
+    from arah.claim.interop import (
+        ARAH_CLAIM_GRAPH_SCHEMA,
+        ARAH_MANIFEST_PREDICATE_TYPE,
+        CYCLONEDX_SPEC_VERSION,
+        DSSE_IN_TOTO_PAYLOAD_TYPE,
+        IN_TOTO_STATEMENT_TYPE,
+        dsse_pae,
+        export_claim_graph,
+        export_cyclonedx_ml_bom,
+        export_hf_model_card,
+        export_in_toto_statement,
+        verify_dsse_envelope,
+        wrap_dsse_envelope,
+    )
+    from arah.claim.protocol import (
+        ActorRole,
+        GuaranteeType,
+        InfoChannel,
+        ProtocolComplianceCertificate,
+        ProtocolKind,
+        ProtocolSpec,
+        ProtocolStep,
+        ProtocolViolation,
+        compile_and_verify_protocol,
     )
     from arah.claim.registry import (
         DEFAULT_MIN_E_VALUE,
@@ -40,6 +67,16 @@ if TYPE_CHECKING:
         WSP12AuditResult,
         wsp12_checklist,
     )
+    from arah.claim.theorems import (
+        ALLOWED_STANDARD_AXIOMS,
+        DEFAULT_MAX_FILE_BYTES,
+        LeanTheoremAdapter,
+        TheoremAuditReceipt,
+        TheoremLinkStatus,
+        TheoremRef,
+        TorchLeanAdapter,
+        promote_formal_claim,
+    )
     from arah.claim.two_layer import (
         FloatLayer,
         MarginCertificate,
@@ -57,8 +94,16 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "ALLOWED_STANDARD_AXIOMS",
+    "ARAH_CLAIM_GRAPH_SCHEMA",
+    "ARAH_MANIFEST_PREDICATE_TYPE",
+    "CYCLONEDX_SPEC_VERSION",
+    "DEFAULT_MAX_FILE_BYTES",
     "DEFAULT_MIN_E_VALUE",
+    "DSSE_IN_TOTO_PAYLOAD_TYPE",
+    "IN_TOTO_STATEMENT_TYPE",
     "WSP12_REQUIRED_ITEMS",
+    "ActorRole",
     "ArtifactClaim",
     "AssumptionSpec",
     "CapabilityEntry",
@@ -68,14 +113,26 @@ __all__ = [
     "FamilyCertItem",
     "FamilyCertificationResult",
     "FloatLayer",
+    "GuaranteeType",
+    "InfoChannel",
+    "LeanTheoremAdapter",
     "LedgerRecord",
     "MarginCertificate",
     "PromotionRecord",
+    "ProtocolComplianceCertificate",
+    "ProtocolKind",
+    "ProtocolSpec",
+    "ProtocolStep",
+    "ProtocolViolation",
     "RealLayer",
     "RenderedReport",
     "ReportGuard",
     "RevalidationPlan",
     "SubULPReport",
+    "TheoremAuditReceipt",
+    "TheoremLinkStatus",
+    "TheoremRef",
+    "TorchLeanAdapter",
     "TwoLayerClaim",
     "WSP12AuditResult",
     "WeightGapCertificate",
@@ -84,16 +141,28 @@ __all__ = [
     "certify_real_layer",
     "certify_topk_margin",
     "check_sub_ulp_stagnation",
+    "compile_and_verify_protocol",
     "double_rounding_bound",
+    "dsse_pae",
+    "export_claim_graph",
+    "export_cyclonedx_ml_bom",
+    "export_hf_model_card",
+    "export_in_toto_statement",
     "higham_gamma",
     "hybrid_precision_drift",
+    "interop",
     "plan_revalidation",
+    "promote_formal_claim",
+    "protocol",
+    "theorems",
     "verify_artifact_claim",
+    "verify_dsse_envelope",
     "verify_weight_gap",
+    "wrap_dsse_envelope",
     "wsp12_checklist",
 ]
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "ArtifactClaim": ("arah.claim.artifact", "ArtifactClaim"),
     "bind_artifact_claim": ("arah.claim.artifact", "bind_artifact_claim"),
     "verify_artifact_claim": ("arah.claim.artifact", "verify_artifact_claim"),
@@ -128,6 +197,41 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "higham_gamma": ("arah.claim.two_layer", "higham_gamma"),
     "hybrid_precision_drift": ("arah.claim.two_layer", "hybrid_precision_drift"),
     "verify_weight_gap": ("arah.claim.two_layer", "verify_weight_gap"),
+    # theorems (CLAIM 6)
+    "theorems": ("arah.claim.theorems", None),
+    "ALLOWED_STANDARD_AXIOMS": ("arah.claim.theorems", "ALLOWED_STANDARD_AXIOMS"),
+    "DEFAULT_MAX_FILE_BYTES": ("arah.claim.theorems", "DEFAULT_MAX_FILE_BYTES"),
+    "LeanTheoremAdapter": ("arah.claim.theorems", "LeanTheoremAdapter"),
+    "TheoremAuditReceipt": ("arah.claim.theorems", "TheoremAuditReceipt"),
+    "TheoremLinkStatus": ("arah.claim.theorems", "TheoremLinkStatus"),
+    "TheoremRef": ("arah.claim.theorems", "TheoremRef"),
+    "TorchLeanAdapter": ("arah.claim.theorems", "TorchLeanAdapter"),
+    "promote_formal_claim": ("arah.claim.theorems", "promote_formal_claim"),
+    # interop (CLAIM 7)
+    "interop": ("arah.claim.interop", None),
+    "ARAH_CLAIM_GRAPH_SCHEMA": ("arah.claim.interop", "ARAH_CLAIM_GRAPH_SCHEMA"),
+    "ARAH_MANIFEST_PREDICATE_TYPE": ("arah.claim.interop", "ARAH_MANIFEST_PREDICATE_TYPE"),
+    "CYCLONEDX_SPEC_VERSION": ("arah.claim.interop", "CYCLONEDX_SPEC_VERSION"),
+    "DSSE_IN_TOTO_PAYLOAD_TYPE": ("arah.claim.interop", "DSSE_IN_TOTO_PAYLOAD_TYPE"),
+    "IN_TOTO_STATEMENT_TYPE": ("arah.claim.interop", "IN_TOTO_STATEMENT_TYPE"),
+    "dsse_pae": ("arah.claim.interop", "dsse_pae"),
+    "export_claim_graph": ("arah.claim.interop", "export_claim_graph"),
+    "export_cyclonedx_ml_bom": ("arah.claim.interop", "export_cyclonedx_ml_bom"),
+    "export_hf_model_card": ("arah.claim.interop", "export_hf_model_card"),
+    "export_in_toto_statement": ("arah.claim.interop", "export_in_toto_statement"),
+    "verify_dsse_envelope": ("arah.claim.interop", "verify_dsse_envelope"),
+    "wrap_dsse_envelope": ("arah.claim.interop", "wrap_dsse_envelope"),
+    # protocol
+    "protocol": ("arah.claim.protocol", None),
+    "ActorRole": ("arah.claim.protocol", "ActorRole"),
+    "GuaranteeType": ("arah.claim.protocol", "GuaranteeType"),
+    "InfoChannel": ("arah.claim.protocol", "InfoChannel"),
+    "ProtocolComplianceCertificate": ("arah.claim.protocol", "ProtocolComplianceCertificate"),
+    "ProtocolKind": ("arah.claim.protocol", "ProtocolKind"),
+    "ProtocolSpec": ("arah.claim.protocol", "ProtocolSpec"),
+    "ProtocolStep": ("arah.claim.protocol", "ProtocolStep"),
+    "ProtocolViolation": ("arah.claim.protocol", "ProtocolViolation"),
+    "compile_and_verify_protocol": ("arah.claim.protocol", "compile_and_verify_protocol"),
 }
 
 
@@ -137,7 +241,7 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
     mod = importlib.import_module(mod_name)
-    value = getattr(mod, attr_name)
+    value: Any = mod if attr_name is None else getattr(mod, attr_name)
     globals()[name] = value
     return value
 

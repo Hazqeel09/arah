@@ -215,6 +215,9 @@ def test_mcp_server_initialize_list_and_all_nine_builtin_tools() -> None:
             "arah_build_epoch_brief",
             "arah_render_report",
             "arah_match_procedures",
+            "arah_fit_noise_scaling",
+            "arah_diagnose_readout_vs_reasoning",
+            "arah_verify_protocol",
         ]
     )
     assert tool_names == expected_tools
@@ -496,7 +499,7 @@ def test_src_comp_off_posix_and_lazy_import_isolation() -> None:
         "assert 'arah.store' not in sys.modules\n"
         "assert sys.modules.get('fcntl') is None\n"
         "srv = ArahMCPServer(procedure_library=ProcedureLibrary())\n"
-        "assert len(srv.list_tools()) == 9\n"
+        "assert len(srv.list_tools()) == 12\n"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-c", code],
