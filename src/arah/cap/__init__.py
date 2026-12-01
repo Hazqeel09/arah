@@ -1,0 +1,88 @@
+"""Capacity diagnostics, controlled capacity-vs-data scaling, and diagnostic experiment planning.
+
+Uses PEP 562 lazy exports so importing ``arah.cap`` never eagerly loads submodules,
+``arah.store``, ``arah.meter``, ``torch``, or POSIX-only modules (off-POSIX safe, zero
+import-time side effects).
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arah.cap.diagnose import (
+        CapacityDiagnosis,
+        CapacityVerdict,
+        compute_editability_score,
+        diagnose_capacity,
+    )
+    from arah.cap.planner import (
+        DiagnosticExperiment,
+        ExperimentRecommendation,
+        Hypothesis,
+        PlannerAction,
+        plan_diagnostic_experiment,
+    )
+    from arah.cap.scaling import (
+        BottleneckKind,
+        PowerLawFit,
+        ScalingPoint,
+        ScalingReport,
+        analyze_scaling,
+        power_law_extrapolation,
+    )
+
+__all__ = [
+    "BottleneckKind",
+    "CapacityDiagnosis",
+    "CapacityVerdict",
+    "DiagnosticExperiment",
+    "ExperimentRecommendation",
+    "Hypothesis",
+    "PlannerAction",
+    "PowerLawFit",
+    "ScalingPoint",
+    "ScalingReport",
+    "analyze_scaling",
+    "compute_editability_score",
+    "diagnose_capacity",
+    "plan_diagnostic_experiment",
+    "power_law_extrapolation",
+]
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # diagnose
+    "CapacityDiagnosis": ("arah.cap.diagnose", "CapacityDiagnosis"),
+    "CapacityVerdict": ("arah.cap.diagnose", "CapacityVerdict"),
+    "compute_editability_score": ("arah.cap.diagnose", "compute_editability_score"),
+    "diagnose_capacity": ("arah.cap.diagnose", "diagnose_capacity"),
+    # scaling
+    "BottleneckKind": ("arah.cap.scaling", "BottleneckKind"),
+    "PowerLawFit": ("arah.cap.scaling", "PowerLawFit"),
+    "ScalingPoint": ("arah.cap.scaling", "ScalingPoint"),
+    "ScalingReport": ("arah.cap.scaling", "ScalingReport"),
+    "analyze_scaling": ("arah.cap.scaling", "analyze_scaling"),
+    "power_law_extrapolation": ("arah.cap.scaling", "power_law_extrapolation"),
+    # planner
+    "DiagnosticExperiment": ("arah.cap.planner", "DiagnosticExperiment"),
+    "ExperimentRecommendation": ("arah.cap.planner", "ExperimentRecommendation"),
+    "Hypothesis": ("arah.cap.planner", "Hypothesis"),
+    "PlannerAction": ("arah.cap.planner", "PlannerAction"),
+    "plan_diagnostic_experiment": ("arah.cap.planner", "plan_diagnostic_experiment"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    value = getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return list(__all__)
