@@ -288,12 +288,28 @@ def test_runtime_output_matches_dequant_reference(tmp_path: Path) -> None:
         return plan
 
     artifact, _ = _compile_model_to_artifact(tmp_path, sd, configure, name="mixed_mlp")
+    # _MixedMLP registers a non-persistent buffer without explicit device, so building without
+    # init_buffers must refuse rather than leaving a meta buffer behind.
+    with pytest.raises(CompressionError) as exc_uninit:
+        build_runtime(
+            lambda: _MixedMLP(vocab=48, dim=73, mid=65),
+            artifact,
+            device="cpu",
+            block_bytes=8192,
+        )
+    assert exc_uninit.value.code == "compress.uninitialized"
+    assert exc_uninit.value.path == "non_persistent_scale"
+
     rt = build_runtime(
         lambda: _MixedMLP(vocab=48, dim=73, mid=65),
         artifact,
         device="cpu",
         block_bytes=8192,  # small blocks to force multi-block execution!
+        init_buffers=lambda m, dev: m.register_buffer(
+            "non_persistent_scale", torch.ones(1, device=dev), persistent=False
+        ),
     )
+    assert rt.non_persistent_scale.device == torch.device("cpu")
 
     # Check every swapped layer type, kernel attribute, and zero persistent fp32 weights.
     assert isinstance(rt.fc_i8c, Int8ChannelLinear)
@@ -1074,3 +1090,585 @@ def test_lazy_exports_preserve_non_posix_import_safety() -> None:
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
     assert DEFAULT_BLOCK_BYTES == 64 * 1024 * 1024
+
+
+# --------------------------------------------------------------------------------------
+# 9. Regression tests for Fix Round 1 (C1, H1, H2, M1, M2, L1)
+
+
+@pytest.mark.parametrize("canonical_kind", ["linear", "embedding"])
+def test_c1_tied_cast_mixed_embedding_linear_overlays_and_compute_dtype(
+    tmp_path: Path, canonical_kind: str
+) -> None:
+    """[C1] Mixed Cast tie groups (Linear + Embedding) bake matching overlays symmetrically
+    and refuse incompatible compute_dtype or lossy compute_dtype=None overlays."""
+    from arah.compress.runtime import _certified_reference_tensor
+
+    gen = torch.Generator().manual_seed(101)
+    w_shared = torch.randn((24, 32), generator=gen, dtype=torch.float32) * 0.25
+
+    if canonical_kind == "linear":
+
+        class MixedTiedModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.a_head = nn.Linear(32, 24, bias=False)
+                self.embed = nn.Embedding(24, 32)
+                self.z_head = nn.Linear(32, 24, bias=False)
+
+        sd = {
+            "a_head.weight": w_shared,
+            "embed.weight": w_shared,
+            "z_head.weight": w_shared,
+        }
+        canon_name = "a_head.weight"
+        lin_attrs = ("a_head", "z_head")
+        emb_attr = "embed"
+    else:
+
+        class MixedTiedModel(nn.Module):  # type: ignore[no-redef]
+            def __init__(self) -> None:
+                super().__init__()
+                self.a_embed = nn.Embedding(24, 32)
+                self.head = nn.Linear(32, 24, bias=False)
+
+        sd = {
+            "a_embed.weight": w_shared,
+            "head.weight": w_shared,
+        }
+        canon_name = "a_embed.weight"
+        lin_attrs = ("head",)  # type: ignore[assignment]
+        emb_attr = "a_embed"
+
+    # (a) Cast("bfloat16", compute_dtype="bfloat16") + overlays: baked into shared_w, NO _overlay_*
+    # buffers on BF16Linear, native Tensor Core fast path preserved, bit-exact on BOTH members.
+    def cfg_baked(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.dedup_exact()
+        plan.assign(canon_name, Cast("bfloat16", compute_dtype="bfloat16"), why="bf16 tied")
+        plan.overlay(
+            canon_name,
+            ([0, 5, 11], slice(0, 16)),
+            full(0.1, shape=(3, 16)),
+            why="add overlay on tied bf16",
+            op="add",
+        )
+        plan.overlay(
+            canon_name,
+            (slice(2, 6), slice(8, 24)),
+            full(1.25, shape=(4, 16)),
+            why="mul overlay on tied bf16",
+            op="mul",
+        )
+        return plan
+
+    art_baked, _ = _compile_model_to_artifact(
+        tmp_path, sd, cfg_baked, name=f"c1_baked_{canonical_kind}"
+    )
+    rt = build_runtime(MixedTiedModel, art_baked, device="cpu")
+    ref = _certified_reference_tensor(art_baked, canon_name)
+    emb = getattr(rt, emb_attr)
+    assert emb.weight.dtype == torch.bfloat16
+    assert _bit_equal(emb.weight, ref)
+    for la in lin_attrs:
+        lin = getattr(rt, la)
+        assert isinstance(lin, BF16Linear)
+        assert lin.weight is emb.weight
+        assert lin._overlay_specs == ()
+        assert not hasattr(lin, "_overlay_0")
+        assert _bit_equal(lin.dequant_block(0, 24), ref)
+    assert verify_runtime_effective(rt, art_baked) is True
+
+    # (b) Cross compute_dtype (Cast("bfloat16", compute_dtype="float16")) -> refused explicitly!
+    def cfg_cross_cd(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.dedup_exact()
+        plan.assign(canon_name, Cast("bfloat16", compute_dtype="float16"), why="cross cd")
+        return plan
+
+    art_cross, _ = _compile_model_to_artifact(
+        tmp_path, sd, cfg_cross_cd, name=f"c1_cross_{canonical_kind}"
+    )
+    with pytest.raises(CompressionError) as exc_cross:
+        build_runtime(MixedTiedModel, art_cross, device="cpu")
+    assert exc_cross.value.code == "compress.unsupported_layer"
+
+    # (c) Cast("bfloat16", compute_dtype=None) with lossy overlay (0.1) -> refused explicitly!
+    def cfg_lossy_none(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.dedup_exact()
+        plan.assign(canon_name, Cast("bfloat16", compute_dtype=None), why="none cd lossy ov")
+        plan.overlay(
+            canon_name,
+            (slice(0, 4), slice(0, 8)),
+            full(0.1, shape=(4, 8)),
+            why="lossy add 0.1",
+            op="add",
+        )
+        return plan
+
+    art_lossy, _ = _compile_model_to_artifact(
+        tmp_path, sd, cfg_lossy_none, name=f"c1_lossy_{canonical_kind}"
+    )
+    with pytest.raises(CompressionError) as exc_lossy:
+        build_runtime(MixedTiedModel, art_lossy, device="cpu")
+    assert exc_lossy.value.code == "compress.unsupported_layer"
+
+    # (d) Cast("bfloat16", compute_dtype=None) with lossless overlay (set 1.5) -> succeeds!
+    def cfg_exact_none(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.dedup_exact()
+        plan.assign(canon_name, Cast("bfloat16", compute_dtype=None), why="none cd exact ov")
+        plan.overlay(
+            canon_name,
+            (slice(0, 4), slice(0, 8)),
+            full(1.5, shape=(4, 8)),
+            why="exact bf16 value",
+            op="set",
+        )
+        return plan
+
+    art_exact, _ = _compile_model_to_artifact(
+        tmp_path, sd, cfg_exact_none, name=f"c1_exact_{canonical_kind}"
+    )
+    rt_exact = build_runtime(MixedTiedModel, art_exact, device="cpu")
+    emb_e = getattr(rt_exact, emb_attr)
+    for la in lin_attrs:
+        lin_e = getattr(rt_exact, la)
+        assert lin_e.weight is emb_e.weight
+        assert lin_e._overlay_specs == ()
+    assert verify_runtime_effective(rt_exact, art_exact) is True
+
+
+def test_c1_verify_runtime_effective_checks_alias_linear_config(tmp_path: Path) -> None:
+    """[C1] verify_runtime_effective must NOT skip AliasOf members; mutating alias config
+    (axis, compute_dtype, group_size, sym, _overlay_specs) must be caught."""
+    gen = torch.Generator().manual_seed(202)
+    w_sq = torch.randn((32, 32), generator=gen, dtype=torch.float32) * 0.2
+    w_grp = torch.randn((16, 64), generator=gen, dtype=torch.float32) * 0.2
+    w_i4 = torch.randn((16, 64), generator=gen, dtype=torch.float32) * 0.2
+    w_emb = torch.randn((16, 32), generator=gen, dtype=torch.float32) * 0.2
+
+    class AliasCheckNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(32, 32, bias=False)
+            self.fc2 = nn.Linear(32, 32, bias=False)
+            self.g1 = nn.Linear(64, 16, bias=False)
+            self.g2 = nn.Linear(64, 16, bias=False)
+            self.q1 = nn.Linear(64, 16, bias=False)
+            self.q2 = nn.Linear(64, 16, bias=False)
+            self.a_embed = nn.Embedding(16, 32)
+            self.z_head = nn.Linear(32, 16, bias=False)
+
+    sd = {
+        "fc1.weight": w_sq,
+        "fc2.weight": w_sq,
+        "g1.weight": w_grp,
+        "g2.weight": w_grp,
+        "q1.weight": w_i4,
+        "q2.weight": w_i4,
+        "a_embed.weight": w_emb,
+        "z_head.weight": w_emb,
+    }
+
+    def configure(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.dedup_exact()
+        plan.assign("fc1.weight", Int8Channel(axis=0, compute_dtype="float16"), why="i8c")
+        plan.overlay(
+            "fc1.weight",
+            (slice(0, 4), slice(0, 8)),
+            full(0.5, shape=(4, 8)),
+            why="ov",
+            op="set",
+        )
+        plan.assign("g1.weight", Int8Group(group=32, compute_dtype="float16"), why="i8g")
+        plan.assign("q1.weight", Int4Group(group=32, sym=True, compute_dtype="float16"), why="i4")
+        plan.assign("a_embed.weight", Cast("bfloat16", compute_dtype="bfloat16"), why="bf16")
+        return plan
+
+    art, _ = _compile_model_to_artifact(tmp_path, sd, configure, name="c1_alias_cfg")
+    rt = build_runtime(AliasCheckNet, art, device="cpu")
+    assert verify_runtime_effective(rt, art) is True
+
+    # Each mutation targets an AliasOf member while leaving canonical + buffer `is` identity intact.
+    mutations: list[tuple[str, Any, Any, str]] = [
+        (
+            "fc2.weight",
+            lambda: setattr(rt.fc2, "axis", 1),
+            lambda: setattr(rt.fc2, "axis", 0),
+            "axis",
+        ),
+        (
+            "fc2.weight",
+            lambda: setattr(rt.fc2, "compute_dtype", torch.float32),
+            lambda: setattr(rt.fc2, "compute_dtype", torch.float16),
+            "compute_dtype",
+        ),
+        (
+            "fc2.weight",
+            lambda: setattr(rt.fc2, "_overlay_specs", ()),
+            lambda: setattr(rt.fc2, "_overlay_specs", rt.fc1._overlay_specs),
+            "overlay_specs",
+        ),
+        (
+            "g2.weight",
+            lambda: setattr(rt.g2, "group_size", 64),
+            lambda: setattr(rt.g2, "group_size", 32),
+            "group_size",
+        ),
+        (
+            "q2.weight",
+            lambda: setattr(rt.q2, "sym", False),
+            lambda: setattr(rt.q2, "sym", True),
+            "sym",
+        ),
+        (
+            "z_head.weight",
+            lambda: setattr(rt.z_head, "compute_dtype", torch.float32),
+            lambda: setattr(rt.z_head, "compute_dtype", torch.bfloat16),
+            "alias_head_cd",
+        ),
+    ]
+    for expected_path, mutate, restore, label in mutations:
+        mutate()
+        try:
+            assert verify_runtime_effective(rt, art, raise_on_mismatch=False) is False, label
+            with pytest.raises(CompressionError) as exc_info:
+                verify_runtime_effective(rt, art, raise_on_mismatch=True)
+            assert exc_info.value.code == "compress.runtime_mismatch", label
+            assert exc_info.value.path == expected_path, label
+        finally:
+            restore()
+    assert verify_runtime_effective(rt, art) is True
+
+
+def test_h1_keep_and_nonlinear_cast_compute_dtype_none_with_overlays(tmp_path: Path) -> None:
+    """[H1] Keep(compute_dtype=None) on fp32/fp16 and non-linear Cast('float16', compute_dtype=None)
+    with lossy overlays preserve full float64 precision and pass verify_runtime_effective."""
+    gen = torch.Generator().manual_seed(303)
+
+    class NonLinearOverlayNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = nn.LayerNorm(16)
+            self.embed = nn.Embedding(12, 16)
+            self.embed_over = nn.Embedding(8, 16)
+            self.register_buffer("fp16_buf", torch.zeros(16, dtype=torch.float16))
+            self.register_buffer("exact_buf", torch.zeros(16, dtype=torch.float32))
+
+    sd = {
+        "norm.weight": torch.randn(16, generator=gen, dtype=torch.float32) * 0.5,
+        "norm.bias": torch.randn(16, generator=gen, dtype=torch.float32) * 0.1,
+        "embed.weight": torch.randn(12, 16, generator=gen, dtype=torch.float32) * 0.25,
+        "embed_over.weight": torch.randn(8, 16, generator=gen, dtype=torch.float32) * 0.25,
+        "fp16_buf": (torch.randn(16, generator=gen, dtype=torch.float32) * 0.5).to(torch.float16),
+        "exact_buf": torch.randn(16, generator=gen, dtype=torch.float32) * 0.5,
+    }
+
+    def configure(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.assign("norm.weight", Keep(compute_dtype=None), why="keep fp32")
+        plan.assign("norm.bias", Keep(compute_dtype=None), why="keep bias")
+        plan.assign("fp16_buf", Keep(compute_dtype=None), why="keep fp16")
+        plan.assign("exact_buf", Keep(compute_dtype=None), why="keep fp32 exact ov")
+        plan.assign("embed.weight", Cast("float16", compute_dtype=None), why="cast fp16 embed")
+        plan.assign(
+            "embed_over.weight", Cast("float16", compute_dtype=None), why="cast fp16 embed overflow"
+        )
+        plan.overlay("norm.weight", (slice(0, 8),), full(0.1, shape=(8,)), why="add 0.1", op="add")
+        plan.overlay("fp16_buf", (slice(0, 8),), full(0.1, shape=(8,)), why="add 0.1", op="add")
+        plan.overlay(
+            "embed.weight",
+            (slice(0, 4), slice(0, 8)),
+            full(0.1, shape=(4, 8)),
+            why="add 0.1 on cast fp16 embed",
+            op="add",
+        )
+        # Value 100000.0 overflows float16 but is exact in float64 (compute_dtype=None).
+        plan.overlay(
+            "embed_over.weight",
+            (slice(0, 2), slice(0, 4)),
+            full(100000.0, shape=(2, 4)),
+            why="large exact float64 value",
+            op="set",
+        )
+        # Exact round-trip value (1.5) stays float32.
+        plan.overlay("exact_buf", (slice(0, 4),), full(1.5, shape=(4,)), why="exact 1.5", op="set")
+        return plan
+
+    art, _ = _compile_model_to_artifact(tmp_path, sd, configure, name="h1_overlays")
+    rt = build_runtime(NonLinearOverlayNet, art, device="cpu")
+    assert rt.norm.weight.dtype == torch.float64
+    assert rt.fp16_buf.dtype == torch.float64
+    assert rt.embed.weight.dtype == torch.float64
+    assert rt.embed_over.weight.dtype == torch.float64
+    assert rt.exact_buf.dtype == torch.float32
+    assert verify_runtime_effective(rt, art) is True
+
+
+def test_h2_non_persistent_buffers_init_buffers_and_refusal(tmp_path: Path) -> None:
+    """[H2] Non-persistent buffers left on meta must be refused; init_buffers materializes them."""
+
+    class RopeLikeModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(16, 16, bias=False)
+            self.register_buffer("cos_cached", torch.ones(4, 16), persistent=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x) * self.cos_cached[: x.shape[0]]
+
+    sd = {"fc.weight": torch.randn(16, 16)}
+    art, dest_dir = _compile_model_to_artifact(
+        tmp_path,
+        sd,
+        lambda d: CompressionPlan(d).assign(
+            "fc.weight", Int8Channel(compute_dtype="float32"), why="q"
+        ),
+        name="h2_rope",
+    )
+
+    # Without init_buffers -> both build_runtime and load_compiled refuse cleanly.
+    for call in (
+        lambda: build_runtime(RopeLikeModel, art, device="cpu"),
+        lambda: load_compiled(dest_dir, RopeLikeModel, device="cpu"),
+    ):
+        with pytest.raises(CompressionError) as exc_info:
+            call()
+        assert exc_info.value.code == "compress.uninitialized"
+        assert exc_info.value.path == "cos_cached"
+        assert "init_buffers" in str(exc_info.value)
+
+    # Invalid init_buffers (non-callable) -> CompressionError.
+    with pytest.raises(CompressionError):
+        build_runtime(RopeLikeModel, art, device="cpu", init_buffers="bad")  # type: ignore[arg-type]
+    with pytest.raises(CompressionError):
+        load_compiled(dest_dir, RopeLikeModel, device="cpu", init_buffers="bad")  # type: ignore[arg-type]
+
+    # init_buffers that raises -> CompressionError.
+    def bad_init(_m: nn.Module, _dev: torch.device) -> None:
+        raise RuntimeError("boom")
+
+    with pytest.raises(CompressionError) as exc_boom:
+        build_runtime(RopeLikeModel, art, device="cpu", init_buffers=bad_init)
+    assert exc_boom.value.code == "compress.runtime"
+
+    # init_buffers that leaves buffer on meta -> refused.
+    with pytest.raises(CompressionError) as exc_noop:
+        build_runtime(RopeLikeModel, art, device="cpu", init_buffers=lambda _m, _d: None)
+    assert exc_noop.value.code == "compress.uninitialized"
+    assert exc_noop.value.path == "cos_cached"
+
+    # Working init_buffers materializes cos_cached on target_device -> forward() works!
+    def init_rope(m: nn.Module, dev: torch.device) -> None:
+        m.register_buffer("cos_cached", torch.full((4, 16), 2.0, device=dev), persistent=False)
+
+    rt = load_compiled(dest_dir, RopeLikeModel, device="cpu", init_buffers=init_rope)
+    assert rt.cos_cached.device == torch.device("cpu")
+    assert verify_runtime_effective(rt, art) is True
+    x = torch.randn(3, 16)
+    with torch.no_grad():
+        y = rt(x)
+    assert y.shape == (3, 16)
+    assert torch.isfinite(y).all()
+
+    if torch.cuda.is_available():
+        # Wrong device (left on CPU when targeting CUDA) -> compress.device!
+        with pytest.raises(CompressionError) as exc_dev:
+            build_runtime(
+                RopeLikeModel,
+                art,
+                device="cuda",
+                init_buffers=lambda m, _d: m.register_buffer(
+                    "cos_cached", torch.ones(4, 16, device="cpu"), persistent=False
+                ),
+            )
+        assert exc_dev.value.code == "compress.device"
+        assert exc_dev.value.path == "cos_cached"
+
+        rt_cuda = build_runtime(RopeLikeModel, art, device="cuda", init_buffers=init_rope)
+        assert rt_cuda.cos_cached.device.type == "cuda"
+        with torch.no_grad():
+            y_cuda = rt_cuda(torch.randn(3, 16, device="cuda"))
+        assert y_cuda.device.type == "cuda"
+        assert torch.isfinite(y_cuda).all()
+
+
+@pytest.mark.parametrize("factor_dtype", ["float16", "bfloat16"])
+def test_m1_low_rank_overlay_forward_block_bound_peak_cpu(
+    tmp_path: Path, factor_dtype: str
+) -> None:
+    """[M1] LowRankLinear(256, 256, rank=8, block_bytes=16384) with a mul overlay must stay
+    strictly <= block_bytes per transient allocation (no 4+ MiB exact_fp pool-probe spike)."""
+    out_f, in_f, rank, block_bytes = 256, 256, 8, 16384
+    gen = torch.Generator().manual_seed(505)
+    w = torch.randn((out_f, in_f), generator=gen, dtype=torch.float32) * 0.2
+
+    class OneLR(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(in_f, out_f, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lin(x)
+
+    def configure(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.assign(
+            "lin.weight",
+            LowRank(rank=rank, factor_dtype=factor_dtype, compute_dtype="float32"),  # type: ignore[arg-type]
+            why="low rank",
+        )
+        plan.overlay(
+            "lin.weight",
+            (slice(0, 64, 3), slice(0, 128)),
+            full(1.25, shape=(22, 128)),
+            why="strided mul overlay across multiple blocks",
+            op="mul",
+        )
+        return plan
+
+    art, _ = _compile_model_to_artifact(
+        tmp_path, {"lin.weight": w}, configure, name=f"m1_lr_{factor_dtype}"
+    )
+    rt = build_runtime(OneLR, art, device="cpu", block_bytes=block_bytes)
+    assert isinstance(rt.lin, LowRankLinear)
+    assert verify_runtime_effective(rt, art) is True
+
+    x = torch.randn(4, in_f, dtype=torch.float32)
+    with torch.no_grad(), _MaxAllocMode() as mode:
+        y = rt(x)
+
+    assert y.shape == (4, out_f)
+    assert torch.isfinite(y).all()
+    assert mode.op_count > 0
+    assert mode.max_tensor_bytes <= block_bytes, (
+        f"LowRankLinear ({factor_dtype}) overlay forward allocated {mode.max_tensor_bytes} bytes "
+        f"> block_bytes={block_bytes}"
+    )
+    w_ref = rt.lin.dequant_block(0, out_f)
+    y_ref = F.linear(x, w_ref.to(torch.float32))
+    assert torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4)
+
+
+def test_m1_verify_runtime_effective_runs_pool_probe_at_most_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[M1] verify_runtime_effective wraps its verification loop in ONE outer exact_fp guard so
+    _pool_ok() runs at most once per verification, never per block."""
+    import arah._fpenv as fpenv
+
+    gen = torch.Generator().manual_seed(606)
+
+    class MultiLRNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.l1 = nn.Linear(64, 64, bias=False)
+            self.l2 = nn.Linear(64, 64, bias=False)
+            self.l3 = nn.Linear(64, 64, bias=False)
+
+    sd = {
+        "l1.weight": torch.randn(64, 64, generator=gen) * 0.2,
+        "l2.weight": torch.randn(64, 64, generator=gen) * 0.2,
+        "l3.weight": torch.randn(64, 64, generator=gen) * 0.2,
+    }
+
+    def configure(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.assign(
+            "l1.weight", LowRank(rank=4, factor_dtype="float16", compute_dtype="float32"), why="lr1"
+        )
+        plan.assign(
+            "l2.weight",
+            LowRank(rank=4, factor_dtype="bfloat16", compute_dtype="float32"),
+            why="lr2",
+        )
+        plan.assign("l3.weight", Int8Channel(compute_dtype="float16"), why="i8")
+        plan.overlay(
+            "l1.weight", (slice(0, 16), slice(0, 32)), full(1.5, shape=(16, 32)), why="ov", op="mul"
+        )
+        return plan
+
+    art, _ = _compile_model_to_artifact(tmp_path, sd, configure, name="m1_verify_once")
+    rt = build_runtime(MultiLRNet, art, device="cpu", block_bytes=4096)
+
+    pool_calls = 0
+    orig_pool_ok = fpenv._pool_ok
+
+    def counting_pool_ok() -> bool:
+        nonlocal pool_calls
+        pool_calls += 1
+        return orig_pool_ok()
+
+    monkeypatch.setattr(fpenv, "_pool_ok", counting_pool_ok)
+    assert verify_runtime_effective(rt, art) is True
+    assert pool_calls == 1, f"expected 1 _pool_ok() call, got {pool_calls}"
+
+
+def test_m2_native_cast_linear_fast_path_with_runtime_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[M2] BF16Linear/FP16Linear with compute_dtype matching weight.dtype take the native
+    Tensor Core F.linear fast path even when runtime_dtype=torch.float32."""
+    torch.manual_seed(707)
+    x = torch.randn(4, 32, dtype=torch.float32)
+
+    for cls, dt_str, dt in (
+        (BF16Linear, "bfloat16", torch.bfloat16),
+        (FP16Linear, "float16", torch.float16),
+    ):
+        lin = cls(32, 24, bias=True, compute_dtype=dt_str, runtime_dtype=torch.float32)
+        with torch.no_grad():
+            lin.weight.copy_(torch.randn(24, 32).to(dt))
+            assert lin.bias is not None
+            lin.bias.copy_(torch.randn(24).to(dt))
+
+        def _forbid_blocked(_x: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("_forward_blocked must not be called on native fast path")
+
+        monkeypatch.setattr(lin, "_forward_blocked", _forbid_blocked)
+        y = lin(x)
+        expected = F.linear(x.to(dt), lin.weight, lin.bias.to(dt)).to(x.dtype)
+        assert _bit_equal(y, expected)
+
+    # When compute_dtype is None and runtime_dtype != weight.dtype, _forward_blocked IS used.
+    lin_none = BF16Linear(32, 24, bias=False, compute_dtype=None, runtime_dtype=torch.float32)
+    with torch.no_grad():
+        lin_none.weight.copy_(torch.randn(24, 32).to(torch.bfloat16))
+    called_blocked = False
+    orig_blocked = lin_none._forward_blocked
+
+    def _spy_blocked(inp: torch.Tensor) -> torch.Tensor:
+        nonlocal called_blocked
+        called_blocked = True
+        return orig_blocked(inp)
+
+    monkeypatch.setattr(lin_none, "_forward_blocked", _spy_blocked)
+    y_none = lin_none(x)
+    assert called_blocked is True
+    assert y_none.shape == (4, 24)
+
+
+def test_l1_input_validation_dropped_parameter_and_forward() -> None:
+    """[L1] Invalid shape in DroppedParameter and non-Tensor input in forward() raise
+    CompressionError (never raw TypeError or AttributeError)."""
+    for bad_shape in (123, None, "34", b"34", bytearray(b"34"), {1, 2}):
+        with pytest.raises(CompressionError) as exc_dp:
+            DroppedParameter("w", bad_shape, torch.float32)  # type: ignore[arg-type]
+        assert exc_dp.value.code == "compress.dropped"
+
+    layers: list[nn.Module] = [
+        BF16Linear(8, 4, bias=False),
+        FP16Linear(8, 4, bias=False),
+        Int8ChannelLinear(8, 4, bias=False),
+        Int8GroupLinear(8, 4, group_size=32, bias=False),
+        Int4GroupLinear(8, 4, group_size=32, sym=True, bias=False),
+        LowRankLinear(8, 4, rank=2, bias=False),
+    ]
+    for layer in layers:
+        for bad_x in ("not_a_tensor", None, 42, [[0.0] * 8]):
+            with pytest.raises(CompressionError) as exc_fwd:
+                layer(bad_x)
+            assert exc_fwd.value.code == "compress.runtime"
