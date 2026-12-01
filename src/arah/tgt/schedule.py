@@ -22,11 +22,12 @@ import heapq
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any
 
 from arah._canonical import canonical_digest
-from arah.errors import ClaimError, TargetError
+from arah.errors import TargetError
 from arah.tgt.profile import (
     TargetProfile,
     _req_bool,
@@ -35,7 +36,7 @@ from arah.tgt.profile import (
     _req_nonneg_float,
     _req_pos_float,
 )
-from arah.tgt.roofline import amdahl_speedup_bound
+from arah.tgt.roofline import _fraction_round_up, _fraction_to_float, amdahl_speedup_bound
 
 __all__ = [
     "DTYPE_UNIT_ROUNDOFF",
@@ -199,20 +200,24 @@ class DAGScheduleResult:
     vram_budget_bytes: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.execution_order, tuple) or any(
-            type(n) is not str or not n.strip() for n in self.execution_order
-        ):
+        if not isinstance(self.execution_order, tuple):
             raise TargetError(
                 "DAGScheduleResult.execution_order must be a tuple of non-empty node IDs",
                 code=_INVALID,
             )
-        if not isinstance(self.peak_live_tensors, tuple) or any(
-            type(n) is not str or not n.strip() for n in self.peak_live_tensors
-        ):
+        exec_order = tuple(
+            _req_nonempty_str(n, f"DAGScheduleResult.execution_order[{i}]")
+            for i, n in enumerate(self.execution_order)
+        )
+        if not isinstance(self.peak_live_tensors, tuple):
             raise TargetError(
                 "DAGScheduleResult.peak_live_tensors must be a tuple of non-empty tensor names",
                 code=_INVALID,
             )
+        peak_tensors = tuple(
+            _req_nonempty_str(n, f"DAGScheduleResult.peak_live_tensors[{i}]")
+            for i, n in enumerate(self.peak_live_tensors)
+        )
         peak = _req_int(self.peak_live_bytes, "DAGScheduleResult.peak_live_bytes", min_value=0)
         base = _req_int(
             self.baseline_order_peak_bytes,
@@ -231,6 +236,8 @@ class DAGScheduleResult:
             )
         )
 
+        object.__setattr__(self, "execution_order", exec_order)
+        object.__setattr__(self, "peak_live_tensors", peak_tensors)
         object.__setattr__(self, "peak_live_bytes", peak)
         object.__setattr__(self, "baseline_order_peak_bytes", base)
         object.__setattr__(self, "bytes_saved", saved)
@@ -494,15 +501,17 @@ def _sethi_ullman_order(
     # Bottom-up Sethi-Ullman cost estimate on topological order
     su_cost = [0] * n_nodes
     for i in kahn_order:
-        child_costs = sorted((su_cost[d] for d in dep_nodes[i]), reverse=True)
+        dep_pairs = sorted(
+            ((su_cost[d], sizes[n_seeds + d]) for d in dep_nodes[i]),
+            reverse=True,
+        )
         est = sizes[n_seeds + i]
         accum = 0
-        for d_idx, c in enumerate(child_costs):
+        for c, dep_size in dep_pairs:
             candidate = c + accum
             if candidate > est:
                 est = candidate
-            if d_idx < len(dep_nodes[i]):
-                accum += sizes[n_seeds + dep_nodes[i][d_idx]]
+            accum += dep_size
         su_cost[i] = est
 
     # Distance to sink (height): finishing deeper-started branches frees intermediate buffers sooner
@@ -1017,6 +1026,17 @@ class StepPrecisionSchedule:
                 "StepPrecisionSchedule.step_dtypes must be a tuple of length n_steps",
                 code=_INVALID,
             )
+        cleaned_step_dtypes = tuple(
+            _req_nonempty_str(dt, f"StepPrecisionSchedule.step_dtypes[{i}]")
+            for i, dt in enumerate(self.step_dtypes)
+        )
+        expected_step_dtypes = (fdt,) * fs + (pdt,) * ps
+        if cleaned_step_dtypes != expected_step_dtypes:
+            raise TargetError(
+                "StepPrecisionSchedule.step_dtypes must equal "
+                "(fast_dtype,) * fast_steps + (precise_dtype,) * precise_steps",
+                code=_INVALID,
+            )
         cd = _req_nonneg_float(self.certified_drift, "StepPrecisionSchedule.certified_drift")
         afd = _req_nonneg_float(self.all_fast_drift, "StepPrecisionSchedule.all_fast_drift")
         apd = _req_nonneg_float(self.all_precise_drift, "StepPrecisionSchedule.all_precise_drift")
@@ -1031,6 +1051,7 @@ class StepPrecisionSchedule:
         object.__setattr__(self, "precise_steps", ps)
         object.__setattr__(self, "fast_dtype", fdt)
         object.__setattr__(self, "precise_dtype", pdt)
+        object.__setattr__(self, "step_dtypes", cleaned_step_dtypes)
         object.__setattr__(self, "certified_drift", cd)
         object.__setattr__(self, "all_fast_drift", afd)
         object.__setattr__(self, "all_precise_drift", apd)
@@ -1112,8 +1133,6 @@ def plan_step_aware_precision(
             code=_INVALID,
         )
 
-    from arah.claim.two_layer import hybrid_precision_drift
-
     n_steps = spec.n_steps
     lips = spec.step_lipschitz
     mags = spec.step_magnitudes
@@ -1121,54 +1140,59 @@ def plan_step_aware_precision(
     u_fast = spec.resolved_fast_u()
     u_prec = spec.resolved_precise_u()
 
-    def _drift_at(k: int) -> float:
-        try:
-            if k == 0:
-                return hybrid_precision_drift(eps1, lips, mags, u_prec)
-            if k == n_steps:
-                return hybrid_precision_drift(eps1, lips, mags, u_fast)
-            err_stage1 = hybrid_precision_drift(eps1, lips[:k], mags[:k], u_fast)
-            return hybrid_precision_drift(err_stage1, lips[k:], mags[k:], u_prec)
-        except ClaimError as exc:
-            code = _OVERFLOW if exc.code == "claim.overflow" else _INVALID
-            raise TargetError(f"precision drift computation failed: {exc}", code=code) from None
+    u_fast_frac = Fraction(u_fast)
+    u_prec_frac = Fraction(u_prec)
+    eps1_frac = Fraction(eps1)
 
-    all_precise_drift = _drift_at(0)
-    all_fast_drift = _drift_at(n_steps)
+    # Single O(n_steps) exact rational suffix-weight pass matching the two-stage recurrence of
+    # hybrid_precision_drift without intermediate float64 rounding or false intermediate overflow:
+    #   w_s = M_s * prod_{j=s+1}^{n_steps-1} L_j
+    #   exact_drift(k) = eps_1 * prod_{j=0}^{n_steps-1} L_j
+    #                    + u_fast * sum_{s < k} w_s + u_prec * sum_{s >= k} w_s
+    weights: list[Fraction] = [Fraction(0)] * n_steps
+    suffix_prod = Fraction(1)
+    for s in range(n_steps - 1, -1, -1):
+        weights[s] = Fraction(mags[s]) * suffix_prod
+        suffix_prod *= Fraction(lips[s])
 
-    if all_precise_drift > spec.max_allowed_drift:
+    base_err = eps1_frac * suffix_prod
+    prefix_w: list[Fraction] = [Fraction(0)] * (n_steps + 1)
+    running = Fraction(0)
+    for s in range(n_steps):
+        running += weights[s]
+        prefix_w[s + 1] = running
+    total_w = running
+    u_diff = u_fast_frac - u_prec_frac
+    precise_base = base_err + u_prec_frac * total_w
+
+    def _exact_drift_at(k: int) -> Fraction:
+        return precise_base + u_diff * prefix_w[k]
+
+    all_precise_exact = _exact_drift_at(0)
+    all_fast_exact = _exact_drift_at(n_steps)
+    all_precise_drift = _fraction_round_up(all_precise_exact, "all_precise_drift")
+    all_fast_drift = _fraction_round_up(all_fast_exact, "all_fast_drift")
+
+    max_drift_frac = Fraction(spec.max_allowed_drift)
+    if all_precise_exact > max_drift_frac:
         feasible = False
         k_switch = 0
         certified_drift = all_precise_drift
-    elif all_fast_drift <= spec.max_allowed_drift:
+    elif all_fast_exact <= max_drift_frac:
         feasible = True
         k_switch = n_steps
         certified_drift = all_fast_drift
     else:
         feasible = True
-        if n_steps <= 256:
-            # Exact descending scan guarantees largest feasible k_switch even under 1-ULP rounding
-            k_switch = 0
-            certified_drift = all_precise_drift
-            for k in range(n_steps - 1, -1, -1):
-                d_k = _drift_at(k)
-                if d_k <= spec.max_allowed_drift:
-                    k_switch = k
-                    certified_drift = d_k
-                    break
-        else:
-            lo, hi = 0, n_steps
-            best_d = all_precise_drift
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                d_mid = _drift_at(mid)
-                if d_mid <= spec.max_allowed_drift:
-                    lo = mid
-                    best_d = d_mid
-                else:
-                    hi = mid - 1
-            k_switch = lo
-            certified_drift = best_d
+        lo, hi = 0, n_steps
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _exact_drift_at(mid) <= max_drift_frac:
+                lo = mid
+            else:
+                hi = mid - 1
+        k_switch = lo
+        certified_drift = _fraction_round_up(_exact_drift_at(k_switch), "certified_drift")
 
     step_dtypes = (spec.fast_dtype,) * k_switch + (spec.precise_dtype,) * (n_steps - k_switch)
 
@@ -1176,10 +1200,10 @@ def plan_step_aware_precision(
     fast_bytes = _DTYPE_BYTES_PER_ELEM[spec.fast_dtype]
     prec_bytes = _DTYPE_BYTES_PER_ELEM[spec.precise_dtype]
     if target is not None:
-        raw_accel = target.peak_flops_for(spec.fast_dtype) / target.peak_flops_for(
-            spec.precise_dtype
+        raw_accel_frac = Fraction(target.peak_flops_for(spec.fast_dtype)) / Fraction(
+            target.peak_flops_for(spec.precise_dtype)
         )
-        accel_factor = max(1.0, raw_accel)
+        accel_factor = _fraction_to_float(max(Fraction(1), raw_accel_frac), "accel_factor")
     else:
         accel_factor = max(1.0, prec_bytes / fast_bytes)
 

@@ -134,11 +134,22 @@ def _fraction_to_float(frac: Fraction, what: str) -> float:
         raise TargetError(f"{what} overflows float64", code=_OVERFLOW) from None
     if not math.isfinite(approx):
         raise TargetError(f"{what} overflows float64", code=_OVERFLOW)
+    if approx == 0.0:
+        raise TargetError(f"{what} underflows float64 to 0.0", code=_OVERFLOW)
     return approx + 0.0
 
 
 def _fraction_round_up(frac: Fraction, what: str) -> float:
-    approx = _fraction_to_float(frac, what)
+    if frac == 0:
+        return 0.0
+    if frac > _F64_MAX_FRAC or frac < -_F64_MAX_FRAC:
+        raise TargetError(f"{what} overflows float64", code=_OVERFLOW)
+    try:
+        approx = float(frac)
+    except OverflowError:
+        raise TargetError(f"{what} overflows float64", code=_OVERFLOW) from None
+    if not math.isfinite(approx):
+        raise TargetError(f"{what} overflows float64", code=_OVERFLOW)
     if Fraction(approx) < frac:
         nxt = math.nextafter(approx, math.inf)
         if not math.isfinite(nxt):
@@ -153,6 +164,11 @@ def _fraction_round_down(frac: Fraction, what: str) -> float:
         prv = math.nextafter(approx, -math.inf)
         if not math.isfinite(prv):
             raise TargetError(f"{what} overflows float64 when rounded down", code=_OVERFLOW)
+        if frac > 0 and prv <= 0.0:
+            raise TargetError(
+                f"{what} underflows float64 to 0.0 when rounded down",
+                code=_OVERFLOW,
+            )
         return prv + 0.0
     return approx + 0.0
 
@@ -442,7 +458,6 @@ def roofline_analysis(
     t_pcie_frac = q_pcie_frac / b_pcie_frac
     t_floor_frac = max(t_compute_frac, t_memory_frac, t_pcie_frac)
     attained_frac = w_frac / t_floor_frac
-    util_frac = attained_frac / p_frac
 
     bottleneck: RooflineBottleneck
     if t_pcie_frac > t_compute_frac and t_pcie_frac > t_memory_frac:
@@ -454,9 +469,19 @@ def roofline_analysis(
     else:
         bottleneck = "memory_bound"
 
+    ridge_f = _fraction_to_float(ridge_frac, "ridge_point")
+    ai_f = _fraction_to_float(ai_frac, "arithmetic_intensity")
+    t_compute_f = _fraction_round_down(t_compute_frac, "compute_time_s")
+    t_memory_f = _fraction_round_down(t_memory_frac, "memory_time_s")
+    t_pcie_f = _fraction_round_down(t_pcie_frac, "pcie_time_s")
+    t_floor_f = _fraction_round_down(t_floor_frac, "latency_floor_s")
+
     attained_f = _fraction_round_down(attained_frac, "attained_flops_s")
-    if attained_f > peak_p:
-        attained_f = peak_p
+    bw_ceiling_f = ai_f * target.memory_bandwidth_bytes_s
+    attained_f = min(attained_f, peak_p, bw_ceiling_f)
+    if attained_f <= 0.0:
+        raise TargetError("attained_flops_s underflows float64 to 0.0", code=_OVERFLOW)
+    util_f = min(1.0, _fraction_round_down(Fraction(attained_f) / p_frac, "utilization"))
 
     return RooflineResult(
         target_name=target.name,
@@ -467,14 +492,14 @@ def roofline_analysis(
         peak_flops_s=peak_p,
         memory_bandwidth_bytes_s=target.memory_bandwidth_bytes_s,
         pcie_bandwidth_bytes_s=target.pcie_bandwidth_bytes_s,
-        ridge_point=_fraction_to_float(ridge_frac, "ridge_point"),
-        arithmetic_intensity=_fraction_to_float(ai_frac, "arithmetic_intensity"),
-        compute_time_s=_fraction_to_float(t_compute_frac, "compute_time_s"),
-        memory_time_s=_fraction_to_float(t_memory_frac, "memory_time_s"),
-        pcie_time_s=_fraction_to_float(t_pcie_frac, "pcie_time_s"),
-        latency_floor_s=_fraction_to_float(t_floor_frac, "latency_floor_s"),
+        ridge_point=ridge_f,
+        arithmetic_intensity=ai_f,
+        compute_time_s=t_compute_f,
+        memory_time_s=t_memory_f,
+        pcie_time_s=t_pcie_f,
+        latency_floor_s=t_floor_f,
         attained_flops_s=attained_f,
-        utilization=min(1.0, _fraction_to_float(util_frac, "utilization")),
+        utilization=util_f,
         bottleneck=bottleneck,
     )
 
@@ -646,7 +671,7 @@ def successive_halving_budget(
 
     # Guard against astronomical exponentiation before computing eta ** (nr - 1)
     max_exp = (nr - 1) * math.log2(eta_int) + math.log2(r0)
-    if max_exp > 1023.9:
+    if max_exp > 1024.5:
         raise TargetError(
             f"final_horizon r_0 * eta^(n_rounds - 1) overflows float64 "
             f"(r_initial={r0!r}, eta={eta_int}, n_rounds={nr})",

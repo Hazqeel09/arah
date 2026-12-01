@@ -409,3 +409,242 @@ class TestStepAwareMixedPrecision:
         # Passing both target and vram_budget_bytes raises TargetError
         with pytest.raises(TargetError):
             minimum_live_buffer_schedule([], seed_inputs={}, vram_budget_bytes=100, target=target)
+
+    def test_step_precision_no_double_rounding_nonmonotonicity_reproducer(self) -> None:
+        # Reproducer: n=300, lips=(1/3,)*300, mags=(1.0,)*10 + (0.0,)*289 + (1e-139,).
+        # Weights w_10..w_298 are 0, so exact_drift(10)==...==exact_drift(299) < exact_drift(300).
+        # Setting max_allowed_drift strictly between drift(299) and drift(300) (and also at exact
+        # drift(299)) must return k_switch == 299 without double-rounding non-monotonicity.
+        from fractions import Fraction
+
+        from arah.tgt.roofline import _fraction_round_up
+
+        n = 300
+        lips = (1.0 / 3.0,) * n
+        mags = (1.0,) * 10 + (0.0,) * 289 + (1e-139,)
+        u_bf16 = DTYPE_UNIT_ROUNDOFF["bf16"]
+        u_fp32 = DTYPE_UNIT_ROUNDOFF["fp32"]
+
+        all_prec = hybrid_precision_drift(0.0, lips, mags, u_fp32)
+        all_fast = hybrid_precision_drift(0.0, lips, mags, u_bf16)
+
+        # Compute exact drift at k=299 in exact rational arithmetic
+        suffix_prod = Fraction(1)
+        w_sum_fast = Fraction(0)
+        w_last = Fraction(0)
+        for s in range(n - 1, -1, -1):
+            w_s = Fraction(mags[s]) * suffix_prod
+            if s < 299:
+                w_sum_fast += w_s
+            else:
+                w_last += w_s
+            suffix_prod *= Fraction(lips[s])
+        exact_drift_299 = _fraction_round_up(
+            Fraction(u_bf16) * w_sum_fast + Fraction(u_fp32) * w_last,
+            "drift_299",
+        )
+        assert all_prec < exact_drift_299 < all_fast
+
+        for max_drift in (exact_drift_299, 0.5 * (exact_drift_299 + all_fast)):
+            spec = StepPrecisionSpec(
+                step_lipschitz=lips,
+                step_magnitudes=mags,
+                stage1_err=0.0,
+                max_allowed_drift=max_drift,
+                fast_dtype="bf16",
+                precise_dtype="fp32",
+            )
+            sched = plan_step_aware_precision(spec)
+            assert sched.feasible is True
+            assert sched.k_switch == 299
+            assert sched.all_precise_drift == all_prec
+            assert sched.all_fast_drift == all_fast
+            assert sched.certified_drift == exact_drift_299
+            assert sched.certified_drift <= spec.max_allowed_drift
+            assert sched.all_precise_drift <= sched.certified_drift <= sched.all_fast_drift
+
+    def test_step_precision_no_false_intermediate_overflow_reproducer(self) -> None:
+        # Steps 0..1 expand by 1e400, steps 2..3 contract by 1e-400 back to O(1).
+        # Exact single-pass rational suffix weights never suffer false intermediate overflow.
+        spec = StepPrecisionSpec(
+            step_lipschitz=(1e200, 1e200, 1e-200, 1e-200),
+            step_magnitudes=(1.0, 1.0, 1e205, 1.0),
+            stage1_err=1.0,
+            max_allowed_drift=100.0,
+            fast_dtype="bf16",
+            precise_dtype="fp32",
+        )
+        sched = plan_step_aware_precision(spec)
+        assert sched.feasible is True
+        assert sched.k_switch == 2
+        assert sched.certified_drift <= 100.0
+        assert sched.all_precise_drift == hybrid_precision_drift(
+            1.0, spec.step_lipschitz, spec.step_magnitudes, spec.resolved_precise_u()
+        )
+        assert sched.all_fast_drift == hybrid_precision_drift(
+            1.0, spec.step_lipschitz, spec.step_magnitudes, spec.resolved_fast_u()
+        )
+
+    def test_step_precision_schedule_validates_step_dtypes_direct_and_from_json(self) -> None:
+        base = {
+            "n_steps": 3,
+            "k_switch": 2,
+            "fast_steps": 2,
+            "precise_steps": 1,
+            "fast_dtype": "bf16",
+            "precise_dtype": "fp32",
+            "step_dtypes": ["bf16", "bf16", "fp32"],
+            "certified_drift": 0.01,
+            "all_fast_drift": 0.02,
+            "all_precise_drift": 0.001,
+            "max_allowed_drift": 0.05,
+            "feasible": True,
+            "estimated_speedup": 1.5,
+            "estimated_vram_ratio": 0.75,
+        }
+        assert StepPrecisionSchedule.from_json(base).step_dtypes == ("bf16", "bf16", "fp32")
+
+        bad_step_dtypes_cases: list[list[object]] = [
+            ["fp32", "bf16", "bf16"],  # wrong order
+            ["bf16", "fp32", "fp32"],  # inconsistent with fast_steps=2
+            ["int8", "bf16", "fp32"],  # unknown / mismatched dtype
+            ["", "bf16", "fp32"],  # empty string
+            ["\ud800", "bf16", "fp32"],  # lone surrogate
+            [123, "bf16", "fp32"],  # non-str element
+            [None, "bf16", "fp32"],  # None element
+        ]
+        for bad in bad_step_dtypes_cases:
+            payload = dict(base, step_dtypes=bad)
+            with pytest.raises(TargetError) as exc_json:
+                StepPrecisionSchedule.from_json(payload)
+            assert exc_json.value.code == "tgt.invalid"
+
+            with pytest.raises(TargetError) as exc_direct:
+                StepPrecisionSchedule(
+                    n_steps=3,
+                    k_switch=2,
+                    fast_steps=2,
+                    precise_steps=1,
+                    fast_dtype="bf16",
+                    precise_dtype="fp32",
+                    step_dtypes=tuple(bad),  # type: ignore[arg-type]
+                    certified_drift=0.01,
+                    all_fast_drift=0.02,
+                    all_precise_drift=0.001,
+                    max_allowed_drift=0.05,
+                    feasible=True,
+                    estimated_speedup=1.5,
+                    estimated_vram_ratio=0.75,
+                )
+            assert exc_direct.value.code == "tgt.invalid"
+
+    def test_step_precision_extreme_target_accel_overflow_and_underflow_clamp(self) -> None:
+        from arah.tgt import TargetProfile
+
+        spec = StepPrecisionSpec((1.0, 1.0), (1.0, 1.0), 0.0, 1.0, "bf16", "fp32")
+        overflow_target = TargetProfile(
+            name="extreme_fast",
+            peak_flops_fp32=1e-300,
+            peak_flops_bf16=1e300,
+            peak_flops_int8=1e300,
+            memory_bandwidth_bytes_s=1e9,
+            pcie_bandwidth_bytes_s=1e8,
+            vram_bytes=1024,
+            host_ram_bytes=2048,
+            native_dtypes=("fp32", "bf16"),
+        )
+        with pytest.raises(TargetError) as exc:
+            plan_step_aware_precision(spec, target=overflow_target)
+        assert exc.value.code == "tgt.overflow"
+
+        # Opposite extreme: raw_accel = 1e-600 < 1 -> cleanly clamped to 1.0 without underflow
+        slow_fast_target = TargetProfile(
+            name="inverted_peaks",
+            peak_flops_fp32=1e300,
+            peak_flops_bf16=1e-300,
+            peak_flops_int8=1e-300,
+            memory_bandwidth_bytes_s=1e9,
+            pcie_bandwidth_bytes_s=1e8,
+            vram_bytes=1024,
+            host_ram_bytes=2048,
+            native_dtypes=("fp32", "bf16"),
+        )
+        sched = plan_step_aware_precision(spec, target=slow_fast_target)
+        assert sched.estimated_speedup == 1.0
+
+    def test_lone_utf16_surrogates_rejected_in_dag_types(self) -> None:
+        surrogate = "\ud800"
+        with pytest.raises(TargetError) as exc1:
+            DAGNode(surrogate, ("x",), 4)
+        assert exc1.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc2:
+            DAGNode("a", (surrogate,), 4)
+        assert exc2.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc3:
+            DAGScheduleResult(
+                execution_order=(surrogate,),
+                peak_live_bytes=4,
+                peak_live_tensors=("a",),
+                baseline_order_peak_bytes=4,
+                bytes_saved=0,
+                lower_bound_bytes=4,
+                exact_optimal=True,
+                fits_vram=True,
+            )
+        assert exc3.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc4:
+            DAGScheduleResult(
+                execution_order=("a",),
+                peak_live_bytes=4,
+                peak_live_tensors=(surrogate,),
+                baseline_order_peak_bytes=4,
+                bytes_saved=0,
+                lower_bound_bytes=4,
+                exact_optimal=True,
+                fits_vram=True,
+            )
+        assert exc4.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc5:
+            minimum_live_buffer_schedule([], seed_inputs={surrogate: 4})
+        assert exc5.value.code == "tgt.invalid"
+
+    def test_sethi_ullman_heuristic_pairs_sorted_costs_with_matching_sizes(self) -> None:
+        from arah.tgt.schedule import _sethi_ullman_order
+
+        # Build a DAG where X and Y become ready simultaneously with identical reclaim=0,
+        # write_live, and height=0, so -su_cost is the sole tie-breaker:
+        #   p_d0(160) -> d0(100)  [su=160, size=100]
+        #   p_e0(210) -> e0(20)   [su=210, size=20]
+        #   p_s(215)  -> shared(10) [su=215, size=10]
+        #   X depends on (d0, shared), size=10:
+        #     correct pairing [(215, 10), (160, 100)] -> su_cost(X) = max(10, 215, 170) = 215
+        #     (unsorted-size bug would give max(10, 215, 160 + 100) = 260)
+        #   Y depends on (e0, shared), size=10:
+        #     correct pairing [(215, 10), (210, 20)]  -> su_cost(Y) = max(10, 215, 220) = 220
+        # Therefore correct Sethi-Ullman order MUST schedule Y before X (220 > 215).
+        # Indices: 0=p_d0, 1=d0, 2=p_e0, 3=e0, 4=p_s, 5=shared, 6=X, 7=Y (n_seeds=0)
+        sizes = (160, 100, 210, 20, 215, 10, 10, 10)
+        dep_nodes = ((), (0,), (), (2,), (), (4,), (1, 5), (3, 5))
+        unique_inputs = dep_nodes
+        node_children = ((1,), (6,), (3,), (7,), (5,), (6, 7), (), ())
+        consumer_counts = (1, 1, 1, 1, 1, 2, 0, 0)
+        # Pin d0, e0, shared so X and Y both have reclaimed=0 and identical write_live
+        pinned_flags = (False, True, False, True, False, True, False, False)
+        kahn_order = (0, 1, 2, 3, 4, 5, 6, 7)
+
+        order = _sethi_ullman_order(
+            n_nodes=8,
+            n_seeds=0,
+            sizes=sizes,
+            unique_inputs=unique_inputs,
+            dep_nodes=dep_nodes,
+            node_children=node_children,
+            consumer_counts=consumer_counts,
+            pinned_flags=pinned_flags,
+            kahn_order=kahn_order,
+        )
+        assert order.index(7) < order.index(6)

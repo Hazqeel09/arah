@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import random
+from fractions import Fraction
 
 import pytest
 
@@ -166,6 +168,88 @@ class TestRooflineTheorem4:
         with pytest.raises(TargetError):
             roofline_analysis(1e9, 1e6, "not_a_target")  # type: ignore[arg-type]
 
+    def test_roofline_boundary_reproducer_and_certified_floor(self) -> None:
+        target = get_target_preset("rtx_5060_8gb_16gb_ram")
+        w = 315453048059.7665
+        q = 268473135099.72702
+        res = roofline_analysis(w, q, target, dtype="bf16")
+        assert res.attained_flops_s <= min(
+            res.peak_flops_s, res.arithmetic_intensity * res.memory_bandwidth_bytes_s
+        )
+        assert res.attained_flops_s * res.latency_floor_s <= res.flops_w
+        assert res.latency_floor_s == max(res.compute_time_s, res.memory_time_s, res.pcie_time_s)
+        exact_t_floor = max(
+            Fraction(w) / Fraction(res.peak_flops_s),
+            Fraction(q) / Fraction(res.memory_bandwidth_bytes_s),
+        )
+        assert Fraction(res.latency_floor_s) <= exact_t_floor
+
+    def test_roofline_positive_underflow_raises_overflow_code(self) -> None:
+        target = get_target_preset("rtx_5060_8gb_16gb_ram")
+        with pytest.raises(TargetError) as exc1:
+            roofline_analysis(1e-300, 1e30, target, dtype="bf16")
+        assert exc1.value.code == "tgt.overflow"
+
+        with pytest.raises(TargetError) as exc2:
+            roofline_analysis(1e-320, 1e-320, target, dtype="bf16")
+        assert exc2.value.code == "tgt.overflow"
+
+    def test_roofline_randomized_float64_inequalities_fuzz(self) -> None:
+        rng = random.Random(20261201)
+        presets = [
+            get_target_preset("rtx_5060_8gb_16gb_ram"),
+            get_target_preset("rtx_3090_24gb"),
+            get_target_preset("edge_cpu_4gb"),
+            get_target_preset("datacenter_h100_80gb"),
+        ]
+        dtypes = ("fp32", "bf16", "int8")
+        for _ in range(3000):
+            target = rng.choice(presets)
+            dt = rng.choice(dtypes)
+            w = 10.0 ** rng.uniform(3.0, 18.0)
+            q = 10.0 ** rng.uniform(3.0, 15.0)
+            pcie = 0.0 if rng.random() < 0.7 else 10.0 ** rng.uniform(3.0, 14.0)
+            res = roofline_analysis(w, q, target, dtype=dt, pcie_bytes=pcie)
+            assert res.attained_flops_s <= res.peak_flops_s
+            assert res.attained_flops_s <= res.arithmetic_intensity * res.memory_bandwidth_bytes_s
+            assert res.attained_flops_s <= min(
+                res.peak_flops_s, res.arithmetic_intensity * res.memory_bandwidth_bytes_s
+            )
+            assert res.attained_flops_s * res.latency_floor_s <= res.flops_w
+            assert res.latency_floor_s == max(
+                res.compute_time_s, res.memory_time_s, res.pcie_time_s
+            )
+            exact_floor = max(
+                Fraction(res.flops_w) / Fraction(res.peak_flops_s),
+                Fraction(res.bytes_q) / Fraction(res.memory_bandwidth_bytes_s),
+                Fraction(res.pcie_bytes) / Fraction(res.pcie_bandwidth_bytes_s),
+            )
+            assert Fraction(res.latency_floor_s) <= exact_floor
+            assert 0.0 < res.utilization <= 1.0
+
+    def test_roofline_result_rejects_lone_surrogate(self) -> None:
+        with pytest.raises(TargetError) as exc:
+            RooflineResult(
+                target_name="\ud800",
+                dtype="bf16",
+                flops_w=100.0,
+                bytes_q=10.0,
+                pcie_bytes=0.0,
+                peak_flops_s=1e12,
+                memory_bandwidth_bytes_s=1e9,
+                pcie_bandwidth_bytes_s=1e8,
+                ridge_point=1e3,
+                arithmetic_intensity=10.0,
+                compute_time_s=1e-10,
+                memory_time_s=1e-8,
+                pcie_time_s=0.0,
+                latency_floor_s=1e-8,
+                attained_flops_s=1e10,
+                utilization=0.01,
+                bottleneck="memory_bound",
+            )
+        assert exc.value.code == "tgt.invalid"
+
 
 class TestSuccessiveHalvingTheorem5:
     @pytest.mark.parametrize(
@@ -235,3 +319,16 @@ class TestSuccessiveHalvingTheorem5:
     ) -> None:
         with pytest.raises(TargetError):
             successive_halving_budget(n0, r0, n_rounds, eta=eta)  # type: ignore[arg-type]
+
+    def test_successive_halving_near_float64_max_horizon_boundary(self) -> None:
+        # 1.9 * 2^1023 ~ 1.7078e+308 < sys.float_info.max -> valid finite horizon
+        plan = successive_halving_budget(1, 1.9, 1024, eta=2)
+        assert plan.budget_conserved is True
+        assert math.isfinite(plan.final_horizon)
+        assert plan.final_horizon == pytest.approx(1.9 * (2.0**1023), rel=1e-12)
+        assert plan.final_survivors == 0
+
+        # 2.0 * 2^1023 == 2^1024 > sys.float_info.max -> true overflow
+        with pytest.raises(TargetError) as exc:
+            successive_halving_budget(1, 2.0, 1024, eta=2)
+        assert exc.value.code == "tgt.overflow"

@@ -395,4 +395,233 @@ class TestProfileModelOnTarget:
         # Shared ReLU called twice -> accumulated FLOPs = 2 * 2 * 8 = 32
         by_name = {m.module_name: m for m in rep_tuple.modules}
         assert by_name["act"].flops == 2 * 2 * 8
+        # Single-call peak activation bytes is 64B (2*8*4), not cumulative 128B
+        assert by_name["act"].activation_bytes == 2 * (2 * 8 * 4)
+        assert rep_tuple.peak_activation_bytes == 2 * 8 * 4
         assert rep_tuple == rep_dict
+
+    @pytest.mark.parametrize("measure_wall_ms", [False, True])
+    def test_profile_sibling_shared_module_hooked_once_and_nonneg_latency(
+        self, measure_wall_ms: bool
+    ) -> None:
+        class _SiblingSharedNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                shared = nn.Linear(8, 8)
+                self.left = nn.Sequential(shared)
+                self.right = nn.Sequential(shared)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.left(x) + self.right(x)
+
+        net = _SiblingSharedNet().eval()
+        x = torch.randn(3, 8)
+        target = get_target_preset("rtx_5060_8gb_16gb_ram")
+
+        report = profile_model_on_target(
+            net,
+            x,
+            target=target,
+            measure_wall_ms=measure_wall_ms,
+            n_warmup=0,
+            n_runs=2,
+        )
+        # Shared module hooked only once, invoked twice
+        assert len(report.modules) == 1
+        mp = report.modules[0]
+        single_flops = 2 * 3 * 8 * 8 + 3 * 8
+        single_act = 3 * 8 * 4
+        assert mp.flops == 2 * single_flops
+        assert mp.activation_bytes == 2 * single_act
+        assert mp.latency_ms >= 0.0
+        assert report.peak_activation_bytes == single_act
+        assert report.weight_bytes == (8 * 8 + 8) * 4
+
+        # Zero leftover hooks
+        for mod in net.modules():
+            assert len(mod._forward_hooks) == 0
+            assert len(mod._forward_pre_hooks) == 0
+
+    @pytest.mark.parametrize("measure_wall_ms", [False, True])
+    def test_profile_reentrant_leaf_module_uses_timing_stack(self, measure_wall_ms: bool) -> None:
+        class _ReentrantLeaf(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = nn.Parameter(torch.eye(4))
+
+            def forward(self, x: torch.Tensor, depth: int = 2) -> torch.Tensor:
+                y = x @ self.weight
+                if depth > 0:
+                    return self(y, depth=depth - 1)
+                return y
+
+        class _Wrapper(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.leaf = _ReentrantLeaf()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.leaf(x, depth=2)
+
+        net = _Wrapper().eval()
+        x = torch.randn(2, 4)
+        target = get_target_preset("edge_cpu_4gb")
+        report = profile_model_on_target(
+            net,
+            x,
+            target=target,
+            measure_wall_ms=measure_wall_ms,
+            n_warmup=0,
+            n_runs=2,
+        )
+        assert len(report.modules) == 1
+        mp = report.modules[0]
+        assert mp.latency_ms >= 0.0
+        # 3 nested calls of (2, 4) fp32 -> 32B each
+        assert mp.activation_bytes == 3 * (2 * 4 * 4)
+        assert report.peak_activation_bytes == 2 * 4 * 4
+        for mod in net.modules():
+            assert len(mod._forward_hooks) == 0
+            assert len(mod._forward_pre_hooks) == 0
+
+    def test_profile_kwargs_attention_and_kwargs_leaf_input_bytes(self) -> None:
+        class _PosAttn(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = nn.MultiheadAttention(embed_dim=16, num_heads=4, batch_first=True)
+
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                out, _ = self.attn(h, h, h)
+                return out
+
+        class _KwargsAttn(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = nn.MultiheadAttention(embed_dim=16, num_heads=4, batch_first=True)
+
+            def forward(self, h: torch.Tensor) -> torch.Tensor:
+                out, _ = self.attn(query=h, key=h, value=h)
+                return out
+
+        class _KwargsLeaf(nn.Module):
+            def forward(self, *, inp: torch.Tensor) -> torch.Tensor:
+                return inp * 2.0
+
+        class _KwargsNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.leaf = _KwargsLeaf()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.leaf(inp=x)
+
+        target = get_target_preset("rtx_5060_8gb_16gb_ram")
+        h = torch.randn(2, 5, 16)
+        rep_pos = profile_model_on_target(
+            _PosAttn().eval(), h, target=target, measure_wall_ms=False
+        )
+        rep_kw = profile_model_on_target(
+            _KwargsAttn().eval(), h, target=target, measure_wall_ms=False
+        )
+        assert rep_kw.modules[0].flops > 0
+        assert rep_kw.modules[0].flops == rep_pos.modules[0].flops
+        assert rep_kw.modules[0].arithmetic_intensity == rep_pos.modules[0].arithmetic_intensity
+
+        # Leaf with only kwargs input accounts for input bytes in roofline traffic
+        x = torch.randn(4, 16)
+        rep_leaf = profile_model_on_target(
+            _KwargsNet().eval(), x, target=target, measure_wall_ms=False
+        )
+        # Input (256B) + Output (256B) = 512B traffic -> roofline_floor_ms > 0
+        expected_floor_ms = (512 / target.memory_bandwidth_bytes_s) * 1000.0
+        assert rep_leaf.roofline_floor_ms == pytest.approx(expected_floor_ms, rel=1e-12)
+
+    def test_profile_peak_activation_bytes_tracks_single_call_peak_and_dtype_case(self) -> None:
+        class _MultiCallActNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc_small = nn.Linear(8, 4)
+                self.fc_big = nn.Linear(4, 12)
+                self.act = nn.ReLU()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.act(self.fc_small(x))  # (2, 4) -> 32B
+                return self.act(self.fc_big(h))  # (2, 12) -> 96B
+
+        net = _MultiCallActNet().eval()
+        x = torch.randn(2, 8)
+        target = get_target_preset("rtx_5060_8gb_16gb_ram")
+        report = profile_model_on_target(net, x, target=target, dtype="BF16", measure_wall_ms=False)
+        assert report.dtype == "bf16"
+        by_name = {m.module_name: m for m in report.modules}
+        # Cumulative activation bytes for act = 32 + 96 = 128B, single-call peak = 96B
+        assert by_name["act"].activation_bytes == 128
+        assert report.peak_activation_bytes == 96
+
+    def test_lone_utf16_surrogates_rejected_in_profile_types(self) -> None:
+        surrogate = "\ud800"
+        with pytest.raises(TargetError) as exc1:
+            TargetProfile(
+                name=surrogate,
+                peak_flops_fp32=1e12,
+                peak_flops_bf16=2e12,
+                peak_flops_int8=4e12,
+                memory_bandwidth_bytes_s=100e9,
+                pcie_bandwidth_bytes_s=16e9,
+                vram_bytes=1024,
+                host_ram_bytes=2048,
+                native_dtypes=("fp32",),
+            )
+        assert exc1.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc2:
+            TargetProfile(
+                name="ok",
+                peak_flops_fp32=1e12,
+                peak_flops_bf16=2e12,
+                peak_flops_int8=4e12,
+                memory_bandwidth_bytes_s=100e9,
+                pcie_bandwidth_bytes_s=16e9,
+                vram_bytes=1024,
+                host_ram_bytes=2048,
+                native_dtypes=(surrogate,),
+            )
+        assert exc2.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc3:
+            get_target_preset(surrogate)
+        assert exc3.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc4:
+            ModuleProfile(
+                module_name=surrogate,
+                param_bytes=0,
+                activation_bytes=0,
+                flops=0,
+                latency_ms=0.0,
+                arithmetic_intensity=0.0,
+                bottleneck="memory_bound",
+            )
+        assert exc4.value.code == "tgt.invalid"
+
+        with pytest.raises(TargetError) as exc5:
+            ModelProfileReport(
+                target_name="ok",
+                dtype="fp32",
+                modules=(),
+                weight_bytes=0,
+                activation_bytes=0,
+                peak_activation_bytes=0,
+                total_vram_bytes=0,
+                weight_vram_fraction=0.0,
+                activation_vram_fraction=0.0,
+                total_flops=0,
+                measured_wall_ms=None,
+                roofline_floor_ms=0.0,
+                fits_in_vram=True,
+                fits_in_ram=True,
+                streaming_recommended=False,
+                streaming_recommendation=surrogate,
+                bottleneck="memory_bound",
+            )
+        assert exc5.value.code == "tgt.invalid"

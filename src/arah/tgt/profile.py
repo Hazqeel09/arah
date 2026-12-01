@@ -115,6 +115,13 @@ def _req_nonempty_str(value: object, name: str) -> str:
             f"{name} must be a non-empty str, got {value!r}",
             code=_INVALID,
         )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise TargetError(
+            f"{name} must be valid UTF-8 (no lone surrogates), got {value!r}",
+            code=_INVALID,
+        ) from None
     return value
 
 
@@ -621,6 +628,7 @@ def _estimate_module_flops(
     inputs: tuple[Any, ...],
     output: Any,
     torch_mod: Any,
+    kwargs: Mapping[str, Any] | None = None,
 ) -> int:
     nn_mod = torch_mod.nn
     out_t = _first_tensor(output, torch_mod)
@@ -663,8 +671,22 @@ def _estimate_module_flops(
         return 4 * int(out_t.numel())
 
     if isinstance(module, nn_mod.MultiheadAttention):
-        q = inputs[0] if len(inputs) >= 1 and isinstance(inputs[0], torch_mod.Tensor) else None
-        k_t = inputs[1] if len(inputs) >= 2 and isinstance(inputs[1], torch_mod.Tensor) else q
+        call_kw = kwargs or {}
+        q = (
+            inputs[0]
+            if len(inputs) >= 1 and isinstance(inputs[0], torch_mod.Tensor)
+            else call_kw.get("query")
+        )
+        if not isinstance(q, torch_mod.Tensor):
+            q = None
+        k_t = (
+            inputs[1]
+            if len(inputs) >= 2 and isinstance(inputs[1], torch_mod.Tensor)
+            else call_kw.get("key")
+        )
+        if not isinstance(k_t, torch_mod.Tensor):
+            v_t = call_kw.get("value")
+            k_t = v_t if isinstance(v_t, torch_mod.Tensor) else q
         if q is None or k_t is None:
             return 0
         d = int(module.embed_dim)
@@ -729,8 +751,13 @@ def _collect_profiled_modules(model: nn.Module, torch_mod: Any) -> list[tuple[st
     """Collect leaf modules plus composite MultiheadAttention blocks without double-counting."""
     nn_mod = torch_mod.nn
     selected: list[tuple[str, nn.Module]] = []
+    seen_ids: set[int] = set()
 
     def _walk(prefix: str, mod: nn.Module) -> None:
+        mod_id = id(mod)
+        if mod_id in seen_ids:
+            return
+        seen_ids.add(mod_id)
         if isinstance(mod, nn_mod.MultiheadAttention):
             selected.append((prefix or type(mod).__name__, mod))
             return
@@ -777,7 +804,11 @@ def profile_model_on_target(
     warmup = _req_int(n_warmup, "n_warmup", min_value=0)
     runs = _req_int(n_runs, "n_runs", min_value=1)
 
-    resolved_dtype = _infer_model_dtype(model, torch) if dtype is None else dtype
+    resolved_dtype = (
+        _infer_model_dtype(model, torch)
+        if dtype is None
+        else _req_nonempty_str(dtype, "dtype").lower()
+    )
     peak_flops = target.peak_flops_for(resolved_dtype)
 
     if isinstance(sample_inputs, torch.Tensor):
@@ -810,21 +841,28 @@ def profile_model_on_target(
     profiled_modules = _collect_profiled_modules(model, torch)
     stats_order: list[str] = []
     stats_map: dict[str, dict[str, Any]] = {}
-    t_start: dict[int, float] = {}
+    t_start: dict[int, list[float]] = {}
     handles: list[Any] = []
 
     def _make_pre_hook(mod_id: int) -> Any:
         def _pre_hook(_mod: Any, _inp: Any) -> None:
-            t_start[mod_id] = time.perf_counter()
+            t_start.setdefault(mod_id, []).append(time.perf_counter())
 
         return _pre_hook
 
     def _make_post_hook(mod_name: str, mod_id: int) -> Any:
-        def _post_hook(mod: Any, inp: tuple[Any, ...], out: Any) -> None:
-            dt_ms = (time.perf_counter() - t_start.pop(mod_id, time.perf_counter())) * 1000.0
+        def _post_hook(
+            mod: Any,
+            inp: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            out: Any,
+        ) -> None:
+            stack = t_start.get(mod_id)
+            t0 = stack.pop() if stack else None
+            dt_ms = 0.0 if t0 is None else max(0.0, (time.perf_counter() - t0) * 1000.0)
             act_bytes = _tensor_tree_bytes(out, torch)
-            in_bytes = _tensor_tree_bytes(inp, torch)
-            flops = _estimate_module_flops(mod, inp, out, torch)
+            in_bytes = _tensor_tree_bytes(inp, torch) + _tensor_tree_bytes(kwargs, torch)
+            flops = _estimate_module_flops(mod, inp, out, torch, kwargs)
             entry = stats_map.get(mod_name)
             if entry is None:
                 p_bytes = _unique_tensor_bytes([*list(mod.parameters()), *list(mod.buffers())])
@@ -832,12 +870,15 @@ def profile_model_on_target(
                 stats_map[mod_name] = {
                     "param_bytes": p_bytes,
                     "activation_bytes": act_bytes,
+                    "peak_call_activation_bytes": act_bytes,
                     "input_bytes": in_bytes,
                     "flops": flops,
                     "latency_ms": dt_ms if wall_flag else 0.0,
                 }
             else:
                 entry["activation_bytes"] += act_bytes
+                if act_bytes > entry["peak_call_activation_bytes"]:
+                    entry["peak_call_activation_bytes"] = act_bytes
                 entry["input_bytes"] += in_bytes
                 entry["flops"] += flops
                 if wall_flag:
@@ -854,7 +895,9 @@ def profile_model_on_target(
             for mod_name, mod in profiled_modules:
                 mod_id = id(mod)
                 handles.append(mod.register_forward_pre_hook(_make_pre_hook(mod_id)))
-                handles.append(mod.register_forward_hook(_make_post_hook(mod_name, mod_id)))
+                handles.append(
+                    mod.register_forward_hook(_make_post_hook(mod_name, mod_id), with_kwargs=True)
+                )
             model(*call_args, **call_kwargs)
         finally:
             for handle in handles:
@@ -879,6 +922,7 @@ def profile_model_on_target(
         entry = stats_map[mod_name]
         p_bytes = int(entry["param_bytes"])
         a_bytes = int(entry["activation_bytes"])
+        peak_call_a = int(entry["peak_call_activation_bytes"])
         in_bytes = int(entry["input_bytes"])
         flops = int(entry["flops"])
         lat_ms = float(entry["latency_ms"]) + 0.0
@@ -906,8 +950,8 @@ def profile_model_on_target(
             )
         )
         total_activation_bytes += a_bytes
-        if a_bytes > peak_activation_bytes:
-            peak_activation_bytes = a_bytes
+        if peak_call_a > peak_activation_bytes:
+            peak_activation_bytes = peak_call_a
         total_flops += flops
         total_traffic_bytes += q_bytes
 
