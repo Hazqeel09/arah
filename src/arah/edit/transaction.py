@@ -2,7 +2,7 @@
 
 ::
 
-    with model.edit("strengthen class-2 read-out", author="claude") as tx:
+    with model.edit("strengthen class-2 read-out", author="agent") as tx:
         tx.overlay("head.weight", (2, slice(0, 4)), full(0.5), why="...")
     tx.commit_id  # the new commit on the tracked branch
 

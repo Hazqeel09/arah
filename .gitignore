@@ -1,4 +1,3 @@
-.superpowers/
 .venv/
 __pycache__/
 *.py[cod]
@@ -9,7 +8,6 @@ __pycache__/
 dist/
 build/
 .hypothesis/
-.claude/
 benchmarks/out/
 benchmarks/inh7a/*.local.json
 baseline.local.json

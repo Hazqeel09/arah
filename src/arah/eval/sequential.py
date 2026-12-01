@@ -2,9 +2,9 @@
 certification power, and noise-unit stability gates.
 
 Every formula in this module is pure Python + NumPy (off-POSIX safe, deterministic, zero eager
-imports of ``arah.store``, ``fcntl``, or ``torch``) and corresponds directly to Lean-4-verified
-theorems in ``Formal.Stats.AnytimeEValue``, ``Formal.Stats.MultiFidelity``, and
-``Solved.Stats.Certification``, together with primary sequential-inference results
+imports of ``arah.store``, ``fcntl``, or ``torch``) and corresponds directly to formally verified
+theorems on anytime e-values, multi-fidelity cascades, and zero-violation certification power,
+together with primary sequential-inference results
 (Waudby-Smith & Ramdas 2024; Wang & Ramdas 2022; Zhang et al. ICML 2025; Xu, Fischer et al. 2025).
 """
 
@@ -1595,9 +1595,9 @@ def _binary_kl(p1: float, p2: float) -> float:
 class CertificationPower:
     """Exact zero-violation certification sample size and detection lower bounds.
 
-    Corresponds to Lean ``Solved.Stats.Certification`` (``minTrials_spec``,
-    ``detection_lower_bound_pinsker``, ``detection_lower_bound_bh``,
-    ``zero_violation_doubled_lt_sq``, and ``zero_violation_halved_le``).
+    Provides exact ``n_min = ceil(ln(delta) / ln(1 - alpha))``, Pinsker and
+    Bretagnolle-Huber KL detection lower bounds, and doubled/halved violation-rate
+    tail separation envelopes.
     """
 
     alpha: float

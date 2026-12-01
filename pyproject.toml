@@ -63,11 +63,8 @@ packages = ["src/arah"]
 [tool.hatch.build.targets.sdist]
 exclude = [
     "benchmarks",
-    "docs/superpowers",
-    ".superpowers",
     "assets/fonts",
     "scripts",
-    ".claude",
 ]
 
 [tool.ruff]

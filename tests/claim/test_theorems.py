@@ -26,7 +26,7 @@ DOMAIN_DIGEST = "2" * 64
 
 
 def _write_sample_lean(tmp_path: Path) -> tuple[Path, Path, Path]:
-    lean_file = tmp_path / "WeightPerturb.lean"
+    lean_file = tmp_path / "SampleBound.lean"
     lean_file.write_text(
         """-- Commented out fake theorem should never resolve:
 -- theorem fake_comment_thm : True := trivial
