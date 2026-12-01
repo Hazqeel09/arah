@@ -292,14 +292,15 @@ The items below make each of those failures detectable, or impossible.
     - When items are regrouped into a new panel, that panel inherits their exposure.
     - Reported effects are deflated by the selection that happened, using the selection-deflated estimate.
     - A panel whose items fed earlier decisions cannot be labelled *generalization*, *fresh* or *held out*.
-18. **The degrees-of-freedom ledger counts author choices, not just fits.** Every free constant counts toward model complexity: fitted constants, and typed `author_choice` constants alike. The ledger is compared with the *effective* sample size, where saturated items (every arm near the ceiling) are discounted. When complexity outruns evidence, the runner says so and *freezes* the undetermined constants instead of re-tuning them.
+18. **The degrees-of-freedom ledger counts author choices, not just fits.** Every free constant counts toward model complexity: fitted constants, and typed `author_choice` constants alike. The ledger is compared with the *effective* sample size (`N_eff = G m / (1 + (m - 1) ρ)` under intra-cluster correlation `ρ`, with saturated items discounted), and every linear/ridge smoother reports its exact **Y-randomization null $R^2$ floor** `tr(P)/n` and exact **LOO leverage identity** `(yᵢ - ŷᵢ)/(1 - Hᵢᵢ)` (Lean-verified in `SplitLeakage.lean`). When complexity outruns evidence, the runner says so and *freezes* the undetermined constants instead of re-tuning them.
 19. **Leave-one-family-out and leave-one-generator-out are first-class designs.**
-    - Clustered resampling by family, generator, donor, sequence-length bin or any declared grouping is the default.
+    - Clustered resampling by family, generator, donor, sequence-length bin or any declared grouping is the default, with exact **cluster-split memorization leakage floors** `p_coll ≥ f(1 - 1/m̄)` flagging unsafe random splits.
     - Reporting one mean over a panel that mixes splits is refused.
     - A written component validated on one generator's outputs gets a **claimable scope** limited to that generator until it is validated across generators.
-20. **Shift is checked before evaluation.** arah checks covariate shift between tiers on several declared covariates (sequence length, recency, family and similarity metrics), not one.
+20. **Shift and applicability domain are checked before evaluation.** arah checks covariate shift between tiers on several declared covariates (sequence length, recency, family and similarity metrics), not one.
     - With disjoint support on any covariate, the TV-shift envelope makes development numbers vacuous for the evaluation tier, and arah reports exactly that.
-    - Weighted-conformal intervals are refused when the effective sample size n_eff < 1/α (the Kish-ESS triviality barrier, Lean-verified in `../solved` entry 20); a non-trivial interval is guaranteed only at n_eff ≥ 1/α². Shift is also bounded with a Wasserstein-1 interval (exactly checkable whatever solver produced the transport plan) through a Lipschitz bound, which stays informative under disjoint support where the TV envelope is vacuous.
+    - Weighted-conformal intervals are refused when the effective sample size n_eff < 1/α (the Kish-ESS triviality barrier, Lean-verified in `../solved`); a non-trivial interval is guaranteed only at n_eff ≥ 1/α². Shift is also bounded with a Wasserstein-1 interval (exactly checkable whatever solver produced the transport plan) through a Lipschitz bound, which stays informative under disjoint support where the TV envelope is vacuous.
+    - For individual test inputs, arah computes the exact **McShane–Whitney Lipschitz minimax envelope** `[f₋(z), f₊(z)]` (width `≤ 2 L minᵢ d(z, xᵢ)`, Lean-verified in `SplitLeakage.lean`) to certify whether an input lies inside or outside the model's applicability domain.
     - Shift found becomes a finding, not a footnote.
 21. **The certified configuration must equal the shipped configuration.** Every claim binds the digest of the exact configuration it measured: recipes, constants and selector settings. If the shipped model's digest differs, the claim does not carry over. Re-tuned constants make a new configuration that needs its own evidence.
 22. **Stability gates run before any claim.**
@@ -556,7 +557,7 @@ Efficiency findings join the same brief from TGT, and architecture-level finding
 
 7. **Four distinct generalization diagnoses: underfit, capacity-limited, data-limited, and representation/inductive-bias-limited.**
    - When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*.
-   - When scaling practice data across nested sample sizes collapses the practice–gate gap while unseen performance remains flat, `diagnose_capacity` falsifies "needs more data" and reports *representation/inductive-bias-limited*, directing the loop to change donor representations (INH) or architecture (ARCH) instead of scaling parameters blindly.
+   - When scaling practice data across nested sample sizes collapses the practice–gate gap while unseen performance remains flat—or when the donor representation hits a Lean-verified **sharp TV-overlap ranking ceiling** (`AUC ≤ 1 - (1 - δ)²/2`, plus exact PR-AUC and Top-χ enrichment ceilings)—`diagnose_capacity` proves *representation/inductive-bias-limited*, directing the loop to switch donor representations (INH) or architecture (ARCH) instead of scaling parameters blindly.
    - Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger.
 8. **Certified capacity verdicts** (Lean-verified in `../solved` entries 37–39). Each verdict comes with a certificate, not a heuristic:
    - *underfit*: a large ridge excess over the ridge optimum;
@@ -599,7 +600,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - A predicted latency never becomes an efficiency *claim*. Only a measured one does.
 3. **Profiles map back to the model, not just to kernels.**
    - Per-operator timings, from Kineto or from ETDump nodes, are attributed to arah regions, recipes and ArchSpec blocks.
-   - Peak memory is decomposed into **weight memory vs per-stage activation memory**, flagging live buffers retained across pipeline stages so the brief can suggest stage-boundary eviction or sparse attention when activations dominate compressed weights.
+   - Peak memory is decomposed into **weight memory vs per-stage activation memory**, using exact one-shot DAG minimum-register / live-buffer scheduling to flag live tensors retained across pipeline stages so the brief can suggest stage-boundary eviction or sparse attention when activations dominate compressed weights.
    - The brief can then say: "on `rpi5-int8`, block 7's FFN is 42% of p95 latency and memory-bound (roofline); Amdahl ceiling 1.7×; suggested ops: `drop_ffn_units`, `quantize`, `moefy_ffn`".
    - Roofline classification marks each hotspot compute-bound or memory-bound, because the right fix differs.
 4. **Efficiency is a gated objective, per target.**
@@ -642,7 +643,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - **Strong models.** A sandboxed Python kernel is available as an opt-in mode for strong models only.
 3. **Three data tiers.** Specified in EVAL.13.
 4. **A cascade, then an anytime-valid commit.**
-   - **Cascade.** Checks run from cheapest rejection to most expensive: static checks, contracts, practice probe, gate, holdout, ordered by Smith's rule from the formal catalogue.
+   - **Cascade and multi-fidelity control variates.** Checks run from cheapest rejection to most expensive: static checks, contracts, practice probe, gate, holdout, ordered by Lean-verified Smith's rule `cₖ/(1 - rₖ)`. When cheap low-fidelity proxy scores (`c_Y`) and expensive gate checks (`c_X`) satisfy the exact phase-transition threshold `c_Y / c_X < (1 - √(1 - ρ²)) / (1 + √(1 - ρ²))` (`MultiFidelity.lean`), arah combines them as an unbiased control variate with optimal allocation `n₂*/n₁* = √(c_X ρ² / (c_Y(1 - ρ²)))` to cut gate variance under tight forward-pass budgets.
    - **Survivors.** Successive halving inside the gate decides which candidates continue.
    - **Commit.** A commit requires a paired e-process (EVAL.6) to beat **both** the incumbent **and** a matched random overlay.
    - **False commits.** The false-commit rate is controlled across the whole run with online e-value generalized alpha-investing (**e-GAI / e-LORD** with `O(log t)` **e-closure**; [Zhang et al., ICML 2025](https://proceedings.mlr.press/); [Xu, Fischer et al., 2025](https://arxiv.org/abs/2311.06412)), preserving exact arbitrary-dependence online FDR control while re-investing wealth on genuine commits instead of suffering static e-LOND power decay over long runs.
@@ -655,7 +656,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
 6. **Search structure that weak models need.**
    - **Frontier.** The frontier is a Pareto set of the best recipes, with branches as islands. It is shown in ascending score order with the best last ([OPRO](https://arxiv.org/abs/2309.03409)).
    - **Novelty.** Near-duplicate proposals are rejected by edit signature. Diversity was the largest ablation effect in LEVI.
-   - **Proposals.** K small proposals are made per epoch.
+   - **Active probe design and correlated portfolio accounting.** Under tight forward-pass budgets, arah selects which practice probes to evaluate next via **Kiefer–Wolfowitz D/G-optimal active design** (exact Sherman–Morrison rank-1 MI gain `½ ln(1 + vᵀ A⁻¹ v)` with an online Minoux–Leskovec optimality gap certificate; `ExperimentalDesign.lean`). For each epoch's `K` proposals, arah measures pairwise correlation `ρ` and reports the exact **equicorrelated batch MI loss** and **sharp two-sided correlated hit-portfolio envelope** (`PortfolioBounds.lean`), forcing island diversification whenever correlated proposals hit an irreducible ceiling; **Walsh–Hadamard interaction checks** detect non-additive edit epistasis when multiple edits are combined.
    - **Escalation.** Optional escalation to a stronger model happens only on stagnation. The default is single-model.
 7. **Deterministic memory, written by arah, not the weak model.**
    - **The brief.** The per-epoch brief is built from the ledger: state, frontier, *do-not-repeat* failure signatures, lessons with helpful/harmful counts, unexplored regions, last-epoch funnel, failing practice items, FB findings, TGT efficiency findings and the CAP flag.
@@ -822,7 +823,7 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
 **Design.**
 
 1. **Compiled recipe sources.** Tracr and ALTA programs act as recipe sources, and their interpreters serve as the independent oracle (EVAL.2). The required dtype is recorded as a claim.
-2. **Theorem-derived constructions.** Centering and double-centering, zero-sum gauges, Chow–Liu tree masks (the tree selection is a fitted step) and Hadamard. Each is linked to its theorem and carries a two-layer claim (CLAIM.5).
+2. **Theorem-derived constructions.** Centering and double-centering, zero-sum gauges, Chow–Liu tree masks (the tree selection is a fitted step), Hadamard, exact log-odds prior-shift consensus fusion (`consensus-scoring-barriers`), and discrete kinematic-chain reachability / loop-closure contracts (`backbone-kinematics-barriers`). Each is linked to its theorem and carries a two-layer claim (CLAIM.5).
 3. **Interop.** Reads go through TransformerLens 4 `TransformerBridge` and nnsight. ROME, MEMIT and AlphaEdit results become `rank_one` overlays labeled `computed-by(method, version)`, and gradient-informed where the method optimizes. wsplab patches are imported as pinned overlays.
 4. **MCP agent server.** A WeightBench-style harness: sandbox, metered forward passes, hidden evaluation, verdicts (2611.18553). It exposes RUN's action interface (RUN.2).
 5. **Optional reproducible-forward mode** (RepDL, batch-invariant kernels), labeled separately from rebuild reproducibility.
