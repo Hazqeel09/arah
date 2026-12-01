@@ -1161,7 +1161,9 @@ def test_error_hygiene_and_scalable_chebyshev_and_exports(tmp_path: Path) -> Non
     dedup_exact aliases stay AliasOf; lazy exports work cleanly."""
     # Invalid inputs raise ArahError (never raw ValueError/TypeError/KeyError).
     with pytest.raises(ArahError):
-        CandidateRow("", Keep(), 0, Dyadic(0, 0))
+        CandidateRow("bad\x00name", Keep(), 0, Dyadic(0, 0))
+    with pytest.raises(ArahError):
+        CandidateRow("\ud800", Keep(), 0, Dyadic(0, 0))
     with pytest.raises(CompressionError):
         CandidateRow("w", Keep(), True, Dyadic(0, 0))  # type: ignore[arg-type]
     with pytest.raises(CompressionError):
@@ -1228,3 +1230,572 @@ def test_error_hygiene_and_scalable_chebyshev_and_exports(tmp_path: Path) -> Non
     ):
         assert hasattr(compress_mod, sym)
         assert sym in compress_mod.__all__
+
+
+# --------------------------------------------------------------------------------------
+# 19. Fix Round 1 regression tests (H1-H4, M5-M8, L9-L10)
+
+
+def test_h1_select_nonpositive_oracle_random_gap_returns_none() -> None:
+    """[H1] When oracle_eval <= random_eval, capture metrics & CI must be None (no sign-flip)."""
+    # Case A: random strictly beats every candidate on all clusters (denom < 0).
+    arms_neg = [
+        _make_arm(
+            "replica", alloc_seed=1, nbytes=1000, fid_sel=0.80, fid_eval={"c0": 0.50, "c1": 0.50}
+        ),
+        _make_arm(
+            "cand", alloc_seed=2, nbytes=600, fid_sel=0.90, fid_eval={"c0": 0.60, "c1": 0.60}
+        ),
+        _make_arm(
+            "random", alloc_seed=3, nbytes=600, fid_sel=0.40, fid_eval={"c0": 0.80, "c1": 0.80}
+        ),
+    ]
+    sel_neg = select(arms_neg, noise_units=0.05, seed=7, n_boot=200, solvable_threshold=0.55)
+    assert sel_neg.picked.name == "cand"
+    assert sel_neg.capture_fraction is None
+    assert sel_neg.deflated_capture_gaussian is None
+    assert sel_neg.deflated_capture_dist_free is None
+    assert sel_neg.capture_ci_95 is None
+    assert sel_neg.generator_solvable_rate == 1.0
+    assert sel_neg.conditional_capture_fraction is None
+
+    # Case B: oracle_eval == random_eval (denom == 0).
+    arms_eq = [
+        _make_arm(
+            "replica", alloc_seed=1, nbytes=1000, fid_sel=0.80, fid_eval={"c0": 0.70, "c1": 0.70}
+        ),
+        _make_arm(
+            "cand", alloc_seed=2, nbytes=600, fid_sel=0.90, fid_eval={"c0": 0.70, "c1": 0.70}
+        ),
+        _make_arm(
+            "random", alloc_seed=3, nbytes=600, fid_sel=0.40, fid_eval={"c0": 0.70, "c1": 0.70}
+        ),
+    ]
+    sel_eq = select(arms_eq, noise_units=0.05, seed=7, n_boot=200, solvable_threshold=0.50)
+    assert sel_eq.capture_fraction is None
+    assert sel_eq.deflated_capture_gaussian is None
+    assert sel_eq.deflated_capture_dist_free is None
+    assert sel_eq.capture_ci_95 is None
+    assert sel_eq.conditional_capture_fraction is None
+
+    # Case C: mixed clusters where overall denom < 0, even though cluster c1 has oracle > random.
+    arms_mixed = [
+        _make_arm(
+            "replica", alloc_seed=1, nbytes=1000, fid_sel=0.80, fid_eval={"c0": 0.30, "c1": 0.85}
+        ),
+        _make_arm(
+            "cand", alloc_seed=2, nbytes=600, fid_sel=0.90, fid_eval={"c0": 0.40, "c1": 0.90}
+        ),
+        _make_arm(
+            "random", alloc_seed=3, nbytes=600, fid_sel=0.40, fid_eval={"c0": 0.95, "c1": 0.70}
+        ),
+    ]
+    sel_mixed = select(arms_mixed, noise_units=0.02, seed=11, n_boot=200, solvable_threshold=0.80)
+    # Overall oracle = 0.65 < random = 0.825 -> overall capture & CI are None.
+    assert sel_mixed.capture_fraction is None
+    assert sel_mixed.deflated_capture_gaussian is None
+    assert sel_mixed.deflated_capture_dist_free is None
+    assert sel_mixed.capture_ci_95 is None
+    # On solvable cluster c1 alone, oracle = 0.90 > random = 0.70 -> conditional capture is 1.0!
+    assert sel_mixed.generator_solvable_rate == 0.5
+    assert sel_mixed.conditional_capture_fraction is not None
+    assert math.isclose(sel_mixed.conditional_capture_fraction, 1.0, rel_tol=1e-12)
+
+
+def test_h2_bare_tensor_name_and_top_level_empty_prefix(tmp_path: Path) -> None:
+    """[H2] Bare '' donor tensor name and top-level '' module prefix work end-to-end."""
+    # 1. CandidateRow, CandidateTable, Allocation, and JSON round-trips accept "" tensor name.
+    row_empty = CandidateRow("", Keep(), 64, Dyadic(0, 0), shape=(4, 4))
+    row_empty_q = CandidateRow("", Int8Channel(), 24, Dyadic(1, -6), shape=(4, 4))
+    assert (
+        CandidateRow.from_json(canonical_loads(canonical_dumps(row_empty.to_json()))) == row_empty
+    )
+    tbl_empty = CandidateTable(donor_digest=_DUMMY_DIGEST, rows=(row_empty, row_empty_q))
+    assert (
+        CandidateTable.from_json(canonical_loads(canonical_dumps(tbl_empty.to_json()))) == tbl_empty
+    )
+    alloc_empty = Allocation({"": Int8Channel()}, 24, Dyadic(1, -6))
+    assert (
+        Allocation.from_json(canonical_loads(canonical_dumps(alloc_empty.to_json()))) == alloc_empty
+    )
+
+    cal_ref, _ = _make_ref("cal_top", "calibration", [b"cal0"])
+    front_empty = frontier(
+        tbl_empty, weights={"": 2.0}, calibration_ref=cal_ref, include_replica=False
+    )
+    assert len(front_empty) == 2
+    assert all("" in a.assignments and a.calibrated for a in front_empty)
+    rand_empty = random_allocation(tbl_empty, like=front_empty[0], seed=5)
+    assert "" in rand_empty.assignments
+
+    # 2. Top-level donor tensors {"weight", "bias"} flow from module_sensitivity -> frontier.
+    g = torch.Generator().manual_seed(17)
+    w = torch.randn((16, 16), generator=g, dtype=torch.float32)
+    w[0, 0] = 20.0
+    b = torch.randn((16,), generator=g, dtype=torch.float32)
+    donor = _save_safetensors_donor(
+        tmp_path, {"weight": w, "bias": b}, filename="toplevel.safetensors"
+    )
+    try:
+        plan = CompressionPlan(donor)
+        plan.assign("weight", Int4Group(32), why="compressed")
+        plan.assign("bias", Int4Group(32), why="compressed")
+
+        class _SingleLinear(nn.Module):
+            def __init__(self, weight: torch.Tensor, bias: torch.Tensor) -> None:
+                super().__init__()
+                self.lin = nn.Linear(weight.shape[1], weight.shape[0], bias=True)
+                with torch.no_grad():
+                    self.lin.weight.copy_(weight)
+                    self.lin.bias.copy_(bias)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.lin(x)
+
+        x_probe = torch.randn((4, 16), generator=torch.Generator().manual_seed(3))
+        with torch.no_grad():
+            y_ref = _SingleLinear(w, b)(x_probe)
+
+        def build(p: CompressionPlan) -> nn.Module:
+            loaded: dict[str, torch.Tensor] = {}
+            for name in ("weight", "bias"):
+                v = donor.view(name)
+                fmt = p.assignments[name]
+                packed = pack(fmt, v)
+                loaded[name] = unpack(fmt, packed, TensorSpec(tuple(v.shape), v.dtype)).to(
+                    torch.float32
+                )
+                del v
+            return _SingleLinear(loaded["weight"], loaded["bias"])
+
+        def metric(m: nn.Module, _ref: DatasetRef) -> float:
+            with torch.no_grad():
+                return -float(torch.mean((m(x_probe) - y_ref) ** 2).item())
+
+        sens = module_sensitivity(
+            plan, build=build, probe_sel=cal_ref, metric=metric, meter=ForwardMeter(10)
+        )
+        assert set(sens) == {""}
+        assert sens[""] > 0.0
+
+        tbl = candidate_table(CompressionPlan(donor), [Keep(), Int8Channel(), Int4Group(32)])
+        allocs = frontier(tbl, weights=sens, calibration_ref=cal_ref, include_replica=False)
+        assert len(allocs) >= 2
+        assert all(a.calibrated and a.calibration_ref == cal_ref for a in allocs)
+    finally:
+        donor.close()
+
+    # 3. Mixed top-level + dotted tensors use "" fallback for top-level and dotted prefix.
+    mix_rows = (
+        CandidateRow("bias", Int8Channel(), 32, Dyadic(1, -4)),
+        CandidateRow("bias", Keep(), 64, Dyadic(0, 0)),
+        CandidateRow("layer0.weight", Int8Channel(), 128, Dyadic(1, -4)),
+        CandidateRow("layer0.weight", Keep(), 256, Dyadic(0, 0)),
+    )
+    mix_tbl = CandidateTable(donor_digest=_DUMMY_DIGEST, rows=mix_rows)
+    mix_allocs = frontier(
+        mix_tbl, weights={"": 1.0, "layer0": 10.0}, calibration_ref=cal_ref, include_replica=False
+    )
+    assert len(mix_allocs) >= 2
+    assert all(a.calibrated for a in mix_allocs)
+
+
+def test_h3_eckart_young_floor_scale_invariance(tmp_path: Path) -> None:
+    """[H3] _eckart_young_floor is scale-invariant at 1e-200 and 1e200 without under/overflow."""
+    from arah.compress.pareto import _eckart_young_floor
+
+    # Reviewer PoC: diag(1e-200, 1e-200) in float64 with LowRank(1) -> sqrt(0.5), NOT 0.0!
+    w_tiny = torch.diag(torch.tensor([1e-200, 1e-200], dtype=torch.float64))
+    donor = _save_safetensors_donor(tmp_path, {"tiny.weight": w_tiny}, filename="tiny.safetensors")
+    try:
+        plan = CompressionPlan(donor)
+        tbl = candidate_table(plan, [Keep(), LowRank(rank=1, factor_dtype="float16")])
+        lr_row = next(r for r in tbl.rows if isinstance(r.fmt, LowRank))
+        assert lr_row.eckart_young_floor is not None
+        assert math.isclose(lr_row.eckart_young_floor, math.sqrt(0.5), rel_tol=1e-12, abs_tol=1e-12)
+        assert donor.resident_bytes() == 0
+    finally:
+        donor.close()
+
+    # Overflow regime above 1e154: s = [1e200, 1e200] -> sqrt(0.5).
+    s_huge = [1e200, 1e200]
+    assert math.isclose(_eckart_young_floor(s_huge, 1e200, 2.0, 1), math.sqrt(0.5), rel_tol=1e-12)
+
+    # Wide dynamic range tail: s = [1.0, 1e-200, 1e-200], rank=1 -> sqrt(2) * 1e-200.
+    s_wide = [1.0, 1e-200, 1e-200]
+    assert math.isclose(
+        _eckart_young_floor(s_wide, 1.0, 1.0, 1), math.sqrt(2.0) * 1e-200, rel_tol=1e-12
+    )
+
+
+def test_h4_overflow_guards_in_frontier_and_hypervolume() -> None:
+    """[H4] Overflow in frontier() and hypervolume() raises CompressionError(compress.overflow)."""
+    huge = Dyadic.from_float(1e308)
+    rows_err_overflow = (
+        CandidateRow("a", Int8Channel(), 100, huge),
+        CandidateRow("a", Keep(), 200, Dyadic(0, 0)),
+        CandidateRow("b", Int8Channel(), 100, huge),
+        CandidateRow("b", Keep(), 200, Dyadic(0, 0)),
+    )
+    tbl_err = CandidateTable(donor_digest=_DUMMY_DIGEST, rows=rows_err_overflow)
+    with pytest.raises(CompressionError) as exc_info:
+        frontier(tbl_err, include_replica=False)
+    assert exc_info.value.code == "compress.overflow"
+
+    # Latency sum overflow in frontier().
+    rows_lat_overflow = (
+        CandidateRow("a", Int8Channel(), 100, Dyadic(1, -4), latency_ms=1e308),
+        CandidateRow("a", Keep(), 200, Dyadic(0, 0), latency_ms=1.0),
+        CandidateRow("b", Int8Channel(), 100, Dyadic(1, -4), latency_ms=1e308),
+        CandidateRow("b", Keep(), 200, Dyadic(0, 0), latency_ms=1.0),
+    )
+    tbl_lat = CandidateTable(donor_digest=_DUMMY_DIGEST, rows=rows_lat_overflow)
+    with pytest.raises(CompressionError) as exc_info:
+        frontier(tbl_lat, include_replica=False)
+    assert exc_info.value.code == "compress.overflow"
+
+    # hypervolume auto-reference hi + margin overflow.
+    with pytest.raises(CompressionError) as exc_info:
+        hypervolume([(0.0, 0.0), (1.7e308, 1.7e308)])
+    assert exc_info.value.code == "compress.overflow"
+
+    # hypervolume auto-reference hi - lo overflow.
+    with pytest.raises(CompressionError) as exc_info:
+        hypervolume([(-1e308, 0.0), (1e308, 1.0)])
+    assert exc_info.value.code == "compress.overflow"
+
+    # hypervolume 2-D w * h overflow.
+    with pytest.raises(CompressionError) as exc_info:
+        hypervolume([(0.0, 0.0)], reference=(1e200, 1e200))
+    assert exc_info.value.code == "compress.overflow"
+
+    # hypervolume 3-D area * dz overflow.
+    with pytest.raises(CompressionError) as exc_info:
+        hypervolume([(0.0, 0.0, 0.0)], reference=(1e150, 1e150, 1e150))
+    assert exc_info.value.code == "compress.overflow"
+
+    # hypervolume 2-D math.fsum(areas) OverflowError caught cleanly:
+    # Two rectangles each of area ~1.2e308 -> sum ~2.4e308 > float64 max!
+    with pytest.raises(CompressionError) as exc_info:
+        hypervolume([(0.0, 1e154), (1e154, 0.0)], reference=(2.2e154, 2.2e154))
+    assert exc_info.value.code == "compress.overflow"
+
+
+def test_m5_measure_upfront_validation_and_lock_safe_ledger_checks() -> None:
+    """[M5] measure() validates candidates, decision, item_ids, & ledger before build()/metric()."""
+    sel_ref, sel_ids = _make_ref("sel", "selection", [b"s1", b"s2"])
+    eval_ref, eval_ids = _make_ref("eval", "evaluation", [b"e1", b"e2"])
+    sealed_ov_ref, sealed_ov_ids = _make_ref("sealed_ov", "holdout", [b"s1", b"h2"])
+    alloc = Allocation({"w": Keep()}, 64, Dyadic(0, 0))
+
+    build_calls = 0
+    metric_calls = 0
+
+    def spy_build(_a: Allocation) -> nn.Module:
+        nonlocal build_calls
+        build_calls += 1
+        return nn.Linear(2, 2, bias=False)
+
+    def spy_metric(m: nn.Module, ref: DatasetRef) -> float | dict[str, float]:
+        nonlocal metric_calls
+        metric_calls += 1
+        _ = m(torch.ones((1, 2)))
+        return 0.9 if ref.role == "selection" else {"c0": 0.9}
+
+    ledger_ok = ExposureLedger()
+    ledger_ok.register(sel_ref, sel_ids)
+    ledger_ok.register(eval_ref, eval_ids)
+
+    # 1. Invalid candidates burn 0 forwards and 0 build/metric calls.
+    for bad_cand in (0, -2, True, "3"):
+        meter = ForwardMeter(limit=10)
+        with pytest.raises(RoleError):
+            measure(
+                alloc,
+                name="arm",
+                build=spy_build,
+                probe_sel=sel_ref,
+                probe_eval=eval_ref,
+                metric=spy_metric,
+                meter=meter,
+                ledger=ledger_ok,
+                candidates=bad_cand,  # type: ignore[arg-type]
+            )
+        assert meter.count == 0
+    assert build_calls == 0
+    assert metric_calls == 0
+
+    # 2. Invalid decision burns 0 forwards and 0 build/metric calls.
+    for bad_dec in ("", "bad\x00dec", 42):
+        meter = ForwardMeter(limit=10)
+        with pytest.raises(RoleError):
+            measure(
+                alloc,
+                name="arm",
+                build=spy_build,
+                probe_sel=sel_ref,
+                probe_eval=eval_ref,
+                metric=spy_metric,
+                meter=meter,
+                ledger=ledger_ok,
+                decision=bad_dec,  # type: ignore[arg-type]
+            )
+        assert meter.count == 0
+    assert build_calls == 0
+    assert metric_calls == 0
+
+    # 3. Unregistered panel in ledger burns 0 forwards EVEN WHEN valid item_ids is also passed!
+    empty_ledger = ExposureLedger()
+    meter = ForwardMeter(limit=10)
+    with pytest.raises(RoleError):
+        measure(
+            alloc,
+            name="arm",
+            build=spy_build,
+            probe_sel=sel_ref,
+            probe_eval=eval_ref,
+            metric=spy_metric,
+            meter=meter,
+            ledger=empty_ledger,
+            item_ids={sel_ref.name: sel_ids, eval_ref.name: eval_ids},
+        )
+    assert meter.count == 0
+    assert build_calls == 0
+    assert metric_calls == 0
+
+    # 4. Sealed panel overlap in ledger is caught BEFORE build()/metric() even with item_ids!
+    ov_ledger = ExposureLedger()
+    ov_ledger.register(sel_ref, sel_ids)
+    ov_ledger.register(eval_ref, eval_ids)
+    ov_ledger.register(sealed_ov_ref, sealed_ov_ids)
+    meter = ForwardMeter(limit=10)
+    with pytest.raises(RoleError):
+        measure(
+            alloc,
+            name="arm",
+            build=spy_build,
+            probe_sel=sel_ref,
+            probe_eval=eval_ref,
+            metric=spy_metric,
+            meter=meter,
+            ledger=ov_ledger,
+            item_ids={sel_ref.name: sel_ids, eval_ref.name: eval_ids},
+        )
+    assert meter.count == 0
+    assert build_calls == 0
+    assert metric_calls == 0
+
+
+def test_m6_select_conservative_noise_vs_noiseless_semantics() -> None:
+    """[M6] Verify conservative noise_units > 0 certification vs noiseless Pareto dominance."""
+    arms = [
+        _make_arm("replica", alloc_seed=1, nbytes=1000, fid_sel=0.90, fid_eval={"c0": 0.90}),
+        _make_arm("smaller_equal", alloc_seed=2, nbytes=500, fid_sel=0.90, fid_eval={"c0": 0.90}),
+        _make_arm("random", alloc_seed=3, nbytes=500, fid_sel=0.40, fid_eval={"c0": 0.40}),
+    ]
+    # With noise_units > 0: equal fidelity is within noise band -> conservative fallback to replica.
+    sel_noisy = select(arms, noise_units=0.01, seed=1, n_boot=50)
+    assert sel_noisy.picked.name == "replica"
+    assert sel_noisy.fell_back_to_replica is True
+
+    # With noise_units == 0.0: strict Pareto dominance (smaller bytes at equal fidelity) picks it!
+    sel_noiseless = select(arms, noise_units=0.0, seed=1, n_boot=50)
+    assert sel_noiseless.picked.name == "smaller_equal"
+    assert sel_noiseless.fell_back_to_replica is False
+
+
+def test_m7_negative_zero_normalization_and_strict_json_rejection() -> None:
+    """[M7] Normalize -0.0 in ArmOutcome.__post_init__ and reject -0.0 in strict from_json."""
+    arm = ArmOutcome(
+        name="a",
+        alloc_digest="1" * 64,
+        bytes=128,
+        latency_ms=-0.0,
+        fidelity_sel=-0.0,
+        fidelity_eval_by_cluster={"c0": -0.0, "c1": 0.5},
+        forwards_used=1,
+    )
+    assert math.copysign(1.0, arm.fidelity_sel) > 0.0
+    assert math.copysign(1.0, arm.fidelity_eval_by_cluster["c0"]) > 0.0
+    assert arm.latency_ms is not None
+    assert math.copysign(1.0, arm.latency_ms) > 0.0
+
+    # Strict JSON rejects -0.0 on BOTH signed and nonneg float fields!
+    base_arm = arm.to_json()
+    with pytest.raises(CanonicalFormError):
+        ArmOutcome.from_json({**base_arm, "fidelity_sel": -0.0})
+    with pytest.raises(CanonicalFormError):
+        ArmOutcome.from_json({**base_arm, "fidelity_eval_by_cluster": {"c0": -0.0, "c1": 0.5}})
+    with pytest.raises(CanonicalFormError):
+        ArmOutcome.from_json({**base_arm, "latency_ms": -0.0})
+
+    # FormatSelection strict JSON rejects -0.0 in signed float fields too.
+    arm_rep = _make_arm("replica", alloc_seed=1, nbytes=512, fid_sel=0.80, fid_eval={"c0": 0.80})
+    arm_p = _make_arm("cand", alloc_seed=2, nbytes=256, fid_sel=0.90, fid_eval={"c0": 0.90})
+    arm_r = _make_arm("random", alloc_seed=3, nbytes=256, fid_sel=0.40, fid_eval={"c0": 0.40})
+    sel = select([arm_rep, arm_p, arm_r], noise_units=0.01, seed=3, n_boot=50)
+    sel_json = sel.to_json()
+    for field in (
+        "capture_fraction",
+        "deflated_capture_gaussian",
+        "deflated_capture_dist_free",
+        "oracle_deflated_gaussian",
+        "oracle_deflated_dist_free",
+        "selection_score_deflated_gaussian",
+        "selection_score_deflated_dist_free",
+        "hypervolume",
+    ):
+        with pytest.raises(CanonicalFormError):
+            FormatSelection.from_json({**sel_json, field: -0.0})
+    with pytest.raises(CanonicalFormError):
+        FormatSelection.from_json({**sel_json, "capture_ci_95": [-0.0, 1.0]})
+
+    # CandidateRow strict JSON rejects -0.0.
+    row = CandidateRow("w", LowRank(2), 64, Dyadic(1, -4), eckart_young_floor=0.0, latency_ms=0.0)
+    with pytest.raises(CanonicalFormError):
+        CandidateRow.from_json({**row.to_json(), "eckart_young_floor": -0.0})
+    with pytest.raises(CanonicalFormError):
+        CandidateRow.from_json({**row.to_json(), "latency_ms": -0.0})
+
+
+def test_m8_baseline_replica_exact_parity_without_replica_plan(tmp_path: Path) -> None:
+    """[M8] _replica_allocation(replica_plan=None) matches CompressionPlan.baseline_replica
+    exactly on 1-D (20000,), 2-D (163, 100), 2-D (128, 128), 3-D (32, 32, 32), and int64."""
+    g = torch.Generator().manual_seed(42)
+    tensors = {
+        "vec1d": torch.randn((20000,), generator=g, dtype=torch.float32),
+        "small2d": torch.randn((163, 100), generator=g, dtype=torch.float32),  # 16300 < 16384!
+        "big2d": torch.randn((128, 128), generator=g, dtype=torch.float32),  # 16384 >= 16384!
+        "cube3d": torch.randn((32, 32, 32), generator=g, dtype=torch.float32),  # ndim=3 != 2!
+        "idx_buf": torch.arange(128 * 128, dtype=torch.int64).reshape(128, 128),
+    }
+    donor = _save_safetensors_donor(tmp_path, tensors, filename="replica_parity.safetensors")
+    try:
+        rep_plan = CompressionPlan.baseline_replica(donor)
+        assert rep_plan.assignments["vec1d"] == Cast("float16")
+        assert rep_plan.assignments["small2d"] == Cast("float16")
+        assert rep_plan.assignments["big2d"] == Int8Channel()
+        assert rep_plan.assignments["cube3d"] == Cast("float16")
+        assert rep_plan.assignments["idx_buf"] == Keep()
+
+        tbl = candidate_table(
+            CompressionPlan(donor),
+            [Keep(), Cast("float16"), Int8Channel(), Int4Group(64)],
+        )
+        # Verify shape metadata is recorded and survives strict canonical JSON round-trip.
+        assert tbl.rows_for("vec1d")[0].shape == (20000,)
+        assert tbl.rows_for("small2d")[0].shape == (163, 100)
+        assert tbl.rows_for("big2d")[0].shape == (128, 128)
+        assert tbl.rows_for("cube3d")[0].shape == (32, 32, 32)
+        assert CandidateTable.from_json(canonical_loads(canonical_dumps(tbl.to_json()))) == tbl
+
+        # frontier(..., replica_plan=None) MUST match frontier(..., replica_plan=rep_plan)!
+        allocs_auto = frontier(tbl, points=2, include_replica=True, replica_plan=None)
+        allocs_explicit = frontier(tbl, points=2, include_replica=True, replica_plan=rep_plan)
+        assert allocs_auto == allocs_explicit
+        assert any(dict(a.assignments) == dict(rep_plan.assignments) for a in allocs_auto)
+    finally:
+        donor.close()
+
+    # Shape validation in CandidateRow & CandidateTable.
+    with pytest.raises(CompressionError):
+        CandidateRow("w", Keep(), 16, Dyadic(0, 0), shape=(-1, 4))
+    with pytest.raises(CompressionError):
+        CandidateRow("w", Keep(), 16, Dyadic(0, 0), shape=(True, 4))  # type: ignore[arg-type]
+    with pytest.raises(CanonicalFormError):
+        CandidateRow.from_json(
+            {**CandidateRow("w", Keep(), 16, Dyadic(0, 0)).to_json(), "shape": [True]}
+        )
+    with pytest.raises(CompressionError):
+        CandidateTable(
+            donor_digest=_DUMMY_DIGEST,
+            rows=(
+                CandidateRow("w", Keep(), 16, Dyadic(0, 0), shape=(4, 4)),
+                CandidateRow("w", Int8Channel(), 8, Dyadic(1, -6), shape=(2, 8)),
+            ),
+        )
+
+
+def test_l9_format_selection_rejects_duplicate_arm_names() -> None:
+    """[L9] FormatSelection rejects duplicate arm names in __post_init__ and from_json."""
+    arm_rep = _make_arm("replica", alloc_seed=1, nbytes=512, fid_sel=0.80, fid_eval={"c0": 0.80})
+    arm_p = _make_arm("cand", alloc_seed=2, nbytes=256, fid_sel=0.90, fid_eval={"c0": 0.90})
+    arm_p_dup = _make_arm("cand", alloc_seed=9, nbytes=300, fid_sel=0.85, fid_eval={"c0": 0.85})
+    arm_r = _make_arm("random", alloc_seed=3, nbytes=256, fid_sel=0.40, fid_eval={"c0": 0.40})
+    sel = select([arm_rep, arm_p, arm_r], noise_units=0.01, seed=3, n_boot=50)
+
+    with pytest.raises(CompressionError, match="duplicate arm name"):
+        FormatSelection(
+            picked=sel.picked,
+            arms=(arm_rep, arm_p, arm_p_dup, arm_r),
+            oracle_arm=sel.oracle_arm,
+            random_arm=sel.random_arm,
+            capture_fraction=sel.capture_fraction,
+            capture_ci_95=sel.capture_ci_95,
+            deflated_capture_gaussian=sel.deflated_capture_gaussian,
+            deflated_capture_dist_free=sel.deflated_capture_dist_free,
+            oracle_deflated_gaussian=sel.oracle_deflated_gaussian,
+            oracle_deflated_dist_free=sel.oracle_deflated_dist_free,
+            selection_score_deflated_gaussian=sel.selection_score_deflated_gaussian,
+            selection_score_deflated_dist_free=sel.selection_score_deflated_dist_free,
+            selection_k=sel.selection_k,
+            generator_solvable_rate=sel.generator_solvable_rate,
+            conditional_capture_fraction=sel.conditional_capture_fraction,
+            hypervolume=sel.hypervolume,
+            fell_back_to_replica=sel.fell_back_to_replica,
+            dof_ledger=sel.dof_ledger,
+            exposure_label=sel.exposure_label,
+            config_digest=sel.config_digest,
+            rule_hash=sel.rule_hash,
+        )
+
+    dup_json = {
+        **sel.to_json(),
+        "arms": [arm_rep.to_json(), arm_p.to_json(), arm_p_dup.to_json(), arm_r.to_json()],
+    }
+    with pytest.raises(CanonicalFormError):
+        FormatSelection.from_json(dup_json)
+
+
+def test_l10_3d_dedup_identical_objectives_and_chebyshev_fsum_no_drift() -> None:
+    """[L10] 3-D _strict_pareto_allocations deduplicates identical objective vectors (matching 2-D)
+    and scalable Chebyshev Path 2 recomputes cur_e via math.fsum without subtraction drift."""
+    from arah.compress.pareto import _strict_pareto_allocations
+
+    # Two distinct 3-D allocations with the EXACT SAME (bytes, error, latency_ms).
+    a1 = Allocation({"t0": Keep(), "t1": Int8Channel()}, 300, Dyadic(1, -4), total_latency_ms=1.5)
+    a2 = Allocation({"t0": Int8Channel(), "t1": Keep()}, 300, Dyadic(1, -4), total_latency_ms=1.5)
+    assert a1.config_digest != a2.config_digest
+    deduped = _strict_pareto_allocations([a1, a2], has_latency=True)
+    assert len(deduped) == 1
+    assert deduped[0].config_digest == min(a1.config_digest, a2.config_digest)
+
+    # Scalable Chebyshev Path 2 (>2048 DP states) with extreme dynamic range (1e16 vs 1.0):
+    # subtraction drift in cur_e - old_o.w_err_f must never corrupt coordinate descent!
+    rows: list[CandidateRow] = []
+    fmts: list[TensorFormat] = [Int4Group(32), Int8Channel(), Cast("float16"), Keep()]
+    # Tensor 0 has a huge error scale (1e16), while tensors 1..13 have tiny O(1) errors.
+    t0_errs = [
+        Dyadic.from_float(1e16),
+        Dyadic.from_float(1e8),
+        Dyadic.from_float(1.0),
+        Dyadic(0, 0),
+    ]
+    for fmt, b, e in zip(fmts, [100, 200, 300, 400], t0_errs, strict=True):
+        rows.append(CandidateRow("t00", fmt, b, e))
+    rng = random.Random(101)
+    for ti in range(1, 14):
+        es = sorted((rng.randint(10, 500) for _ in range(3)), reverse=True)
+        for fmt, b, e in zip(
+            fmts,
+            [64 + ti * 5, 128 + ti * 11, 256 + ti * 17, 512 + ti * 23],
+            [Dyadic(es[0], -10), Dyadic(es[1], -10), Dyadic(es[2], -10), Dyadic(0, 0)],
+            strict=True,
+        ):
+            rows.append(CandidateRow(f"t{ti:02d}", fmt, b, e))
+    tbl = CandidateTable(donor_digest=_DUMMY_DIGEST, rows=tuple(rows))
+    front = frontier(tbl, points=8, include_replica=False)
+    assert len(front) == 8
+    for a, b in itertools.pairwise(front):
+        assert a.total_bytes < b.total_bytes
+        assert a.total_weighted_error > b.total_weighted_error

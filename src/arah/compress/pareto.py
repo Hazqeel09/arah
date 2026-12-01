@@ -41,7 +41,7 @@ from __future__ import annotations
 import inspect
 import math
 import random
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from types import MappingProxyType
@@ -148,6 +148,7 @@ _ROW_KEYS = frozenset(
         "eckart_young_label",
         "latency_ms",
         "method_class",
+        "shape",
     }
 )
 _TABLE_KEYS = frozenset({"format", "donor_digest", "rows", "digest"})
@@ -222,6 +223,49 @@ def _norm_zero(v: float) -> float:
     return 0.0 if v == 0.0 else v
 
 
+def _safe_fsum(vals: Iterable[float], what: str) -> float:
+    try:
+        total = math.fsum(vals)
+    except OverflowError:
+        raise _err(f"{what} overflows float64", code="compress.overflow") from None
+    if not math.isfinite(total):
+        raise _err(f"{what} overflows float64", code="compress.overflow")
+    return _norm_zero(total)
+
+
+def _check_finite_result(val: float, what: str) -> float:
+    if not math.isfinite(val):
+        raise _err(f"{what} overflows float64", code="compress.overflow")
+    return val
+
+
+def _safe_float_int(n: int, what: str) -> float:
+    try:
+        val = float(n)
+    except OverflowError:
+        raise _err(f"{what} overflows float64", code="compress.overflow") from None
+    if not math.isfinite(val):
+        raise _err(f"{what} overflows float64", code="compress.overflow")
+    return val
+
+
+def _check_tensor_name(v: object, what: str, *, strict_json: bool = False) -> str:
+    """Validate a donor tensor name or module prefix (allows ``""``; forbids NUL / surrogates)."""
+    if type(v) is not str or "\x00" in v:
+        msg = f"{what} must be a string without NUL bytes, got {v!r}"
+        if strict_json:
+            raise CanonicalFormError(msg, code="compress.pareto")
+        raise _err(msg, path=what)
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        msg = f"{what} contains a lone surrogate; must be valid UTF-8"
+        if strict_json:
+            raise CanonicalFormError(msg, code="compress.pareto") from None
+        raise _err(msg, path=what) from None
+    return v
+
+
 def _check_nonempty_str(v: object, what: str, *, strict_json: bool = False) -> str:
     if type(v) is not str or not v or "\x00" in v:
         msg = f"{what} must be a non-empty string without NUL bytes, got {v!r}"
@@ -236,6 +280,26 @@ def _check_nonempty_str(v: object, what: str, *, strict_json: bool = False) -> s
             raise CanonicalFormError(msg, code="compress.pareto") from None
         raise _err(msg, path=what) from None
     return v
+
+
+def _check_opt_shape(v: object, what: str, *, strict_json: bool = False) -> tuple[int, ...] | None:
+    if v is None:
+        return None
+    if strict_json:
+        if type(v) is not list:
+            raise CanonicalFormError(
+                f"{what} must be a JSON list of non-negative ints or null, got {v!r}",
+                code="compress.pareto",
+            )
+    elif isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
+        raise _err(
+            f"{what} must be a sequence of non-negative ints or None, got {v!r}",
+            path=what,
+        )
+    dims: list[int] = []
+    for idx, dim in enumerate(v):
+        dims.append(_check_nonneg_int(dim, f"{what}[{idx}]", strict_json=strict_json))
+    return tuple(dims)
 
 
 def _check_hex64(v: object, what: str, *, strict_json: bool = False) -> str:
@@ -285,18 +349,17 @@ def _check_finite_float(
         if strict_json:
             raise CanonicalFormError(msg, code="compress.pareto")
         raise _err(msg, path=what)
-    if nonneg:
-        if val < 0.0:
-            msg = f"{what} must be >= 0.0, got {v!r}"
-            if strict_json:
-                raise CanonicalFormError(msg, code="compress.pareto")
-            raise _err(msg, path=what)
-        if val == 0.0 and math.copysign(1.0, val) < 0.0:
-            if strict_json:
-                raise CanonicalFormError(
-                    f"{what} cannot be negative zero (-0.0)", code="compress.pareto"
-                )
-            val = 0.0
+    if val == 0.0 and math.copysign(1.0, val) < 0.0:
+        if strict_json:
+            raise CanonicalFormError(
+                f"{what} cannot be negative zero (-0.0)", code="compress.pareto"
+            )
+        val = 0.0
+    if nonneg and val < 0.0:
+        msg = f"{what} must be >= 0.0, got {v!r}"
+        if strict_json:
+            raise CanonicalFormError(msg, code="compress.pareto")
+        raise _err(msg, path=what)
     return val
 
 
@@ -373,9 +436,10 @@ class CandidateRow:
     eckart_young_label: str | None = None
     latency_ms: float | None = None
     method_class: MethodClass = "closed_form"
+    shape: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
-        name = _check_nonempty_str(self.name, "CandidateRow.name")
+        name = _check_tensor_name(self.name, "CandidateRow.name")
         fmt = _check_format(self.fmt)
         nbytes = _check_nonneg_int(self.bytes, "CandidateRow.bytes")
         if not isinstance(self.rel_fro_sq, Dyadic) or self.rel_fro_sq < _ZERO:
@@ -407,12 +471,14 @@ class CandidateRow:
                 f"CandidateRow.method_class must be one of {sorted(_METHOD_CLASSES)}, got {mc!r}",
                 path="CandidateRow.method_class",
             )
+        shape = _check_opt_shape(self.shape, "CandidateRow.shape")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "fmt", fmt)
         object.__setattr__(self, "bytes", nbytes)
         object.__setattr__(self, "eckart_young_floor", ey)
         object.__setattr__(self, "eckart_young_label", ey_label)
         object.__setattr__(self, "latency_ms", lat)
+        object.__setattr__(self, "shape", shape)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -424,6 +490,7 @@ class CandidateRow:
             "eckart_young_label": self.eckart_young_label,
             "latency_ms": self.latency_ms,
             "method_class": self.method_class,
+            "shape": None if self.shape is None else list(self.shape),
         }
 
     @classmethod
@@ -434,7 +501,7 @@ class CandidateRow:
                 f"CandidateRow JSON requires exact keys {sorted(_ROW_KEYS)}, got {d!r:.200}",
                 code="compress.pareto",
             )
-        name = _check_nonempty_str(d["name"], "CandidateRow.name", strict_json=True)
+        name = _check_tensor_name(d["name"], "CandidateRow.name", strict_json=True)
         fmt = format_from_json(d["fmt"])
         nbytes = _check_nonneg_int(d["bytes"], "CandidateRow.bytes", strict_json=True)
         rel = Dyadic.from_json(d["rel_fro_sq"])
@@ -466,6 +533,7 @@ class CandidateRow:
                 f"CandidateRow.method_class must be one of {sorted(_METHOD_CLASSES)}, got {mc!r}",
                 code="compress.pareto",
             )
+        shape = _check_opt_shape(d["shape"], "CandidateRow.shape", strict_json=True)
         return cls(
             name=name,
             fmt=fmt,
@@ -475,6 +543,7 @@ class CandidateRow:
             eckart_young_label=ey_label,
             latency_ms=lat,
             method_class=mc,  # type: ignore[arg-type]
+            shape=shape,
         )
 
 
@@ -506,6 +575,7 @@ class CandidateTable:
             )
         checked: list[CandidateRow] = []
         seen_pairs: set[tuple[str, str]] = set()
+        seen_shapes: dict[str, tuple[int, ...] | None] = {}
         lat_present: bool | None = None
         for idx, row in enumerate(self.rows):
             if not isinstance(row, CandidateRow):
@@ -520,6 +590,15 @@ class CandidateTable:
                     path=row.name,
                 )
             seen_pairs.add(key)
+            if row.name in seen_shapes:
+                if seen_shapes[row.name] != row.shape:
+                    raise _err(
+                        f"CandidateTable has inconsistent shapes for tensor {row.name!r}: "
+                        f"{seen_shapes[row.name]!r} vs {row.shape!r}",
+                        path=row.name,
+                    )
+            else:
+                seen_shapes[row.name] = row.shape
             has_lat = row.latency_ms is not None
             if lat_present is None:
                 lat_present = has_lat
@@ -671,13 +750,22 @@ def _pack_lowrank_from_svd(
     return PackedTensors({"u": u_f, "v": v_f})
 
 
-def _eckart_young_floor(s_sq: Sequence[float], total_s_sq: float, rank: int) -> float:
-    """Approximate Eckart--Young relative Frobenius floor ``sqrt(sum_{i>=r} s_i^2) / ||W||_F``."""
-    if total_s_sq == 0.0 or rank >= len(s_sq):
+def _eckart_young_floor(
+    s_vals: Sequence[float],
+    s_max: float,
+    total_scaled_sq: float,
+    rank: int,
+) -> float:
+    """Scale-invariant approximate Eckart--Young relative Frobenius floor."""
+    if s_max <= 0.0 or total_scaled_sq <= 0.0 or rank >= len(s_vals):
         return 0.0
-    tail_sq = math.fsum(s_sq[rank:])
-    ratio = max(0.0, min(1.0, tail_sq / total_s_sq))
-    return _norm_zero(math.sqrt(ratio))
+    tail = s_vals[rank:]
+    t_max = max(tail)
+    if t_max <= 0.0:
+        return 0.0
+    tail_scaled_sq = math.fsum((s / t_max) ** 2 for s in tail)
+    ratio = (t_max / s_max) * math.sqrt(tail_scaled_sq / total_scaled_sq)
+    return _norm_zero(max(0.0, min(1.0, ratio)))
 
 
 def candidate_table(
@@ -778,6 +866,7 @@ def candidate_table(
                         eckart_young_label=None,
                         latency_ms=lat,
                         method_class=existing.method_class,
+                        shape=tuple(info.shape),
                     )
                 )
                 continue
@@ -832,8 +921,9 @@ def candidate_table(
                     ref_fro_sq = _ZERO
 
                 lowrank_fmts = [f for f in applicable if isinstance(f, LowRank)]
-                s_sq_list: list[float] = []
-                total_s_sq = 0.0
+                s_vals: list[float] = []
+                s_max = 0.0
+                total_scaled_sq = 0.0
                 if lowrank_fmts:
                     w64 = w_view.detach().to(
                         "cpu", dtype=torch.float64, copy=True, memory_format=torch.contiguous_format
@@ -857,9 +947,14 @@ def candidate_table(
                             code="compress.overflow",
                             path=name,
                         )
-                    s_sq_list = (s_svd * s_svd).tolist()
-                    total_s_sq = math.fsum(s_sq_list)
+                    if s_svd.numel() > 0:
+                        s_max = float(s_svd[0].item())
+                    if s_max > 0.0:
+                        scaled = s_svd / s_max
+                        s_vals = s_svd.tolist()
+                        total_scaled_sq = math.fsum((scaled * scaled).tolist())
 
+                row_shape = tuple(info.shape)
                 for fmt in applicable:
                     nbytes = bytes_of(fmt, spec)
                     lat = _eval_latency(latency_fn, name, fmt, info)
@@ -870,7 +965,7 @@ def candidate_table(
                         packed = _pack_lowrank_from_svd(fmt, u_svd, s_svd, vh_svd)
                         err = exact_error(w_view, fmt, packed)
                         rel_sq = _exact_rel_fro_sq(err.norms.fro_sq, ref_fro_sq)
-                        ey_floor = _eckart_young_floor(s_sq_list, total_s_sq, fmt.rank)
+                        ey_floor = _eckart_young_floor(s_vals, s_max, total_scaled_sq, fmt.rank)
                         rows.append(
                             CandidateRow(
                                 name=name,
@@ -881,6 +976,7 @@ def candidate_table(
                                 eckart_young_label=_APPROX_LABEL,
                                 latency_ms=lat,
                                 method_class=fmt.method_class,
+                                shape=row_shape,
                             )
                         )
                         packed = None
@@ -898,6 +994,7 @@ def candidate_table(
                                 eckart_young_label=None,
                                 latency_ms=lat,
                                 method_class=fmt.method_class,
+                                shape=row_shape,
                             )
                         )
                         packed = None
@@ -956,7 +1053,7 @@ class Allocation:
             )
         clean: dict[str, TensorFormat] = {}
         for k, v in sorted(self.assignments.items()):
-            name = _check_nonempty_str(k, "Allocation.assignments key")
+            name = _check_tensor_name(k, "Allocation.assignments key")
             clean[name] = _check_format(v)
         nbytes = _check_nonneg_int(self.total_bytes, "Allocation.total_bytes")
         if not isinstance(self.total_weighted_error, Dyadic) or self.total_weighted_error < _ZERO:
@@ -1037,9 +1134,9 @@ class Allocation:
                 code="compress.pareto",
             )
         assignments = {
-            _check_nonempty_str(
-                k, "Allocation.assignments key", strict_json=True
-            ): format_from_json(v)
+            _check_tensor_name(k, "Allocation.assignments key", strict_json=True): format_from_json(
+                v
+            )
             for k, v in raw_asgn.items()
         }
         nbytes = _check_nonneg_int(d["total_bytes"], "Allocation.total_bytes", strict_json=True)
@@ -1119,11 +1216,11 @@ def _hv_2d(pts: Sequence[tuple[float, float]], ref: tuple[float, float]) -> floa
     n = len(front)
     for i, (x, y) in enumerate(front):
         x_next = front[i + 1][0] if i + 1 < n else rx
-        w = x_next - x
-        h = ry - y
+        w = _check_finite_result(x_next - x, "hypervolume width")
+        h = _check_finite_result(ry - y, "hypervolume height")
         if w > 0.0 and h > 0.0:
-            areas.append(w * h)
-    return _norm_zero(math.fsum(areas))
+            areas.append(_check_finite_result(w * h, "hypervolume area"))
+    return _safe_fsum(areas, "hypervolume")
 
 
 def _hv_3d(pts: Sequence[tuple[float, float, float]], ref: tuple[float, float, float]) -> float:
@@ -1143,13 +1240,13 @@ def _hv_3d(pts: Sequence[tuple[float, float, float]], ref: tuple[float, float, f
             active_2d.append((clipped[i][0], clipped[i][1]))
             i += 1
         z_next = clipped[i][2] if i < n else rz
-        dz = z_next - z_cur
+        dz = _check_finite_result(z_next - z_cur, "hypervolume slab thickness")
         if dz > 0.0:
             active_2d = _pareto_filter_2d(active_2d)
             area = _hv_2d(active_2d, (rx, ry))
             if area > 0.0:
-                slabs.append(area * dz)
-    return _norm_zero(math.fsum(slabs))
+                slabs.append(_check_finite_result(area * dz, "hypervolume slab volume"))
+    return _safe_fsum(slabs, "hypervolume")
 
 
 def hypervolume(
@@ -1184,16 +1281,15 @@ def hypervolume(
                 path="points",
             )
         for a in allocs:
-            err_f = a.total_weighted_error.round_nearest()
-            if not math.isfinite(err_f):
-                raise _err(
-                    "Allocation total_weighted_error overflows float64", code="compress.overflow"
-                )
+            err_f = _check_finite_result(
+                a.total_weighted_error.round_nearest(), "Allocation total_weighted_error"
+            )
+            bytes_f = _safe_float_int(a.total_bytes, "Allocation total_bytes")
             if has_lat:
                 assert a.total_latency_ms is not None
-                coords.append((float(a.total_bytes), err_f, a.total_latency_ms))
+                coords.append((bytes_f, err_f, a.total_latency_ms))
             else:
-                coords.append((float(a.total_bytes), err_f))
+                coords.append((bytes_f, err_f))
     else:
         dim: int | None = None
         for idx, p in enumerate(points):
@@ -1225,9 +1321,9 @@ def hypervolume(
         for j in range(d):
             vals = [c[j] for c in coords]
             lo, hi = min(vals), max(vals)
-            span = hi - lo
+            span = _check_finite_result(hi - lo, "hypervolume coordinate span")
             margin = 0.1 * span if span > 0.0 else (0.1 * abs(hi) if hi != 0.0 else 1.0)
-            ref_list.append(hi + margin)
+            ref_list.append(_check_finite_result(hi + margin, "hypervolume reference coordinate"))
         ref = tuple(ref_list)
     else:
         if isinstance(reference, (str, bytes)) or not isinstance(reference, Sequence):
@@ -1296,7 +1392,7 @@ def _resolve_weights(
 
     clean_w: dict[str, Dyadic] = {}
     for k, v in weights.items():
-        key = _check_nonempty_str(k, "weights key")
+        key = _check_tensor_name(k, "weights key")
         wf = _check_finite_float(v, f"weights[{key!r}]", nonneg=True)
         clean_w[key] = Dyadic.from_float(wf)
 
@@ -1307,7 +1403,8 @@ def _resolve_weights(
             per_tensor[name] = clean_w[name]
             matched_keys.add(name)
             continue
-        # Fall back to longest dotted module prefix (supports module_sensitivity dicts directly).
+        # Fall back to longest dotted module prefix, then root "" prefix
+        # (supports module_sensitivity dicts directly, including top-level tensors).
         best_prefix: str | None = None
         cur = name
         while "." in cur:
@@ -1315,6 +1412,8 @@ def _resolve_weights(
             if cur in clean_w:
                 best_prefix = cur
                 break
+        if best_prefix is None and "" in clean_w:
+            best_prefix = ""
         if best_prefix is not None:
             per_tensor[name] = clean_w[best_prefix]
             matched_keys.add(best_prefix)
@@ -1406,7 +1505,9 @@ def _build_allocation(
         total_err = total_err + opt.w_err
     total_lat: float | None = None
     if has_latency:
-        total_lat = _norm_zero(math.fsum(opt.latency_ms or 0.0 for opt in chosen))
+        total_lat = _safe_fsum(
+            (opt.latency_ms or 0.0 for opt in chosen), "Allocation total_latency_ms"
+        )
     return Allocation(
         assignments=assignments,
         total_bytes=total_bytes,
@@ -1528,13 +1629,28 @@ def _exact_pareto_dp(
             o = opts[0]
             olat = o.latency_ms or 0.0
             states_3d = [
-                (b + o.bytes, e + o.w_err, lat + olat, (*ch, 0)) for b, e, lat, ch in states_3d
+                (
+                    b + o.bytes,
+                    e + o.w_err,
+                    _check_finite_result(lat + olat, "frontier total latency_ms"),
+                    (*ch, 0),
+                )
+                for b, e, lat, ch in states_3d
             ]
             continue
         cand_3d: list[tuple[int, Dyadic, float, tuple[int, ...]]] = []
         for b, e, lat, ch in states_3d:
             for k, o in enumerate(opts):
-                cand_3d.append((b + o.bytes, e + o.w_err, lat + (o.latency_ms or 0.0), (*ch, k)))
+                cand_3d.append(
+                    (
+                        b + o.bytes,
+                        e + o.w_err,
+                        _check_finite_result(
+                            lat + (o.latency_ms or 0.0), "frontier total latency_ms"
+                        ),
+                        (*ch, k),
+                    )
+                )
         cand_3d.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
         pruned_3d: list[tuple[int, Dyadic, float, tuple[int, ...]]] = []
         for s3 in cand_3d:
@@ -1573,23 +1689,30 @@ def _chebyshev_allocations(
     for opts in per_tensor_opts:
         e_min_d = e_min_d + min(o.w_err for o in opts)
         e_max_d = e_max_d + max(o.w_err for o in opts)
-    e_min = e_min_d.round_nearest()
-    e_max = e_max_d.round_nearest()
-    b_span = float(max(b_max - b_min, 1))
-    e_span = max(e_max - e_min, 1e-18)
+    e_min = _check_finite_result(e_min_d.round_nearest(), "frontier min weighted error")
+    e_max = _check_finite_result(e_max_d.round_nearest(), "frontier max weighted error")
+    b_span = _safe_float_int(max(b_max - b_min, 1), "frontier byte span")
+    e_span = max(_check_finite_result(e_max - e_min, "frontier error span"), 1e-18)
 
     if has_latency:
-        l_min = math.fsum(min(o.latency_ms or 0.0 for o in opts) for opts in per_tensor_opts)
-        l_max = math.fsum(max(o.latency_ms or 0.0 for o in opts) for opts in per_tensor_opts)
-        l_span = max(l_max - l_min, 1e-18)
+        l_min = _safe_fsum(
+            (min(o.latency_ms or 0.0 for o in opts) for opts in per_tensor_opts),
+            "frontier min latency_ms",
+        )
+        l_max = _safe_fsum(
+            (max(o.latency_ms or 0.0 for o in opts) for opts in per_tensor_opts),
+            "frontier max latency_ms",
+        )
+        l_span = max(_check_finite_result(l_max - l_min, "frontier latency span"), 1e-18)
     else:
         l_min, l_span = 0.0, 1.0
 
     def norm_of_vals(b: int, e: float, lat: float) -> tuple[float, ...]:
-        nb = (b - b_min) / b_span
-        ne = (e - e_min) / e_span
+        nb = _safe_float_int(b - b_min, "frontier byte delta") / b_span
+        ne = _check_finite_result((e - e_min) / e_span, "frontier normalized error")
         if has_latency:
-            return (nb, ne, (lat - l_min) / l_span)
+            nl = _check_finite_result((lat - l_min) / l_span, "frontier normalized latency")
+            return (nb, ne, nl)
         return (nb, ne)
 
     # 1. Exact Pareto-pruned DP when tractable: finds every non-convex Pareto point exactly!
@@ -1605,8 +1728,12 @@ def _chebyshev_allocations(
         for ch in exact_choices:
             chosen = [per_tensor_opts[i][ch[i]] for i in range(n_tensors)]
             b = sum(o.bytes for o in chosen)
-            e = math.fsum(o.w_err_f for o in chosen)
-            lat = math.fsum(o.latency_ms or 0.0 for o in chosen) if has_latency else 0.0
+            e = _safe_fsum((o.w_err_f for o in chosen), "frontier total weighted error")
+            lat = (
+                _safe_fsum((o.latency_ms or 0.0 for o in chosen), "frontier total latency_ms")
+                if has_latency
+                else 0.0
+            )
             scored_pool.append((norm_of_vals(b, e, lat), ch))
 
         selected_choices: set[tuple[int, ...]] = set()
@@ -1659,9 +1786,15 @@ def _chebyshev_allocations(
 
     def eval_vec(vec: Sequence[int]) -> tuple[int, float, float]:
         b = sum(per_tensor_opts[i][vec[i]].bytes for i in range(n_tensors))
-        e = math.fsum(per_tensor_opts[i][vec[i]].w_err_f for i in range(n_tensors))
+        e = _safe_fsum(
+            (per_tensor_opts[i][vec[i]].w_err_f for i in range(n_tensors)),
+            "frontier total weighted error",
+        )
         lat = (
-            math.fsum(per_tensor_opts[i][vec[i]].latency_ms or 0.0 for i in range(n_tensors))
+            _safe_fsum(
+                (per_tensor_opts[i][vec[i]].latency_ms or 0.0 for i in range(n_tensors)),
+                "frontier total latency_ms",
+            )
             if has_latency
             else 0.0
         )
@@ -1687,27 +1820,77 @@ def _chebyshev_allocations(
                 old_k = vec_mut[i]
                 old_o = opts[old_k]
                 base_b = cur_b - old_o.bytes
-                base_e = cur_e - old_o.w_err_f
-                base_l = cur_l - (old_o.latency_ms or 0.0) if has_latency else 0.0
+                if old_o.w_err_f > 0.5 * cur_e:
+                    base_e = _safe_fsum(
+                        (
+                            per_tensor_opts[j][vec_mut[j]].w_err_f
+                            for j in range(n_tensors)
+                            if j != i
+                        ),
+                        "frontier total weighted error",
+                    )
+                else:
+                    base_e = max(0.0, cur_e - old_o.w_err_f)
+                if has_latency:
+                    old_lat = old_o.latency_ms or 0.0
+                    if old_lat > 0.5 * cur_l:
+                        base_l = _safe_fsum(
+                            (
+                                per_tensor_opts[j][vec_mut[j]].latency_ms or 0.0
+                                for j in range(n_tensors)
+                                if j != i
+                            ),
+                            "frontier total latency_ms",
+                        )
+                    else:
+                        base_l = max(0.0, cur_l - old_lat)
+                else:
+                    base_l = 0.0
                 best_k = old_k
                 best_s = cur_score
-                best_vals = (cur_b, cur_e, cur_l)
+                best_b = cur_b
                 for k, o in enumerate(opts):
                     if k == old_k:
                         continue
                     nb = base_b + o.bytes
-                    ne = base_e + o.w_err_f
-                    nl = base_l + (o.latency_ms or 0.0) if has_latency else 0.0
+                    ne = _check_finite_result(base_e + o.w_err_f, "frontier total weighted error")
+                    nl = (
+                        _check_finite_result(
+                            base_l + (o.latency_ms or 0.0), "frontier total latency_ms"
+                        )
+                        if has_latency
+                        else 0.0
+                    )
                     sc = _chebyshev_score(norm_of_vals(nb, ne, nl), w)
                     if sc + 1e-15 < best_s:
                         best_s = sc
                         best_k = k
-                        best_vals = (nb, ne, nl)
+                        best_b = nb
                 if best_k != old_k:
                     vec_mut[i] = best_k
-                    cur_b, cur_e, cur_l = best_vals
-                    cur_score = best_s
-                    improved = True
+                    # Recompute exact totals via math.fsum to eliminate subtraction drift.
+                    new_e = _safe_fsum(
+                        (per_tensor_opts[j][vec_mut[j]].w_err_f for j in range(n_tensors)),
+                        "frontier total weighted error",
+                    )
+                    new_l = (
+                        _safe_fsum(
+                            (
+                                per_tensor_opts[j][vec_mut[j]].latency_ms or 0.0
+                                for j in range(n_tensors)
+                            ),
+                            "frontier total latency_ms",
+                        )
+                        if has_latency
+                        else 0.0
+                    )
+                    new_score = _chebyshev_score(norm_of_vals(best_b, new_e, new_l), w)
+                    if new_score + 1e-15 < cur_score:
+                        cur_b, cur_e, cur_l = best_b, new_e, new_l
+                        cur_score = new_score
+                        improved = True
+                    else:
+                        vec_mut[i] = old_k
             if not improved:
                 break
         alloc = _build_allocation(
@@ -1758,11 +1941,6 @@ def _strict_pareto_allocations(
                 b.total_bytes <= a.total_bytes
                 and b.total_weighted_error <= a.total_weighted_error
                 and blat <= alat
-                and (
-                    b.total_bytes < a.total_bytes
-                    or b.total_weighted_error < a.total_weighted_error
-                    or blat < alat
-                )
             ):
                 dominated = True
                 break
@@ -1781,15 +1959,21 @@ def _select_by_hypervolume(
     dim = 3 if has_latency else 2
     raw_coords: list[tuple[float, ...]] = []
     for a in pareto:
-        ef = a.total_weighted_error.round_nearest()
+        ef = _check_finite_result(
+            a.total_weighted_error.round_nearest(), "Allocation total_weighted_error"
+        )
+        bf = _safe_float_int(a.total_bytes, "Allocation total_bytes")
         if has_latency:
-            raw_coords.append((float(a.total_bytes), ef, a.total_latency_ms or 0.0))
+            raw_coords.append((bf, ef, a.total_latency_ms or 0.0))
         else:
-            raw_coords.append((float(a.total_bytes), ef))
+            raw_coords.append((bf, ef))
 
     mins = [min(c[j] for c in raw_coords) for j in range(dim)]
     maxs = [max(c[j] for c in raw_coords) for j in range(dim)]
-    spans = [max(maxs[j] - mins[j], 1e-18) for j in range(dim)]
+    spans = [
+        max(_check_finite_result(maxs[j] - mins[j], "frontier objective span"), 1e-18)
+        for j in range(dim)
+    ]
     norm = [tuple((c[j] - mins[j]) / spans[j] for j in range(dim)) for c in raw_coords]
     ref = (1.1, 1.1, 1.1) if has_latency else (1.1, 1.1)
 
@@ -1877,23 +2061,59 @@ def _replica_allocation(
             if alias is not None:
                 chosen.append(alias)
                 continue
-            int8_ch = next(
-                (o for o in opts if isinstance(o.row.fmt, Int8Channel) and o.row.fmt.axis == 0),
-                None,
-            ) or next((o for o in opts if isinstance(o.row.fmt, Int8Channel)), None)
+            int8_ch = (
+                next(
+                    (
+                        o
+                        for o in opts
+                        if isinstance(o.row.fmt, Int8Channel)
+                        and o.row.fmt.axis == 0
+                        and o.row.fmt.scale_dtype == "float16"
+                        and o.row.fmt.compute_dtype is None
+                    ),
+                    None,
+                )
+                or next(
+                    (o for o in opts if isinstance(o.row.fmt, Int8Channel) and o.row.fmt.axis == 0),
+                    None,
+                )
+                or next((o for o in opts if isinstance(o.row.fmt, Int8Channel)), None)
+            )
             cast_f16 = next(
+                (
+                    o
+                    for o in opts
+                    if isinstance(o.row.fmt, Cast)
+                    and o.row.fmt.dtype == "float16"
+                    and o.row.fmt.compute_dtype is None
+                ),
+                None,
+            ) or next(
                 (o for o in opts if isinstance(o.row.fmt, Cast) and o.row.fmt.dtype == "float16"),
                 None,
             )
-            keep = next((o for o in opts if isinstance(o.row.fmt, Keep)), None)
+            keep = next(
+                (
+                    o
+                    for o in opts
+                    if isinstance(o.row.fmt, Keep) and o.row.fmt.compute_dtype is None
+                ),
+                None,
+            ) or next((o for o in opts if isinstance(o.row.fmt, Keep)), None)
 
-            if int8_ch is not None and (
-                int8_ch.bytes >= 16384 or (cast_f16 is None and keep is None)
-            ):
+            shape = opts[0].row.shape
+            if shape is not None:
+                # Exact CompressionPlan.baseline_replica rule: 2-D float with numel >= 16384.
+                wants_int8 = len(shape) == 2 and math.prod(shape) >= 16384
+            else:
+                # Synthetic CandidateTable without shape metadata: use packed-bytes heuristic.
+                wants_int8 = int8_ch is not None and int8_ch.bytes >= 16384
+
+            if wants_int8 and int8_ch is not None:
                 chosen.append(int8_ch)
             elif cast_f16 is not None:
                 chosen.append(cast_f16)
-            elif int8_ch is not None:
+            elif int8_ch is not None and (keep is None or wants_int8):
                 chosen.append(int8_ch)
             elif keep is not None:
                 chosen.append(keep)
@@ -2124,7 +2344,7 @@ def random_allocation(
     for n in names:
         total_err = total_err + chosen_rows[n].rel_fro_sq
     total_lat = (
-        _norm_zero(math.fsum(chosen_rows[n].latency_ms or 0.0 for n in names))
+        _safe_fsum((chosen_rows[n].latency_ms or 0.0 for n in names), "Allocation total_latency_ms")
         if has_latency
         else None
     )
@@ -2173,7 +2393,9 @@ class ArmOutcome:
         clean_eval: dict[str, float] = {}
         for k, v in sorted(self.fidelity_eval_by_cluster.items()):
             ck = _check_nonempty_str(k, "ArmOutcome cluster key")
-            clean_eval[ck] = _check_finite_float(v, f"ArmOutcome.fidelity_eval_by_cluster[{ck!r}]")
+            clean_eval[ck] = _norm_zero(
+                _check_finite_float(v, f"ArmOutcome.fidelity_eval_by_cluster[{ck!r}]")
+            )
         fwds = _check_nonneg_int(self.forwards_used, "ArmOutcome.forwards_used")
         if type(self.label) is not str or self.label != _FIDELITY_LABEL:
             raise _err(
@@ -2193,7 +2415,7 @@ class ArmOutcome:
     def fidelity_eval(self) -> float:
         """Mean evaluation fidelity across all recorded clusters."""
         vals = list(self.fidelity_eval_by_cluster.values())
-        return _norm_zero(math.fsum(vals) / len(vals))
+        return _norm_zero(_safe_fsum(vals, "ArmOutcome.fidelity_eval") / len(vals))
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -2276,7 +2498,7 @@ def _eval_metric_scalar(
         vals = [
             _check_finite_float(v, f"metric({ref.name!r})[{k!r}]") for k, v in sorted(raw.items())
         ]
-        return _norm_zero(math.fsum(vals) / len(vals))
+        return _norm_zero(_safe_fsum(vals, f"metric({ref.name!r})") / len(vals))
     return _norm_zero(_check_finite_float(raw, f"metric({ref.name!r})"))
 
 
@@ -2388,18 +2610,60 @@ def measure(
             f"ledger must be an ExposureLedger or None, got {type(ledger).__name__}",
             path="ledger",
         )
+    if candidates is not None and (type(candidates) is not int or candidates < 1):
+        raise RoleError(
+            f"candidates must be a positive int (not bool), got {candidates!r}",
+            code="role.query",
+            path="candidates",
+        )
+    if decision is not None:
+        if type(decision) is not str or not decision or "\x00" in decision:
+            raise RoleError(
+                f"decision must be a non-empty str without NUL bytes, got {decision!r}",
+                code="role.query",
+                path="decision",
+            )
+        try:
+            decision.encode("utf-8")
+        except UnicodeEncodeError:
+            raise RoleError(
+                "decision contains a lone surrogate; must be valid UTF-8",
+                code="role.query",
+                path="decision",
+            ) from None
+        decision_id = decision
+    else:
+        decision_id = f"pareto.measure:{arm_name}"
 
     if item_ids is not None:
         check_roles(probe_sel, probe_eval, item_ids=item_ids)
-    elif ledger is not None:
-        # If both panels are registered in the ledger, verify item-level disjointness too.
-        sel_ids = ledger._panel(probe_sel)
-        if probe_eval.name in ledger._panels:
-            eval_ids = ledger._panel(probe_eval)
+    if ledger is not None:
+        # Validate panel registration and item-level disjointness under ledger._lock
+        # BEFORE invoking build() or metric(), so invalid/unregistered panels burn 0 forwards.
+        with ledger._lock:
+            sel_ids = ledger._panel(probe_sel)
+            eval_ids: frozenset[str] | None = None
+            if probe_eval.name in ledger._panels:
+                eval_ids = ledger._panel(probe_eval)
+            sealed_overlap: list[str] = []
+            if probe_sel.n > 0:
+                sealed_overlap = sorted(
+                    pname
+                    for pname, (pref, pits) in ledger._panels.items()
+                    if pref.role in ("evaluation", "holdout") and not pits.isdisjoint(sel_ids)
+                )
+        if eval_ids is not None:
             check_roles(
                 probe_sel,
                 probe_eval,
                 item_ids={probe_sel.name: sel_ids, probe_eval.name: eval_ids},
+            )
+        if sealed_overlap:
+            raise RoleError(
+                f"selection decision {decision_id!r} would read items of sealed "
+                f"evaluation/holdout panel(s) {', '.join(map(repr, sealed_overlap))}",
+                code="role.sealed",
+                path="probe_sel",
             )
 
     try:
@@ -2426,7 +2690,7 @@ def measure(
         if ledger is not None and probe_sel.n > 0:
             ledger.query(
                 probe_sel,
-                decision=decision or f"pareto.measure:{arm_name}",
+                decision=decision_id,
                 n_items=probe_sel.n,
                 kind="selection",
                 candidates=candidates,
@@ -2535,12 +2799,19 @@ class FormatSelection:
         ):
             raise _err("FormatSelection.arms must be a non-empty tuple of ArmOutcome", path="arms")
         arms_t = tuple(self.arms)
+        seen_names: set[str] = set()
         for idx, arm in enumerate(arms_t):
             if not isinstance(arm, ArmOutcome):
                 raise _err(
                     f"FormatSelection.arms[{idx}] must be an ArmOutcome, got {type(arm).__name__}",
                     path=f"arms[{idx}]",
                 )
+            if arm.name in seen_names:
+                raise _err(
+                    f"FormatSelection.arms contains duplicate arm name {arm.name!r}",
+                    path="arms",
+                )
+            seen_names.add(arm.name)
         if not isinstance(self.oracle_arm, ArmOutcome):
             raise _err("FormatSelection.oracle_arm must be an ArmOutcome", path="oracle_arm")
         if not isinstance(self.random_arm, ArmOutcome):
@@ -2852,18 +3123,18 @@ class FormatSelection:
 
 def _arms_hypervolume(arms: Sequence[ArmOutcome]) -> float:
     """Scale-invariant normalized hypervolume over ``(bytes, eval_loss[, latency])``."""
-    b_vals = [float(a.bytes) for a in arms]
+    b_vals = [_safe_float_int(a.bytes, "ArmOutcome.bytes") for a in arms]
     f_vals = [a.fidelity_eval for a in arms]
     b_min, b_max = min(b_vals), max(b_vals)
     f_min, f_max = min(f_vals), max(f_vals)
-    b_span = max(b_max - b_min, 1.0)
-    f_span = max(f_max - f_min, 1e-18)
+    b_span = max(_check_finite_result(b_max - b_min, "arms byte span"), 1.0)
+    f_span = max(_check_finite_result(f_max - f_min, "arms fidelity span"), 1e-18)
 
     has_lat = all(a.latency_ms is not None for a in arms)
     if has_lat:
         l_vals = [a.latency_ms if a.latency_ms is not None else 0.0 for a in arms]
         l_min, l_max = min(l_vals), max(l_vals)
-        l_span = max(l_max - l_min, 1e-18)
+        l_span = max(_check_finite_result(l_max - l_min, "arms latency span"), 1e-18)
         pts3 = [
             ((b - b_min) / b_span, (f_max - f) / f_span, (lat - l_min) / l_span)
             for b, f, lat in zip(b_vals, f_vals, l_vals, strict=True)
@@ -2892,16 +3163,31 @@ def select(
 ) -> FormatSelection:
     """Select an arm using ``fidelity_sel`` only and compute outcome-capture diagnostics.
 
-    * Applies ``rule`` strictly to ``fidelity_sel`` (mutating evaluation clusters never
-      changes ``picked``).
-    * Falls back to ``replica`` when no frontier point dominates replica beyond
-      ``noise_units``, recording ``fell_back_to_replica=True``.
+    * Applies ``rule`` strictly to ``fidelity_sel`` and ``bytes`` (mutating evaluation
+      clusters never changes ``picked``).
+    * **Conservative certification semantics** for ``min_bytes_no_worse_than_replica``:
+      only non-random, non-replica candidate arms with ``arm.bytes <= replica.bytes`` are
+      considered. When ``noise_units > 0.0``, an arm is eligible only if it strictly beats
+      the replica by more than the noise band
+      (``arm.fidelity_sel - replica.fidelity_sel > noise_units``), avoiding inconclusive
+      picks within measurement noise. When ``noise_units == 0.0`` (noiseless), an arm is
+      eligible on strict Pareto dominance over the replica: either
+      ``arm.bytes < replica.bytes and arm.fidelity_sel >= replica.fidelity_sel`` (allowing
+      exact byte reduction at equal fidelity) or
+      ``arm.bytes == replica.bytes and arm.fidelity_sel > replica.fidelity_sel``. Among
+      eligible arms, picks minimum ``bytes`` (tie-breaking by highest ``fidelity_sel``,
+      then ``name``); if none is eligible, falls back to ``replica`` with
+      ``fell_back_to_replica=True``.
     * Computes ``capture_fraction = (picked - random) / (oracle - random)`` on evaluation
       clusters, deterministic cluster-bootstrap 95% CI, both Gaussian
       ``sigma * sqrt(2 * ln(K))`` and distribution-free ``sigma * sqrt(K - 1)``
       winner's-curse deflations (Amendments E & F), optional ``generator_solvable_rate`` and
       ``conditional_capture_fraction`` (Amendment I), normalized hypervolume, DoF ledger,
-      exposure label, ``config_digest``, and ``rule_hash``.
+      exposure label, ``config_digest``, and ``rule_hash``. When ``oracle_eval <= random_eval``
+      (no positive oracle-over-random gap to capture), ``capture_fraction``,
+      ``deflated_capture_gaussian``, ``deflated_capture_dist_free``, and ``capture_ci_95``
+      are ``None`` (and similarly ``conditional_capture_fraction`` is ``None`` when solvable
+      clusters have no positive oracle-over-random gap).
     """
     if isinstance(arms, (str, bytes)) or not isinstance(arms, Sequence) or not arms:
         raise _err("select() requires a non-empty sequence of ArmOutcome", path="arms")
@@ -2980,8 +3266,12 @@ def select(
     else:
         k_sel = len(candidates)
 
-    penalty_gauss = _norm_zero(sigma * math.sqrt(2.0 * math.log(k_sel)))
-    penalty_dist_free = _norm_zero(sigma * math.sqrt(k_sel - 1))
+    penalty_gauss = _norm_zero(
+        _check_finite_result(sigma * math.sqrt(2.0 * math.log(k_sel)), "Gaussian penalty")
+    )
+    penalty_dist_free = _norm_zero(
+        _check_finite_result(sigma * math.sqrt(k_sel - 1), "distribution-free penalty")
+    )
 
     # Evaluation-probe outcome capture.
     assert cluster_keys is not None
@@ -2993,38 +3283,67 @@ def select(
     random_eval = random_arm.fidelity_eval
     oracle_eval = oracle_arm.fidelity_eval
 
-    denom = oracle_eval - random_eval
-    if denom == 0.0:
+    denom = _check_finite_result(oracle_eval - random_eval, "oracle-over-random gap")
+    if denom <= 0.0:
         capture: float | None = None
         deflated_gauss: float | None = None
         deflated_df: float | None = None
+        ci_95: tuple[float, float] | None = None
     else:
-        capture = _norm_zero((picked_eval - random_eval) / denom)
-        deflated_gauss = _norm_zero(((picked_eval - penalty_gauss) - random_eval) / denom)
-        deflated_df = _norm_zero(((picked_eval - penalty_dist_free) - random_eval) / denom)
+        capture = _norm_zero(
+            _check_finite_result((picked_eval - random_eval) / denom, "capture_fraction")
+        )
+        deflated_gauss = _norm_zero(
+            _check_finite_result(
+                ((picked_eval - penalty_gauss) - random_eval) / denom,
+                "deflated_capture_gaussian",
+            )
+        )
+        deflated_df = _norm_zero(
+            _check_finite_result(
+                ((picked_eval - penalty_dist_free) - random_eval) / denom,
+                "deflated_capture_dist_free",
+            )
+        )
 
-    # Deterministic cluster bootstrap 95% CI (dedicated local RNG).
-    rng = random.Random(seed)
-    boot_vals: list[float] = []
-    for _ in range(n_boot):
-        sample = [clusters[rng.randrange(n_clusters)] for _ in range(n_clusters)]
-        p_b = math.fsum(picked.fidelity_eval_by_cluster[c] for c in sample) / n_clusters
-        r_b = math.fsum(random_arm.fidelity_eval_by_cluster[c] for c in sample) / n_clusters
-        o_b = max(
-            math.fsum(a.fidelity_eval_by_cluster[c] for c in sample) / n_clusters
-            for a in candidates
-        )
-        d_b = o_b - r_b
-        if d_b != 0.0:
-            boot_vals.append((p_b - r_b) / d_b)
-    if boot_vals:
-        boot_vals.sort()
-        ci_95: tuple[float, float] | None = (
-            _quantile(boot_vals, 0.025),
-            _quantile(boot_vals, 0.975),
-        )
-    else:
-        ci_95 = None
+        # Deterministic cluster bootstrap 95% CI (dedicated local RNG).
+        rng = random.Random(seed)
+        boot_vals: list[float] = []
+        for _ in range(n_boot):
+            sample = [clusters[rng.randrange(n_clusters)] for _ in range(n_clusters)]
+            p_b = (
+                _safe_fsum(
+                    (picked.fidelity_eval_by_cluster[c] for c in sample), "bootstrap picked eval"
+                )
+                / n_clusters
+            )
+            r_b = (
+                _safe_fsum(
+                    (random_arm.fidelity_eval_by_cluster[c] for c in sample),
+                    "bootstrap random eval",
+                )
+                / n_clusters
+            )
+            o_b = max(
+                _safe_fsum(
+                    (a.fidelity_eval_by_cluster[c] for c in sample), "bootstrap candidate eval"
+                )
+                / n_clusters
+                for a in candidates
+            )
+            d_b = _check_finite_result(o_b - r_b, "bootstrap oracle-over-random gap")
+            if d_b > 0.0:
+                boot_vals.append(
+                    _check_finite_result((p_b - r_b) / d_b, "bootstrap capture_fraction")
+                )
+        if boot_vals:
+            boot_vals.sort()
+            ci_95 = (
+                _quantile(boot_vals, 0.025),
+                _quantile(boot_vals, 0.975),
+            )
+        else:
+            ci_95 = None
 
     # Amendment I.3: generator solvability rate and conditional capture fraction.
     gen_solv_rate: float | None = None
@@ -3038,14 +3357,31 @@ def select(
         gen_solv_rate = _norm_zero(len(solvable) / n_clusters)
         if solvable:
             n_s = len(solvable)
-            p_s = math.fsum(picked.fidelity_eval_by_cluster[c] for c in solvable) / n_s
-            r_s = math.fsum(random_arm.fidelity_eval_by_cluster[c] for c in solvable) / n_s
-            o_s = max(
-                math.fsum(a.fidelity_eval_by_cluster[c] for c in solvable) / n_s for a in candidates
+            p_s = (
+                _safe_fsum(
+                    (picked.fidelity_eval_by_cluster[c] for c in solvable), "solvable picked eval"
+                )
+                / n_s
             )
-            d_s = o_s - r_s
-            if d_s != 0.0:
-                cond_capture = _norm_zero((p_s - r_s) / d_s)
+            r_s = (
+                _safe_fsum(
+                    (random_arm.fidelity_eval_by_cluster[c] for c in solvable),
+                    "solvable random eval",
+                )
+                / n_s
+            )
+            o_s = max(
+                _safe_fsum(
+                    (a.fidelity_eval_by_cluster[c] for c in solvable), "solvable candidate eval"
+                )
+                / n_s
+                for a in candidates
+            )
+            d_s = _check_finite_result(o_s - r_s, "solvable oracle-over-random gap")
+            if d_s > 0.0:
+                cond_capture = _norm_zero(
+                    _check_finite_result((p_s - r_s) / d_s, "conditional_capture_fraction")
+                )
 
     return FormatSelection(
         picked=picked,
@@ -3056,10 +3392,22 @@ def select(
         capture_ci_95=ci_95,
         deflated_capture_gaussian=deflated_gauss,
         deflated_capture_dist_free=deflated_df,
-        oracle_deflated_gaussian=_norm_zero(oracle_eval - penalty_gauss),
-        oracle_deflated_dist_free=_norm_zero(oracle_eval - penalty_dist_free),
-        selection_score_deflated_gaussian=_norm_zero(picked.fidelity_sel - penalty_gauss),
-        selection_score_deflated_dist_free=_norm_zero(picked.fidelity_sel - penalty_dist_free),
+        oracle_deflated_gaussian=_norm_zero(
+            _check_finite_result(oracle_eval - penalty_gauss, "oracle_deflated_gaussian")
+        ),
+        oracle_deflated_dist_free=_norm_zero(
+            _check_finite_result(oracle_eval - penalty_dist_free, "oracle_deflated_dist_free")
+        ),
+        selection_score_deflated_gaussian=_norm_zero(
+            _check_finite_result(
+                picked.fidelity_sel - penalty_gauss, "selection_score_deflated_gaussian"
+            )
+        ),
+        selection_score_deflated_dist_free=_norm_zero(
+            _check_finite_result(
+                picked.fidelity_sel - penalty_dist_free, "selection_score_deflated_dist_free"
+            )
+        ),
         selection_k=k_sel,
         generator_solvable_rate=gen_solv_rate,
         conditional_capture_fraction=cond_capture,
@@ -3231,6 +3579,8 @@ def module_sensitivity(
             continue
         restored_plan = _clone_plan_restore_module(plan, mp)
         restored_score = _eval_plan(restored_plan)
-        sensitivities[mp] = _norm_zero(restored_score - baseline)
+        sensitivities[mp] = _norm_zero(
+            _check_finite_result(restored_score - baseline, f"module_sensitivity[{mp!r}]")
+        )
 
     return sensitivities
