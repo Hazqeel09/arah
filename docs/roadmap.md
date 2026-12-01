@@ -369,7 +369,9 @@ Each comes as a one-off script. None records which donor weights were used, why,
    - `convert(src, to="safetensors")` streams the conversion and records the source digest.
    - Inside a recipe, `slice_of(imported_lazy(donor, unit), region)` rebuilds transplanted weights from the pinned donor, and blame points into the donor.
    - Each donor records what it claims about its training data, with `donor_exposed="unknown"` as the default; EVAL.15 uses this for donor-aware holdouts (case-study lesson 7).
-2. **Inspection built for an LLM reader** (7a). `inspect(donor, units=…)` returns a compact, bounded summary of each module: shapes, norms, spectra (power-law α, stable and effective rank), outlier channels, the same statistics for an entry-shuffled baseline, and **which intermediate internal representations** (1D embeddings, 2D attention/pair maps, intermediate hidden states) the donor exposes—because a smaller donor exposing structured intermediate maps often beats a much larger donor exposing only final embeddings. Everything is labelled *descriptive*, and none of it can back a capability claim.
+2. **Inspection and representation grounding built for an LLM reader** (7a, 7b).
+   - `inspect(donor, units=…)` (7a) returns a compact, bounded summary of each module: shapes, norms, spectra (power-law α, stable and effective rank), outlier channels, the same statistics for an entry-shuffled baseline, and **which intermediate internal representations** (1D embeddings, 2D attention/pair maps, intermediate hidden states) the donor exposes—because a smaller donor exposing structured intermediate maps often beats a much larger donor exposing only final embeddings. Everything is labelled *descriptive*, and none of it can back a capability claim.
+   - `ground(donors, practice, budget=…)` (7b) runs a single metered forward pass per candidate donor and evaluates exact Woodbury leave-one-out ridge probes across intermediate representations against matched random-projection controls, immediately ranking *which layer of which donor* already linearly carries each task signal (and flagging where no donor carries a required feature). *Beyond current practice.*
 3. **Selection records with mandatory controls** (7b).
    - `select(candidates, signal=…, rule=…, controls=…)` produces a `SelectionRecord` holding:
      - the donor digest and the unit grammar;
@@ -458,7 +460,7 @@ Licensing is out of scope. The project using arah owns license compliance for it
 
 **Design (`arah.feedback`).**
 
-1. **Findings, not prose.**
+1. **Findings with counterfactual previews, not prose.**
    - Each epoch, arah emits ranked findings, one per line, each with:
      - a location;
      - an effect size with an interval;
@@ -466,7 +468,8 @@ Licensing is out of scope. The project using arah owns license compliance for it
      - an e-value;
      - stability across a split;
      - a suggested edit family;
-     - what was already tried there.
+     - what was already tried there;
+     - **pre-computed counterfactual previews** for the top legal structured edits (predicted practice delta, exact `df(λ)` cost, exact collateral-drift bound on already-passing items, and `TGT` target-hardware latency delta), so a mid-tier LLM selects structural hypotheses from verified options instead of guessing numeric edits. *Beyond current practice.*
    - Showing what was already tried counters models' resistance to feedback ([2506.11930](https://arxiv.org/abs/2506.11930)).
    - Proposals cite the findings they address (`addresses="F9"`), and arah tracks which kinds of finding actually lead to committed edits.
 2. **Forward-only causal measurement is the core.**
@@ -480,7 +483,8 @@ Licensing is out of scope. The project using arah owns license compliance for it
    - Published or derived constants, and anything under an exact contract, are reported by contract status instead.
 4. **arah does the numeric tuning; the LLM never types tuned numbers.** The LLM *requests* an operation and arah runs it, recording it as *fitted* with its degrees of freedom. Available operations:
    - a guarded 1-D sweep;
-   - a ridge head, with the penalty chosen by exact leave-one-out, as RanPAC does ([2307.02251](https://arxiv.org/abs/2307.02251));
+   - **exact Woodbury / PRESS leave-one-out ridge solves** (`ridge_fit`), computing one SVD of the activation matrix and evaluating exact analytical LOO error and exact effective degrees of freedom `df(λ) = Σ σᵢ²/(σᵢ² + λ)` across the full regularization spectrum in zero extra forward passes, automatically locating the underfit/overfit sweet spot `λ*` (generalizing [RanPAC](https://arxiv.org/abs/2307.02251));
+   - **null-space-projected zero-regression edits** (`null_space_fit`, inspired by [AlphaEdit](https://arxiv.org/abs/2410.02355), ICLR 2025 Outstanding Paper): projects a closed-form layer update onto the null space (or regularized near-null space) of already-passing practice activations `K₀` with an exact `arah._exact` collateral-drift certificate `‖(ΔW) K₀‖_F`, eliminating sequential whack-a-mole regressions without gradient descent. *Beyond current practice.*;
    - OBS-style layer reconstruction from activation covariance ([OBC](https://arxiv.org/abs/2208.11580));
    - bias correction ([Nagel et al.](https://arxiv.org/abs/1906.04721)).
 
@@ -641,7 +645,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - **Cascade.** Checks run from cheapest rejection to most expensive: static checks, contracts, practice probe, gate, holdout, ordered by Smith's rule from the formal catalogue.
    - **Survivors.** Successive halving inside the gate decides which candidates continue.
    - **Commit.** A commit requires a paired e-process (EVAL.6) to beat **both** the incumbent **and** a matched random overlay.
-   - **False commits.** The false-commit rate is controlled across the whole run with online e-value FDR (e-LOND).
+   - **False commits.** The false-commit rate is controlled across the whole run with online e-value generalized alpha-investing (**e-GAI / e-LORD** with `O(log t)` **e-closure**; [Zhang et al., ICML 2025](https://proceedings.mlr.press/); [Xu, Fischer et al., 2025](https://arxiv.org/abs/2311.06412)), preserving exact arbitrary-dependence online FDR control while re-investing wealth on genuine commits instead of suffering static e-LOND power decay over long runs.
 5. **Control arms on every run.**
    - **Random search.** A matched-budget random-search arm runs alongside.
    - **Independent sampling.** An independent-sampling arm runs at token parity.
@@ -702,7 +706,7 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
 
 **Design.**
 
-1. **`ArchSpec`: architecture as data.** A canonical, typed block graph. Each block declares:
+1. **`ArchSpec`: architecture as compositional data.** A canonical, typed DAG of blocks—supporting both linear encoder/decoder stacks (e.g., BERT-class models) and **multi-branch multimodal graphs** (combining inherited vision/depth/language trunks with **exact analytical geometry/kinematics blocks** such as `SE(3)` camera projection and forward kinematics plus written/fitted fusion heads). Each neural block declares:
    - its mixer;
    - its heads;
    - its FFN kind;
@@ -717,12 +721,14 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
    - an **equivalence class computed by arah**, never declared by the author: exact-bit, exact-value, approximate-training-free (with measured per-layer deviation), fitted (counted in the degrees-of-freedom ledger), trained-short, or retrained.
 
    Diffs, not whole models: diff-based LLM NAS raised the share of valid architectures from 50.6% to 66–75% ([2605.04903](https://arxiv.org/abs/2605.04903)).
-3. **Starter op catalogue (BERT-class encoders).**
+3. **Starter op catalogue (encoders and multimodal DAGs).**
    - **Approximate, with optional least-squares repair:** `drop_head`, `drop_layer`, `drop_ffn_units`.
+   - **Closed-form attention & latent KV compression:** `kq_svd_compress(layer, rank)` (exact closed-form joint `QKᵀ` low-rank compression with exact weight error certificate; [KQ-SVD](https://arxiv.org/abs/2512.05916)), `mha_to_mla(layer, kv_rank)` (joint KV SVD + contribution-aware partial-RoPE, evaluable training-free or paired with a labelled short fine-tune; [MHA2MLA](https://arxiv.org/abs/2502.14837), [TransMLA](https://arxiv.org/abs/2502.07864)).
+   - **Closed-form depth-bypass rewiring:** `add_ridge_skip(src_layer, dst_layer)` (exact Woodbury-LOO ridge bypass from an intermediate peak-probe layer to eliminate deep-layer over-smoothing without training).
    - **Local attention:** `local_window(layer, w)`.
    - **MoE carving:** `moefy_ffn(E, k)`, with a fitted router.
    - **Fitted:** `quantize`; `early_exit(layer)` with a fitted head.
-   - **Exact:** `widen_replicate`, `insert_identity_block`, and `glu_morph` (an exact FFN → GLU morph using a gate bias).
+   - **Exact:** `widen_replicate`, `insert_identity_block`, `glu_morph` (an exact FFN → GLU morph using a gate bias), and `attach_exact_branch` (attaching an exact geometric/kinematic/algebraic branch with exact contracts).
    - **Trained-short only:** `linearize_attention`, `rope_convert`.
 
    `swap_donor(ModernBERT)` is a *baseline arm*.
