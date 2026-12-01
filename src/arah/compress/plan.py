@@ -95,9 +95,9 @@ def _check_nonempty_text(value: object, what: str, *, path: str | None = None) -
 
 
 def _check_prefix_name(value: object, what: str) -> str:
-    if type(value) is not str or not value or "\x00" in value or not value.strip():
+    if type(value) is not str or "\x00" in value:
         raise _plan_err(
-            f"{what} must be a non-empty string without NUL bytes, got {value!r}",
+            f"{what} must be a string without NUL bytes, got {value!r}",
             path=what,
         )
     try:
@@ -203,6 +203,31 @@ def _snapshot_embedded(module: Module, prefix: str) -> _EmbeddedEntry:
         parameter_schema=schema,
         records=recs,
     )
+
+
+def _embedded_snapshot_digest(entry: _EmbeddedEntry) -> str:
+    """Canonical SHA-256 digest of an embedded module snapshot."""
+    return canonical_digest(
+        {
+            "model_class": entry.model_class,
+            "parameter_schema": entry.parameter_schema,
+            "records": entry.records,
+        }
+    )
+
+
+def _check_embedded_unchanged(entry: _EmbeddedEntry) -> _EmbeddedEntry:
+    """Re-verify an embedded module and refuse any post-``plan.embed()`` re-authoring or drift."""
+    fresh = _snapshot_embedded(entry.module, entry.prefix)
+    if _embedded_snapshot_digest(fresh) != _embedded_snapshot_digest(entry):
+        raise _plan_err(
+            f"embedded module at {entry.prefix!r} changed after plan.embed(); "
+            "create a new CompressionPlan and re-embed the updated module",
+            code="compress.embed",
+            path=entry.prefix,
+            hint="do not re-author or mutate an embedded module after calling plan.embed()",
+        )
+    return fresh
 
 
 class CompressionPlan:
@@ -503,9 +528,13 @@ class CompressionPlan:
             active_members = components[root_key]
             if len(active_members) < 2:
                 continue
-            canonical = active_members[0]
+            # Prefer the lexicographically smallest non-empty name as canonical because
+            # AliasOf.name must be non-empty (at most one active member can be "").
+            canonical = next(m for m in active_members if m)
             kind_label = "+".join(sorted(kinds.get(root_key, {"equal_content"})))
-            for member in active_members[1:]:
+            for member in active_members:
+                if member == canonical:
+                    continue
                 fmt = AliasOf(canonical)
                 self._check_alias_assignment(member, fmt)
                 why = f"exact deduplication ({kind_label}) with {canonical}"
@@ -555,12 +584,7 @@ class CompressionPlan:
             )
 
         if isinstance(target, str):
-            if not target or "\x00" in target:
-                raise _plan_err(
-                    f"target tensor name must be a non-empty string without NUL bytes, "
-                    f"got {target!r}",
-                    path="target",
-                )
+            _check_prefix_name(target, "target")
             if target in self._excluded_names:
                 raise _plan_err(
                     f"cannot assign format to excluded tensor {target!r}",
@@ -677,8 +701,7 @@ class CompressionPlan:
         pre-built ``plan.overlay(name, existing_overlay)``.
         """
         self._donor._check_open()
-        if type(name) is not str or not name or "\x00" in name:
-            raise _plan_err(f"overlay tensor name must be a non-empty string, got {name!r}")
+        _check_prefix_name(name, "overlay tensor name")
         if name in self._excluded_names:
             raise _plan_err(f"cannot add overlay to excluded tensor {name!r}", path=name)
         if name not in self._active_set:
@@ -703,7 +726,30 @@ class CompressionPlan:
                 "floating-point tensors only (they are evaluated in float64)",
                 path=name,
             )
-        if isinstance(key, Overlay) and construction is None and why is None:
+        if isinstance(key, Overlay):
+            extra: list[str] = []
+            if construction is not None:
+                extra.append("construction")
+            if why is not None:
+                extra.append("why")
+            if author != UNSPECIFIED_AUTHOR:
+                extra.append("author")
+            if op != "set":
+                extra.append("op")
+            if claims != ():
+                extra.append("claims")
+            if basis != Basis.author_choice:
+                extra.append("basis")
+            if citation is not None:
+                extra.append("citation")
+            if derivation is not None:
+                extra.append("derivation")
+            if extra:
+                raise _plan_err(
+                    f"overlay() received a pre-built Overlay along with extra arguments "
+                    f"{extra}; pass either an Overlay alone or (key, construction, why=...)",
+                    path=name,
+                )
             ov = key
             try:
                 block = ov.region.shape(info.shape)
@@ -721,6 +767,19 @@ class CompressionPlan:
                 )
             why_clean = _check_nonempty_text(why, "overlay why", path=name)
             author_clean = _check_nonempty_text(author, "overlay author", path=name)
+            if isinstance(claims, (str, bytes, bytearray)) or not isinstance(claims, Sequence):
+                raise _plan_err(
+                    f"overlay claims must be a sequence of Claim, got {type(claims).__name__}",
+                    path=name,
+                )
+            clean_claims: list[Claim] = []
+            for idx, c in enumerate(claims):
+                if not isinstance(c, Claim):
+                    raise _plan_err(
+                        f"overlay claims[{idx}] must be a Claim, got {type(c).__name__}",
+                        path=name,
+                    )
+                clean_claims.append(c)
             try:
                 region = key if isinstance(key, Region) else Region.parse(key, info.shape)
                 block = region.shape(info.shape)
@@ -731,7 +790,7 @@ class CompressionPlan:
                     why=why_clean,
                     author=author_clean,
                     op=op,
-                    claims=tuple(claims),
+                    claims=tuple(clean_claims),
                     basis=basis,
                     citation=citation,
                     derivation=derivation,

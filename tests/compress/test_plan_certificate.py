@@ -1132,3 +1132,694 @@ def test_off_posix_import_hygiene() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+# --------------------------------------------------------------------------------------
+# 21. [H1] Overlay specs bound into PartitionCertificate & strictly validated
+# --------------------------------------------------------------------------------------
+
+
+def test_h1_overlay_digest_binding_and_strict_manifest_validation(tmp_path: Path) -> None:
+    from arah._canonical import canonical_digest
+    from arah.basis import Basis
+    from arah.claims import exact as exact_claim
+    from arah.compress.artifact import CompiledArtifact
+    from arah.compress.certificate import TensorCertEntry
+
+    gen = torch.Generator().manual_seed(301)
+    w = torch.randn((8, 16), generator=gen, dtype=torch.float32)
+    st_path = _save_st_donor(tmp_path / "h1.safetensors", {"w": w})
+
+    with open_donor(st_path, budget_bytes=8 * 1024 * 1024) as donor:
+        # 1. Valid overlay with Claim & basis roundtrips cleanly.
+        claim = exact_claim("row 0 preserved exact")
+        plan_a = CompressionPlan(donor)
+        plan_a.assign("w", Int8Channel(), why="int8")
+        plan_a.overlay(
+            "w",
+            (slice(0, 1), slice(None)),
+            full(1.0, shape=(1, 16)),
+            why="set row 0 to ones",
+            op="set",
+            claims=(claim,),
+            basis=Basis.derived,
+            derivation="unit derivation",
+        )
+        cert_a, packed_a = certify(plan_a)
+        entry_a = cert_a.per_tensor["w"]
+        assert entry_a.overlays_digest is not None
+        assert len(entry_a.overlays_digest) == 64
+
+        # 2. Swapping row 0:1/set for row 1:2/mul (same count, same shape, same block value!)
+        #    MUST be refused by write_compiled(_validate_cert_against_plan)!
+        plan_b = CompressionPlan(donor)
+        plan_b.assign("w", Int8Channel(), why="int8")
+        plan_b.overlay(
+            "w",
+            (slice(1, 2), slice(None)),
+            full(1.0, shape=(1, 16)),
+            why="mul row 1 by ones",
+            op="mul",
+            claims=(claim,),
+            basis=Basis.derived,
+            derivation="unit derivation",
+        )
+        with pytest.raises(CertificateError):
+            write_compiled(plan_b, cert_a, tmp_path / "h1_swap_refused", packed=packed_a)
+        assert not (tmp_path / "h1_swap_refused").exists()
+
+        # 3. TensorCertEntry strict overlays_digest validation.
+        raw_entry = entry_a.to_json()
+        bad_none = canonical_loads(canonical_dumps(raw_entry))
+        bad_none["overlays_digest"] = None
+        with pytest.raises(CanonicalFormError):
+            TensorCertEntry.from_json(bad_none)
+
+        bad_hex = canonical_loads(canonical_dumps(raw_entry))
+        bad_hex["overlays_digest"] = "Z" * 64
+        with pytest.raises(CanonicalFormError):
+            TensorCertEntry.from_json(bad_hex)
+
+        plan_no_ov = CompressionPlan(donor)
+        plan_no_ov.assign("w", Int8Channel(), why="int8")
+        cert_no_ov, _ = certify(plan_no_ov)
+        assert cert_no_ov.per_tensor["w"].overlays_digest is None
+        bad_extra_dg = cert_no_ov.per_tensor["w"].to_json()
+        bad_extra_dg["overlays_digest"] = "a" * 64
+        with pytest.raises(CanonicalFormError):
+            TensorCertEntry.from_json(bad_extra_dg)
+
+        # 4. Write valid artifact and test manifest tampering against BOTH verify modes.
+        dest = tmp_path / "h1_valid"
+        write_compiled(plan_a, cert_a, dest, packed=packed_a)
+        loaded = read_compiled(dest, verify="full")
+        assert loaded.certificate.per_tensor["w"].overlays_digest == entry_a.overlays_digest
+
+        m_path = dest / MANIFEST_FILE
+        orig_manifest = canonical_loads(m_path.read_text(encoding="utf-8"))
+
+        # 4a. Swapping overlay op/region in manifest without matching cert overlays_digest fails.
+        m_swap = canonical_loads(canonical_dumps(orig_manifest))
+        m_swap["overlays"]["w"][0]["op"] = "mul"
+        m_path.write_text(canonical_dumps(m_swap), encoding="utf-8")
+        for mode in ("header", "full"):
+            with pytest.raises(CheckpointError):
+                read_compiled(dest, verify=mode)
+
+        # 4b. Forging BOTH manifest overlays AND cert overlays_digest with garbage
+        #     claims / basis / citation / construction MUST still be rejected!
+        for mut_name, mutator in [
+            ("bad_claims_type", lambda ov: ov.__setitem__("claims", ["not-a-claim"])),
+            ("bad_claims_dict", lambda ov: ov.__setitem__("claims", [{"garbage": 1}])),
+            ("bad_basis", lambda ov: ov.__setitem__("basis", "invented_basis")),
+            (
+                "missing_citation",
+                lambda ov: ov.update(
+                    {"basis": "published_constant", "citation": None, "derivation": None}
+                ),
+            ),
+            (
+                "stray_citation",
+                lambda ov: ov.update(
+                    {"basis": "author_choice", "citation": "not allowed", "derivation": None}
+                ),
+            ),
+            ("bad_construction_empty", lambda ov: ov.__setitem__("construction", {})),
+            (
+                "bad_construction_kind",
+                lambda ov: ov.__setitem__(
+                    "construction", {"kind": "nonexistent_kind", "params": {}}
+                ),
+            ),
+            (
+                "bad_construction_shape",
+                lambda ov: ov.__setitem__(
+                    "construction", {"kind": "full", "params": {"value": 1.0, "shape": [2, 16]}}
+                ),
+            ),
+        ]:
+            m_bad = canonical_loads(canonical_dumps(orig_manifest))
+            mutator(m_bad["overlays"]["w"][0])
+            m_bad["certificate"]["per_tensor"]["w"]["overlays_digest"] = canonical_digest(
+                m_bad["overlays"]["w"]
+            )
+            with pytest.raises(CheckpointError):
+                CompiledArtifact.manifest_from_json(m_bad, path=dest, verified="header")
+            m_path.write_text(canonical_dumps(m_bad), encoding="utf-8")
+            with pytest.raises(CheckpointError, match=r"."):
+                read_compiled(dest, verify="header")
+            assert mut_name  # keep mutation name bound for tracebacks
+
+
+# --------------------------------------------------------------------------------------
+# 22. [H2] Detect post-plan.embed() module re-authoring in certify() & write_compiled()
+# --------------------------------------------------------------------------------------
+
+
+def test_h2_post_embed_reauthoring_refused(tmp_path: Path) -> None:
+    st_path = _save_st_donor(
+        tmp_path / "h2.safetensors",
+        {"trunk.w": torch.randn((8, 8), dtype=torch.float32)},
+    )
+    with open_donor(st_path, budget_bytes=8 * 1024 * 1024) as donor:
+        # Case A: Re-author after plan.embed() BEFORE certify() (audit & drift still pass!).
+        mod_a = _AuthoredAdapter()
+        plan_a = CompressionPlan(donor)
+        plan_a.assign("trunk.w", Keep(), why="keep")
+        plan_a.embed(mod_a, "adapter")
+
+        mod_a.bias = arah.weight(
+            literal([9.0, 8.0, 7.0, 6.0]),
+            why="quietly re-authored after embed",
+            author="mallory",
+            dtype=torch.float32,
+        )
+        assert arah.audit(mod_a).ok
+        assert arah.drift_report(mod_a, full=True) == []
+        with pytest.raises(CompressionError) as exc_a:
+            certify(plan_a)
+        assert exc_a.value.code == "compress.embed"
+
+        # Case B: Certify cleanly, THEN re-author before write_compiled()!
+        mod_b = _AuthoredAdapter()
+        plan_b = CompressionPlan(donor)
+        plan_b.assign("trunk.w", Keep(), why="keep")
+        plan_b.embed(mod_b, "adapter")
+        cert_b, packed_b = certify(plan_b)
+
+        mod_b.bias = arah.weight(
+            literal([10.0, 20.0, 30.0, 40.0]),
+            why="re-authored after certify",
+            author="mallory",
+            dtype=torch.float32,
+        )
+        assert arah.audit(mod_b).ok
+        assert arah.drift_report(mod_b, full=True) == []
+        dest_b = tmp_path / "h2_should_not_exist"
+        with pytest.raises(CompressionError) as exc_b:
+            write_compiled(plan_b, cert_b, dest_b, packed=packed_b)
+        assert exc_b.value.code == "compress.embed"
+        assert not dest_b.exists()
+
+
+# --------------------------------------------------------------------------------------
+# 23. [H3] commit_compiled verifies ALL blobs before writing ANY object to Store
+# --------------------------------------------------------------------------------------
+
+
+def test_h3_commit_compiled_tampered_persists_zero_objects(tmp_path: Path) -> None:
+    import json as _json
+    import struct as _struct
+
+    gen = torch.Generator().manual_seed(404)
+    st_path = _save_st_donor(
+        tmp_path / "h3.safetensors",
+        {
+            "a.weight": torch.randn((8, 8), generator=gen, dtype=torch.float32),
+            "b.weight": torch.randn((8, 8), generator=gen, dtype=torch.float32),
+        },
+    )
+    with open_donor(st_path, budget_bytes=8 * 1024 * 1024) as donor:
+        plan = CompressionPlan(donor)
+        plan.assign("a.weight", Int8Channel(), why="int8 a")
+        plan.assign("b.weight", Int8Channel(), why="int8 b")
+        cert, packed = certify(plan)
+
+        # Case 1: Tampered weights.safetensors (raw file flip) fails BEFORE any put_tensor.
+        dest1 = tmp_path / "art_h3_1"
+        art1 = write_compiled(plan, cert, dest1, packed=packed)
+        w1 = dest1 / WEIGHTS_FILE
+        raw1 = bytearray(w1.read_bytes())
+        raw1[-1] ^= 0x01
+        w1.write_bytes(bytes(raw1))
+
+        store1_dir = tmp_path / "store_h3_1"
+        store1_dir.mkdir()
+        with Store.init(store1_dir) as store1:
+            with pytest.raises(CheckpointError):
+                commit_compiled(store1, art1, why="tampered commit 1", author="alice")
+            rep1 = fsck(store1, full=True)
+            assert rep1.ok is True
+            assert rep1.unreachable == ()
+            tensor_files1 = [
+                p for p in (store1_dir / ".arah" / "objects" / "tensor").rglob("*") if p.is_file()
+            ]
+            assert tensor_files1 == []
+
+        # Case 2: Multi-tensor artifact loaded with verify="header" where weights_sha256 IS
+        #         updated to match tampered file, a.weight is valid, and ONLY b.weight is
+        #         tampered. Pass 1 must catch b.weight BEFORE a.weight is written to store!
+        dest2 = tmp_path / "art_h3_2"
+        write_compiled(plan, cert, dest2, packed=packed)
+        w2 = dest2 / WEIGHTS_FILE
+        raw2 = bytearray(w2.read_bytes())
+        hdr_len = _struct.unpack("<Q", raw2[:8])[0]
+        hdr = _json.loads(raw2[8 : 8 + hdr_len].decode("utf-8"))
+        b_start = 8 + hdr_len + hdr["packed/b.weight/q"]["data_offsets"][0]
+        raw2[b_start] ^= 0x01
+        w2.write_bytes(bytes(raw2))
+        m2_path = dest2 / MANIFEST_FILE
+        m2 = canonical_loads(m2_path.read_text(encoding="utf-8"))
+        m2["weights_sha256"] = hashlib.sha256(bytes(raw2)).hexdigest()
+        m2_path.write_text(canonical_dumps(m2), encoding="utf-8")
+
+        art2_hdr = read_compiled(dest2, verify="header")
+        store2_dir = tmp_path / "store_h3_2"
+        store2_dir.mkdir()
+        with Store.init(store2_dir) as store2:
+            with pytest.raises(CheckpointError):
+                commit_compiled(store2, art2_hdr, why="tampered commit 2", author="alice")
+            rep2 = fsck(store2, full=True)
+            assert rep2.ok is True
+            assert rep2.unreachable == ()
+            tensor_files2 = [
+                p for p in (store2_dir / ".arah" / "objects" / "tensor").rglob("*") if p.is_file()
+            ]
+            assert tensor_files2 == []
+
+
+# --------------------------------------------------------------------------------------
+# 24. [M1] Bare donor tensors (name == "") & leading-dot sibling roots (exclude={"": ...})
+# --------------------------------------------------------------------------------------
+
+
+def test_m1_bare_donor_tensor_and_leading_dot_sibling_roots(tmp_path: Path) -> None:
+    gen = torch.Generator().manual_seed(505)
+    bare_w = torch.randn((16, 32), generator=gen, dtype=torch.float32)
+    bare_pt = tmp_path / "bare.pt"
+    torch.save(bare_w, bare_pt)
+
+    # 1. Bare torch.save(tensor, ...) end-to-end: assign, overlay, certify, cert JSON,
+    #    write_compiled (packed & streaming), read_compiled, load_packed, load_overlays, commit!
+    with open_donor(bare_pt, budget_bytes=8 * 1024 * 1024) as donor:
+        assert donor.names() == ("",)
+        plan = CompressionPlan(donor)
+        plan.assign("", Int8Channel(), why="quantize bare tensor")
+        plan.overlay(
+            "",
+            (slice(0, 2), slice(None)),
+            imported_lazy(donor, "", (slice(0, 2), slice(None))),
+            why="keep rows 0:2 exact on bare tensor",
+        )
+        cert, packed = certify(plan)
+        assert cert.partition_exact is True
+        assert "" in cert.per_tensor
+        assert cert.per_tensor[""].overlays_count == 1
+        cert_rt = PartitionCertificate.from_json(canonical_loads(canonical_dumps(cert.to_json())))
+        assert cert_rt == cert
+
+        dest = tmp_path / "bare_compiled"
+        art = write_compiled(plan, cert, dest, packed=packed)
+        assert art.packed_tensors[""]["q"].key == "packed//q"
+        loaded = read_compiled(dest, verify="full")
+        assert loaded.load_packed("") == packed[""]
+        ovs = loaded.load_overlays("")
+        assert len(ovs) == 1
+        assert torch.equal(ovs[0], bare_w[0:2])
+
+        # Also streaming packed=None + commit_compiled + fsck!
+        dest_stream = tmp_path / "bare_compiled_stream"
+        art_stream = write_compiled(plan, cert, dest_stream)
+        store_dir = tmp_path / "bare_store"
+        store_dir.mkdir()
+        with Store.init(store_dir) as store:
+            commit_compiled(store, art_stream, why="commit bare tensor", author="alice")
+            assert fsck(store, full=True).ok is True
+
+    # 2. Bare tensor opened with root="" also certifies and compiles cleanly.
+    with open_donor(bare_pt, root="", budget_bytes=8 * 1024 * 1024) as donor_scoped:
+        plan_s = CompressionPlan(donor_scoped, root="")
+        plan_s.assign("", Keep(), why="keep bare tensor under root=''")
+        cert_s, packed_s = certify(plan_s)
+        dest_s = tmp_path / "bare_scoped_art"
+        write_compiled(plan_s, cert_s, dest_s, packed=packed_s)
+        loaded_s = read_compiled(dest_s, verify="full")
+        assert loaded_s.compile_record["root"] == ""
+
+    # 3. Verify no key collision among "", "/", "a", "a/b" (and dedup_exact with ""!).
+    t_empty = torch.randn((4, 8), generator=gen, dtype=torch.float32)
+    t_slash = torch.randn((4, 8), generator=gen, dtype=torch.float32)
+    t_a = torch.randn((4, 8), generator=gen, dtype=torch.float32)
+    t_ab = torch.randn((4, 8), generator=gen, dtype=torch.float32)
+    coll_path = _save_st_donor(
+        tmp_path / "keys_collision.safetensors",
+        {"": t_empty, "/": t_slash, "a": t_a, "a/b": t_ab},
+    )
+    with open_donor(coll_path, budget_bytes=8 * 1024 * 1024) as donor_c:
+        plan_c = CompressionPlan(donor_c)
+        for nm in ("", "/", "a", "a/b"):
+            plan_c.assign(nm, Int8Channel(), why=f"int8 {nm!r}")
+            plan_c.overlay(nm, (slice(0, 1), slice(None)), full(0.5, shape=(1, 8)), why="ov")
+        cert_c, packed_c = certify(plan_c)
+        dest_c = tmp_path / "coll_art"
+        write_compiled(plan_c, cert_c, dest_c, packed=packed_c)
+        loaded_c = read_compiled(dest_c, verify="full")
+        for nm in ("", "/", "a", "a/b"):
+            assert loaded_c.load_packed(nm) == packed_c[nm]
+            assert len(loaded_c.load_overlays(nm)) == 1
+
+    # 3b. dedup_exact when "" has an equal-content twin "copy": "" aliases "copy".
+    dup_bare_path = _save_st_donor(
+        tmp_path / "dup_bare.safetensors",
+        {"": t_empty, "copy": t_empty.clone()},
+    )
+    with open_donor(dup_bare_path, budget_bytes=8 * 1024 * 1024) as donor_d:
+        plan_d = CompressionPlan(donor_d)
+        plan_d.dedup_exact()
+        plan_d.assign("copy", Keep(), why="keep canonical")
+        cert_d, _ = certify(plan_d)
+        assert cert_d.per_tensor[""].format == AliasOf("copy")
+
+    # 4. Leading-dot sibling root: {".weight": ..., "model.w": ...} opened with root="model"
+    #    can exclude {"": reason} and certify cleanly!
+    dot_path = _save_st_donor(
+        tmp_path / "leading_dot.safetensors",
+        {
+            ".weight": torch.randn((4, 4), generator=gen, dtype=torch.float32),
+            "model.w": torch.randn((8, 8), generator=gen, dtype=torch.float32),
+        },
+    )
+    with open_donor(dot_path, root="model", budget_bytes=8 * 1024 * 1024) as donor_dot:
+        assert "" in donor_dot.roots()
+        # Without excluding "", certify refuses!
+        plan_forgot = CompressionPlan(donor_dot)
+        plan_forgot.assign("w", Keep(), why="keep model.w")
+        with pytest.raises(CertificateError):
+            certify(plan_forgot)
+
+        # With exclude={"": reason}, certify, JSON roundtrip, write & read succeed!
+        plan_ok = CompressionPlan(donor_dot, exclude={"": "leading-dot sibling root unused"})
+        plan_ok.assign("w", Keep(), why="keep model.w")
+        cert_ok, packed_ok = certify(plan_ok)
+        assert cert_ok.partition_exact is True
+        assert dict(cert_ok.excluded_roots) == {"": "leading-dot sibling root unused"}
+        assert cert_ok.classes["excluded"] == (1, 16)
+        assert cert_ok.donor_total_params == 16 + 64
+        cert_ok_rt = PartitionCertificate.from_json(
+            canonical_loads(canonical_dumps(cert_ok.to_json()))
+        )
+        assert cert_ok_rt == cert_ok
+        dest_dot = tmp_path / "leading_dot_art"
+        write_compiled(plan_ok, cert_ok, dest_dot, packed=packed_ok)
+        loaded_dot = read_compiled(dest_dot, verify="full")
+        assert dict(loaded_dot.certificate.excluded_roots) == {
+            "": "leading-dot sibling root unused"
+        }
+
+
+# --------------------------------------------------------------------------------------
+# 25. [M2] plan.overlay() claims validation & pre-built Overlay extra-kwarg refusal
+# --------------------------------------------------------------------------------------
+
+
+def test_m2_plan_overlay_validation(tmp_path: Path) -> None:
+    from arah.basis import Basis
+    from arah.claims import exact as exact_claim
+    from arah.recipe import Overlay
+    from arah.region import Region
+
+    st_path = _save_st_donor(
+        tmp_path / "m2.safetensors",
+        {"w": torch.randn((4, 8), dtype=torch.float32)},
+    )
+    with open_donor(st_path, budget_bytes=4 * 1024 * 1024) as donor:
+        plan = CompressionPlan(donor)
+        plan.assign("w", Int8Channel(), why="int8")
+
+        # Non-sequence / string / bytes / non-Claim items in claims MUST raise CompressionError
+        # (never raw TypeError).
+        for bad_claims in (42, "not-a-seq", b"bytes", [123], {"k": "v"}):
+            with pytest.raises(CompressionError):
+                plan.overlay(
+                    "w",
+                    (slice(0, 1), slice(None)),
+                    full(0.0, shape=(1, 8)),
+                    why="bad claims",
+                    claims=bad_claims,  # type: ignore[arg-type]
+                )
+
+        # Pre-built Overlay with NO extra kwargs succeeds.
+        prebuilt = Overlay(
+            region=Region.parse((slice(0, 1), slice(None)), (4, 8)),
+            construction=full(1.0, shape=(1, 8)),
+            why="prebuilt",
+            author="alice",
+            op="set",
+        )
+        plan.overlay("w", prebuilt)
+        assert len(plan.overlays_for("w")) == 1
+
+        # Pre-built Overlay with ANY non-default kwarg or construction MUST raise CompressionError.
+        sample_claim = exact_claim("c")
+        for extra_kwargs in (
+            {"construction": full(0.0, shape=(1, 8))},
+            {"why": "conflict"},
+            {"author": "bob"},
+            {"op": "add"},
+            {"claims": (sample_claim,)},
+            {"basis": Basis.derived},
+            {"citation": "paper"},
+            {"derivation": "proof"},
+        ):
+            with pytest.raises(CompressionError):
+                plan.overlay("w", prebuilt, **extra_kwargs)  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------------------
+# 26. [M3] Preserve exact (hi, lo) split precision on untouched coordinates with overlays
+# --------------------------------------------------------------------------------------
+
+
+def test_m3_exact_split_precision_preserved_with_overlays(tmp_path: Path) -> None:
+    from arah._exact import exact_diff_norms, matmul_exact
+    from arah.compress.formats import _dequantize_split, pack
+
+    # 1. Int4Group(sym=False, scale_dtype="float32", compute_dtype=None):
+    #    Row 0 has huge offset (2**23) + tiny variation so TwoSum(q*scale, zero_point) has
+    #    nonzero lo residual in float64! Row 1 is clean zeros (lo == 0).
+    w_i4 = torch.zeros((2, 32), dtype=torch.float64)
+    w_i4[0] = float(2**30) + torch.linspace(0.0, float(2**-16), 32, dtype=torch.float64)
+    w_i4[1] = 0.0
+    fmt_i4 = Int4Group(group=32, sym=False, scale_dtype="float32", compute_dtype=None)
+    p_i4 = pack(fmt_i4, w_i4)
+    hi_chk, lo_chk = _dequantize_split(
+        fmt_i4, p_i4["q"], p_i4["scale"], p_i4["zero_point"], (2, 32)
+    )
+    assert lo_chk is not None
+    assert bool((lo_chk[0] != 0).any()), (
+        "test setup must trigger nonzero TwoSum lo residual in row 0"
+    )
+    # Confirm rounded float64 diff disagrees with exact split diff (so this test is non-trivial!).
+    rounded_norms_i4 = exact_diff_norms(w_i4, hi_chk)
+
+    st_i4 = _save_st_donor(tmp_path / "m3_i4.safetensors", {"w": w_i4})
+    with open_donor(st_i4, budget_bytes=4 * 1024 * 1024) as donor:
+        plan_no_ov = CompressionPlan(donor)
+        plan_no_ov.assign("w", fmt_i4, why="asym int4")
+        cert_no_ov, _ = certify(plan_no_ov)
+
+        plan_ov = CompressionPlan(donor)
+        plan_ov.assign("w", fmt_i4, why="asym int4")
+        plan_ov.overlay(
+            "w",
+            (slice(1, 2), slice(None)),
+            full(0.0, shape=(1, 32)),
+            op="add",
+            why="no-op add 0 on row 1",
+        )
+        cert_ov, _ = certify(plan_ov)
+
+        err_no_ov = cert_no_ov.per_tensor["w"].error
+        err_ov = cert_ov.per_tensor["w"].error
+        assert err_no_ov.norms != rounded_norms_i4
+        assert err_ov.norms == err_no_ov.norms
+        assert err_ov.rel_fro == err_no_ov.rel_fro
+
+    # 2. LowRank(factor_dtype="float16", compute_dtype=None) and bfloat16:
+    #    Orthogonal rank-2 singular components with singular values 2**28 and 2**-26 give a
+    #    54-bit exponent gap (> 53-bit float64 significand) on row 0 so exact U @ V has a
+    #    nonzero split residual lo, while row 1 is identically zero!
+    inv_s2 = 1.0 / math.sqrt(2.0)
+    q0 = torch.tensor([inv_s2, 0.0, inv_s2, 0.0], dtype=torch.float64)
+    q1 = torch.tensor([inv_s2, 0.0, -inv_s2, 0.0], dtype=torch.float64)
+    p0 = torch.tensor([inv_s2, inv_s2, 0.0, 0.0], dtype=torch.float64)
+    p1 = torch.tensor([inv_s2, -inv_s2, 0.0, 0.0], dtype=torch.float64)
+    w_lr = (2.0**28) * torch.outer(q0, p0) + (2.0**-26) * torch.outer(q1, p1)
+
+    for fdtype in ("float16", "bfloat16"):
+        fmt_lr = LowRank(rank=2, factor_dtype=fdtype, compute_dtype=None)
+        p_lr = pack(fmt_lr, w_lr)
+        if fdtype == "float16":
+            hi_lr, lo_lr = matmul_exact(p_lr["u"], p_lr["v"])
+            assert bool((lo_lr[0] != 0).any()), "fp16 LowRank setup must have nonzero lo in row 0"
+            rounded_lr = exact_diff_norms(w_lr, hi_lr)
+        else:
+            rounded_lr = exact_diff_norms(
+                w_lr, unpack(fmt_lr, p_lr, TensorSpec((4, 4), torch.float64))
+            )
+        st_lr = _save_st_donor(tmp_path / f"m3_lr_{fdtype}.safetensors", {"w": w_lr})
+        with open_donor(st_lr, budget_bytes=4 * 1024 * 1024) as donor_lr:
+            p0_plan = CompressionPlan(donor_lr)
+            p0_plan.assign("w", fmt_lr, why="low rank")
+            c0, _ = certify(p0_plan)
+
+            p1_plan = CompressionPlan(donor_lr)
+            p1_plan.assign("w", fmt_lr, why="low rank")
+            p1_plan.overlay(
+                "w",
+                (slice(1, 2), slice(None)),
+                full(0.0, shape=(1, 4)),
+                op="add",
+                why="no-op add 0 on zero row 1",
+            )
+            c1, _ = certify(p1_plan)
+            assert c0.per_tensor["w"].error.norms != rounded_lr
+            assert c1.per_tensor["w"].error.norms == c0.per_tensor["w"].error.norms
+            assert c1.per_tensor["w"].error.rel_fro == c0.per_tensor["w"].error.rel_fro
+
+
+# --------------------------------------------------------------------------------------
+# 27. [M4] Strict deserialization invariants (blob specs, excluded_roots, prefix collisions)
+# --------------------------------------------------------------------------------------
+
+
+def test_m4_strict_deserialization_invariants(tmp_path: Path) -> None:
+    from arah.compress.artifact import CompiledArtifact
+
+    st_path = _save_st_donor(
+        tmp_path / "m4.safetensors",
+        {"blk.w": torch.randn((16, 32), dtype=torch.float32)},
+    )
+    with open_donor(st_path, budget_bytes=4 * 1024 * 1024) as donor:
+        adapter = _AuthoredAdapter()
+        plan = CompressionPlan(donor)
+        plan.assign("blk.w", Int8Channel(), why="int8")
+        plan.embed(adapter, "adapter")
+        cert, packed = certify(plan)
+
+        # 1. Forging blobs["q"] = float32 [128] (same 512 bytes!) on Int8Channel (16, 32) fails!
+        bad_blob = cert.to_json()
+        bad_blob["per_tensor"]["blk.w"]["blobs"]["q"]["dtype"] = "float32"
+        bad_blob["per_tensor"]["blk.w"]["blobs"]["q"]["shape"] = [128]
+        with pytest.raises(CanonicalFormError):
+            PartitionCertificate.from_json(bad_blob)
+
+        # 2. Non-empty excluded_roots without an "excluded" class entry fails!
+        bad_ex_only = cert.to_json()
+        bad_ex_only["excluded_roots"] = {"ema": "forged rationale without excluded class"}
+        with pytest.raises(CanonicalFormError):
+            PartitionCertificate.from_json(bad_ex_only)
+        with pytest.raises(CertificateError):
+            PartitionCertificate(
+                sources=cert.sources,
+                excluded_roots={"ema": "forged"},
+                classes=cert.classes,
+                per_tensor=cert.per_tensor,
+                per_module=cert.per_module,
+                donor_total_params=cert.donor_total_params,
+                accounted_params=cert.accounted_params,
+                partition_exact=cert.partition_exact,
+                unaccounted=cert.unaccounted,
+            )
+
+        # 3. CompiledArtifact.__post_init__ enforces pairwise _prefixes_collide across
+        #    embedded_modules AND against certificate.per_tensor keys!
+        dest = tmp_path / "m4_art"
+        art = write_compiled(plan, cert, dest, packed=packed)
+        base_m = art.manifest_to_json()
+
+        # 3a. Two colliding embedded modules: "adapter" and "adapter.sub".
+        m_emb_coll = canonical_loads(canonical_dumps(base_m))
+        sub_spec = canonical_loads(canonical_dumps(m_emb_coll["embedded_modules"]["adapter"]))
+        for pname, tmeta in sub_spec["tensors"].items():
+            tmeta["key"] = f"embedded/adapter.sub/{pname}"
+        m_emb_coll["embedded_modules"]["adapter.sub"] = sub_spec
+        with pytest.raises(CheckpointError):
+            CompiledArtifact.manifest_from_json(m_emb_coll, verified="header")
+
+        # 3b. Embedded module prefix "blk" colliding with donor tensor "blk.w".
+        m_donor_coll = canonical_loads(canonical_dumps(base_m))
+        blk_spec = m_donor_coll["embedded_modules"].pop("adapter")
+        for pname, tmeta in blk_spec["tensors"].items():
+            tmeta["key"] = f"embedded/blk/{pname}"
+        m_donor_coll["embedded_modules"]["blk"] = blk_spec
+        with pytest.raises(CheckpointError):
+            CompiledArtifact.manifest_from_json(m_donor_coll, verified="header")
+
+
+# --------------------------------------------------------------------------------------
+# 28. [M5] load_packed / load_overlays bool check & dtype/shape validation
+# --------------------------------------------------------------------------------------
+
+
+def test_m5_load_packed_and_load_overlays_hardening(tmp_path: Path) -> None:
+    st_path = _save_st_donor(
+        tmp_path / "m5.safetensors",
+        {"w": torch.randn((8, 16), dtype=torch.float32)},
+    )
+    with open_donor(st_path, budget_bytes=4 * 1024 * 1024) as donor:
+        plan = CompressionPlan(donor)
+        plan.assign("w", Int8Channel(), why="int8")
+        plan.overlay("w", (slice(0, 1), slice(None)), full(1.0, shape=(1, 16)), why="row 0")
+        cert, packed = certify(plan)
+        dest = tmp_path / "m5_art"
+        art = write_compiled(plan, cert, dest, packed=packed)
+
+        # Non-bool verify_digest rejected with CompressionError (including int 1 / 0!).
+        for bad_flag in (1, 0, "true", None):
+            with pytest.raises(CompressionError):
+                art.load_packed("w", verify_digest=bad_flag)  # type: ignore[arg-type]
+            with pytest.raises(CompressionError):
+                art.load_overlays("w", verify_digest=bad_flag)  # type: ignore[arg-type]
+
+        # Replace weights.safetensors with wrong dtype/shape for packed/w/q (same key!).
+        save_file(
+            {
+                "packed/w/q": torch.zeros((4, 8), dtype=torch.float32),
+                "packed/w/scale": packed["w"]["scale"],
+                "overlay/w/0": torch.ones((1, 16), dtype=torch.float32),
+            },
+            str(dest / WEIGHTS_FILE),
+        )
+        # Even with verify_digest=False, load_packed MUST reject wrong dtype/shape!
+        with pytest.raises(CheckpointError):
+            art.load_packed("w", verify_digest=False)
+
+
+# --------------------------------------------------------------------------------------
+# 29. [L1] Reject non-finite individual overlay blocks (even if overwritten by later set)
+# --------------------------------------------------------------------------------------
+
+
+def test_l1_nonfinite_individual_overlay_block_refused(tmp_path: Path) -> None:
+    from arah.compress.certificate import overlay_values
+
+    st_path = _save_st_donor(
+        tmp_path / "l1.safetensors",
+        {"w": torch.randn((4, 8), dtype=torch.float32)},
+    )
+    with open_donor(st_path, budget_bytes=4 * 1024 * 1024) as donor:
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            plan = CompressionPlan(donor)
+            plan.assign("w", Int8Channel(), why="int8")
+            # First overlay has non-finite values; second overlay completely overwrites it!
+            plan.overlay(
+                "w",
+                (slice(0, 1), slice(None)),
+                full(bad_val, shape=(1, 8)),
+                op="set",
+                why="poison overlay",
+            )
+            plan.overlay(
+                "w",
+                (slice(0, 1), slice(None)),
+                full(1.0, shape=(1, 8)),
+                op="set",
+                why="overwrite poison overlay",
+            )
+            with pytest.raises(CompressionError) as exc_c:
+                certify(plan)
+            assert exc_c.value.code == "compress.nonfinite"
+            with pytest.raises(CompressionError) as exc_o:
+                overlay_values(plan, "w")
+            assert exc_o.value.code == "compress.nonfinite"

@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -28,11 +28,30 @@ import torch
 
 from arah import tensor_id
 from arah._canonical import canonical_digest, canonical_dumps
-from arah._exact import Dyadic, exact_diff_norms, exact_sum_sq
+from arah._exact import (
+    _PRODUCT_EXP,
+    _PRODUCT_POSITIONS,
+    _SINGLE_EXP,
+    _SINGLE_POSITIONS,
+    GROUP_LIMIT,
+    Dyadic,
+    ExactNorms,
+    _Accumulator,
+    exact_diff_norms,
+    exact_sum_sq,
+    matmul_exact,
+)
 from arah._fpenv import exact_fp
 from arah._util import HEX64_RE
-from arah.compress.error import ExactError, _rel_fro_enclosure, exact_error
+from arah.compress.error import (
+    ExactError,
+    _accumulate_expansion_tile,
+    _exact_diff_norms_split,
+    _rel_fro_enclosure,
+    exact_error,
+)
 from arah.compress.formats import (
+    _BF16_MATMUL_TILE,
     AliasOf,
     Cast,
     Drop,
@@ -47,13 +66,15 @@ from arah.compress.formats import (
     TensorFormat,
     _apply_compute_dtype,
     _check_format,
+    _dequantize_split,
+    _matmul_exact_bf16_tile,
     _refuse_nonfinite_tensor,
     bytes_of,
     format_from_json,
     pack,
     unpack,
 )
-from arah.compress.plan import CompressionPlan, _snapshot_embedded
+from arah.compress.plan import CompressionPlan, _check_embedded_unchanged
 from arah.donor.lazy import ImportedLazy, _clear_exc_frames
 from arah.errors import (
     ArahError,
@@ -100,6 +121,7 @@ _TENSOR_ENTRY_KEYS = frozenset(
         "shape",
         "dtype",
         "overlay_values",
+        "overlays_digest",
     }
 )
 _MODULE_SUMMARY_KEYS = frozenset(
@@ -307,6 +329,58 @@ def expected_packed_keys(fmt: TensorFormat) -> frozenset[str]:
     return frozenset()
 
 
+def expected_packed_specs(
+    fmt: TensorFormat, spec: TensorSpec
+) -> dict[str, tuple[str, tuple[int, ...]]]:
+    """The exact expected ``{suffix: (dtype_name, shape)}`` for every packed blob of
+    ``fmt`` on ``spec`` (empty for :class:`Drop` and :class:`AliasOf`)."""
+    shape = spec.shape
+    if isinstance(fmt, Keep):
+        return {"weight": (dtype_name(spec.dtype), shape)}
+    if isinstance(fmt, Cast):
+        return {"weight": (fmt.dtype, shape)}
+    if isinstance(fmt, Int8Channel):
+        return {
+            "q": ("int8", shape),
+            "scale": (fmt.scale_dtype, (shape[fmt.axis],)),
+        }
+    if isinstance(fmt, Int8Group):
+        leading = shape[:-1]
+        d = shape[-1]
+        n_groups = (d + fmt.group - 1) // fmt.group
+        return {
+            "q": ("int8", shape),
+            "scale": (fmt.scale_dtype, (*leading, n_groups)),
+        }
+    if isinstance(fmt, Int4Group):
+        leading = shape[:-1]
+        d = shape[-1]
+        packed_d = (d + 1) // 2
+        n_groups = (d + fmt.group - 1) // fmt.group
+        out: dict[str, tuple[str, tuple[int, ...]]] = {
+            "q": ("uint8", (*leading, packed_d)),
+            "scale": (fmt.scale_dtype, (*leading, n_groups)),
+        }
+        if not fmt.sym:
+            out["zero_point"] = (fmt.scale_dtype, (*leading, n_groups))
+        return out
+    if isinstance(fmt, LowRank):
+        m, n = shape
+        return {
+            "u": (fmt.factor_dtype, (m, fmt.rank)),
+            "v": (fmt.factor_dtype, (fmt.rank, n)),
+        }
+    assert isinstance(fmt, (Drop, AliasOf))
+    return {}
+
+
+def _overlays_digest_of(overlays: Sequence[Overlay]) -> str | None:
+    """Canonical SHA-256 digest of ``[ov.to_json() for ov in overlays]``, or ``None`` if empty."""
+    if not overlays:
+        return None
+    return canonical_digest([ov.to_json() for ov in overlays])
+
+
 def overlay_stored_value(value: torch.Tensor, donor_dtype: torch.dtype) -> torch.Tensor:
     """The tensor a compiled artifact stores for one evaluated overlay block.
 
@@ -409,6 +483,7 @@ class TensorCertEntry:
     shape: tuple[int, ...]
     dtype: str
     overlay_values: tuple[PackedBlobSpec, ...] = ()
+    overlays_digest: str | None = None
 
     @property
     def overlays_count(self) -> int:
@@ -506,6 +581,15 @@ class TensorCertEntry:
                 f"{sorted(want_keys)}",
                 path="blobs",
             )
+        want_specs = expected_packed_specs(fmt, TensorSpec(self.shape, td))
+        for suf, blob_spec in clean_blobs.items():
+            want_dt, want_sh = want_specs[suf]
+            if (blob_spec.dtype, blob_spec.shape) != (want_dt, want_sh):
+                raise _cert_err(
+                    f"TensorCertEntry.blobs[{suf!r}] is {blob_spec.dtype}{blob_spec.shape}, "
+                    f"{fmt.kind!r} on {self.dtype}{self.shape} expects {want_dt}{want_sh}",
+                    path="blobs",
+                )
         blob_total = sum(s.nbytes for s in clean_blobs.values())
         if blob_total != pb:
             raise _cert_err(
@@ -524,6 +608,14 @@ class TensorCertEntry:
             raise _cert_err(
                 f"TensorCertEntry: {fmt.kind!r} tensors cannot carry overlays", path="overlays"
             )
+        if not self.overlay_values:
+            if self.overlays_digest is not None:
+                raise _cert_err(
+                    "TensorCertEntry.overlays_digest must be None when overlay_values is empty",
+                    path="overlays_digest",
+                )
+        else:
+            _check_hex64(self.overlays_digest, "TensorCertEntry.overlays_digest", strict_json=False)
         object.__setattr__(self, "blobs", MappingProxyType(clean_blobs))
 
     def to_json(self) -> dict[str, Any]:
@@ -538,6 +630,7 @@ class TensorCertEntry:
             "shape": list(self.shape),
             "dtype": self.dtype,
             "overlay_values": [v.to_json() for v in self.overlay_values],
+            "overlays_digest": self.overlays_digest,
         }
 
     @classmethod
@@ -589,6 +682,9 @@ class TensorCertEntry:
                 "TensorCertEntry.overlay_values must be a JSON list", code="compress.certificate"
             )
         ovs = tuple(PackedBlobSpec.from_json(v) for v in raw_ov)
+        od = d["overlays_digest"]
+        if od is not None:
+            _check_hex64(od, "TensorCertEntry.overlays_digest", strict_json=True)
         try:
             return cls(
                 format=fmt,
@@ -601,6 +697,7 @@ class TensorCertEntry:
                 shape=shape,
                 dtype=dt,
                 overlay_values=ovs,
+                overlays_digest=od,
             )
         except CertificateError as exc:
             raise CanonicalFormError(str(exc), code="compress.certificate") from None
@@ -752,7 +849,7 @@ class PartitionCertificate:
         clean_ex: dict[str, str] = {}
         for k, v in sorted(self.excluded_roots.items()):
             kk = _check_utf8_str(
-                k, "PartitionCertificate.excluded_roots key", nonempty=True, strict_json=False
+                k, "PartitionCertificate.excluded_roots key", nonempty=False, strict_json=False
             )
             vv = _check_utf8_str(
                 v, f"PartitionCertificate.excluded_roots[{kk!r}]", nonempty=True, strict_json=False
@@ -781,9 +878,14 @@ class PartitionCertificate:
             tc = _check_pos_int(pair[0], f"classes[{k!r}][0]", strict_json=False)
             pc = _check_nonneg_int(pair[1], f"classes[{k!r}][1]", strict_json=False)
             clean_classes[k] = (tc, pc)
-        if "excluded" in clean_classes and not clean_ex:
+        if ("excluded" in clean_classes) != bool(clean_ex):
+            if "excluded" in clean_classes:
+                raise _cert_err(
+                    "PartitionCertificate.classes has 'excluded' entries without excluded_roots",
+                    path="excluded_roots",
+                )
             raise _cert_err(
-                "PartitionCertificate.classes has 'excluded' entries without excluded_roots",
+                "PartitionCertificate.excluded_roots is non-empty without an 'excluded' class",
                 path="excluded_roots",
             )
 
@@ -795,7 +897,7 @@ class PartitionCertificate:
             )
         clean_pt: dict[str, TensorCertEntry] = {}
         for name, entry in sorted(self.per_tensor.items()):
-            nm = _check_utf8_str(name, "per_tensor key", nonempty=True, strict_json=False)
+            nm = _check_utf8_str(name, "per_tensor key", nonempty=False, strict_json=False)
             if not isinstance(entry, TensorCertEntry):
                 raise _cert_err(
                     f"per_tensor[{nm!r}] must be a TensorCertEntry, got {type(entry).__name__}",
@@ -989,7 +1091,7 @@ class PartitionCertificate:
             )
         excluded_roots: dict[str, str] = {}
         for k, v in raw_ex.items():
-            kk = _check_utf8_str(k, "excluded_roots key", nonempty=True, strict_json=True)
+            kk = _check_utf8_str(k, "excluded_roots key", nonempty=False, strict_json=True)
             vv = _check_utf8_str(v, f"excluded_roots[{kk!r}]", nonempty=True, strict_json=True)
             excluded_roots[kk] = vv
 
@@ -1023,7 +1125,7 @@ class PartitionCertificate:
             )
         per_tensor: dict[str, TensorCertEntry] = {}
         for name, entry in raw_pt.items():
-            nm = _check_utf8_str(name, "per_tensor key", nonempty=True, strict_json=True)
+            nm = _check_utf8_str(name, "per_tensor key", nonempty=False, strict_json=True)
             per_tensor[nm] = TensorCertEntry.from_json(entry)
 
         raw_pm = d["per_module"]
@@ -1170,11 +1272,19 @@ def _overlay_blocks(
     overlays: tuple[Overlay, ...], shape: tuple[int, ...], donor_dtype: torch.dtype
 ) -> list[torch.Tensor]:
     """Evaluate every overlay construction once, as the blocks a compiled artifact stores
-    (:func:`overlay_stored_value`). Callers hold an :func:`~arah._fpenv.exact_fp` guard."""
-    return [
-        overlay_stored_value(ov.construction.evaluate(ov.region.shape(shape)), donor_dtype)
-        for ov in overlays
-    ]
+    (:func:`overlay_stored_value`). Callers hold an :func:`~arah._fpenv.exact_fp` guard.
+
+    Refuses any non-finite value (NaN or +/-inf) in each individual overlay block before it
+    can be overwritten by a later ``set`` overlay or persisted into ``weights.safetensors``.
+    """
+    blocks: list[torch.Tensor] = []
+    for idx, ov in enumerate(overlays):
+        raw = ov.construction.evaluate(ov.region.shape(shape))
+        _refuse_nonfinite_tensor(raw, f"overlay[{idx}]")
+        stored = overlay_stored_value(raw, donor_dtype)
+        _refuse_nonfinite_tensor(stored, f"overlay[{idx}]")
+        blocks.append(stored)
+    return blocks
 
 
 def overlay_values(plan: CompressionPlan, name: str) -> list[torch.Tensor]:
@@ -1222,6 +1332,158 @@ def _exact_error_with_overlays(
     _refuse_nonfinite_tensor(donor_cpu, "certify (donor)")
     _refuse_nonfinite_tensor(approx_overlaid, "certify (overlaid approximation)")
     norms = exact_diff_norms(donor_cpu, approx_overlaid)
+    ref_fro_sq = exact_sum_sq(donor_cpu)
+    return ExactError(
+        norms=norms,
+        rel_fro=_rel_fro_enclosure(norms.fro_sq, ref_fro_sq),
+        numel=donor_cpu.numel(),
+        method_class=fmt.method_class,
+        compute_dtype=fmt.compute_dtype,
+    )
+
+
+def _exact_error_with_overlays_split(
+    *,
+    donor_view: torch.Tensor,
+    fmt: TensorFormat,
+    hi: torch.Tensor,
+    lo: torch.Tensor,
+) -> ExactError:
+    """Exact :class:`ExactError` of an overlaid ``(hi, lo)`` split approximation against
+    ``donor_view`` (preserving exact split precision on untouched coordinates)."""
+    donor_cpu = donor_view.detach().to("cpu").resolve_conj().resolve_neg()
+    _refuse_nonfinite_tensor(donor_cpu, "certify (donor)")
+    _refuse_nonfinite_tensor(hi, "certify (overlaid approximation)")
+    _refuse_nonfinite_tensor(lo, "certify (overlaid split residual)")
+    norms = _exact_diff_norms_split(donor_cpu, hi, lo)
+    ref_fro_sq = exact_sum_sq(donor_cpu)
+    return ExactError(
+        norms=norms,
+        rel_fro=_rel_fro_enclosure(norms.fro_sq, ref_fro_sq),
+        numel=donor_cpu.numel(),
+        method_class=fmt.method_class,
+        compute_dtype=fmt.compute_dtype,
+    )
+
+
+def _exact_diff_norms_bf16_lowrank_overlaid(
+    ref: torch.Tensor,
+    u_bf16: torch.Tensor,
+    v_bf16: torch.Tensor,
+    overlaid: torch.Tensor,
+    overlaid_vals: torch.Tensor,
+) -> ExactNorms:
+    """Exact norms of an overlaid bfloat16 ``LowRank(compute_dtype=None)`` approximation,
+    preserving the exact Shewchuk expansion ``U @ V`` on every untouched coordinate."""
+    m, n = ref.shape
+    if m == 0 or n == 0:
+        return ExactNorms.from_norms(_ZERO, _ZERO, _ZERO, _ZERO)
+    _refuse_nonfinite_tensor(u_bf16, "certify (u)")
+    _refuse_nonfinite_tensor(v_bf16, "certify (v)")
+    r64 = ref.to(torch.float64)
+    u64 = u_bf16.to(torch.float64)
+    v64 = v_bf16.to(torch.float64)
+    device = torch.device("cpu")
+    fro_acc = _Accumulator(1, _PRODUCT_POSITIONS, _PRODUCT_EXP, device)
+    fro_extra = [_ZERO]
+    max_abs_ref = [_ZERO]
+    hold_cols = n <= GROUP_LIMIT
+    col_acc = _Accumulator(n, _SINGLE_POSITIONS, _SINGLE_EXP, device) if hold_cols else None
+    col_extra: dict[int, Dyadic] = {}
+    max_row = _ZERO
+    max_col = _ZERO
+    tile = _BF16_MATMUL_TILE
+
+    def _tile_exp(i0: int, i1: int, j0: int, j1: int) -> list[torch.Tensor]:
+        exp = _matmul_exact_bf16_tile(u64[i0:i1], v64[:, j0:j1])
+        ov_tile = overlaid[i0:i1, j0:j1]
+        if bool(ov_tile.any()):
+            exp = [layer.masked_fill(ov_tile, 0.0) for layer in exp[:-1]] + [
+                torch.where(ov_tile, overlaid_vals[i0:i1, j0:j1], exp[-1])
+            ]
+        exp.append(-r64[i0:i1, j0:j1])
+        return exp
+
+    with exact_fp(user_code=False):
+        r_block = min(GROUP_LIMIT, m)
+        for rb0 in range(0, m, r_block):
+            rb1 = min(m, rb0 + r_block)
+            row_acc = _Accumulator(rb1 - rb0, _SINGLE_POSITIONS, _SINGLE_EXP, device)
+            row_extra: dict[int, Dyadic] = {}
+            for i0 in range(rb0, rb1, tile):
+                i1 = min(rb1, i0 + tile)
+                for j0 in range(0, n, tile):
+                    j1 = min(n, j0 + tile)
+                    _accumulate_expansion_tile(
+                        _tile_exp(i0, i1, j0, j1),
+                        i0 - rb0,
+                        j0,
+                        row_acc,
+                        col_acc,
+                        fro_acc,
+                        row_extra,
+                        col_extra,
+                        fro_extra,
+                        max_abs_ref,
+                        track_fro_and_max=True,
+                    )
+            for idx, val in enumerate(row_acc.results()):
+                total = val + row_extra.get(idx, _ZERO)
+                if total > max_row:
+                    max_row = total
+
+        if col_acc is not None:
+            for idx, val in enumerate(col_acc.results()):
+                total = val + col_extra.get(idx, _ZERO)
+                if total > max_col:
+                    max_col = total
+        else:
+            for cb0 in range(0, n, GROUP_LIMIT):
+                cb1 = min(n, cb0 + GROUP_LIMIT)
+                c_acc = _Accumulator(cb1 - cb0, _SINGLE_POSITIONS, _SINGLE_EXP, device)
+                c_extra: dict[int, Dyadic] = {}
+                for i0 in range(0, m, tile):
+                    i1 = min(m, i0 + tile)
+                    for j0 in range(cb0, cb1, tile):
+                        j1 = min(cb1, j0 + tile)
+                        _accumulate_expansion_tile(
+                            _tile_exp(i0, i1, j0, j1),
+                            0,
+                            j0 - cb0,
+                            None,
+                            c_acc,
+                            None,
+                            {},
+                            c_extra,
+                            fro_extra,
+                            max_abs_ref,
+                            track_fro_and_max=False,
+                        )
+                for idx, val in enumerate(c_acc.results()):
+                    total = val + c_extra.get(idx, _ZERO)
+                    if total > max_col:
+                        max_col = total
+
+    fro_sq = fro_acc.results()[0] + fro_extra[0]
+    return ExactNorms.from_norms(fro_sq, max_abs_ref[0], max_col, max_row)
+
+
+def _exact_error_with_overlays_bf16_lr(
+    *,
+    donor_view: torch.Tensor,
+    fmt: LowRank,
+    u_bf16: torch.Tensor,
+    v_bf16: torch.Tensor,
+    overlaid: torch.Tensor,
+    overlaid_vals: torch.Tensor,
+) -> ExactError:
+    """Exact :class:`ExactError` for an overlaid bfloat16 ``LowRank(compute_dtype=None)``."""
+    donor_cpu = donor_view.detach().to("cpu").resolve_conj().resolve_neg()
+    _refuse_nonfinite_tensor(donor_cpu, "certify (donor)")
+    _refuse_nonfinite_tensor(overlaid_vals, "certify (overlaid approximation)")
+    norms = _exact_diff_norms_bf16_lowrank_overlaid(
+        donor_cpu, u_bf16, v_bf16, overlaid, overlaid_vals
+    )
     ref_fro_sq = exact_sum_sq(donor_cpu)
     return ExactError(
         norms=norms,
@@ -1330,21 +1592,71 @@ def _certify_materialized(
             _clear_exc_frames(exc)
             raise
         overlay_specs = tuple(PackedBlobSpec.of(b) for b in blocks)
-        approx_base = unpack(fmt, packed, spec)
-        buf_f64 = _apply_overlays_f64(approx_base, ovs, blocks)
-        del approx_base, blocks
+        overlaid = torch.zeros(spec.shape, dtype=torch.bool)
+        for ov in ovs:
+            overlaid[ov.region.apply(overlaid)] = True
+        lo_split: torch.Tensor | None = None
+        use_bf16_lr_split = (
+            isinstance(fmt, LowRank)
+            and fmt.compute_dtype is None
+            and fmt.factor_dtype == "bfloat16"
+        )
+        if isinstance(fmt, Int4Group) and not fmt.sym and fmt.compute_dtype is None:
+            hi_base, lo_split = _dequantize_split(
+                fmt,
+                packed._borrow("q"),
+                packed._borrow("scale"),
+                packed._borrow("zero_point"),
+                spec.shape,
+            )
+            buf_f64 = _apply_overlays_f64(hi_base, ovs, blocks)
+            del hi_base, blocks
+        elif (
+            isinstance(fmt, LowRank) and fmt.compute_dtype is None and fmt.factor_dtype == "float16"
+        ):
+            hi_base, lo_split = matmul_exact(packed._borrow("u"), packed._borrow("v"))
+            buf_f64 = _apply_overlays_f64(hi_base, ovs, blocks)
+            del hi_base, blocks
+        else:
+            approx_base = unpack(fmt, packed, spec)
+            buf_f64 = _apply_overlays_f64(approx_base, ovs, blocks)
+            del approx_base, blocks
         _refuse_nonfinite_tensor(buf_f64, f"certify overlay on {name!r}")
-        approx_final = _apply_compute_dtype(buf_f64, fmt.compute_dtype, return_f64=False)
-        del buf_f64
+        if lo_split is not None:
+            lo_split = lo_split.masked_fill(overlaid, 0.0)
+        approx_final = (
+            buf_f64
+            if (lo_split is not None or use_bf16_lr_split)
+            else _apply_compute_dtype(buf_f64, fmt.compute_dtype, return_f64=False)
+        )
+        if approx_final is not buf_f64:
+            del buf_f64
         w2 = donor.view(name)
         try:
-            err = _exact_error_with_overlays(donor_view=w2, fmt=fmt, approx_overlaid=approx_final)
+            if use_bf16_lr_split:
+                assert isinstance(fmt, LowRank)
+                err = _exact_error_with_overlays_bf16_lr(
+                    donor_view=w2,
+                    fmt=fmt,
+                    u_bf16=packed._borrow("u"),
+                    v_bf16=packed._borrow("v"),
+                    overlaid=overlaid,
+                    overlaid_vals=approx_final,
+                )
+            elif lo_split is not None:
+                err = _exact_error_with_overlays_split(
+                    donor_view=w2, fmt=fmt, hi=approx_final, lo=lo_split
+                )
+            else:
+                err = _exact_error_with_overlays(
+                    donor_view=w2, fmt=fmt, approx_overlaid=approx_final
+                )
         except BaseException as exc:
-            del w2, approx_final
+            del w2, approx_final, lo_split, overlaid
             _clear_exc_frames(exc)
             raise
         else:
-            del w2, approx_final
+            del w2, approx_final, lo_split, overlaid
     assert err is not None
     entry = TensorCertEntry(
         format=fmt,
@@ -1366,6 +1678,7 @@ def _certify_materialized(
         shape=info.shape,
         dtype=dtype_name(info.dtype),
         overlay_values=overlay_specs,
+        overlays_digest=_overlays_digest_of(ovs),
     )
     return entry, packed
 
@@ -1425,9 +1738,9 @@ def certify(
     donor = plan.donor
     donor._check_open()
 
-    # Re-verify embedded modules so post-embed mutations/drift cannot slip through.
-    for prefix, emb_entry in plan._embedded_entries().items():
-        _snapshot_embedded(emb_entry.module, prefix)
+    # Re-verify embedded modules so post-embed re-authoring or drift cannot slip through.
+    for emb_entry in plan._embedded_entries().values():
+        _check_embedded_unchanged(emb_entry)
 
     assignments = plan.assignments
     reasons = plan.assignment_reasons

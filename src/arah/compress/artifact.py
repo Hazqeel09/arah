@@ -43,21 +43,30 @@ import torch
 import arah
 from arah import _io
 from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
+from arah._exact import MATMUL_MAX_INNER
 from arah._fpenv import exact_fp
-from arah._util import HEX64_RE
-from arah.basis import Basis, check_text
+from arah._util import HEX64_RE, MAX_DIM
+from arah.basis import Basis, check_text, text_problem
 from arah.compress.certificate import (
     PackedBlobSpec,
     PartitionCertificate,
+    _overlays_digest_of,
     expected_packed_keys,
+    expected_packed_specs,
     overlay_values,
 )
 from arah.compress.formats import (
+    _COMPUTE_DTYPES,
+    Int4Group,
+    Int8Channel,
+    Int8Group,
     PackedTensors,
+    _normalize_dtype_choice,
+    bytes_of,
     format_from_json,
     pack,
 )
-from arah.compress.plan import CompressionPlan, _snapshot_embedded
+from arah.compress.plan import CompressionPlan, _check_embedded_unchanged, _prefixes_collide
 from arah.donor._safetensors import TensorInfo, pread_exact, read_safetensors_header
 from arah.donor.handle import DonorExposure
 from arah.donor.lazy import _clear_exc_frames
@@ -83,9 +92,10 @@ from arah.module import (
     check_record_json,
     origin_summary,
 )
-from arah.recipe import EvalBudget, FromFunction, ImportCache, Imported, Recipe, imported
-from arah.recipe.base import MAX_RANK
+from arah.recipe import EvalBudget, FromFunction, ImportCache, Imported, Overlay, Recipe, imported
+from arah.recipe.base import MAX_DEPTH, MAX_NODES, MAX_RANK, check_shape
 from arah.recipe.cost import aggregate_ops_limit
+from arah.recipe.external import _allow_unverified_functions
 from arah.recipe.recipe import _OVERLAY_KEYS, OVERLAY_OPS
 from arah.region import Region
 from arah.store.objects import (
@@ -500,6 +510,280 @@ def _check_budgets(items: list[tuple[str, Recipe]], budget: EvalBudget | None) -
         )
 
 
+_IMPORTED_LAZY_PARAM_KEYS = frozenset({"donor", "name", "region", "digest", "spec"})
+_IMPORTED_PARAM_KEYS = frozenset({"digest", "spec", "source"})
+_DEQUANT_PARAM_KEYS = frozenset({"q", "scale", "scheme", "zero_point", "target_shape"})
+_LOW_RANK_PARAM_KEYS = frozenset({"u", "v", "compute_dtype"})
+
+
+def _validate_imported_leaf(node: object, where: str) -> TensorSpec:
+    """Strictly validate a serialized ``imported`` construction node and return its TensorSpec."""
+    m = _io.exact(node, frozenset({"kind", "params"}), where, _fail_artifact)
+    if m["kind"] != "imported":
+        raise _fail_artifact(f"{where}.kind", f"expected 'imported', got {m['kind']!r}")
+    p = _io.exact(m["params"], _IMPORTED_PARAM_KEYS, f"{where}.params", _fail_artifact)
+    _check_hex64(p["digest"], f"{where}.params.digest")
+    raw_spec = p["spec"]
+    if type(raw_spec) is not dict:
+        raise _fail_artifact(f"{where}.params.spec", "must be a JSON object")
+    try:
+        spec = TensorSpec.from_json(raw_spec)
+    except ArahError as exc:
+        raise _fail_artifact(f"{where}.params.spec", str(exc)) from None
+    if spec.dtype.is_complex:
+        raise _fail_artifact(
+            f"{where}.params.spec",
+            f"complex dtype {spec.dtype} cannot be a recipe value",
+        )
+    if canonical_dumps(spec.to_json()) != canonical_dumps(raw_spec):
+        raise _fail_artifact(f"{where}.params.spec", "not in canonical form")
+    source = p["source"]
+    if type(source) is not str:
+        raise _fail_artifact(f"{where}.params.source", "must be a string")
+    prob = text_problem(source)
+    if prob is not None:
+        raise _fail_artifact(f"{where}.params.source", prob)
+    return spec
+
+
+def _shadow_overlay_construction(
+    node: object, where: str, *, depth: int, counter: list[int]
+) -> object:
+    """Strictly validate external construction leaves (``imported_lazy``, ``imported``,
+    ``dequant``, ``low_rank``) and return a shape-equivalent shadow JSON tree suitable for
+    full schema validation via :meth:`Overlay.from_json` without live donors or blobs."""
+    if depth > MAX_DEPTH:
+        raise _fail_artifact(where, f"construction exceeds MAX_DEPTH={MAX_DEPTH}")
+    counter[0] += 1
+    if counter[0] > MAX_NODES:
+        raise _fail_artifact(where, f"construction exceeds MAX_NODES={MAX_NODES}")
+    if type(node) is not dict or set(node) != {"kind", "params"}:
+        return node
+    kind = node["kind"]
+    params = node["params"]
+    if type(kind) is not str or type(params) is not dict:
+        return node
+
+    if kind == "imported_lazy":
+        p = _io.exact(params, _IMPORTED_LAZY_PARAM_KEYS, f"{where}.params", _fail_artifact)
+        _check_hex64(p["donor"], f"{where}.params.donor")
+        _check_utf8(p["name"], f"{where}.params.name", nonempty=False)
+        raw_reg = p["region"]
+        reg: Region | None = None
+        if raw_reg is not None:
+            if type(raw_reg) is not dict:
+                raise _fail_artifact(f"{where}.params.region", "must be a JSON object or null")
+            try:
+                reg = Region.from_json(raw_reg)
+            except ArahError as exc:
+                raise _fail_artifact(f"{where}.params.region", str(exc)) from None
+        _check_hex64(p["digest"], f"{where}.params.digest")
+        raw_spec = p["spec"]
+        if type(raw_spec) is not dict:
+            raise _fail_artifact(f"{where}.params.spec", "must be a JSON object")
+        try:
+            spec = TensorSpec.from_json(raw_spec)
+        except ArahError as exc:
+            raise _fail_artifact(f"{where}.params.spec", str(exc)) from None
+        if spec.dtype.is_complex:
+            raise _fail_artifact(
+                f"{where}.params.spec",
+                f"complex dtype {spec.dtype} cannot be a recipe value",
+            )
+        if reg is not None:
+            reg_shape = tuple(ax.count for ax in reg.axes)
+            if reg_shape != spec.shape:
+                raise _fail_artifact(
+                    f"{where}.params.spec",
+                    f"region block shape {reg_shape} disagrees with spec shape {spec.shape}",
+                )
+        re_params = {
+            "donor": p["donor"],
+            "name": p["name"],
+            "region": None if reg is None else reg.to_json(),
+            "digest": p["digest"],
+            "spec": spec.to_json(),
+        }
+        if canonical_dumps(re_params) != canonical_dumps(p):
+            raise _fail_artifact(f"{where}.params", "not in canonical form")
+        return {"kind": "zeros", "params": {"shape": list(spec.shape)}}
+
+    if kind == "imported":
+        spec = _validate_imported_leaf(node, where)
+        return {"kind": "zeros", "params": {"shape": list(spec.shape)}}
+
+    if kind == "dequant":
+        p = _io.exact(params, _DEQUANT_PARAM_KEYS, f"{where}.params", _fail_artifact)
+        q_spec = _validate_imported_leaf(p["q"], f"{where}.params.q")
+        s_spec = _validate_imported_leaf(p["scale"], f"{where}.params.scale")
+        try:
+            scheme = format_from_json(p["scheme"])
+        except ArahError as exc:
+            raise _fail_artifact(f"{where}.params.scheme", str(exc)) from None
+        if not isinstance(scheme, (Int8Channel, Int8Group, Int4Group)):
+            raise _fail_artifact(
+                f"{where}.params.scheme", f"unsupported dequant scheme {scheme.kind!r}"
+            )
+        raw_zp = p["zero_point"]
+        zp_spec = (
+            None
+            if raw_zp is None
+            else _validate_imported_leaf(raw_zp, f"{where}.params.zero_point")
+        )
+        raw_ts = p["target_shape"]
+        if raw_ts is None:
+            out_shape = q_spec.shape
+            if isinstance(scheme, Int4Group) and len(q_spec.shape) >= 1:
+                out_shape = (*q_spec.shape[:-1], q_spec.shape[-1] * 2)
+        else:
+            if type(raw_ts) is not list or any(type(d) is not int or d < 0 for d in raw_ts):
+                raise _fail_artifact(f"{where}.params.target_shape", "must be a list of ints")
+            try:
+                out_shape = check_shape(raw_ts, "target_shape")
+            except ArahError as exc:
+                raise _fail_artifact(f"{where}.params.target_shape", str(exc)) from None
+        try:
+            out_ts = TensorSpec(out_shape, torch.float32)
+            bytes_of(scheme, out_ts)
+            want_specs = expected_packed_specs(scheme, out_ts)
+        except ArahError as exc:
+            raise _fail_artifact(f"{where}.params", str(exc)) from None
+        if (dtype_name(q_spec.dtype), q_spec.shape) != want_specs["q"]:
+            raise _fail_artifact(f"{where}.params.q", "spec disagrees with dequant scheme")
+        if (dtype_name(s_spec.dtype), s_spec.shape) != want_specs["scale"]:
+            raise _fail_artifact(f"{where}.params.scale", "spec disagrees with dequant scheme")
+        if "zero_point" in want_specs:
+            if (
+                zp_spec is None
+                or (dtype_name(zp_spec.dtype), zp_spec.shape) != want_specs["zero_point"]
+            ):
+                raise _fail_artifact(
+                    f"{where}.params.zero_point", "spec disagrees with dequant scheme"
+                )
+        elif zp_spec is not None:
+            raise _fail_artifact(f"{where}.params.zero_point", "unexpected zero_point")
+        return {"kind": "zeros", "params": {"shape": list(out_shape)}}
+
+    if kind == "low_rank":
+        p = _io.exact(params, _LOW_RANK_PARAM_KEYS, f"{where}.params", _fail_artifact)
+        u_spec = _validate_imported_leaf(p["u"], f"{where}.params.u")
+        v_spec = _validate_imported_leaf(p["v"], f"{where}.params.v")
+        try:
+            _normalize_dtype_choice(
+                p["compute_dtype"],
+                _COMPUTE_DTYPES,
+                f"{where}.params.compute_dtype",
+                allow_none=True,
+                strict_json=True,
+            )
+        except ArahError as exc:
+            raise _fail_artifact(f"{where}.params.compute_dtype", str(exc)) from None
+        if u_spec.dtype not in (torch.float16, torch.bfloat16) or v_spec.dtype != u_spec.dtype:
+            raise _fail_artifact(f"{where}.params", "u and v must have matching fp16/bf16 dtype")
+        if (
+            len(u_spec.shape) != 2
+            or len(v_spec.shape) != 2
+            or u_spec.shape[1] != v_spec.shape[0]
+            or u_spec.shape[1] < 1
+            or u_spec.shape[1] > MATMUL_MAX_INNER
+            or u_spec.shape[0] * v_spec.shape[1] > MAX_DIM
+        ):
+            raise _fail_artifact(f"{where}.params", "invalid low_rank factor shapes")
+        return {"kind": "zeros", "params": {"shape": [u_spec.shape[0], v_spec.shape[1]]}}
+
+    if kind in ("scale", "neg", "transpose") and "x" in params:
+        p_copy = dict(params)
+        p_copy["x"] = _shadow_overlay_construction(
+            params["x"], f"{where}.params.x", depth=depth + 1, counter=counter
+        )
+        return {"kind": kind, "params": p_copy}
+
+    if kind == "add" and type(params.get("terms")) is list and len(params["terms"]) <= MAX_NODES:
+        p_copy = dict(params)
+        p_copy["terms"] = [
+            _shadow_overlay_construction(
+                t, f"{where}.params.terms[{i}]", depth=depth + 1, counter=counter
+            )
+            for i, t in enumerate(params["terms"])
+        ]
+        return {"kind": kind, "params": p_copy}
+
+    if kind == "kron" and "a" in params and "b" in params:
+        p_copy = dict(params)
+        p_copy["a"] = _shadow_overlay_construction(
+            params["a"], f"{where}.params.a", depth=depth + 1, counter=counter
+        )
+        p_copy["b"] = _shadow_overlay_construction(
+            params["b"], f"{where}.params.b", depth=depth + 1, counter=counter
+        )
+        return {"kind": kind, "params": p_copy}
+
+    if kind == "block" and type(params.get("rows")) is list:
+        p_copy = dict(params)
+        new_rows: list[Any] = []
+        for i, row in enumerate(params["rows"]):
+            if type(row) is list and len(row) <= MAX_NODES:
+                new_rows.append(
+                    [
+                        _shadow_overlay_construction(
+                            cell,
+                            f"{where}.params.rows[{i}][{j}]",
+                            depth=depth + 1,
+                            counter=counter,
+                        )
+                        for j, cell in enumerate(row)
+                    ]
+                )
+            else:
+                new_rows.append(row)
+        p_copy["rows"] = new_rows
+        return {"kind": kind, "params": p_copy}
+
+    if kind == "quant_rtn" and "src" in params:
+        p_copy = dict(params)
+        p_copy["src"] = _shadow_overlay_construction(
+            params["src"], f"{where}.params.src", depth=depth + 1, counter=counter
+        )
+        return {"kind": kind, "params": p_copy}
+
+    return node
+
+
+def _validate_overlay_json(
+    ov_item: object,
+    ov_where: str,
+    tensor_shape: tuple[int, ...],
+    expected_block_shape: tuple[int, ...],
+) -> dict[str, Any]:
+    """Strictly validate one serialized overlay dict via :meth:`Overlay.from_json`."""
+    ov_m = _io.exact(ov_item, _OVERLAY_KEYS, ov_where, _fail_artifact)
+    if type(ov_m["op"]) is not str or ov_m["op"] not in OVERLAY_OPS:
+        raise _fail_artifact(
+            f"{ov_where}.op",
+            f"must be one of {list(OVERLAY_OPS)}, got {ov_m['op']!r}",
+        )
+    if type(ov_m["construction"]) is not dict:
+        raise _fail_artifact(f"{ov_where}.construction", "must be a JSON object")
+    shadow_c = _shadow_overlay_construction(
+        ov_m["construction"], f"{ov_where}.construction", depth=1, counter=[0]
+    )
+    shadow_ov = {**ov_m, "construction": shadow_c}
+    try:
+        with _allow_unverified_functions():
+            parsed = Overlay.from_json(shadow_ov)
+        reg_shape = parsed.region.shape(tensor_shape)
+        parsed.construction.shape(reg_shape)
+    except ArahError as exc:
+        raise _fail_artifact(ov_where, str(exc)) from None
+    if reg_shape != expected_block_shape:
+        raise _fail_artifact(
+            f"{ov_where}.region",
+            f"region shape {reg_shape} disagrees with certificate overlay_values shape "
+            f"{expected_block_shape}",
+        )
+    return copy.deepcopy(ov_m)
+
+
 # --------------------------------------------------------------------------------------
 # Manifest & artifact dataclasses
 
@@ -840,32 +1124,19 @@ class CompiledArtifact:
             checked_ovs: list[dict[str, Any]] = []
             for idx, ov_item in enumerate(ov_seq):
                 ov_where = f"overlays[{name!r}][{idx}]"
-                ov_m = _io.exact(ov_item, _OVERLAY_KEYS, ov_where, _fail_artifact)
-                try:
-                    reg = Region.from_json(ov_m["region"])
-                    reg_shape = reg.shape(entry.shape)
-                except ArahError as exc:
-                    raise _fail_artifact(f"{ov_where}.region", str(exc)) from None
                 want_ov_shape = entry.overlay_values[idx].shape
-                if reg_shape != want_ov_shape:
-                    raise _fail_artifact(
-                        f"{ov_where}.region",
-                        f"region shape {reg_shape} disagrees with certificate "
-                        f"overlay_values[{idx}] shape {want_ov_shape}",
-                    )
-                if type(ov_m["op"]) is not str or ov_m["op"] not in OVERLAY_OPS:
-                    raise _fail_artifact(
-                        f"{ov_where}.op",
-                        f"must be one of {list(OVERLAY_OPS)}, got {ov_m['op']!r}",
-                    )
-                if type(ov_m["construction"]) is not dict:
-                    raise _fail_artifact(f"{ov_where}.construction", "must be a JSON object")
-                try:
-                    check_text(ov_m["why"], f"{ov_where}.why")
-                    check_text(ov_m["author"], f"{ov_where}.author")
-                except ArahError as exc:
-                    raise _fail_artifact(ov_where, str(exc)) from None
-                checked_ovs.append(copy.deepcopy(ov_m))
+                checked_ovs.append(
+                    _validate_overlay_json(ov_item, ov_where, entry.shape, want_ov_shape)
+                )
+            got_ov_digest = canonical_digest(checked_ovs)
+            if entry.overlays_digest is None or not hmac.compare_digest(
+                got_ov_digest, entry.overlays_digest
+            ):
+                raise _fail_artifact(
+                    f"overlays[{name!r}]",
+                    f"overlays digest {got_ov_digest} disagrees with certificate "
+                    f"overlays_digest {entry.overlays_digest!r}",
+                )
             clean_ov[name] = tuple(checked_ovs)
         for name, entry in self.certificate.per_tensor.items():
             if entry.overlays_count > 0 and name not in clean_ov:
@@ -889,6 +1160,27 @@ class CompiledArtifact:
                     f"spec.prefix {spec.prefix!r} disagrees with key {pref!r}",
                 )
             clean_emb[pref] = spec
+        emb_prefixes = list(clean_emb)
+        for i, pref in enumerate(emb_prefixes):
+            for other in emb_prefixes[i + 1 :]:
+                if _prefixes_collide(pref, other):
+                    raise _fail_artifact(
+                        f"embedded_modules[{pref!r}]",
+                        f"embedded module prefix {pref!r} collides with {other!r}",
+                    )
+            for tensor_name in self.certificate.per_tensor:
+                if _prefixes_collide(pref, tensor_name):
+                    raise _fail_artifact(
+                        f"embedded_modules[{pref!r}]",
+                        f"embedded module prefix {pref!r} collides with donor tensor "
+                        f"{tensor_name!r}",
+                    )
+            for ex_root in self.certificate.excluded_roots:
+                if _prefixes_collide(pref, ex_root):
+                    raise _fail_artifact(
+                        f"embedded_modules[{pref!r}]",
+                        f"embedded module prefix {pref!r} collides with excluded root {ex_root!r}",
+                    )
 
         cr = _io.exact(
             dict(self.compile_record)
@@ -921,7 +1213,7 @@ class CompiledArtifact:
         except ArahError as exc:
             raise _fail_artifact("compile_record.donor_exposure", str(exc)) from None
         if cr["root"] is not None:
-            _check_utf8(cr["root"], "compile_record.root")
+            _check_utf8(cr["root"], "compile_record.root", nonempty=False)
         if type(cr["rules"]) is not list:
             raise _fail_artifact("compile_record.rules", "must be a list")
         for i, rule in enumerate(cr["rules"]):
@@ -931,7 +1223,7 @@ class CompiledArtifact:
                 raise _fail_artifact(
                     f"{rw}.kind", f"must be one of {sorted(_RULE_KINDS)}, got {rm['kind']!r}"
                 )
-            _check_utf8(rm["target"], f"{rw}.target")
+            _check_utf8(rm["target"], f"{rw}.target", nonempty=(rm["kind"] != "name"))
             if rm["format"] is not None:
                 try:
                     format_from_json(rm["format"])
@@ -1016,7 +1308,7 @@ class CompiledArtifact:
             raise _fail_artifact("packed_tensors", "must be a JSON object")
         packed_tensors: dict[str, dict[str, PackedBlobMeta]] = {}
         for name, blobs in raw_packed.items():
-            nm = _check_utf8(name, "packed_tensors key")
+            nm = _check_utf8(name, "packed_tensors key", nonempty=False)
             if type(blobs) is not dict:
                 raise _fail_artifact(f"packed_tensors[{nm!r}]", "must be a JSON object")
             packed_tensors[nm] = {
@@ -1031,7 +1323,7 @@ class CompiledArtifact:
             raise _fail_artifact("overlays", "must be a JSON object")
         overlays: dict[str, tuple[dict[str, Any], ...]] = {}
         for name, ov_list in raw_overlays.items():
-            nm = _check_utf8(name, "overlays key")
+            nm = _check_utf8(name, "overlays key", nonempty=False)
             if type(ov_list) is not list:
                 raise _fail_artifact(f"overlays[{nm!r}]", "must be a JSON list")
             for i, item in enumerate(ov_list):
@@ -1076,6 +1368,10 @@ class CompiledArtifact:
 
     def load_packed(self, name: str, *, verify_digest: bool = True) -> PackedTensors:
         """Safely read the packed tensors for ``name`` from ``self.path / weights.safetensors``."""
+        if type(verify_digest) is not bool:
+            raise _comp_err(
+                f"verify_digest must be a bool, got {verify_digest!r}", path="verify_digest"
+            )
         if self.path is None:
             raise _comp_err("CompiledArtifact has no directory path on disk")
         if name not in self.packed_tensors:
@@ -1094,6 +1390,15 @@ class CompiledArtifact:
                     if info is None:
                         raise CheckpointError(
                             f"{WEIGHTS_FILE}: missing packed key {bm.key!r}",
+                            code="checkpoint.invalid",
+                            path=bm.key,
+                        )
+                    want_dt = dtype_from_name(bm.dtype)
+                    if info.dtype != want_dt or info.shape != bm.shape:
+                        raise CheckpointError(
+                            f"{WEIGHTS_FILE}: packed blob {bm.key!r} is "
+                            f"{dtype_name(info.dtype)}{info.shape}, manifest expects "
+                            f"{bm.dtype}{bm.shape}",
                             code="checkpoint.invalid",
                             path=bm.key,
                         )
@@ -1116,6 +1421,10 @@ class CompiledArtifact:
 
     def load_overlays(self, name: str, *, verify_digest: bool = True) -> tuple[torch.Tensor, ...]:
         """Safely read the stored overlay blocks for ``name`` from ``weights.safetensors``."""
+        if type(verify_digest) is not bool:
+            raise _comp_err(
+                f"verify_digest must be a bool, got {verify_digest!r}", path="verify_digest"
+            )
         if self.path is None:
             raise _comp_err("CompiledArtifact has no directory path on disk")
         if name not in self.certificate.per_tensor:
@@ -1210,10 +1519,19 @@ def _validate_cert_against_plan(plan: CompressionPlan, cert: PartitionCertificat
                 path=name,
                 hint="re-certify after modifying plan assignments",
             )
-        if len(plan.overlays_for(name)) != entry.overlays_count:
+        plan_ovs = plan.overlays_for(name)
+        if len(plan_ovs) != entry.overlays_count:
             raise CertificateError(
-                f"plan overlays for {name!r} ({len(plan.overlays_for(name))}) disagree with "
+                f"plan overlays for {name!r} ({len(plan_ovs)}) disagree with "
                 f"certificate ({entry.overlays_count})",
+                code="compress.certificate",
+                path=name,
+                hint="re-certify after modifying plan overlays",
+            )
+        plan_ov_digest = _overlays_digest_of(plan_ovs)
+        if plan_ov_digest != entry.overlays_digest:
+            raise CertificateError(
+                f"plan overlays for {name!r} disagree with certificate overlays_digest",
                 code="compress.certificate",
                 path=name,
                 hint="re-certify after modifying plan overlays",
@@ -1230,18 +1548,24 @@ def _validate_cert_against_plan(plan: CompressionPlan, cert: PartitionCertificat
 def _put_artifact_tensors_to_store(
     store: Store, artifact_path: Path, artifact: CompiledArtifact
 ) -> None:
-    """Stream every tensor in ``artifact_path / weights.safetensors`` into ``store`` via
-    :meth:`~arah.store.Store.put_tensor`, verifying every digest against ``artifact``."""
+    """Verify every tensor in ``artifact_path / weights.safetensors`` before persisting any
+    blob into ``store`` via :meth:`~arah.store.Store.put_tensor`."""
     expected_digests: dict[str, str] = {}
+    expected_meta: dict[str, tuple[torch.dtype, tuple[int, ...]]] = {}
     for blobs in artifact.packed_tensors.values():
         for bm in blobs.values():
             expected_digests[bm.key] = bm.digest
+            expected_meta[bm.key] = (dtype_from_name(bm.dtype), bm.shape)
     for name, entry in artifact.certificate.per_tensor.items():
         for idx, ov_spec in enumerate(entry.overlay_values):
-            expected_digests[f"{_OVERLAY_PREFIX}{name}/{idx}"] = ov_spec.digest
+            ov_key = f"{_OVERLAY_PREFIX}{name}/{idx}"
+            expected_digests[ov_key] = ov_spec.digest
+            expected_meta[ov_key] = (ov_spec.torch_dtype, ov_spec.shape)
     for mod_spec in artifact.embedded_modules.values():
-        for tm in mod_spec.tensors.values():
+        for param_name, tm in mod_spec.tensors.items():
             expected_digests[tm.key] = tm.digest
+            s = mod_spec.parameter_schema[param_name]
+            expected_meta[tm.key] = (dtype_from_name(s["dtype"]), tuple(s["shape"]))
         for dg, key in mod_spec.imports.items():
             expected_digests[key] = dg
 
@@ -1249,21 +1573,88 @@ def _put_artifact_tensors_to_store(
     try:
         wfd = _open_reg_in_dir(dir_fd, WEIGHTS_FILE, WEIGHTS_FILE)
         try:
-            header = read_safetensors_header(wfd, file=0)
-            for st_key in sorted(expected_digests):
-                info = header.get(st_key)
-                if info is None:
+            try:
+                header = read_safetensors_header(wfd, file=0)
+            except ArahError as exc:
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE}: invalid safetensors header: {exc}",
+                    code="checkpoint.invalid",
+                    path=WEIGHTS_FILE,
+                ) from None
+
+            want_keys = set(expected_digests)
+            got_keys = set(header)
+            if got_keys != want_keys:
+                missing = sorted(want_keys - got_keys)
+                extra = sorted(got_keys - want_keys)
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE} tensors differ from {MANIFEST_FILE}: "
+                    f"missing {missing[:16]}, unexpected {extra[:16]}",
+                    code="checkpoint.invalid",
+                    path=WEIGHTS_FILE,
+                )
+            for key, (want_dt, want_shape) in expected_meta.items():
+                info = header[key]
+                if info.dtype != want_dt or info.shape != want_shape:
                     raise CheckpointError(
-                        f"{WEIGHTS_FILE}: missing tensor {st_key!r}",
+                        f"{WEIGHTS_FILE}: {key!r} is {dtype_name(info.dtype)}{info.shape}, "
+                        f"manifest expects {dtype_name(want_dt)}{want_shape}",
+                        code="checkpoint.invalid",
+                        path=key,
+                    )
+
+            try:
+                wstat = os.fstat(wfd)
+                actual_sha = _io.file_sha256(
+                    Path(WEIGHTS_FILE),
+                    opener=_dir_read_opener(dir_fd, expect_stat=wstat),
+                )
+            except OSError as exc:
+                raise CheckpointError(
+                    f"cannot hash {WEIGHTS_FILE}: {exc}",
+                    code="checkpoint.invalid",
+                    path=WEIGHTS_FILE,
+                ) from None
+            if not hmac.compare_digest(actual_sha, artifact.weights_sha256):
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE} sha256 {actual_sha} does not match manifest "
+                    f"{artifact.weights_sha256}; file was modified or truncated",
+                    code="checkpoint.invalid",
+                    path="weights_sha256",
+                )
+
+            # Pass 1: verify every single tensor digest before writing ANY blob to store.
+            ordered_keys = sorted(expected_digests)
+            for st_key in ordered_keys:
+                info = header[st_key]
+                t = _read_tensor_from_fd(wfd, info, f"{WEIGHTS_FILE}[{st_key!r}]")
+                got_dg = digest(t)
+                del t
+                want_dg = expected_digests[st_key]
+                if not hmac.compare_digest(got_dg, want_dg):
+                    raise CheckpointError(
+                        f"{WEIGHTS_FILE}: tensor {st_key!r} hashes to {got_dg}, "
+                        f"manifest expects {want_dg}",
                         code="checkpoint.invalid",
                         path=st_key,
                     )
+
+            # Pass 2: stream verified blobs into store (re-checking before each put_tensor).
+            for st_key in ordered_keys:
+                info = header[st_key]
+                want_dg = expected_digests[st_key]
                 t = _read_tensor_from_fd(wfd, info, f"{WEIGHTS_FILE}[{st_key!r}]")
                 try:
+                    got_dg = digest(t)
+                    if not hmac.compare_digest(got_dg, want_dg):
+                        raise CheckpointError(
+                            f"{WEIGHTS_FILE}: tensor {st_key!r} changed during commit",
+                            code="checkpoint.invalid",
+                            path=st_key,
+                        )
                     blob_oid = store.put_tensor(t)
                 finally:
                     del t
-                want_dg = expected_digests[st_key]
                 if not hmac.compare_digest(blob_oid, want_dg):
                     raise CheckpointError(
                         f"{WEIGHTS_FILE}: tensor {st_key!r} hashes to {blob_oid}, "
@@ -1431,8 +1822,8 @@ def write_compiled(
     import_blobs: dict[str, Imported] = {}
 
     for prefix, emb_entry in sorted(plan._embedded_entries().items()):
-        # Re-check audit + drift at write time so nothing mutated after plan.embed().
-        fresh = _snapshot_embedded(emb_entry.module, prefix)
+        # Re-check audit, drift, and snapshot equality so nothing changed after plan.embed().
+        fresh = _check_embedded_unchanged(emb_entry)
         schema, groups = _io.model_schema(
             _groups(fresh.module),
             fail=_embed_fail(prefix),
