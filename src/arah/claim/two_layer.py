@@ -1,0 +1,986 @@
+"""Two-layer exact/float claims and Lean-verified finite-precision barrier certificates (CLAIM.5).
+
+Keeps mathematical statements over ``R`` (:class:`RealLayer`) strictly separated from
+finite-precision execution certificates (:class:`FloatLayer`), reusing exact dyadic norms from
+:mod:`arah._exact` with zero re-implementation:
+
+* :func:`verify_weight_gap`: exact dyadic Frobenius, max-abs, induced L1/Linf, and Schur
+  spectral-norm ceiling ``min(sqrt(||D||_1 ||D||_inf), ||D||_F)``
+  (``WeightPerturb.lean`` Theorem 1);
+* :func:`certify_topk_margin`: exact discrete top-k / argmax margin stability certificate with
+  strict tightness at ``2 * delta_inf`` (``WeightPerturb.lean`` Theorem 5);
+* :func:`higham_gamma`, :func:`hybrid_precision_drift`, :func:`check_sub_ulp_stagnation`, and
+  :func:`double_rounding_bound`: exact finite-precision drift and ULP barrier diagnostics.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import math
+import numbers
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
+from typing import Any, Literal
+
+import numpy as np
+import torch
+
+from arah._canonical import canonical_digest
+from arah._exact import (
+    _FLOAT_FORMATS,
+    Dyadic,
+    ExactNorms,
+    _float_bits,
+    _nonfinite_mask,
+    exact_diff_norms,
+)
+from arah.claims import Status, _enum
+from arah.errors import ArahError, ClaimError, CompressionError, EvalError
+from arah.eval.contracts import HardwareEnv
+from arah.tensor_id import dtype_name
+
+__all__ = [
+    "FloatLayer",
+    "MarginCertificate",
+    "RealLayer",
+    "SubULPReport",
+    "TwoLayerClaim",
+    "WeightGapCertificate",
+    "certify_real_layer",
+    "certify_topk_margin",
+    "check_sub_ulp_stagnation",
+    "double_rounding_bound",
+    "higham_gamma",
+    "hybrid_precision_drift",
+    "verify_weight_gap",
+]
+
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_FORMAL_TOKEN = object()
+_ALLOW_FORMAL: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_two_layer_allow_formal", default=None
+)
+_REAL_LAYER_KEYS = frozenset({"statement", "theorem_ref", "status", "theorem_receipt_digest"})
+_WEIGHT_GAP_KEYS = frozenset(
+    {
+        "frobenius",
+        "max_abs",
+        "l1_induced",
+        "linf_induced",
+        "schur_spectral_upper",
+        "spectral_bound",
+        "exact_norms",
+        "shape",
+        "reference_dtype",
+        "realized_dtype",
+    }
+)
+_MARGIN_KEYS = frozenset(
+    {
+        "k",
+        "delta_inf",
+        "required_margin",
+        "min_margin",
+        "headroom",
+        "stable",
+        "n_rows",
+        "uncertified_indices",
+    }
+)
+_FLOAT_LAYER_KEYS = frozenset(
+    {
+        "bounded_quantity",
+        "norm",
+        "input_domain",
+        "method",
+        "dtype",
+        "hardware_env",
+        "weight_gap",
+        "margin_cert",
+        "error_bound",
+    }
+)
+_TWO_LAYER_KEYS = frozenset({"claim_id", "real_layer", "float_layer"})
+
+
+def _req_str(value: object, what: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ClaimError(f"{what} must be a non-empty str, got {value!r}", code="claim.invalid")
+    return value
+
+
+def _req_hex64(value: object, what: str) -> str:
+    if type(value) is not str or _HEX64_RE.fullmatch(value) is None:
+        raise ClaimError(
+            f"{what} must be 64 lowercase hex characters, got {value!r}",
+            code="claim.invalid",
+        )
+    return value
+
+
+def _req_nonneg_finite(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ClaimError(
+            f"{what} must be a finite real >= 0 (not bool), got {value!r}",
+            code="claim.invalid",
+        )
+    v = float(value)
+    if not math.isfinite(v) or v < 0.0:
+        raise ClaimError(f"{what} must be finite and >= 0, got {value!r}", code="claim.invalid")
+    return v + 0.0
+
+
+def _req_pos_finite(value: object, what: str) -> float:
+    v = _req_nonneg_finite(value, what)
+    if v <= 0.0:
+        raise ClaimError(f"{what} must be strictly > 0, got {value!r}", code="claim.invalid")
+    return v
+
+
+def _req_finite(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ClaimError(
+            f"{what} must be a finite real number (not bool), got {value!r}",
+            code="claim.invalid",
+        )
+    v = float(value)
+    if not math.isfinite(v):
+        raise ClaimError(f"{what} must be finite, got {value!r}", code="claim.invalid")
+    return v + 0.0
+
+
+def _req_int(value: object, what: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or type(value) is not int:
+        raise ClaimError(
+            f"{what} must be an int (not bool), got {value!r}",
+            code="claim.invalid",
+        )
+    if value < min_value:
+        raise ClaimError(f"{what} must be >= {min_value}, got {value!r}", code="claim.invalid")
+    return value
+
+
+def _fraction_round_up(frac: Fraction) -> float:
+    """Return the smallest finite float64 >= ``frac`` (raising ``claim.overflow`` on overflow)."""
+    if frac == 0:
+        return 0.0
+    approx = float(frac)
+    if not math.isfinite(approx):
+        raise ClaimError(
+            f"exact rational value overflows float64: {frac}",
+            code="claim.overflow",
+        )
+    if Fraction(approx) < frac:
+        nxt = math.nextafter(approx, math.inf)
+        if not math.isfinite(nxt):
+            raise ClaimError("rounded-up bound overflows float64", code="claim.overflow")
+        return nxt
+    return approx + 0.0
+
+
+# --------------------------------------------------------------------------- RealLayer
+
+
+@dataclass(frozen=True)
+class RealLayer:
+    """Mathematical statement over exact real numbers ``R``, kept separate from float execution.
+
+    ``status`` defaults to ``Status.speculative`` and cannot be set to ``Status.formal`` or
+    ``Status.checked`` directly without a verified theorem receipt via :func:`certify_real_layer`.
+    """
+
+    statement: str
+    theorem_ref: str | None = None
+    status: Status = Status.speculative
+    theorem_receipt_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        _req_str(self.statement, "RealLayer.statement")
+        if self.theorem_ref is not None:
+            _req_str(self.theorem_ref, "RealLayer.theorem_ref")
+        st: Status = _enum(Status, self.status, "RealLayer.status")
+        if st in (Status.formal, Status.checked) and _ALLOW_FORMAL.get() is not _FORMAL_TOKEN:
+            raise ClaimError(
+                f"RealLayer cannot be constructed directly with status {st.value!r}; "
+                "use certify_real_layer() with a verified theorem receipt",
+                code="claim.unverified_formal",
+            )
+        if self.theorem_receipt_digest is not None:
+            _req_hex64(self.theorem_receipt_digest, "RealLayer.theorem_receipt_digest")
+        if st is Status.formal and self.theorem_receipt_digest is None:
+            raise ClaimError(
+                "RealLayer with status='formal' requires a verified theorem_receipt_digest",
+                code="claim.unverified_formal",
+            )
+        object.__setattr__(self, "status", st)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "statement": self.statement,
+            "theorem_ref": self.theorem_ref,
+            "status": self.status.value,
+            "theorem_receipt_digest": self.theorem_receipt_digest,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> RealLayer:
+        """Strictly deserialize :class:`RealLayer`, demoting ``formal``/``checked`` to heuristic."""
+        if not isinstance(data, Mapping) or set(data) != _REAL_LAYER_KEYS:
+            raise ClaimError(
+                f"RealLayer JSON must have exact keys {sorted(_REAL_LAYER_KEYS)}",
+                code="claim.invalid",
+            )
+        st: Status = _enum(Status, data["status"], "RealLayer.status")
+        if st in (Status.formal, Status.checked):
+            st = Status.heuristic
+        return cls(
+            statement=data["statement"],
+            theorem_ref=data["theorem_ref"],
+            status=st,
+            theorem_receipt_digest=data["theorem_receipt_digest"],
+        )
+
+
+def certify_real_layer(
+    statement: str,
+    theorem_ref: str,
+    theorem_artifact: Mapping[str, Any],
+) -> RealLayer:
+    """Promote a :class:`RealLayer` to ``Status.formal`` from a verified theorem checker receipt.
+
+    ``theorem_artifact`` must be a canonical-JSON mapping with ``passed=True``, matching
+    ``theorem_ref``, and non-empty ``checker``.
+    """
+    stmt = _req_str(statement, "statement")
+    ref = _req_str(theorem_ref, "theorem_ref")
+    if not isinstance(theorem_artifact, Mapping):
+        raise ClaimError(
+            "theorem_artifact must be a mapping",
+            code="claim.unverified_formal",
+        )
+    if theorem_artifact.get("passed") is not True:
+        raise ClaimError(
+            f"theorem receipt for {ref!r} did not pass verification",
+            code="claim.unverified_formal",
+        )
+    if theorem_artifact.get("theorem_ref") != ref:
+        raise ClaimError(
+            f"theorem receipt theorem_ref {theorem_artifact.get('theorem_ref')!r} != {ref!r}",
+            code="claim.unverified_formal",
+        )
+    _req_str(theorem_artifact.get("checker"), "theorem_artifact.checker")
+    try:
+        digest = canonical_digest(dict(theorem_artifact))
+    except ArahError as exc:
+        raise ClaimError(
+            f"theorem_artifact is not canonical JSON: {exc}",
+            code="claim.invalid",
+        ) from None
+
+    reset = _ALLOW_FORMAL.set(_FORMAL_TOKEN)
+    try:
+        return RealLayer(
+            statement=stmt,
+            theorem_ref=ref,
+            status=Status.formal,
+            theorem_receipt_digest=digest,
+        )
+    finally:
+        _ALLOW_FORMAL.reset(reset)
+
+
+# --------------------------------------------------------------------------- WeightGapCertificate
+
+
+@dataclass(frozen=True)
+class WeightGapCertificate:
+    """Exact dyadic weight gap certificate between an ideal reference and realized float tensor.
+
+    Reuses :class:`~arah._exact.ExactNorms` from :func:`~arah._exact.exact_diff_norms`.
+    All float64 scalar bounds are rounded UP from exact :class:`~arah._exact.Dyadic` values so
+    they remain mathematically valid upper bounds (``WeightPerturb.lean`` Theorem 1).
+    """
+
+    frobenius: float
+    max_abs: float
+    l1_induced: float
+    linf_induced: float
+    schur_spectral_upper: float
+    spectral_bound: Literal["schur", "frobenius"]
+    exact_norms: ExactNorms
+    shape: tuple[int, ...]
+    reference_dtype: str
+    realized_dtype: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.exact_norms, ExactNorms):
+            raise ClaimError(
+                f"WeightGapCertificate.exact_norms must be ExactNorms, "
+                f"got {type(self.exact_norms).__name__}",
+                code="claim.invalid",
+            )
+        expected_fro = self.exact_norms.fro_sq.sqrt("up")
+        expected_max = self.exact_norms.max_abs.round_up()
+        expected_l1 = self.exact_norms.l1.round_up()
+        expected_linf = self.exact_norms.linf.round_up()
+        expected_spec = self.exact_norms.spectral_upper.round_up()
+        for name, got, exp in (
+            ("frobenius", self.frobenius, expected_fro),
+            ("max_abs", self.max_abs, expected_max),
+            ("l1_induced", self.l1_induced, expected_l1),
+            ("linf_induced", self.linf_induced, expected_linf),
+            ("schur_spectral_upper", self.schur_spectral_upper, expected_spec),
+        ):
+            if type(got) is not float or got != exp:
+                raise ClaimError(
+                    f"WeightGapCertificate.{name} ({got!r}) does not match exact dyadic "
+                    f"upper bound ({exp!r}); construct via verify_weight_gap()",
+                    code="claim.invalid",
+                )
+        if self.spectral_bound != self.exact_norms.spectral_bound:
+            raise ClaimError(
+                "WeightGapCertificate.spectral_bound does not match exact_norms.spectral_bound",
+                code="claim.invalid",
+            )
+        if not isinstance(self.shape, tuple) or any(
+            type(d) is not int or d < 0 for d in self.shape
+        ):
+            raise ClaimError(
+                f"WeightGapCertificate.shape must be a tuple of non-negative ints, "
+                f"got {self.shape!r}",
+                code="claim.invalid",
+            )
+        _req_str(self.reference_dtype, "WeightGapCertificate.reference_dtype")
+        _req_str(self.realized_dtype, "WeightGapCertificate.realized_dtype")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "frobenius": self.frobenius,
+            "max_abs": self.max_abs,
+            "l1_induced": self.l1_induced,
+            "linf_induced": self.linf_induced,
+            "schur_spectral_upper": self.schur_spectral_upper,
+            "spectral_bound": self.spectral_bound,
+            "exact_norms": self.exact_norms.to_json(),
+            "shape": list(self.shape),
+            "reference_dtype": self.reference_dtype,
+            "realized_dtype": self.realized_dtype,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> WeightGapCertificate:
+        if not isinstance(data, Mapping) or set(data) != _WEIGHT_GAP_KEYS:
+            raise ClaimError(
+                f"WeightGapCertificate JSON must have exact keys {sorted(_WEIGHT_GAP_KEYS)}",
+                code="claim.invalid",
+            )
+        try:
+            norms = ExactNorms.from_json(data["exact_norms"])
+        except ArahError as exc:
+            raise ClaimError(
+                f"invalid exact_norms in WeightGapCertificate: {exc}", code="claim.invalid"
+            ) from None
+        raw_shape = data["shape"]
+        if not isinstance(raw_shape, list):
+            raise ClaimError("WeightGapCertificate.shape must be a list", code="claim.invalid")
+        return cls(
+            frobenius=data["frobenius"],
+            max_abs=data["max_abs"],
+            l1_induced=data["l1_induced"],
+            linf_induced=data["linf_induced"],
+            schur_spectral_upper=data["schur_spectral_upper"],
+            spectral_bound=data["spectral_bound"],
+            exact_norms=norms,
+            shape=tuple(raw_shape),
+            reference_dtype=data["reference_dtype"],
+            realized_dtype=data["realized_dtype"],
+        )
+
+
+def verify_weight_gap(
+    ideal: torch.Tensor,
+    realized: torch.Tensor,
+) -> WeightGapCertificate:
+    """Compute the exact dyadic :class:`WeightGapCertificate` between ``ideal`` and ``realized``.
+
+    Delegates norm computation directly to :func:`arah._exact.exact_diff_norms` (zero rounding
+    in intermediate sums; supports mixed floating-point dtypes such as ``float64`` vs ``bfloat16``).
+    """
+    if not isinstance(ideal, torch.Tensor) or not isinstance(realized, torch.Tensor):
+        raise ClaimError(
+            "verify_weight_gap requires torch.Tensor inputs for ideal and realized",
+            code="claim.invalid",
+        )
+    try:
+        norms = exact_diff_norms(ideal, realized)
+    except CompressionError as exc:
+        code = "claim.nonfinite" if exc.code == "compress.nonfinite" else "claim.invalid"
+        raise ClaimError(str(exc), code=code) from None
+
+    return WeightGapCertificate(
+        frobenius=norms.fro_sq.sqrt("up"),
+        max_abs=norms.max_abs.round_up(),
+        l1_induced=norms.l1.round_up(),
+        linf_induced=norms.linf.round_up(),
+        schur_spectral_upper=norms.spectral_upper.round_up(),
+        spectral_bound=norms.spectral_bound,
+        exact_norms=norms,
+        shape=tuple(ideal.shape),
+        reference_dtype=dtype_name(ideal.dtype),
+        realized_dtype=dtype_name(realized.dtype),
+    )
+
+
+# --------------------------------------------------------------------------- MarginCertificate
+
+
+@dataclass(frozen=True)
+class MarginCertificate:
+    """Exact discrete top-k / argmax margin stability certificate (``WeightPerturb.lean`` Thm 5).
+
+    Certifies ``stable = True`` strictly when every row's sorted boundary margin
+    ``s[k - 1] - s[k]`` is strictly greater than ``2 * delta_inf`` in exact dyadic arithmetic.
+    """
+
+    k: int
+    delta_inf: float
+    required_margin: float
+    min_margin: float
+    headroom: float
+    stable: bool
+    n_rows: int
+    uncertified_indices: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        _req_int(self.k, "MarginCertificate.k", min_value=1)
+        d = _req_nonneg_finite(self.delta_inf, "MarginCertificate.delta_inf")
+        req = _req_nonneg_finite(self.required_margin, "MarginCertificate.required_margin")
+        mm = _req_nonneg_finite(self.min_margin, "MarginCertificate.min_margin")
+        hr = _req_finite(self.headroom, "MarginCertificate.headroom")
+        if type(self.stable) is not bool:
+            raise ClaimError("MarginCertificate.stable must be bool", code="claim.invalid")
+        n_rows = _req_int(self.n_rows, "MarginCertificate.n_rows", min_value=1)
+        if not isinstance(self.uncertified_indices, tuple) or any(
+            type(i) is not int or i < 0 or i >= n_rows for i in self.uncertified_indices
+        ):
+            raise ClaimError(
+                "MarginCertificate.uncertified_indices must be a tuple of valid row indices",
+                code="claim.invalid",
+            )
+        if self.stable != (len(self.uncertified_indices) == 0):
+            raise ClaimError(
+                "MarginCertificate.stable must equal (len(uncertified_indices) == 0)",
+                code="claim.invalid",
+            )
+        object.__setattr__(self, "delta_inf", d)
+        object.__setattr__(self, "required_margin", req)
+        object.__setattr__(self, "min_margin", mm)
+        object.__setattr__(self, "headroom", hr)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "k": self.k,
+            "delta_inf": self.delta_inf,
+            "required_margin": self.required_margin,
+            "min_margin": self.min_margin,
+            "headroom": self.headroom,
+            "stable": self.stable,
+            "n_rows": self.n_rows,
+            "uncertified_indices": list(self.uncertified_indices),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> MarginCertificate:
+        if not isinstance(data, Mapping) or set(data) != _MARGIN_KEYS:
+            raise ClaimError(
+                f"MarginCertificate JSON must have exact keys {sorted(_MARGIN_KEYS)}",
+                code="claim.invalid",
+            )
+        raw_idx = data["uncertified_indices"]
+        if not isinstance(raw_idx, list):
+            raise ClaimError(
+                "MarginCertificate.uncertified_indices must be a list",
+                code="claim.invalid",
+            )
+        return cls(
+            k=data["k"],
+            delta_inf=data["delta_inf"],
+            required_margin=data["required_margin"],
+            min_margin=data["min_margin"],
+            headroom=data["headroom"],
+            stable=data["stable"],
+            n_rows=data["n_rows"],
+            uncertified_indices=tuple(raw_idx),
+        )
+
+
+def _logits_to_2d_float64(logits: object) -> np.ndarray[Any, np.dtype[np.float64]]:
+    if isinstance(logits, torch.Tensor):
+        t = logits.detach().cpu()
+        if t.dtype == torch.bool or t.is_complex():
+            raise ClaimError(
+                f"logits must be real numeric (not bool/complex), got {t.dtype}",
+                code="claim.invalid",
+            )
+        arr = t.to(torch.float64).numpy()
+    elif isinstance(logits, np.ndarray):
+        if logits.dtype == np.bool_ or np.iscomplexobj(logits):
+            raise ClaimError(
+                f"logits must be real numeric (not bool/complex), got {logits.dtype}",
+                code="claim.invalid",
+            )
+        arr = np.asarray(logits, dtype=np.float64)
+    elif isinstance(logits, Sequence) and not isinstance(logits, str | bytes):
+        arr_raw = np.asarray(logits)
+        if arr_raw.dtype == np.bool_ or np.iscomplexobj(arr_raw) or arr_raw.dtype.kind not in "iuf":
+            raise ClaimError(
+                f"logits must contain real numeric values, got dtype {arr_raw.dtype}",
+                code="claim.invalid",
+            )
+        arr = arr_raw.astype(np.float64)
+    else:
+        raise ClaimError(
+            f"logits must be a 1-D or 2-D tensor, ndarray, or sequence, "
+            f"got {type(logits).__name__}",
+            code="claim.invalid",
+        )
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    elif arr.ndim != 2:
+        raise ClaimError(
+            f"logits must be 1-D (C,) or 2-D (B, C), got shape {tuple(arr.shape)}",
+            code="claim.invalid",
+        )
+    if arr.shape[0] < 1 or arr.shape[1] < 2:
+        raise ClaimError(
+            f"logits must have at least 1 row and 2 classes, got shape {tuple(arr.shape)}",
+            code="claim.invalid",
+        )
+    if not bool(np.isfinite(arr).all()):
+        raise ClaimError("logits must contain only finite values", code="claim.nonfinite")
+    return arr
+
+
+def certify_topk_margin(
+    logits: torch.Tensor | np.ndarray[Any, Any] | Sequence[Any],
+    delta_inf: float,
+    k: int = 1,
+) -> MarginCertificate:
+    """Certify top-k decision stability under worst-case ``L_inf`` perturbation ``delta_inf``.
+
+    Evaluates ``margin = sorted_logits[..., k - 1] - sorted_logits[..., k]`` and checks strict
+    inequality ``margin > 2 * delta_inf`` in exact :class:`~arah._exact.Dyadic` arithmetic
+    (exact sharpness at ``2 * delta_inf`` per ``WeightPerturb.lean`` Theorem 5).
+    """
+    arr = _logits_to_2d_float64(logits)
+    delta = _req_nonneg_finite(delta_inf, "delta_inf")
+    k_int = _req_int(k, "k", min_value=1)
+    n_rows, n_classes = arr.shape
+    if k_int >= n_classes:
+        raise ClaimError(
+            f"k must satisfy 1 <= k < C (C={n_classes}), got k={k_int}",
+            code="claim.invalid",
+        )
+
+    d_req = Dyadic(2, 0) * Dyadic.from_float(delta)
+    sorted_desc = np.sort(arr, axis=1)[:, ::-1]
+
+    min_d_margin: Dyadic | None = None
+    min_d_headroom: Dyadic | None = None
+    uncertified: list[int] = []
+
+    for idx in range(n_rows):
+        d_hi = Dyadic.from_float(float(sorted_desc[idx, k_int - 1]))
+        d_lo = Dyadic.from_float(float(sorted_desc[idx, k_int]))
+        d_margin = d_hi - d_lo
+        d_headroom = d_margin - d_req
+        if not (d_margin > d_req):
+            uncertified.append(idx)
+        if min_d_margin is None or d_margin < min_d_margin:
+            min_d_margin = d_margin
+        if min_d_headroom is None or d_headroom < min_d_headroom:
+            min_d_headroom = d_headroom
+
+    assert min_d_margin is not None
+    assert min_d_headroom is not None
+    req_f = d_req.round_up()
+    if not math.isfinite(req_f):
+        raise ClaimError("2 * delta_inf overflows float64", code="claim.overflow")
+
+    return MarginCertificate(
+        k=k_int,
+        delta_inf=delta,
+        required_margin=req_f,
+        min_margin=min_d_margin.round_down(),
+        headroom=min_d_headroom.round_down(),
+        stable=len(uncertified) == 0,
+        n_rows=n_rows,
+        uncertified_indices=tuple(uncertified),
+    )
+
+
+# ------------------------------------------------------------------ FloatLayer & TwoLayerClaim
+
+
+@dataclass(frozen=True)
+class FloatLayer:
+    """Finite-precision execution layer explicitly separating numerical realization from ``R``."""
+
+    bounded_quantity: str
+    norm: str
+    input_domain: str
+    method: str
+    dtype: str
+    hardware_env: HardwareEnv
+    weight_gap: WeightGapCertificate | None = None
+    margin_cert: MarginCertificate | None = None
+    error_bound: float | None = None
+
+    def __post_init__(self) -> None:
+        _req_str(self.bounded_quantity, "FloatLayer.bounded_quantity")
+        _req_str(self.norm, "FloatLayer.norm")
+        _req_str(self.input_domain, "FloatLayer.input_domain")
+        _req_str(self.method, "FloatLayer.method")
+        _req_str(self.dtype, "FloatLayer.dtype")
+        if not isinstance(self.hardware_env, HardwareEnv):
+            raise ClaimError(
+                f"FloatLayer.hardware_env must be HardwareEnv, "
+                f"got {type(self.hardware_env).__name__}",
+                code="claim.invalid",
+            )
+        if self.weight_gap is not None and not isinstance(self.weight_gap, WeightGapCertificate):
+            raise ClaimError(
+                "FloatLayer.weight_gap must be WeightGapCertificate or None",
+                code="claim.invalid",
+            )
+        if self.margin_cert is not None and not isinstance(self.margin_cert, MarginCertificate):
+            raise ClaimError(
+                "FloatLayer.margin_cert must be MarginCertificate or None",
+                code="claim.invalid",
+            )
+        if self.error_bound is not None:
+            eb = _req_nonneg_finite(self.error_bound, "FloatLayer.error_bound")
+            object.__setattr__(self, "error_bound", eb)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "bounded_quantity": self.bounded_quantity,
+            "norm": self.norm,
+            "input_domain": self.input_domain,
+            "method": self.method,
+            "dtype": self.dtype,
+            "hardware_env": self.hardware_env.to_json(),
+            "weight_gap": None if self.weight_gap is None else self.weight_gap.to_json(),
+            "margin_cert": None if self.margin_cert is None else self.margin_cert.to_json(),
+            "error_bound": self.error_bound,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> FloatLayer:
+        if not isinstance(data, Mapping) or set(data) != _FLOAT_LAYER_KEYS:
+            raise ClaimError(
+                f"FloatLayer JSON must have exact keys {sorted(_FLOAT_LAYER_KEYS)}",
+                code="claim.invalid",
+            )
+        try:
+            hw = HardwareEnv.from_json(data["hardware_env"])
+        except EvalError as exc:
+            raise ClaimError(
+                f"invalid hardware_env in FloatLayer: {exc}", code="claim.invalid"
+            ) from None
+        wg = (
+            None
+            if data["weight_gap"] is None
+            else WeightGapCertificate.from_json(data["weight_gap"])
+        )
+        mc = (
+            None
+            if data["margin_cert"] is None
+            else MarginCertificate.from_json(data["margin_cert"])
+        )
+        return cls(
+            bounded_quantity=data["bounded_quantity"],
+            norm=data["norm"],
+            input_domain=data["input_domain"],
+            method=data["method"],
+            dtype=data["dtype"],
+            hardware_env=hw,
+            weight_gap=wg,
+            margin_cert=mc,
+            error_bound=data["error_bound"],
+        )
+
+
+@dataclass(frozen=True)
+class TwoLayerClaim:
+    """Two-layer claim explicitly separating ideal real-number math from float execution."""
+
+    claim_id: str
+    real_layer: RealLayer
+    float_layer: FloatLayer
+
+    def __post_init__(self) -> None:
+        _req_str(self.claim_id, "TwoLayerClaim.claim_id")
+        if not isinstance(self.real_layer, RealLayer):
+            raise ClaimError("TwoLayerClaim.real_layer must be RealLayer", code="claim.invalid")
+        if not isinstance(self.float_layer, FloatLayer):
+            raise ClaimError("TwoLayerClaim.float_layer must be FloatLayer", code="claim.invalid")
+
+    @staticmethod
+    def verify_weight_gap(ideal: torch.Tensor, realized: torch.Tensor) -> WeightGapCertificate:
+        return verify_weight_gap(ideal, realized)
+
+    @staticmethod
+    def certify_topk_margin(
+        logits: torch.Tensor | np.ndarray[Any, Any] | Sequence[Any],
+        delta_inf: float,
+        k: int = 1,
+    ) -> MarginCertificate:
+        return certify_topk_margin(logits, delta_inf, k=k)
+
+    def canonical_digest(self) -> str:
+        """Canonical SHA-256 hex digest of this two-layer claim."""
+        return canonical_digest(self.to_json())
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "claim_id": self.claim_id,
+            "real_layer": self.real_layer.to_json(),
+            "float_layer": self.float_layer.to_json(),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> TwoLayerClaim:
+        if not isinstance(data, Mapping) or set(data) != _TWO_LAYER_KEYS:
+            raise ClaimError(
+                f"TwoLayerClaim JSON must have exact keys {sorted(_TWO_LAYER_KEYS)}",
+                code="claim.invalid",
+            )
+        return cls(
+            claim_id=data["claim_id"],
+            real_layer=RealLayer.from_json(data["real_layer"]),
+            float_layer=FloatLayer.from_json(data["float_layer"]),
+        )
+
+
+# ------------------------------------------------------------------ Precision Barrier Helpers
+
+
+def higham_gamma(k_ops: int, unit_roundoff: float) -> float:
+    """Exact Higham Lemma 3.1 multiplicative rounding bound ``gamma_K = K * u / (1 - K * u)``.
+
+    Refuses ``K * u >= 1`` with ``ClaimError(code="claim.gamma_divergent")``.
+    Computes the rational quotient exactly and rounds up to float64 so the returned float is a
+    guaranteed upper bound.
+    """
+    k = _req_int(k_ops, "k_ops", min_value=0)
+    u = _req_nonneg_finite(unit_roundoff, "unit_roundoff")
+    if k == 0 or u == 0.0:
+        return 0.0
+    ku = Fraction(k) * Fraction(u)
+    if ku >= 1:
+        raise ClaimError(
+            f"Higham gamma_K diverges: k_ops * unit_roundoff = {float(ku)!r} >= 1 "
+            f"(k_ops={k}, unit_roundoff={u!r})",
+            code="claim.gamma_divergent",
+        )
+    exact = ku / (Fraction(1) - ku)
+    return _fraction_round_up(exact)
+
+
+def hybrid_precision_drift(
+    stage1_err: float,
+    step_lipschitz: Sequence[float],
+    step_magnitudes: Sequence[float],
+    stage2_u: float,
+) -> float:
+    """Exact hybrid two-stage precision drift ceiling:
+
+    ``eps_1 * prod_{j=0}^{S-1} L_j + u_2 * sum_{s=0}^{S-1} M_s * prod_{j=s+1}^{S-1} L_j``.
+    """
+    eps1 = _req_nonneg_finite(stage1_err, "stage1_err")
+    u2 = _req_nonneg_finite(stage2_u, "stage2_u")
+    if isinstance(step_lipschitz, str | bytes) or not isinstance(step_lipschitz, Sequence):
+        raise ClaimError(
+            "step_lipschitz must be a sequence of finite floats >= 0",
+            code="claim.invalid",
+        )
+    if isinstance(step_magnitudes, str | bytes) or not isinstance(step_magnitudes, Sequence):
+        raise ClaimError(
+            "step_magnitudes must be a sequence of finite floats >= 0",
+            code="claim.invalid",
+        )
+    if len(step_lipschitz) != len(step_magnitudes):
+        raise ClaimError(
+            f"step_lipschitz length ({len(step_lipschitz)}) must match "
+            f"step_magnitudes length ({len(step_magnitudes)})",
+            code="claim.invalid",
+        )
+    lips = [_req_nonneg_finite(v, f"step_lipschitz[{i}]") for i, v in enumerate(step_lipschitz)]
+    mags = [_req_nonneg_finite(v, f"step_magnitudes[{i}]") for i, v in enumerate(step_magnitudes)]
+
+    if not lips:
+        return eps1
+
+    suffix_prod = 1.0
+    weighted_terms: list[float] = []
+    for s in range(len(lips) - 1, -1, -1):
+        term = mags[s] * suffix_prod
+        if not math.isfinite(term):
+            raise ClaimError(
+                "hybrid_precision_drift term overflowed float64", code="claim.overflow"
+            )
+        weighted_terms.append(term)
+        suffix_prod *= lips[s]
+        if not math.isfinite(suffix_prod):
+            raise ClaimError(
+                "hybrid_precision_drift Lipschitz product overflowed float64",
+                code="claim.overflow",
+            )
+
+    total = eps1 * suffix_prod + u2 * math.fsum(weighted_terms)
+    if not math.isfinite(total):
+        raise ClaimError("hybrid_precision_drift total overflowed float64", code="claim.overflow")
+    return total + 0.0
+
+
+@dataclass(frozen=True)
+class SubULPReport:
+    """Bit-exact sub-ULP update stagnation diagnostic for round-to-nearest floating-point grids."""
+
+    dtype: str
+    total_elements: int
+    stagnated_count: int
+    stagnated_fraction: float
+    nonzero_stagnated_count: int
+    nonzero_stagnated_fraction: float
+    any_stagnated: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "dtype": self.dtype,
+            "total_elements": self.total_elements,
+            "stagnated_count": self.stagnated_count,
+            "stagnated_fraction": self.stagnated_fraction,
+            "nonzero_stagnated_count": self.nonzero_stagnated_count,
+            "nonzero_stagnated_fraction": self.nonzero_stagnated_fraction,
+            "any_stagnated": self.any_stagnated,
+        }
+
+
+def _as_real_float_tensor(x: object, what: str) -> torch.Tensor:
+    if isinstance(x, np.ndarray):
+        if x.dtype.kind != "f":
+            raise ClaimError(
+                f"{what} must be a real floating-point array/tensor, got dtype {x.dtype}",
+                code="claim.invalid",
+            )
+        t = torch.from_numpy(np.ascontiguousarray(x))
+    elif isinstance(x, torch.Tensor):
+        t = x.detach()
+    else:
+        raise ClaimError(
+            f"{what} must be a torch.Tensor or float numpy.ndarray, got {type(x).__name__}",
+            code="claim.invalid",
+        )
+    if t.dtype not in _FLOAT_FORMATS:
+        raise ClaimError(
+            f"{what} has unsupported float dtype {t.dtype}",
+            code="claim.invalid",
+        )
+    if t.layout != torch.strided:
+        raise ClaimError(f"{what} must be dense (strided)", code="claim.invalid")
+    return t.cpu().reshape(-1).contiguous()
+
+
+def check_sub_ulp_stagnation(
+    weight: torch.Tensor | np.ndarray[Any, Any],
+    delta: torch.Tensor | np.ndarray[Any, Any],
+) -> SubULPReport:
+    """Detect exact fraction of entries where ``|delta| < ulp(weight) / 2``.
+
+    Decoded directly from IEEE-754 / bfloat16 / float8 bit representations (reusing
+    :data:`arah._exact._FLOAT_FORMATS`), so subnormals, zero, and mixed ``(weight, delta)``
+    dtypes are evaluated with zero rounding error.
+    """
+    w_flat = _as_real_float_tensor(weight, "weight")
+    d_flat = _as_real_float_tensor(delta, "delta")
+    if tuple(weight.shape) != tuple(delta.shape):
+        raise ClaimError(
+            f"weight shape {tuple(weight.shape)} must match delta shape {tuple(delta.shape)}",
+            code="claim.invalid",
+        )
+    w_bits = _float_bits(w_flat)
+    d_bits = _float_bits(d_flat)
+    if bool(_nonfinite_mask(w_bits, w_flat.dtype).any()):
+        raise ClaimError("weight contains non-finite values", code="claim.nonfinite")
+    if bool(_nonfinite_mask(d_bits, d_flat.dtype).any()):
+        raise ClaimError("delta contains non-finite values", code="claim.nonfinite")
+
+    total = int(w_flat.numel())
+    dt_str = dtype_name(w_flat.dtype)
+    if total == 0:
+        return SubULPReport(
+            dtype=dt_str,
+            total_elements=0,
+            stagnated_count=0,
+            stagnated_fraction=0.0,
+            nonzero_stagnated_count=0,
+            nonzero_stagnated_fraction=0.0,
+            any_stagnated=False,
+        )
+
+    _, _, w_eb, w_mb, w_bias, _ = _FLOAT_FORMATS[w_flat.dtype]
+    w_biased = (w_bits >> w_mb) & ((1 << w_eb) - 1)
+    # ulp(w) = 2**(max(biased, 1) - bias - mb); half_ulp(w) = 2**(ulp_exp - 1)
+    half_ulp_exp = torch.clamp(w_biased, min=1) - (w_bias + w_mb + 1)
+
+    _, _, d_eb, d_mb, d_bias, _ = _FLOAT_FORMATS[d_flat.dtype]
+    d_biased = (d_bits >> d_mb) & ((1 << d_eb) - 1)
+    d_frac = d_bits & ((1 << d_mb) - 1)
+
+    is_zero = (d_biased == 0) & (d_frac == 0)
+    is_subnormal = (d_biased == 0) & (d_frac != 0)
+
+    # For normal x > 0: floor(log2(|x|)) == d_biased - d_bias
+    d_msb_exp = d_biased - d_bias
+    if bool(is_subnormal.any()):
+        sub_idx = is_subnormal.nonzero().view(-1).tolist()
+        sub_base = 1 - d_bias - d_mb
+        for i in sub_idx:
+            frac_val = int(d_frac[i].item())
+            d_msb_exp[i] = sub_base + (frac_val.bit_length() - 1)
+
+    # half_ulp(w) = 2^p is an exact power of 2, so |delta| < 2^p iff delta==0 or msb_exp < p
+    below_half_ulp = d_msb_exp < half_ulp_exp
+    stagnated = is_zero | below_half_ulp
+    nonzero_stagnated = (~is_zero) & below_half_ulp
+
+    stag_count = int(stagnated.sum().item())
+    nz_count = int(nonzero_stagnated.sum().item())
+    return SubULPReport(
+        dtype=dt_str,
+        total_elements=total,
+        stagnated_count=stag_count,
+        stagnated_fraction=stag_count / total,
+        nonzero_stagnated_count=nz_count,
+        nonzero_stagnated_fraction=nz_count / total,
+        any_stagnated=stag_count > 0,
+    )
+
+
+def double_rounding_bound(coarse_spacing: float, fine_spacing: float) -> float:
+    """Sharp two-stage rounding bound ``(Delta + delta) / 2`` vs single rounding ``Delta / 2``.
+
+    Refuses non-positive or non-finite spacings with :class:`~arah.errors.ClaimError`.
+    Computes the sum exactly via :class:`~arah._exact.Dyadic` and rounds up to float64.
+    """
+    coarse = _req_pos_finite(coarse_spacing, "coarse_spacing")
+    fine = _req_pos_finite(fine_spacing, "fine_spacing")
+    exact = (Dyadic.from_float(coarse) + Dyadic.from_float(fine)) * Dyadic(1, -1)
+    out = exact.round_up()
+    if not math.isfinite(out):
+        raise ClaimError("double_rounding_bound overflowed float64", code="claim.overflow")
+    return out + 0.0
