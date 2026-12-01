@@ -259,3 +259,84 @@ class TestExternalWSPAdapter:
         # Missing file
         with pytest.raises(BenchError):
             load_external_wsp_tasks(tmp_path / "does_not_exist.json")
+
+        # Embedded NUL byte in path -> BenchError(code="bench.schema_invalid")
+        with pytest.raises(BenchError) as ei_nul:
+            load_external_wsp_tasks(str(tmp_path / "bad\x00path.json"))
+        assert ei_nul.value.code == "bench.schema_invalid"
+
+        # Invalid UTF-8 bytes file -> BenchError(code="bench.schema_invalid")
+        bad_utf8 = tmp_path / "bad_utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe\xfd")
+        with pytest.raises(BenchError) as ei_utf8:
+            load_external_wsp_tasks(bad_utf8)
+        assert ei_utf8.value.code == "bench.schema_invalid"
+
+        # Oversized integer exceeding Python int-str digit limit -> BenchError
+        huge_int_file = tmp_path / "huge_int.json"
+        huge_int_file.write_text("[" + "9" * 5000 + "]", encoding="utf-8")
+        with pytest.raises(BenchError) as ei_huge:
+            load_external_wsp_tasks(huge_int_file)
+        assert ei_huge.value.code == "bench.schema_invalid"
+
+        # Deeply nested JSON triggering RecursionError -> BenchError
+        deep_file = tmp_path / "deep.json"
+        deep_file.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+        with pytest.raises(BenchError) as ei_deep:
+            load_external_wsp_tasks(deep_file)
+        assert ei_deep.value.code == "bench.schema_invalid"
+
+    def test_deep_frozen_metadata_and_json_thaw(self) -> None:
+        from types import MappingProxyType
+
+        # Built-in task has list metadata ("fault_params") frozen as tuple
+        task = make_interacting_fault_task(seed=0)
+        assert isinstance(task.metadata, MappingProxyType)
+        assert isinstance(task.metadata["fault_params"], tuple)
+        assert isinstance(task.to_json()["metadata"]["fault_params"], list)
+
+        # Nested dicts and lists in ExternalWSPTask and adapted BenchTask are deep-frozen
+        desc = self._valid_descriptor("nested-meta")
+        desc["metadata"] = {
+            "nested": {"a": [1, {"b": 2}]},
+            "tags": ["x", "y"],
+        }
+        ext = load_external_wsp_tasks([desc])[0]
+        assert isinstance(ext.metadata["nested"], MappingProxyType)
+        assert isinstance(ext.metadata["nested"]["a"], tuple)
+        assert isinstance(ext.metadata["nested"]["a"][1], MappingProxyType)
+        with pytest.raises(TypeError):
+            ext.metadata["nested"]["a"] = []  # type: ignore[index]
+        # to_json() returns plain mutable JSON-compatible dict/list
+        ext_json = ext.to_json()
+        assert type(ext_json["metadata"]["nested"]) is dict
+        assert type(ext_json["metadata"]["nested"]["a"]) is list
+        assert type(ext_json["metadata"]["nested"]["a"][1]) is dict
+        assert canonical_dumps(ext_json)
+
+        bt = ext.to_bench_task()
+        assert isinstance(bt.metadata["external_metadata"]["nested"], MappingProxyType)
+        assert type(bt.to_json()["metadata"]["external_metadata"]["nested"]) is dict
+        assert canonical_dumps(bt.to_json())
+
+    def test_without_holdout_strips_holdout_and_clones_splits(self) -> None:
+        task = make_repairable_linear_task(seed=0)
+        assert task.practice_inputs is not None
+        assert task.gate_inputs is not None
+        orig_prac = task.practice_inputs.clone()
+        orig_gate = task.gate_inputs.clone()
+
+        view = task.without_holdout()
+        assert view.holdout_inputs is None
+        assert view.holdout_targets is None
+        with pytest.raises(BenchError) as ei:
+            view.evaluate_split(view.build_model(), "holdout")
+        assert ei.value.code == "bench.holdout_sealed"
+
+        # Mutating view's practice/gate does not corrupt original task
+        assert view.practice_inputs is not None
+        assert view.gate_inputs is not None
+        view.practice_inputs.fill_(999.0)
+        view.gate_inputs.fill_(-999.0)
+        assert torch.equal(task.practice_inputs, orig_prac)
+        assert torch.equal(task.gate_inputs, orig_gate)

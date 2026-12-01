@@ -92,8 +92,35 @@ class TestScorecardRegistrationAndImmutability:
 
         # Even low-level object.__setattr__ tampering is caught by verify_integrity()
         object.__setattr__(card2, "_gates", gates[:1])
-        with pytest.raises(BenchError, match=r"tamper|digest"):
+        with pytest.raises(BenchError, match=r"tamper|digest") as ei_t1:
             card2.verify_integrity()
+        assert ei_t1.value.code == "bench.scorecard_tampered"
+        # Tampered scorecard is NOT equal to original even though _registration_digest matches!
+        assert card2 != card
+        assert card != card2
+
+        # Replacing _gates with non-GateCriterion or unserializable fields raises BenchError
+        card3 = PreRegisteredScorecard(
+            scorecard_id="arah-bench-v1",
+            gates=gates,
+            description="Pre-registered release gates",
+        )
+        object.__setattr__(card3, "_gates", ("not_a_gate",))
+        with pytest.raises(BenchError) as ei_t2:
+            card3.verify_integrity()
+        assert ei_t2.value.code == "bench.scorecard_tampered"
+        assert card3 != card
+
+        card4 = PreRegisteredScorecard(
+            scorecard_id="arah-bench-v1",
+            gates=gates,
+            description="Pre-registered release gates",
+        )
+        object.__setattr__(card4, "_description", object())
+        with pytest.raises(BenchError) as ei_t3:
+            card4.verify_integrity()
+        assert ei_t3.value.code == "bench.scorecard_tampered"
+        assert card4 != card
 
     def test_negative_zero_canonicalized_in_threshold(self) -> None:
         g1 = GateCriterion("g1", "desc", "m", -0.0, ">=", "fresh_sealed")

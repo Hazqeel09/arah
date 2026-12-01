@@ -17,7 +17,6 @@ disjoint parameters, and attempts valid reorderings before diagnosing conflicts.
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -433,6 +432,8 @@ class AddOp(_EditOpBase):
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> AddOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
         if (
             set(data.keys()) != {"delta", "op_kind", "param_name", "region"}
             or data["op_kind"] != "add"
@@ -490,6 +491,8 @@ class ScaleOp(_EditOpBase):
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> ScaleOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
         if (
             set(data.keys()) != {"factor", "op_kind", "param_name", "region"}
             or data["op_kind"] != "scale"
@@ -552,6 +555,8 @@ class Rank1UpdateOp(_EditOpBase):
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> Rank1UpdateOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
         expected = {"alpha", "op_kind", "param_name", "region", "u", "v"}
         if set(data.keys()) != expected or data["op_kind"] != "rank1_update":
             raise _invalid("Rank1UpdateOp JSON has invalid keys or op_kind")
@@ -584,8 +589,14 @@ class ProjectOutOp(_EditOpBase):
         if max_abs == 0.0:
             raise _invalid("ProjectOutOp.basis must be non-zero")
         object.__setattr__(self, "basis", frozen_basis)
-        if isinstance(self.axis, bool) or self.axis not in (0, 1):
-            raise _invalid(f"ProjectOutOp.axis must be 0 or 1, got {self.axis!r}")
+        if (
+            isinstance(self.axis, bool | np.bool_)
+            or not isinstance(self.axis, int | np.integer)
+            or int(self.axis) not in (0, 1)
+        ):
+            raise _invalid(f"ProjectOutOp.axis must be integer 0 or 1, got {self.axis!r}")
+        axis_int: Literal[0, 1] = 0 if int(self.axis) == 0 else 1
+        object.__setattr__(self, "axis", axis_int)
         object.__setattr__(self, "region", _req_region(self.region, "ProjectOutOp.region"))
         if self.op_kind != "project_out":
             raise _invalid(f"ProjectOutOp.op_kind must be 'project_out', got {self.op_kind!r}")
@@ -612,6 +623,8 @@ class ProjectOutOp(_EditOpBase):
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> ProjectOutOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
         expected = {"axis", "basis", "op_kind", "param_name", "region"}
         if set(data.keys()) != expected or data["op_kind"] != "project_out":
             raise _invalid("ProjectOutOp JSON has invalid keys or op_kind")
@@ -675,6 +688,8 @@ class WriteKeyOp(_EditOpBase):
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> WriteKeyOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
         expected = {"key", "lam", "op_kind", "param_name", "region", "value"}
         if set(data.keys()) != expected or data["op_kind"] != "write_key":
             raise _invalid("WriteKeyOp JSON has invalid keys or op_kind")
@@ -729,6 +744,8 @@ class PruneMaskOp(_EditOpBase):
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> PruneMaskOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
         expected = {"mask", "op_kind", "param_name", "region"}
         if set(data.keys()) != expected or data["op_kind"] != "prune_mask":
             raise _invalid("PruneMaskOp JSON has invalid keys or op_kind")
@@ -863,22 +880,32 @@ def _apply_op_block_f64(block: NDArray[np.float64], op: EditOp) -> NDArray[np.fl
                 f"target block shape {block.shape}",
                 code=_EDIT_SHAPE,
             )
-        # Overflow-safe denominator ||k||_2^2 + lam
+        # Stay in scaled coordinates throughout so extreme key magnitudes (e.g. 1e200, 1e-200)
+        # never overflow or underflow ||k||_2^2 or W @ k.
         k_max = float(np.max(np.abs(k_arr)))
-        k_scaled = k_arr / k_max
-        k_sq_scaled = math.fsum((k_scaled * k_scaled).tolist())
-        # Compute ((v - W k) / (||k||^2 + lam)) * k^T cleanly
-        denom = (k_max * k_max) * k_sq_scaled + op.lam
-        if not math.isfinite(denom) or denom <= 0.0:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            k_scaled = k_arr / k_max
+            k_sq_scaled = math.fsum((k_scaled * k_scaled).tolist())
+            v_scaled = v_arr / k_max
+            wk_scaled = block @ k_scaled
+            residual_scaled = v_scaled - wk_scaled
+        if not bool(np.isfinite(residual_scaled).all()):
+            raise _invalid("WriteKeyOp residual overflowed float64", code=_EDIT_OVERFLOW)
+        lam_scaled = (op.lam / k_max) / k_max
+        denom_scaled = k_sq_scaled + lam_scaled
+        if math.isnan(denom_scaled) or denom_scaled <= 0.0:
             raise _invalid(
-                "WriteKeyOp denominator (||key||^2 + lam) overflowed or is non-positive",
+                "WriteKeyOp denominator (||key||^2 + lam) is invalid or non-positive",
                 code=_EDIT_OVERFLOW,
             )
-        wk = block @ k_arr
-        residual = v_arr - wk
-        if not bool(np.isfinite(residual).all()):
-            raise _invalid("WriteKeyOp residual overflowed float64", code=_EDIT_OVERFLOW)
-        return block + np.outer(residual / denom, k_arr)
+        if math.isinf(denom_scaled):
+            return block.copy()
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            update = np.outer(residual_scaled / denom_scaled, k_scaled)
+            out_wk: NDArray[np.float64] = block + update
+        if not bool(np.isfinite(out_wk).all()):
+            raise _invalid("WriteKeyOp produced non-finite float64 values", code=_EDIT_OVERFLOW)
+        return out_wk
 
     if isinstance(op, PruneMaskOp):
         mask_arr = np.asarray(op.mask, dtype=np.bool_)
@@ -918,7 +945,6 @@ def _apply_edit_op_f64_tensor(t64_cpu: torch.Tensor, op: EditOp) -> torch.Tensor
         new_block = _apply_op_block_f64(block_np, op)
         if not bool(np.isfinite(new_block).all()):
             raise _invalid(f"{op.op_kind} produced non-finite float64 values", code=_EDIT_OVERFLOW)
-        new_block = np.where(new_block == 0.0, 0.0, new_block)
         return torch.from_numpy(np.ascontiguousarray(new_block, dtype=np.float64))
 
     try:
@@ -932,7 +958,6 @@ def _apply_edit_op_f64_tensor(t64_cpu: torch.Tensor, op: EditOp) -> torch.Tensor
     new_block = _apply_op_block_f64(block_np, op)
     if not bool(np.isfinite(new_block).all()):
         raise _invalid(f"{op.op_kind} produced non-finite float64 values", code=_EDIT_OVERFLOW)
-    new_block = np.where(new_block == 0.0, 0.0, new_block)
     out_t[idx] = torch.from_numpy(np.ascontiguousarray(new_block, dtype=np.float64))
     return out_t
 
@@ -1011,11 +1036,12 @@ def compile_edit_recipe(
     """Compile a sequence of :data:`EditOp` edits on ``base`` into a rebuildable
     :class:`~arah.recipe.Recipe`.
 
-    Overlay-native ops (``AddOp``, ``ScaleOp``, ``Rank1UpdateOp``, ``PruneMaskOp``) compile
-    directly to native ``add``/``mul`` :class:`~arah.recipe.Overlay` nodes; state-dependent
-    ops (``ProjectOutOp``, ``WriteKeyOp``) evaluate in float64 and emit exact ``set``
-    overlays carrying the op's canonical digest in provenance so ``recipe.materialize()``
-    produces the exact float64-computed single-round tensor.
+    All ``ops`` must target the same ``param_name``. Overlay-native ops (``AddOp``,
+    ``ScaleOp``, ``Rank1UpdateOp``, and uniform ``PruneMaskOp``) compile directly to native
+    ``add``/``mul``/``set`` :class:`~arah.recipe.Overlay` nodes; state-dependent ops
+    (``ProjectOutOp``, ``WriteKeyOp``, and partial ``PruneMaskOp``) evaluate in float64 and
+    emit exact ``set`` overlays carrying the op's canonical digest in provenance so
+    ``recipe.materialize()`` is strictly bit-identical to float64 single-round application.
     """
     if not isinstance(base, Construction):
         raise _invalid(f"base must be a Construction, got {type(base).__name__}")
@@ -1034,12 +1060,33 @@ def compile_edit_recipe(
     # Track running float64 state lazily only when a state-dependent op is encountered.
     running_f64: torch.Tensor | None = None
     shape = tuple(spec.shape)
+    expected_param_name: str | None = None
+
+    def _ensure_running_f64() -> torch.Tensor:
+        nonlocal running_f64
+        if running_f64 is None:
+            f64_recipe = Recipe(
+                spec=TensorSpec(shape=spec.shape, dtype=torch.float64),
+                base=recipe.base,
+                why=recipe.why,
+                author=recipe.author,
+                overlays=recipe.overlays,
+            )
+            running_f64 = f64_recipe.materialize()
+        return running_f64
 
     for idx, op in enumerate(ops):
         if not isinstance(
             op, (AddOp, ScaleOp, Rank1UpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp)
         ):
             raise _invalid(f"ops[{idx}] must be an EditOp, got {type(op).__name__}")
+        if expected_param_name is None:
+            expected_param_name = op.param_name
+        elif op.param_name != expected_param_name:
+            raise _invalid(
+                f"compile_edit_recipe requires all ops to target a single parameter; "
+                f"ops[0] targets {expected_param_name!r}, ops[{idx}] targets {op.param_name!r}"
+            )
         reg = op.region_reach(shape)
         block_shape = reg.shape(shape)
         op_why = f"{why_s} [{op.op_kind}:{op.content_digest[:12]}]"
@@ -1082,9 +1129,10 @@ def compile_edit_recipe(
                     f"Rank1UpdateOp shape ({len(op.u)}, {len(op.v)}) != block shape {block_shape}",
                     code=_EDIT_SHAPE,
                 )
-            outer = op.alpha * np.outer(
-                np.asarray(op.u, dtype=np.float64), np.asarray(op.v, dtype=np.float64)
-            )
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                outer = op.alpha * np.outer(
+                    np.asarray(op.u, dtype=np.float64), np.asarray(op.v, dtype=np.float64)
+                )
             if not bool(np.isfinite(outer).all()):
                 raise _invalid(
                     "Rank1UpdateOp outer product overflowed float64", code=_EDIT_OVERFLOW
@@ -1106,29 +1154,42 @@ def compile_edit_recipe(
                     f"PruneMaskOp mask shape {mask_arr.shape} != block shape {block_shape}",
                     code=_EDIT_SHAPE,
                 )
-            mul_arr = np.where(mask_arr, 1.0, 0.0)
-            overlay = Overlay(
-                region=reg,
-                construction=LiteralConstruction(mul_arr.tolist()),
-                why=op_why,
-                author=author_s,
-                op="mul",
-            )
-            recipe = recipe.with_overlay(overlay)
-            if running_f64 is not None:
-                running_f64 = _apply_edit_op_f64_tensor(running_f64, op)
+            if bool(mask_arr.all()):
+                overlay = Overlay(
+                    region=reg,
+                    construction=Full(value=1.0, fixed_shape=block_shape),
+                    why=op_why,
+                    author=author_s,
+                    op="mul",
+                )
+                recipe = recipe.with_overlay(overlay)
+                if running_f64 is not None:
+                    running_f64 = _apply_edit_op_f64_tensor(running_f64, op)
+            elif not bool(mask_arr.any()):
+                overlay = Overlay(
+                    region=reg,
+                    construction=Full(value=0.0, fixed_shape=block_shape),
+                    why=op_why,
+                    author=author_s,
+                    op="set",
+                )
+                recipe = recipe.with_overlay(overlay)
+                if running_f64 is not None:
+                    running_f64 = _apply_edit_op_f64_tensor(running_f64, op)
+            else:
+                running_f64 = _apply_edit_op_f64_tensor(_ensure_running_f64(), op)
+                block_vals = running_f64[reg.apply(running_f64)].contiguous().numpy().tolist()
+                overlay = Overlay(
+                    region=reg,
+                    construction=LiteralConstruction(block_vals),
+                    why=op_why,
+                    author=author_s,
+                    op="set",
+                )
+                recipe = recipe.with_overlay(overlay)
         else:
             # State-dependent linear/affine op (ProjectOutOp, WriteKeyOp)
-            if running_f64 is None:
-                f64_recipe = Recipe(
-                    spec=TensorSpec(shape=spec.shape, dtype=torch.float64),
-                    base=recipe.base,
-                    why=recipe.why,
-                    author=recipe.author,
-                    overlays=recipe.overlays,
-                )
-                running_f64 = f64_recipe.materialize()
-            running_f64 = _apply_edit_op_f64_tensor(running_f64, op)
+            running_f64 = _apply_edit_op_f64_tensor(_ensure_running_f64(), op)
             block_vals = running_f64[reg.apply(running_f64)].contiguous().numpy().tolist()
             overlay = Overlay(
                 region=reg,
@@ -1276,28 +1337,38 @@ class CompositionResult:
         }
 
 
-def _snapshot_model(model: nn.Module) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    params = {name: p.detach().clone() for name, p in model.named_parameters()}
-    buffers = {name: b.detach().clone() for name, b in model.named_buffers()}
+def _snapshot_model(
+    model: nn.Module,
+) -> tuple[
+    dict[int, tuple[nn.Parameter, torch.Tensor]],
+    dict[int, tuple[torch.Tensor, torch.Tensor]],
+]:
+    params: dict[int, tuple[nn.Parameter, torch.Tensor]] = {}
+    for _, p in model.named_parameters(remove_duplicate=False):
+        pid = id(p)
+        if pid not in params:
+            params[pid] = (p, p.detach().clone())
+    buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    for _, b in model.named_buffers(remove_duplicate=False):
+        bid = id(b)
+        if bid not in buffers:
+            buffers[bid] = (b, b.detach().clone())
     return params, buffers
 
 
 def _restore_model(
-    model: nn.Module,
-    params: Mapping[str, torch.Tensor],
-    buffers: Mapping[str, torch.Tensor],
+    params: Mapping[int, tuple[nn.Parameter, torch.Tensor]],
+    buffers: Mapping[int, tuple[torch.Tensor, torch.Tensor]],
 ) -> None:
     with torch.no_grad():
-        for name, p in model.named_parameters():
-            if name in params:
-                p.copy_(params[name])
-        for name, b in model.named_buffers():
-            if name in buffers:
-                b.copy_(buffers[name])
+        for p, snap in params.values():
+            p.copy_(snap)
+        for b, snap in buffers.values():
+            b.copy_(snap)
 
 
 def _apply_patch_in_place(model: nn.Module, patch: BehavioralPatch) -> None:
-    named = dict(model.named_parameters())
+    named = dict(model.named_parameters(remove_duplicate=False))
     with torch.no_grad():
         for op in patch.ops:
             param = named.get(op.param_name)
@@ -1363,26 +1434,77 @@ def _candidate_alternative_orders(
     patches: Sequence[BehavioralPatch],
     requested: tuple[str, ...],
 ) -> list[tuple[BehavioralPatch, ...]]:
-    """Generate alternative valid dependency-respecting orderings, reversed order first."""
+    """Generate up to ``_MAX_REORDER_CANDIDATES`` distinct valid dependency-respecting
+    topological orderings for any ``N``, skipping ``requested``."""
+    n = len(patches)
+    if n <= 1:
+        return []
+
+    idx_by_id = {p.patch_id: i for i, p in enumerate(patches)}
+    dependents: list[list[int]] = [[] for _ in range(n)]
+    base_in_degree: list[int] = [0] * n
+    for i, p in enumerate(patches):
+        for dep_id in p.dependencies:
+            dep_idx = idx_by_id[dep_id]
+            dependents[dep_idx].append(i)
+            base_in_degree[i] += 1
+
     candidates: list[tuple[BehavioralPatch, ...]] = []
     seen_ids: set[tuple[str, ...]] = {requested}
 
-    rev = tuple(reversed(patches))
-    rev_ids = tuple(p.patch_id for p in rev)
-    if rev_ids not in seen_ids and _order_respects_deps(rev):
-        candidates.append(rev)
-        seen_ids.add(rev_ids)
-
-    if len(patches) <= 6:
-        for perm in itertools.permutations(patches):
-            if len(candidates) >= _MAX_REORDER_CANDIDATES:
+    # 1. Reversed-priority Kahn's topological sort (generalizes reversed(patches) to any DAG).
+    rev_in_deg = list(base_in_degree)
+    rev_used = [False] * n
+    rev_indices: list[int] = []
+    for _ in range(n):
+        chosen = -1
+        for i in range(n - 1, -1, -1):
+            if not rev_used[i] and rev_in_deg[i] == 0:
+                chosen = i
                 break
-            ids = tuple(p.patch_id for p in perm)
-            if ids in seen_ids:
-                continue
-            if _order_respects_deps(perm):
-                candidates.append(perm)
+        if chosen < 0:
+            break
+        rev_used[chosen] = True
+        rev_indices.append(chosen)
+        for nxt in dependents[chosen]:
+            rev_in_deg[nxt] -= 1
+    if len(rev_indices) == n:
+        rev_order = tuple(patches[i] for i in rev_indices)
+        rev_ids = tuple(p.patch_id for p in rev_order)
+        if rev_ids not in seen_ids:
+            candidates.append(rev_order)
+            seen_ids.add(rev_ids)
+
+    # 2. Deterministic bounded Kahn's backtracking DFS over valid topological extensions.
+    in_deg = list(base_in_degree)
+    used = [False] * n
+    current: list[int] = []
+
+    def _backtrack() -> None:
+        if len(candidates) >= _MAX_REORDER_CANDIDATES:
+            return
+        if len(current) == n:
+            order = tuple(patches[i] for i in current)
+            ids = tuple(p.patch_id for p in order)
+            if ids not in seen_ids:
                 seen_ids.add(ids)
+                candidates.append(order)
+            return
+        for i in range(n):
+            if not used[i] and in_deg[i] == 0:
+                used[i] = True
+                current.append(i)
+                for nxt in dependents[i]:
+                    in_deg[nxt] -= 1
+                _backtrack()
+                for nxt in dependents[i]:
+                    in_deg[nxt] += 1
+                current.pop()
+                used[i] = False
+                if len(candidates) >= _MAX_REORDER_CANDIDATES:
+                    return
+
+    _backtrack()
     return candidates
 
 
@@ -1411,7 +1533,7 @@ def compose_patches(
 
     _validate_dependencies(patch_tuple)
 
-    model_params = dict(model.named_parameters())
+    model_params = dict(model.named_parameters(remove_duplicate=False))
     for p in patch_tuple:
         for op in p.ops:
             if op.param_name not in model_params:
@@ -1421,12 +1543,25 @@ def compose_patches(
 
     requested_order = tuple(p.patch_id for p in patch_tuple)
 
-    # Parameter overlap analysis
-    param_counts: dict[str, int] = {}
+    # Parameter overlap analysis by underlying parameter identity (handles tied weights).
+    param_id_patch_counts: dict[int, int] = {}
+    param_id_touched_names: dict[int, set[str]] = {}
     for p in patch_tuple:
+        seen_pids_for_patch: set[int] = set()
         for pname in p.param_names:
-            param_counts[pname] = param_counts.get(pname, 0) + 1
-    overlapping = tuple(sorted(k for k, c in param_counts.items() if c > 1))
+            pid = id(model_params[pname])
+            param_id_touched_names.setdefault(pid, set()).add(pname)
+            if pid not in seen_pids_for_patch:
+                seen_pids_for_patch.add(pid)
+                param_id_patch_counts[pid] = param_id_patch_counts.get(pid, 0) + 1
+    overlapping = tuple(
+        sorted(
+            name
+            for pid, count in param_id_patch_counts.items()
+            if count > 1
+            for name in param_id_touched_names[pid]
+        )
+    )
     disjoint_params = len(overlapping) == 0
 
     param_snap, buffer_snap = _snapshot_model(model)
@@ -1438,7 +1573,7 @@ def compose_patches(
         indiv_broken_preserves: list[str] = []
 
         for p in patch_tuple:
-            _restore_model(model, param_snap, buffer_snap)
+            _restore_model(param_snap, buffer_snap)
             _apply_patch_in_place(model, p)
             t_ok = _eval_contract(p.target_contract_fn, model, f"{p.patch_id}.target")
             pr_ok = _eval_contract(p.preserve_contract_fn, model, f"{p.patch_id}.preserve")
@@ -1481,7 +1616,7 @@ def compose_patches(
         def _test_order(
             order: Sequence[BehavioralPatch],
         ) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
-            _restore_model(model, param_snap, buffer_snap)
+            _restore_model(param_snap, buffer_snap)
             for p in order:
                 _apply_patch_in_place(model, p)
             broken_t: list[str] = []
@@ -1556,4 +1691,4 @@ def compose_patches(
             tried_orders=tuple(tried_orders),
         )
     finally:
-        _restore_model(model, param_snap, buffer_snap)
+        _restore_model(param_snap, buffer_snap)

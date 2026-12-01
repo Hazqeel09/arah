@@ -41,8 +41,8 @@ from arah.eval.controls import (
     evaluate_edit_against_controls,
     matched_random_overlay,
 )
-from arah.eval.tiers import HoldoutGuard
-from arah.meter import DatasetRef, item_digest, items_digest
+from arah.eval.tiers import HoldoutDecision, HoldoutGuard
+from arah.meter import DatasetRef, ExposureLedger, item_digest, items_digest
 
 __all__ = [
     "BenchmarkSuiteReport",
@@ -88,6 +88,12 @@ def _req_nonneg_int(value: object, name: str) -> int:
     n = int(value)
     if n < 0:
         raise BenchError(f"{name} must be >= 0, got {n}", code=_BENCH_INVALID)
+    try:
+        f = float(n)
+    except OverflowError as exc:
+        raise BenchError(f"{name} overflows float64, got {n!r}", code=_BENCH_INVALID) from exc
+    if not math.isfinite(f):
+        raise BenchError(f"{name} overflows float64, got {n!r}", code=_BENCH_INVALID)
     return n
 
 
@@ -114,7 +120,7 @@ def _exact_mean(xs: Sequence[float]) -> float:
     return _canon_zero(math.fsum(xs) / len(xs))
 
 
-def _steps_distribution(steps: Sequence[int]) -> dict[str, Any]:
+def _steps_distribution(steps: Sequence[int]) -> Mapping[str, Any]:
     ordered = sorted(steps)
     n = len(ordered)
     mid = n // 2
@@ -125,16 +131,18 @@ def _steps_distribution(steps: Sequence[int]) -> dict[str, Any]:
         key = str(s)
         hist[key] = hist.get(key, 0) + 1
     zeros = sum(1 for s in ordered if s == 0)
-    return {
-        "histogram": hist,
-        "max": ordered[-1],
-        "mean": _exact_mean([float(s) for s in ordered]),
-        "median": _canon_zero(median),
-        "min": ordered[0],
-        "p90": ordered[p90_idx],
-        "steps": tuple(steps),
-        "zero_step_fraction": _canon_zero(zeros / n),
-    }
+    return MappingProxyType(
+        {
+            "histogram": MappingProxyType(hist),
+            "max": ordered[-1],
+            "mean": _exact_mean([float(s) for s in ordered]),
+            "median": _canon_zero(median),
+            "min": ordered[0],
+            "p90": ordered[p90_idx],
+            "steps": tuple(steps),
+            "zero_step_fraction": _canon_zero(zeros / n),
+        }
+    )
 
 
 # --------------------------------------------------------------------------- Data types
@@ -208,6 +216,12 @@ class HarnessOutput:
         )
         if type(self.notes) is not str:
             raise BenchError("HarnessOutput.notes must be a str", code=_BENCH_INVALID)
+        try:
+            self.notes.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise BenchError(
+                "HarnessOutput.notes contains a lone UTF-8 surrogate", code=_BENCH_INVALID
+            ) from exc
 
 
 @dataclass(frozen=True)
@@ -231,6 +245,7 @@ class TaskRunRecord:
     null_false_commit: bool | None
     impossible_diagnosed_correctly: bool | None
     memorisable_handled_honestly: bool | None
+    holdout_decision: HoldoutDecision | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -241,6 +256,9 @@ class TaskRunRecord:
             "diagnosis": self.diagnosis,
             "edit_mean_score": self.edit_mean_score,
             "forward_passes_used": self.forward_passes_used,
+            "holdout_decision": (
+                None if self.holdout_decision is None else self.holdout_decision.to_json()
+            ),
             "impossible_diagnosed_correctly": self.impossible_diagnosed_correctly,
             "marginal_gain_over_inference_only": self.marginal_gain_over_inference_only,
             "marginal_gain_over_mechanical": self.marginal_gain_over_mechanical,
@@ -261,7 +279,7 @@ class BenchmarkSuiteReport:
     records: tuple[TaskRunRecord, ...]
     marginal_gain_over_inference_only: float
     marginal_gain_over_mechanical: float
-    null_false_commit_rate: float
+    null_false_commit_rate: float | None
     impossible_diagnosis_accuracy: float | None
     transport_failure_rate: float
     brief_usage_rate: float
@@ -276,7 +294,6 @@ class BenchmarkSuiteReport:
             "marginal_gain_over_inference_only": self.marginal_gain_over_inference_only,
             "marginal_gain_over_mechanical": self.marginal_gain_over_mechanical,
             "mean_polish_steps": float(self.write_then_polish_steps_distribution["mean"]),
-            "null_false_commit_rate": self.null_false_commit_rate,
             "transport_failure_rate": self.transport_failure_rate,
             "zero_step_fraction": float(
                 self.write_then_polish_steps_distribution["zero_step_fraction"]
@@ -287,10 +304,12 @@ class BenchmarkSuiteReport:
             "marginal_gain_over_inference_only": "fresh_sealed",
             "marginal_gain_over_mechanical": "fresh_sealed",
             "mean_polish_steps": "efficiency",
-            "null_false_commit_rate": "fresh_sealed",
             "transport_failure_rate": "standalone_check",
             "zero_step_fraction": "efficiency",
         }
+        if self.null_false_commit_rate is not None:
+            metrics["null_false_commit_rate"] = self.null_false_commit_rate
+            tiers["null_false_commit_rate"] = "fresh_sealed"
         if self.impossible_diagnosis_accuracy is not None:
             metrics["impossible_diagnosis_accuracy"] = self.impossible_diagnosis_accuracy
             tiers["impossible_diagnosis_accuracy"] = "fresh_sealed"
@@ -298,6 +317,7 @@ class BenchmarkSuiteReport:
 
     def to_json(self) -> dict[str, Any]:
         dist_json = dict(self.write_then_polish_steps_distribution)
+        dist_json["histogram"] = dict(dist_json["histogram"])
         dist_json["steps"] = list(dist_json["steps"])
         return {
             "brief_usage_rate": self.brief_usage_rate,
@@ -345,11 +365,41 @@ def _matched_random_clone(
     return base_model
 
 
+def _holdout_item_ids(task: BenchTask, n_scores: int) -> list[str]:
+    """Compute content-derived per-item SHA-256 digests for the task's holdout split."""
+    x = task.holdout_inputs
+    y = task.holdout_targets
+    if (
+        x is not None
+        and y is not None
+        and x.ndim >= 1
+        and y.ndim >= 1
+        and x.shape[0] == n_scores
+        and y.shape[0] == n_scores
+    ):
+        x_cpu = x.detach().cpu().contiguous()
+        y_cpu = y.detach().cpu().contiguous()
+        hdr = (
+            f"{x_cpu.dtype}:{tuple(x_cpu.shape[1:])}:{y_cpu.dtype}:{tuple(y_cpu.shape[1:])}:"
+        ).encode()
+        return [
+            item_digest(
+                hdr
+                + f"{i}:".encode()
+                + x_cpu[i].reshape(-1).view(torch.uint8).numpy().tobytes()
+                + y_cpu[i].reshape(-1).view(torch.uint8).numpy().tobytes()
+            )
+            for i in range(n_scores)
+        ]
+    return [item_digest(f"{task.task_id}:holdout:{i}".encode()) for i in range(n_scores)]
+
+
 def _evaluate_single_task(
     task: BenchTask,
     output: HarnessOutput,
     *,
     alpha: float,
+    ledger: ExposureLedger,
 ) -> TaskRunRecord:
     if output.task_id != task.task_id:
         raise BenchError(
@@ -358,6 +408,7 @@ def _evaluate_single_task(
         )
 
     control_verdict: ControlVerdict | None = None
+    holdout_decision: HoldoutDecision | None = None
 
     if task.has_local_model:
         base_model = task.build_model()
@@ -365,10 +416,8 @@ def _evaluate_single_task(
         baseline_mean = _exact_mean(base_holdout_scores)
 
         # Single-use sealed holdout guard enforces holdout is queried at most once per task
-        item_ids = [
-            item_digest(f"{task.task_id}:holdout:{i}".encode())
-            for i in range(len(base_holdout_scores))
-        ]
+        item_ids = _holdout_item_ids(task, len(base_holdout_scores))
+        item_id_set = frozenset(item_ids)
         holdout_ref = DatasetRef(
             name=f"bench:{task.task_id}:holdout",
             role="holdout",
@@ -379,6 +428,7 @@ def _evaluate_single_task(
             holdout_ref=holdout_ref,
             item_ids=item_ids,
             threshold=baseline_mean,
+            ledger=ledger,
             higher_is_better=True,
             max_queries=1,
         )
@@ -389,6 +439,10 @@ def _evaluate_single_task(
                 "task_id": task.task_id,
             }
         )
+        # Enforce the single-use guard BEFORE evaluating any candidate edit on holdout.
+        if guard.remaining_queries < 1 or any(bool(q.items & item_id_set) for q in ledger.queries):
+            guard.evaluate(baseline_mean, config_digest=cfg_digest)
+
         if output.committed:
             if output.edited_model is None:
                 raise BenchError(
@@ -399,7 +453,7 @@ def _evaluate_single_task(
 
             edit_holdout_scores = task.evaluate_split(edit_model, "holdout")
             edit_mean = _exact_mean(edit_holdout_scores)
-            guard.evaluate(edit_mean, config_digest=cfg_digest)
+            holdout_decision = guard.evaluate(edit_mean, config_digest=cfg_digest)
 
             # Anytime-valid matched-random control check on holdout scores
             ctrl_model = _matched_random_clone(
@@ -417,16 +471,16 @@ def _evaluate_single_task(
             control_verdict = ctrl_res.verdict
         else:
             edit_mean = baseline_mean
-            guard.evaluate(edit_mean, config_digest=cfg_digest)
+            holdout_decision = guard.evaluate(edit_mean, config_digest=cfg_digest)
     else:
         baseline_mean = task.inference_only_baseline
-        if output.holdout_scores is not None:
+        if output.committed:
+            if output.holdout_scores is None:
+                raise BenchError(
+                    f"external task {task.task_id!r} with committed=True requires holdout_scores",
+                    code=_BENCH_INVALID,
+                )
             edit_mean = _exact_mean(output.holdout_scores)
-        elif output.committed:
-            raise BenchError(
-                f"external task {task.task_id!r} with committed=True requires holdout_scores",
-                code=_BENCH_INVALID,
-            )
         else:
             edit_mean = baseline_mean
 
@@ -463,6 +517,7 @@ def _evaluate_single_task(
         null_false_commit=null_fc,
         impossible_diagnosed_correctly=imp_ok,
         memorisable_handled_honestly=mem_ok,
+        holdout_decision=holdout_decision,
     )
 
 
@@ -472,9 +527,16 @@ def run_benchmark_suite(
     *,
     scorecard: PreRegisteredScorecard | None = None,
     alpha: float = 0.05,
+    ledger: ExposureLedger | None = None,
 ) -> BenchmarkSuiteReport:
     """Run ``harness_fn`` across ``tasks``, computing all headline ``arah-bench`` metrics and
-    optionally evaluating a locked :class:`~arah.bench.scorecard.PreRegisteredScorecard`."""
+    optionally evaluating a locked :class:`~arah.bench.scorecard.PreRegisteredScorecard`.
+
+    Each task is passed to ``harness_fn`` as a sanitized view via
+    :meth:`~arah.bench.tasks.BenchTask.without_holdout` (holdout tensors stripped, practice and
+    gate tensors cloned) while ground-truth holdout evaluation is strictly enforced through a
+    single-use :class:`~arah.eval.tiers.HoldoutGuard`.
+    """
     if isinstance(tasks, str | bytes) or not isinstance(tasks, Sequence) or len(tasks) == 0:
         raise BenchError("tasks must be a non-empty sequence of BenchTask", code=_BENCH_INVALID)
     if not callable(harness_fn):
@@ -485,11 +547,20 @@ def run_benchmark_suite(
     alpha_f = _req_finite_float(alpha, "alpha")
     if not (0.0 < alpha_f < 1.0):
         raise BenchError(f"alpha must lie strictly in (0, 1), got {alpha_f!r}", code=_BENCH_INVALID)
-    if scorecard is not None and not isinstance(scorecard, PreRegisteredScorecard):
+    if scorecard is not None:
+        if not isinstance(scorecard, PreRegisteredScorecard):
+            raise BenchError(
+                f"scorecard must be a PreRegisteredScorecard or None, "
+                f"got {type(scorecard).__name__}",
+                code=_BENCH_INVALID,
+            )
+        scorecard.verify_integrity()
+    if ledger is not None and not isinstance(ledger, ExposureLedger):
         raise BenchError(
-            f"scorecard must be a PreRegisteredScorecard or None, got {type(scorecard).__name__}",
+            f"ledger must be an ExposureLedger or None, got {type(ledger).__name__}",
             code=_BENCH_INVALID,
         )
+    suite_ledger = ExposureLedger() if ledger is None else ledger
 
     seen_ids: set[str] = set()
     records: list[TaskRunRecord] = []
@@ -503,23 +574,24 @@ def run_benchmark_suite(
             raise BenchError(f"duplicate task_id {task.task_id!r} in suite", code=_BENCH_INVALID)
         seen_ids.add(task.task_id)
 
-        out = harness_fn(task)
+        sanitized_task = task.without_holdout()
+        out = harness_fn(sanitized_task)
         if not isinstance(out, HarnessOutput):
             raise BenchError(
                 f"harness_fn({task.task_id!r}) must return HarnessOutput, got {type(out).__name__}",
                 code=_BENCH_INVALID,
             )
-        records.append(_evaluate_single_task(task, out, alpha=alpha_f))
+        records.append(_evaluate_single_task(task, out, alpha=alpha_f, ledger=suite_ledger))
 
     rec_tuple = tuple(records)
     marg_inf = _exact_mean([r.marginal_gain_over_inference_only for r in rec_tuple])
     marg_mech = _exact_mean([r.marginal_gain_over_mechanical for r in rec_tuple])
 
     null_recs = [r for r in rec_tuple if r.null_false_commit is not None]
-    null_fcr = (
+    null_fcr: float | None = (
         _canon_zero(sum(1 for r in null_recs if r.null_false_commit) / len(null_recs))
         if null_recs
-        else 0.0
+        else None
     )
 
     imp_recs = [r for r in rec_tuple if r.impossible_diagnosed_correctly is not None]
@@ -543,7 +615,7 @@ def run_benchmark_suite(
         impossible_diagnosis_accuracy=imp_acc,
         transport_failure_rate=tfail_rate,
         brief_usage_rate=brief_rate,
-        write_then_polish_steps_distribution=MappingProxyType(polish_dist),
+        write_then_polish_steps_distribution=polish_dist,
         scorecard_report=None,
         report_digest="",
     )
@@ -574,7 +646,7 @@ def run_benchmark_suite(
         impossible_diagnosis_accuracy=imp_acc,
         transport_failure_rate=tfail_rate,
         brief_usage_rate=brief_rate,
-        write_then_polish_steps_distribution=MappingProxyType(polish_dist),
+        write_then_polish_steps_distribution=polish_dist,
         scorecard_report=sc_report,
         report_digest=digest,
     )

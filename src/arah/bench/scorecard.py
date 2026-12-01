@@ -325,11 +325,27 @@ class PreRegisteredScorecard:
 
     def verify_integrity(self) -> None:
         """Recompute canonical digest and refuse tampered scorecards."""
-        if not isinstance(self._gates, tuple) or len(self._gates) == 0:
+        try:
+            if (
+                type(self._scorecard_id) is not str
+                or type(self._description) is not str
+                or type(self._version) is not str
+                or type(self._registration_digest) is not str
+                or not isinstance(self._gates, tuple)
+                or len(self._gates) == 0
+                or not all(isinstance(g, GateCriterion) for g in self._gates)
+            ):
+                raise BenchError(
+                    "PreRegisteredScorecard fields were tampered with", code=_BENCH_TAMPERED
+                )
+            recomputed = canonical_digest(self._canonical_body())
+        except BenchError:
+            raise
+        except Exception as exc:
             raise BenchError(
-                "PreRegisteredScorecard gates were tampered with", code=_BENCH_TAMPERED
-            )
-        recomputed = canonical_digest(self._canonical_body())
+                f"PreRegisteredScorecard integrity check failed: {exc}",
+                code=_BENCH_TAMPERED,
+            ) from exc
         if recomputed != self._registration_digest:
             raise BenchError(
                 f"PreRegisteredScorecard digest mismatch: expected {self._registration_digest}, "
@@ -349,7 +365,13 @@ class PreRegisteredScorecard:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, PreRegisteredScorecard):
             return NotImplemented
-        return self._registration_digest == other._registration_digest
+        return (
+            self._scorecard_id == other._scorecard_id
+            and self._description == other._description
+            and self._version == other._version
+            and self._gates == other._gates
+            and self._registration_digest == other._registration_digest
+        )
 
     def __hash__(self) -> int:
         return hash(self._registration_digest)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -182,6 +183,20 @@ class TestEditOpsMath:
         assert torch.allclose(w_reg @ k, expected_vk, atol=1e-13)
         assert torch.allclose(w_reg @ u_orth, w @ u_orth, atol=1e-13)
 
+    @pytest.mark.parametrize("scale", [1e200, 1e-200])
+    def test_write_key_op_extreme_scales_no_overflow_or_underflow(self, scale: float) -> None:
+        w = torch.eye(2, dtype=torch.float64)
+        op = WriteKeyOp("w", key=[scale, 0.0], value=[2.0 * scale, 0.0], lam=0.0)
+        out = apply_edit_op(w, op)
+        expected = torch.tensor([[2.0, 0.0], [0.0, 1.0]], dtype=torch.float64)
+        assert torch.allclose(out, expected, atol=1e-15, rtol=0.0)
+
+    def test_write_key_op_tiny_key_with_positive_lam_is_stable(self) -> None:
+        w = torch.eye(2, dtype=torch.float64)
+        op = WriteKeyOp("w", key=[1e-200, 0.0], value=[2e-200, 0.0], lam=1e-4)
+        out = apply_edit_op(w, op)
+        assert _bit_equal(out, w)
+
     def test_prune_mask_op(self) -> None:
         w = torch.tensor([[1.0, -2.0], [3.0, -4.0]], dtype=torch.float32)
         mask = [[True, False], [False, True]]
@@ -276,6 +291,39 @@ class TestSerializationAndRecipe:
             w0 = torch.tensor(base_vals, dtype=torch.float32)
             assert _bit_equal(m1, apply_edit_op(w0, single))
 
+    @pytest.mark.parametrize(
+        "dtype",
+        [torch.float64, torch.float32, torch.float16, torch.bfloat16],
+    )
+    def test_bit_identical_zero_sign_across_dtypes_and_all_ops(self, dtype: torch.dtype) -> None:
+        base_vals = [[-1.0, 2.0], [0.0, -4.0]]
+        base = Literal(base_vals)
+        spec = TensorSpec(shape=(2, 2), dtype=dtype)
+        w = torch.tensor(base_vals, dtype=dtype)
+        ops: list[EditOp] = [
+            AddOp("w", [[1.0, -2.0], [0.0, 4.0]]),
+            ScaleOp("w", 0.0),
+            ScaleOp("w", -1.0),
+            Rank1UpdateOp("w", u=[1.0, 0.0], v=[1.0, -2.0], alpha=1.0),
+            ProjectOutOp("w", basis=[[1.0], [0.0]], axis=0),
+            WriteKeyOp("w", key=[1.0, 0.0], value=[0.0, 0.0], lam=0.0),
+            PruneMaskOp("w", mask=[[False, True], [True, False]]),
+            PruneMaskOp("w", mask=[[True, True], [True, True]]),
+            PruneMaskOp("w", mask=[[False, False], [False, False]]),
+        ]
+        for op in ops:
+            mat = compile_edit_recipe(
+                base, spec, [op], why="zero-sign", author="tester"
+            ).materialize()
+            applied = apply_edit_op(w, op)
+            assert _bit_equal(mat, applied), f"bit mismatch for {op.op_kind} in {dtype}"
+
+    def test_compile_edit_recipe_rejects_mismatched_param_names(self) -> None:
+        base = Literal([[1.0, 2.0], [3.0, 4.0]])
+        spec = TensorSpec(shape=(2, 2), dtype=torch.float64)
+        with pytest.raises(TransactionError, match="single parameter"):
+            compile_edit_recipe(base, spec, [AddOp("w1", 1.0), ScaleOp("w2", 2.0)])
+
 
 # --------------------------------------------------------------------------- Strict validation
 
@@ -309,7 +357,16 @@ class TestStrictValidation:
         with pytest.raises(TransactionError):
             ProjectOutOp("w", basis=[[1.0], [2.0]], axis=True)  # type: ignore[arg-type]
         with pytest.raises(TransactionError):
+            ProjectOutOp("w", basis=[[1.0], [2.0]], axis=np.bool_(True))  # type: ignore[arg-type]
+        with pytest.raises(TransactionError):
+            ProjectOutOp("w", basis=[[1.0], [2.0]], axis=0.0)  # type: ignore[arg-type]
+        with pytest.raises(TransactionError):
+            ProjectOutOp("w", basis=[[1.0], [2.0]], axis=1.0)  # type: ignore[arg-type]
+        with pytest.raises(TransactionError):
             ProjectOutOp("w", basis=[[1.0], [2.0]], axis=2)  # type: ignore[arg-type]
+        np_axis_op = ProjectOutOp("w", basis=[[1.0], [2.0]], axis=np.int64(1))  # type: ignore[arg-type]
+        assert type(np_axis_op.axis) is int
+        assert np_axis_op.axis == 1
         with pytest.raises(TransactionError):
             WriteKeyOp("w", key=[0.0, 0.0], value=[1.0], lam=0.0)
         with pytest.raises(TransactionError):
@@ -318,6 +375,15 @@ class TestStrictValidation:
             PruneMaskOp("w", mask=[[1, 0]])  # ints rejected for bool mask
         with pytest.raises(TransactionError):
             PruneMaskOp("w", mask=[])
+
+    @pytest.mark.parametrize("bad_json", [[1, 2], None, "not-a-dict", 42])
+    @pytest.mark.parametrize(
+        "op_cls",
+        [AddOp, ScaleOp, Rank1UpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp],
+    )
+    def test_from_json_rejects_non_mapping(self, op_cls: type[Any], bad_json: object) -> None:
+        with pytest.raises(TransactionError, match="mapping"):
+            op_cls.from_json(bad_json)
 
     def test_reject_bad_weights_and_shape_mismatch(self) -> None:
         with pytest.raises(TransactionError):
@@ -350,27 +416,13 @@ class TestBehavioralPatchComposition:
             patch_id="scale_ch0",
             ops=(ScaleOp("fc1.weight", 2.0, region=reg0),),
             target_contract_fn=lambda m: bool(abs(float(m(x0)[0, 0]) - 2.0) < 1e-9),
-            preserve_contract_fn=lambda m: bool(abs(float(m(x1)[0, 1]) - 1.0) < 1e-9),
+            preserve_contract_fn=lambda m: bool(float(m(x1)[0, 1]) >= 0.99),
         )
-        p2 = BehavioralPatch(
-            patch_id="scale_ch1",
-            ops=(ScaleOp("fc2.weight", 3.0, region=reg1),),
-            target_contract_fn=lambda m: bool(abs(float(m(x1)[0, 1]) - 3.0) < 1e-9),
-            preserve_contract_fn=lambda m: bool(abs(float(m(x0)[0, 0]) - 1.0) < 1e-9 or True),
-        )
-        # Wait: p2's preserve checks channel 0 is positive (> 0.5)
         p2 = BehavioralPatch(
             patch_id="scale_ch1",
             ops=(ScaleOp("fc2.weight", 3.0, region=reg1),),
             target_contract_fn=lambda m: bool(abs(float(m(x1)[0, 1]) - 3.0) < 1e-9),
             preserve_contract_fn=lambda m: bool(float(m(x0)[0, 0]) >= 0.99),
-        )
-        # p1 preserve checks channel 1 >= 0.99
-        p1 = BehavioralPatch(
-            patch_id="scale_ch0",
-            ops=(ScaleOp("fc1.weight", 2.0, region=reg0),),
-            target_contract_fn=lambda m: bool(abs(float(m(x0)[0, 0]) - 2.0) < 1e-9),
-            preserve_contract_fn=lambda m: bool(float(m(x1)[0, 1]) >= 0.99),
         )
 
         res = compose_patches(model, [p1, p2])
@@ -538,3 +590,79 @@ class TestBehavioralPatchComposition:
         )
         with pytest.raises(TransactionError, match="unknown dependency"):
             compose_patches(model, [p_missing_dep])
+
+    def test_topological_reorder_search_works_for_n_gt_6(self) -> None:
+        # N=7 reproducer: p0 depends on p1, p6 depends on p5, so BOTH requested order
+        # (p0..p6) AND reversed order (p6..p0) violate dependencies!
+        w1 = torch.eye(7, dtype=torch.float64)
+        w2 = torch.eye(7, dtype=torch.float64)
+        model = _TwoLayerNet(w1, w2)
+        patches: list[BehavioralPatch] = []
+        for i in range(7):
+            reg = Region.parse((slice(i, i + 1), slice(i, i + 1)), (7, 7))
+            deps: tuple[str, ...] = ()
+            if i == 0:
+                deps = ("p1",)
+            elif i == 6:
+                deps = ("p5",)
+            idx = i
+            patches.append(
+                BehavioralPatch(
+                    patch_id=f"p{i}",
+                    ops=(ScaleOp("fc1.weight", 2.0, region=reg),),
+                    target_contract_fn=lambda m, j=idx: bool(  # type: ignore[misc]
+                        abs(float(m.fc1.weight[j, j]) - 2.0) < 1e-9  # type: ignore[index, union-attr]
+                    ),
+                    preserve_contract_fn=lambda m: True,
+                    dependencies=deps,
+                )
+            )
+        res = compose_patches(model, patches, try_reordering=True)
+        assert res.status == "resolved_by_reorder"
+        assert res.chosen_order is not None
+        assert len(res.chosen_order) == 7
+        assert res.chosen_order.index("p1") < res.chosen_order.index("p0")
+        assert res.chosen_order.index("p5") < res.chosen_order.index("p6")
+
+    def test_tied_parameters_handled_and_detected_as_overlapping(self) -> None:
+        w = torch.eye(2, dtype=torch.float64)
+        model = _TwoLayerNet(w, w)
+        # Tie fc2.weight directly to fc1.weight (like lm_head / embed_tokens)
+        model.fc2.weight = model.fc1.weight
+        snap = model.fc1.weight.detach().clone()
+        x = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+
+        # Patch targeting tied alias fc2.weight works and restores bit-identically
+        p_alias = BehavioralPatch(
+            patch_id="edit_tied_alias",
+            ops=(ScaleOp("fc2.weight", 2.0),),
+            # fc2(fc1(x)) = (2I)(2I)x = 4x
+            target_contract_fn=lambda m: bool(abs(float(m(x)[0, 0]) - 4.0) < 1e-9),
+            preserve_contract_fn=lambda m: True,
+        )
+        res_single = compose_patches(model, [p_alias])
+        assert res_single.status == "composed_clean"
+        assert _bit_equal(model.fc1.weight, snap)
+        assert model.fc2.weight is model.fc1.weight
+
+        # Two conflicting patches touching fc1.weight and tied alias fc2.weight must be
+        # recognized as overlapping (NOT disjoint_parameters=True!).
+        p_a = BehavioralPatch(
+            patch_id="p_fc1",
+            ops=(ScaleOp("fc1.weight", 2.0),),
+            target_contract_fn=lambda m: bool(3.5 <= float(m(x)[0, 0]) <= 4.5),
+            preserve_contract_fn=lambda m: bool(float(m(x)[0, 0]) <= 5.0),
+        )
+        p_b = BehavioralPatch(
+            patch_id="p_fc2_alias",
+            ops=(ScaleOp("fc2.weight", 2.0),),
+            target_contract_fn=lambda m: bool(3.5 <= float(m(x)[0, 0]) <= 4.5),
+            preserve_contract_fn=lambda m: bool(float(m(x)[0, 0]) <= 5.0),
+        )
+        res_conflict = compose_patches(model, [p_a, p_b])
+        assert res_conflict.status == "conflict_requires_router_or_joint_solve"
+        assert res_conflict.diagnosis is not None
+        assert res_conflict.diagnosis.disjoint_parameters is False
+        assert res_conflict.diagnosis.downstream_behavioral_interference is False
+        assert res_conflict.diagnosis.overlapping_parameters == ("fc1.weight", "fc2.weight")
+        assert _bit_equal(model.fc1.weight, snap)

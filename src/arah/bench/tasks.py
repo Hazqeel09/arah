@@ -89,6 +89,7 @@ EXTERNAL_WSP_KEYS: frozenset[str] = frozenset(
 
 _BENCH_INVALID = "bench.invalid"
 _BENCH_SCHEMA_INVALID = "bench.schema_invalid"
+_BENCH_HOLDOUT_SEALED = "bench.holdout_sealed"
 _MAX_SEED = (1 << 63) - 1
 
 
@@ -194,16 +195,25 @@ def _canonicalize_meta(
             except UnicodeEncodeError as exc:
                 raise BenchError(f"{path} key contains lone surrogate", code=code) from exc
             out_m[k] = _canonicalize_meta(v, f"{path}.{k}", code=code, seen=inner)
-        return out_m
+        return MappingProxyType(out_m)
     if isinstance(value, list | tuple):
         if id(value) in seen:
             raise BenchError(f"{path} contains a cyclic structure", code=code)
         inner = seen | {id(value)}
-        return [
+        return tuple(
             _canonicalize_meta(v, f"{path}[{i}]", code=code, seen=inner)
             for i, v in enumerate(value)
-        ]
+        )
     raise BenchError(f"{path} contains non-canonical type {type(value).__name__}", code=code)
+
+
+def _thaw_meta(value: object) -> Any:
+    """Recursively convert frozen metadata back to plain JSON-serializable dicts and lists."""
+    if isinstance(value, Mapping):
+        return {k: _thaw_meta(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_meta(v) for v in value]
+    return value
 
 
 # --------------------------------------------------------------------------- Scoring & Models
@@ -353,12 +363,40 @@ class BenchTask:
         )
         if not isinstance(self.metadata, Mapping):
             raise BenchError("BenchTask.metadata must be a Mapping", code=_BENCH_INVALID)
-        clean_meta = _canonicalize_meta(dict(self.metadata), "BenchTask.metadata")
-        object.__setattr__(self, "metadata", MappingProxyType(clean_meta))
+        clean_meta = _canonicalize_meta(self.metadata, "BenchTask.metadata")
+        object.__setattr__(self, "metadata", clean_meta)
 
     @property
     def has_local_model(self) -> bool:
         return self.model_factory is not None and self.eval_fn is not None
+
+    def without_holdout(self) -> BenchTask:
+        """Return a sanitized task view with holdout tensors stripped and practice/gate cloned."""
+        return BenchTask(
+            task_id=self.task_id,
+            category=self.category,
+            description=self.description,
+            seed=self.seed,
+            expected_verdict=self.expected_verdict,
+            inference_only_baseline=self.inference_only_baseline,
+            mechanical_baseline=self.mechanical_baseline,
+            eval_budget=self.eval_budget,
+            metadata=self.metadata,
+            model_factory=self.model_factory,
+            practice_inputs=(
+                None if self.practice_inputs is None else self.practice_inputs.detach().clone()
+            ),
+            practice_targets=(
+                None if self.practice_targets is None else self.practice_targets.detach().clone()
+            ),
+            gate_inputs=(None if self.gate_inputs is None else self.gate_inputs.detach().clone()),
+            gate_targets=(
+                None if self.gate_targets is None else self.gate_targets.detach().clone()
+            ),
+            holdout_inputs=None,
+            holdout_targets=None,
+            eval_fn=self.eval_fn,
+        )
 
     def build_model(self) -> nn.Module:
         """Instantiate a fresh copy of the task's base model."""
@@ -393,9 +431,10 @@ class BenchTask:
                 code=_BENCH_INVALID,
             )
         if x is None or y is None:
+            err_code = _BENCH_HOLDOUT_SEALED if split == "holdout" else _BENCH_INVALID
             raise BenchError(
                 f"task {self.task_id!r} does not have tensors for split {split!r}",
-                code=_BENCH_INVALID,
+                code=err_code,
             )
         return self.eval_fn(model, x, y)
 
@@ -411,7 +450,7 @@ class BenchTask:
             "has_local_model": self.has_local_model,
             "inference_only_baseline": self.inference_only_baseline,
             "mechanical_baseline": self.mechanical_baseline,
-            "metadata": dict(self.metadata),
+            "metadata": _thaw_meta(self.metadata),
             "seed": self.seed,
             "task_id": self.task_id,
         }
@@ -805,8 +844,8 @@ class ExternalWSPTask:
                 f"metadata must be a JSON object/mapping, got {type(self.metadata).__name__}",
                 code=_BENCH_SCHEMA_INVALID,
             )
-        clean_meta = _canonicalize_meta(dict(self.metadata), "metadata", code=_BENCH_SCHEMA_INVALID)
-        object.__setattr__(self, "metadata", MappingProxyType(clean_meta))
+        clean_meta = _canonicalize_meta(self.metadata, "metadata", code=_BENCH_SCHEMA_INVALID)
+        object.__setattr__(self, "metadata", clean_meta)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -815,7 +854,7 @@ class ExternalWSPTask:
             "inference_only_baseline": self.inference_only_baseline,
             "input_dim": self.input_dim,
             "mechanical_baseline": self.mechanical_baseline,
-            "metadata": dict(self.metadata),
+            "metadata": _thaw_meta(self.metadata),
             "output_dim": self.output_dim,
             "prompt": self.prompt,
             "suite_name": self.suite_name,
@@ -863,7 +902,7 @@ class ExternalWSPTask:
             eval_budget=self.eval_budget,
             metadata={
                 "external_category": self.category,
-                "external_metadata": dict(self.metadata),
+                "external_metadata": _thaw_meta(self.metadata),
                 "input_dim": self.input_dim,
                 "output_dim": self.output_dim,
                 "suite_name": self.suite_name,
@@ -878,17 +917,17 @@ def load_external_wsp_tasks(
     a mapping (``{"tasks": [...]}`` or single task), or a sequence of task mappings."""
     raw: Any
     if isinstance(source, str | os.PathLike):
-        path = Path(source)
         try:
+            path = Path(source)
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise BenchError(
-                f"cannot read external WSP tasks file {path!s}: {exc}",
+                f"cannot read external WSP tasks file {source!s}: {exc}",
                 code=_BENCH_SCHEMA_INVALID,
             ) from exc
         try:
             raw = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise BenchError(
                 f"malformed JSON in external WSP tasks file {path!s}: {exc}",
                 code=_BENCH_SCHEMA_INVALID,
