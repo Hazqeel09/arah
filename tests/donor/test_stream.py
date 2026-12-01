@@ -24,7 +24,9 @@ from arah.donor.stream import (
     StreamBlockSpec,
     StreamBudget,
     StreamRunResult,
+    _shares_any_storage,
     load_activation_checkpoint,
+    save_activation_checkpoint,
     stream_layers,
     stream_moe_block,
 )
@@ -681,3 +683,424 @@ class TestStreamMoEBlock:
                 top_k=1,
                 expert_forward_fn=fn,
             )
+
+
+# ------------------------------------------------------------------ Adversarial regression suite
+
+
+class TestStreamRegressions:
+    def test_exception_frame_view_eviction_on_post_forward_validation_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1: donor mmap views in raw_out/logits/s_out/raw_y must evict even while
+        the caller still holds the caught DonorError in an except block."""
+        # 1. stream_layers: forward returns a NaN-containing donor mmap view directly
+        nan_w = torch.full((8, 8), float("nan"), dtype=torch.float32)
+        p_nan = _write_st(tmp_path / "nan_layer.safetensors", {"layers.0.w": nan_w})
+        blocks_nan = [
+            StreamBlockSpec(
+                block_index=0,
+                tensor_names=("layers.0.w",),
+                forward_fn=lambda h, w: w["layers.0.w"],
+            )
+        ]
+        # Also test returning a tuple containing a view (fails isinstance Tensor check)
+        p_ok, _ = _make_mlp_donor(tmp_path, n_layers=1, d=8)
+        blocks_tuple = [
+            StreamBlockSpec(
+                block_index=0,
+                tensor_names=("layers.0.w",),
+                forward_fn=lambda h, w: (w["layers.0.w"],),  # type: ignore[return-value]
+            )
+        ]
+        budget = StreamBudget(ram_budget_bytes=1024 * 1024, vram_budget_bytes=1024 * 1024)
+        x = torch.ones((2, 8), dtype=torch.float32)
+
+        with donor_mod.open(p_nan, budget_bytes=1024 * 1024) as donor:
+            try:
+                stream_layers(donor, blocks_nan, x, budget=budget)
+            except DonorError as exc:
+                _held = exc
+                assert donor.resident_bytes() == 0
+            else:
+                pytest.fail("expected DonorError on NaN view output")
+
+        with donor_mod.open(p_ok, budget_bytes=1024 * 1024) as donor:
+            try:
+                stream_layers(donor, blocks_tuple, x, budget=budget)
+            except DonorError as exc:
+                _held2 = exc
+                assert donor.resident_bytes() == 0
+            else:
+                pytest.fail("expected DonorError on tuple-wrapped view output")
+
+        # 2. stream_moe_block: router, shared, and active expert returning views that fail checks
+        router = torch.tensor([[10.0, 0.0, 0.0, 0.0], [9.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        moe_tensors = {
+            "r": router,
+            "s.w": torch.eye(4, dtype=torch.float32),
+            "e0.w": torch.eye(4, dtype=torch.float32),
+            "e1.w": torch.eye(4, dtype=torch.float32),
+        }
+        p_moe = _write_st(tmp_path / "moe_leak.safetensors", moe_tensors)
+        xm = torch.ones((3, 4), dtype=torch.float32)
+
+        with donor_mod.open(p_moe, budget_bytes=1024 * 1024) as donor:
+            # Router returns router_view directly (shape (2, 4) != (3, 2))
+            spec_r = MoEBlockSpec(
+                block_index=0,
+                router_name="r",
+                expert_tensor_map={0: ("e0.w",), 1: ("e1.w",)},
+                top_k=1,
+                expert_forward_fn=lambda inp, w: inp,
+            )
+            try:
+                stream_moe_block(donor, spec_r, xm, budget=budget, router_fn=lambda inp, rw: rw)
+            except DonorError as exc:
+                _held_r = exc
+                assert donor.resident_bytes() == 0
+            else:
+                pytest.fail("expected DonorError on bad router view shape")
+
+            # Shared expert returns shared weight view directly (shape (4, 4), rows 4 != 3)
+            spec_s = MoEBlockSpec(
+                block_index=0,
+                router_name="r",
+                expert_tensor_map={0: ("e0.w",), 1: ("e1.w",)},
+                top_k=1,
+                expert_forward_fn=lambda inp, w: inp,
+                shared_expert_names=("s.w",),
+                shared_forward_fn=lambda inp, w: w["s.w"],
+            )
+            try:
+                stream_moe_block(donor, spec_s, xm, budget=budget)
+            except DonorError as exc:
+                _held_s = exc
+                assert donor.resident_bytes() == 0
+            else:
+                pytest.fail("expected DonorError on bad shared view shape")
+
+            # Active expert returns expert weight view directly (shape (4, 4), rows 4 != 3)
+            spec_e = MoEBlockSpec(
+                block_index=0,
+                router_name="r",
+                expert_tensor_map={0: ("e0.w",), 1: ("e1.w",)},
+                top_k=1,
+                expert_forward_fn=lambda inp, w: next(iter(w.values())),
+            )
+            try:
+                stream_moe_block(donor, spec_e, xm, budget=budget)
+            except DonorError as exc:
+                _held_e = exc
+                assert donor.resident_bytes() == 0
+            else:
+                pytest.fail("expected DonorError on bad expert view shape")
+
+    def test_offset_numpy_view_aliasing_is_cloned_and_evicted(self, tmp_path: Path) -> None:
+        """Finding 2: torch.from_numpy(w[...].numpy()[1:]) shares overlapping mmap storage."""
+        path, tensors = _make_mlp_donor(tmp_path, n_layers=1, d=8)
+        x = torch.ones((2, 8), dtype=torch.float32)
+        blocks = [
+            StreamBlockSpec(
+                block_index=0,
+                tensor_names=("layers.0.w",),
+                forward_fn=lambda h, w: torch.from_numpy(w["layers.0.w"].numpy()[1:]),
+            )
+        ]
+        budget = StreamBudget(ram_budget_bytes=1024 * 1024, vram_budget_bytes=1024 * 1024)
+        with donor_mod.open(path, budget_bytes=1024 * 1024) as donor:
+            res = stream_layers(donor, blocks, x, budget=budget)
+            assert donor.resident_bytes() == 0
+        # Still valid after donor is closed!
+        assert torch.equal(res.output, tensors["layers.0.w"][1:])
+
+        # Unit check on _shares_any_storage including offset NumPy view, 0-byte, and containers
+        base = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+        offset_np = torch.from_numpy(base.numpy()[1:])
+        unrelated = torch.zeros((5, 4), dtype=torch.float32)
+        empty_t = torch.empty((0, 4), dtype=torch.float32)
+        views = {"w": base}
+        assert _shares_any_storage(offset_np, views) is True
+        assert _shares_any_storage((unrelated, [offset_np]), views) is True
+        assert _shares_any_storage({"k": offset_np}, views) is True
+        assert _shares_any_storage(unrelated, views) is False
+        assert _shares_any_storage(empty_t, views) is False
+
+    def test_checkpoint_metadata_extra_tensors_nan_and_collision(self, tmp_path: Path) -> None:
+        """Finding 3: filename collision, metadata tampering, extra tensors, NaN & shape checks."""
+        from arah import tensor_id
+
+        t = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+        probe_a = "a" * 64
+        probe_b = "b" * 64
+
+        # 1. Distinct probe_digest / provenance with identical activation tensor never collide!
+        cdir = tmp_path / "cache"
+        ckpt_a = save_activation_checkpoint(
+            t,
+            layer_index=1,
+            probe_digest=probe_a,
+            provenance="local-synthetic-probe",
+            cache_dir=cdir,
+        )
+        ckpt_b = save_activation_checkpoint(
+            t,
+            layer_index=1,
+            probe_digest=probe_b,
+            provenance="upstream-exact-probe",
+            cache_dir=cdir,
+        )
+        assert ckpt_a.path is not None
+        assert ckpt_b.path is not None
+        assert ckpt_a.path != ckpt_b.path
+        assert torch.equal(load_activation_checkpoint(ckpt_a), t)
+        assert torch.equal(load_activation_checkpoint(ckpt_b), t)
+
+        # 2. Missing metadata raises DonorDigestError
+        no_meta_path = tmp_path / "no_meta.safetensors"
+        safetensors.torch.save_file({"activation": t}, str(no_meta_path))
+        bad_no_meta = ActivationCheckpoint(
+            layer_index=1,
+            shape=(2, 2),
+            dtype="float32",
+            digest=ckpt_a.digest,
+            path=no_meta_path,
+            probe_digest=probe_a,
+            provenance="local-synthetic-probe",
+        )
+        with pytest.raises(DonorDigestError):
+            load_activation_checkpoint(bad_no_meta)
+
+        # 3. Mismatched metadata (probe_digest / provenance / layer_index) raises DonorDigestError
+        wrong_prov_ckpt = ActivationCheckpoint(
+            layer_index=1,
+            shape=(2, 2),
+            dtype="float32",
+            digest=ckpt_a.digest,
+            path=ckpt_a.path,
+            probe_digest=probe_a,
+            provenance="upstream-exact-probe",
+        )
+        with pytest.raises(DonorDigestError):
+            load_activation_checkpoint(wrong_prov_ckpt)
+
+        # 4. Extra tensor raises DonorDigestError
+        extra_path = tmp_path / "extra.safetensors"
+        safetensors.torch.save_file(
+            {"activation": t, "sneaky": torch.zeros(1)},
+            str(extra_path),
+            metadata={
+                "layer_index": "1",
+                "digest": ckpt_a.digest,
+                "probe_digest": probe_a,
+                "provenance": "local-synthetic-probe",
+            },
+        )
+        bad_extra = ActivationCheckpoint(
+            layer_index=1,
+            shape=(2, 2),
+            dtype="float32",
+            digest=ckpt_a.digest,
+            path=extra_path,
+            probe_digest=probe_a,
+            provenance="local-synthetic-probe",
+        )
+        with pytest.raises(DonorDigestError):
+            load_activation_checkpoint(bad_extra)
+
+        # 5. Forged NaN tensor with matching digest & metadata raises DonorError (nonfinite)
+        nan_t = torch.tensor([[float("nan"), 1.0], [2.0, 3.0]], dtype=torch.float32)
+        nan_digest = tensor_id.digest(nan_t)
+        nan_path = tmp_path / "forged_nan.safetensors"
+        safetensors.torch.save_file(
+            {"activation": nan_t},
+            str(nan_path),
+            metadata={
+                "layer_index": "0",
+                "digest": nan_digest,
+                "probe_digest": probe_a,
+                "provenance": "local-synthetic-probe",
+            },
+        )
+        forged_nan_ckpt = ActivationCheckpoint(
+            layer_index=0,
+            shape=(2, 2),
+            dtype="float32",
+            digest=nan_digest,
+            path=nan_path,
+            probe_digest=probe_a,
+            provenance="local-synthetic-probe",
+        )
+        with pytest.raises(DonorError) as exc_info:
+            load_activation_checkpoint(forged_nan_ckpt)
+        assert exc_info.value.code == "donor.nonfinite"
+
+        p_mlp, _ = _make_mlp_donor(tmp_path, n_layers=1, d=2)
+        blocks = [
+            StreamBlockSpec(block_index=0, tensor_names=("layers.0.w",), forward_fn=lambda h, w: h)
+        ]
+        with donor_mod.open(p_mlp, budget_bytes=1024 * 1024) as donor:
+            with pytest.raises(DonorError) as exc_info2:
+                stream_layers(
+                    donor,
+                    blocks,
+                    None,
+                    budget=StreamBudget(
+                        ram_budget_bytes=1024 * 1024, vram_budget_bytes=1024 * 1024
+                    ),
+                    start_layer=0,
+                    end_layer=1,
+                    cached_input=forged_nan_ckpt,
+                )
+            assert exc_info2.value.code == "donor.nonfinite"
+
+        # 6. ActivationCheckpoint.__post_init__ rejects empty shapes and bool/complex dtypes
+        for bad_shape, bad_dtype in (
+            ((), "float32"),
+            ((0, 4), "float32"),
+            ((2, 2), "bool"),
+            ((2, 2), "complex64"),
+            ((2, 2), "complex128"),
+        ):
+            with pytest.raises(DonorError):
+                ActivationCheckpoint(
+                    layer_index=0,
+                    shape=bad_shape,
+                    dtype=bad_dtype,
+                    digest=probe_a,
+                    path=None,
+                    probe_digest=probe_a,
+                    provenance="local-synthetic-probe",
+                )
+
+    def test_moe_rejects_integer_router_expert_and_shape_device_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 11: stream_moe_block rejects integer router/expert & trailing shape/device."""
+        budget = StreamBudget(ram_budget_bytes=1024 * 1024, vram_budget_bytes=1024 * 1024)
+        x = torch.ones((2, 4), dtype=torch.float32)
+
+        # Integer router tensor in default router path
+        p_int_r = _write_st(
+            tmp_path / "int_router.safetensors",
+            {
+                "r": torch.ones((2, 4), dtype=torch.int32),
+                "e0": torch.eye(4, dtype=torch.float32),
+                "e1": torch.eye(4, dtype=torch.float32),
+            },
+        )
+        spec_int_r = MoEBlockSpec(
+            block_index=0,
+            router_name="r",
+            expert_tensor_map={0: ("e0",), 1: ("e1",)},
+            top_k=1,
+            expert_forward_fn=lambda inp, w: inp,
+        )
+        with donor_mod.open(p_int_r, budget_bytes=1024 * 1024) as donor:
+            with pytest.raises(DonorError) as exc_info:
+                stream_moe_block(donor, spec_int_r, x, budget=budget)
+            assert exc_info.value.code == "donor.invalid"
+            assert donor.resident_bytes() == 0
+
+        # Float router, but custom router_fn / expert_forward_fn / shape / device errors
+        p_flt = _write_st(
+            tmp_path / "flt_moe.safetensors",
+            {
+                "r": torch.tensor([[10.0, 0.0, 0.0, 0.0], [9.0, 0.0, 0.0, 0.0]]),
+                "s": torch.eye(4, dtype=torch.float32),
+                "e0": torch.eye(4, dtype=torch.float32),
+                "e1": torch.eye(4, dtype=torch.float32),
+            },
+        )
+        with donor_mod.open(p_flt, budget_bytes=1024 * 1024) as donor:
+            # Integer logits from router_fn
+            with pytest.raises(DonorError) as exc_r:
+                stream_moe_block(
+                    donor,
+                    spec_int_r,
+                    x,
+                    budget=budget,
+                    router_fn=lambda inp, rw: torch.ones((inp.shape[0], 2), dtype=torch.int64),
+                )
+            assert exc_r.value.code == "donor.invalid"
+            assert donor.resident_bytes() == 0
+
+            # Integer expert output
+            spec_int_e = MoEBlockSpec(
+                block_index=0,
+                router_name="r",
+                expert_tensor_map={0: ("e0",), 1: ("e1",)},
+                top_k=2,
+                expert_forward_fn=lambda inp, w: torch.ones((inp.shape[0], 4), dtype=torch.int32),
+            )
+            with pytest.raises(DonorError) as exc_e:
+                stream_moe_block(donor, spec_int_e, x, budget=budget)
+            assert exc_e.value.code == "donor.invalid"
+            assert donor.resident_bytes() == 0
+
+            # Mismatched trailing shape between experts 0 and 1
+            def _shape_mismatch_fwd(
+                inp: torch.Tensor, w: Mapping[str, torch.Tensor]
+            ) -> torch.Tensor:
+                if "e0" in w:
+                    return torch.ones((inp.shape[0], 4), dtype=torch.float32)
+                return torch.ones((inp.shape[0], 6), dtype=torch.float32)
+
+            spec_shape = MoEBlockSpec(
+                block_index=0,
+                router_name="r",
+                expert_tensor_map={0: ("e0",), 1: ("e1",)},
+                top_k=2,
+                expert_forward_fn=_shape_mismatch_fwd,
+            )
+            with pytest.raises(DonorError) as exc_sh:
+                stream_moe_block(donor, spec_shape, x, budget=budget)
+            assert exc_sh.value.code == "donor.shape_mismatch"
+            assert donor.resident_bytes() == 0
+
+            # Mismatched device between experts 0 (cpu) and 1 (meta)
+            def _dev_mismatch_fwd(inp: torch.Tensor, w: Mapping[str, torch.Tensor]) -> torch.Tensor:
+                if "e0" in w:
+                    return torch.ones((inp.shape[0], 4), dtype=torch.float32)
+                return torch.empty((inp.shape[0], 4), dtype=torch.float32, device="meta")
+
+            spec_dev = MoEBlockSpec(
+                block_index=0,
+                router_name="r",
+                expert_tensor_map={0: ("e0",), 1: ("e1",)},
+                top_k=2,
+                expert_forward_fn=_dev_mismatch_fwd,
+            )
+            with pytest.raises(DonorError) as exc_dev:
+                stream_moe_block(donor, spec_dev, x, budget=budget)
+            assert exc_dev.value.code == "donor.shape_mismatch"
+            assert donor.resident_bytes() == 0
+
+    def test_save_activation_checkpoint_wraps_io_errors(self, tmp_path: Path) -> None:
+        """Finding 16: OSError when cache_dir is a regular file wraps into DonorError(donor.io)."""
+        regular_file = tmp_path / "not_a_dir"
+        regular_file.write_text("hi")
+        t = torch.ones((2, 2), dtype=torch.float32)
+        with pytest.raises(DonorError) as exc_info:
+            save_activation_checkpoint(
+                t,
+                layer_index=0,
+                probe_digest="a" * 64,
+                provenance="local-synthetic-probe",
+                cache_dir=regular_file,
+            )
+        assert exc_info.value.code == "donor.io"
+
+    def test_stream_budget_enforces_int64_upper_bound(self) -> None:
+        """Finding 18: StreamBudget rejects > (1<<63)-1 so canonical_dumps never fails."""
+        max_i64 = (1 << 63) - 1
+        ok = StreamBudget(ram_budget_bytes=max_i64, vram_budget_bytes=max_i64)
+        assert canonical_dumps(ok.to_json())
+
+        for bad_ram, bad_vram in (
+            (1 << 63, 1024),
+            (1024, 1 << 63),
+            (10**5000, 1024),
+        ):
+            with pytest.raises(DonorError):
+                StreamBudget(ram_budget_bytes=bad_ram, vram_budget_bytes=bad_vram)

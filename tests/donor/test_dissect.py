@@ -3,6 +3,7 @@ alignment, and cross-family comparative dissection."""
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import torch
 import arah.donor as donor_mod
 from arah._canonical import canonical_dumps
 from arah.donor.dissect import (
+    AlignedAnchor,
     CheegerReport,
     ComparativeDissectionReport,
     CrossTokenizerAlignment,
@@ -24,6 +26,8 @@ from arah.donor.dissect import (
     MoEGeometrySpec,
     StaticDissectionReport,
     VirtualCircuitSpec,
+    _safe_fro_norm,
+    _safe_mean_sq,
     align_cross_tokenizer_anchors,
     cheeger_spectral_conductance,
     compare_donors,
@@ -680,3 +684,361 @@ class TestCompareDonors:
             compare_donors({"a": a, "b": np.ones((24, 4), dtype=bool)})
         with pytest.raises(DonorError):
             compare_donors({"a": a, "b": a + 1j * a})
+
+
+# ------------------------------------------------------------------ Adversarial regression suite
+
+
+class TestDissectRegressions:
+    def test_virtual_circuit_extreme_scale_overflow_underflow_and_cancellation(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 4: integer exponent tracking prevents 0*inf=NaN, overflow inf, & underflow."""
+        # 1. Rank-1 1e200*1e200 -> sv[0] overflows to None (not inf), sv[1] == 0.0 (not NaN)
+        r1 = torch.zeros((4, 4), dtype=torch.float64)
+        r1[0, 0] = 1e200
+        # 2. Cancelling extreme scales: 1e200 * 1e-200 -> exact O(1) singular values!
+        a_hi = torch.eye(4, dtype=torch.float64) * 1e200
+        b_lo = torch.eye(4, dtype=torch.float64) * 1e-200
+        # 3. Underflowing extreme scales: 1e-200 * 1e-200 -> clean 0.0, exact erank/PR
+        u_lo = torch.eye(4, dtype=torch.float64) * 1e-200
+
+        p = _write_st(
+            tmp_path / "vc_extreme.safetensors",
+            {"r1": r1, "a_hi": a_hi, "b_lo": b_lo, "u_lo": u_lo},
+        )
+        with donor_mod.open(p, budget_bytes=1024 * 1024) as donor:
+            rep = dissect_static_circuits(
+                donor,
+                circuits=(
+                    VirtualCircuitSpec(
+                        name="overflow_rank1", kind="qk", left_tensor="r1", right_tensor="r1"
+                    ),
+                    VirtualCircuitSpec(
+                        name="cancel", kind="ov", left_tensor="a_hi", right_tensor="b_lo"
+                    ),
+                    VirtualCircuitSpec(
+                        name="underflow", kind="mla", left_tensor="u_lo", right_tensor="u_lo"
+                    ),
+                ),
+                schur_tensors=(),
+            )
+            assert donor.resident_bytes() == 0
+
+        by_name = {c.name: c for c in rep.circuits}
+
+        ovf = by_name["overflow_rank1"]
+        assert ovf.spectral_norm is None
+        assert ovf.singular_values[0] is None
+        assert all(v == 0.0 for v in ovf.singular_values[1:])
+        assert ovf.effective_rank is not None
+        assert math.isclose(ovf.effective_rank, 1.0, abs_tol=1e-9)
+        assert ovf.participation_ratio is not None
+        assert math.isclose(ovf.participation_ratio, 1.0, abs_tol=1e-9)
+
+        can = by_name["cancel"]
+        assert can.spectral_norm is not None
+        assert math.isclose(can.spectral_norm, 1.0, rel_tol=1e-12)
+        np.testing.assert_allclose(can.singular_values, [1.0, 1.0, 1.0, 1.0], rtol=1e-12)
+
+        und = by_name["underflow"]
+        assert und.spectral_norm == 0.0
+        assert all(v == 0.0 for v in und.singular_values)
+        assert und.effective_rank is not None
+        assert math.isclose(und.effective_rank, 4.0, rel_tol=1e-9)
+        assert und.participation_ratio is not None
+        assert math.isclose(und.participation_ratio, 4.0, rel_tol=1e-9)
+
+        # Strict JSON compliance (no NaN or Infinity anywhere)
+        payload = json.dumps(rep.to_json(), allow_nan=False)
+        assert payload
+        assert canonical_dumps(rep.to_json())
+        assert "overflow" in rep.to_markdown()
+
+    def test_cheeger_extreme_1e308_and_1e_minus_308_weights(self) -> None:
+        """Finding 5: cheeger_spectral_conductance stays finite at 1e308 and 1e-308."""
+        for scale in (1e308, 1e-308):
+            adj = np.zeros((6, 6), dtype=np.float64)
+            for i in range(3):
+                for j in range(3):
+                    if i != j:
+                        adj[i, j] = scale
+                        adj[i + 3, j + 3] = scale
+            adj[0, 3] = adj[3, 0] = 0.02 * scale
+
+            res = cheeger_spectral_conductance(adj)
+            assert math.isfinite(res.lambda_2)
+            assert math.isfinite(res.lambda_max)
+            assert math.isfinite(res.sweep_conductance)
+            assert 0.0 < res.lambda_2 < 0.05
+            phi = res.sweep_conductance
+            assert 0.5 * phi * phi <= res.lambda_2 + 1e-12
+            assert res.lambda_2 <= res.easy_cheeger_rayleigh + 1e-12
+            assert res.easy_cheeger_rayleigh <= 2.0 * phi + 1e-12
+            assert res.is_modular is True
+            assert json.dumps(res.to_json(), allow_nan=False)
+
+    def test_moe_geometry_extreme_scales_and_antiparallel_router_rows(self, tmp_path: Path) -> None:
+        """Finding 6: extreme-scale routers aren't dead; anti-parallel rows aren't duplicates."""
+        base_r = torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],  # anti-parallel to row 0 (cos = -1.0) -> NOT duplicate!
+                [2.0, 0.0, 0.0, 0.0],  # parallel to row 0 (cos = +1.0) -> IS duplicate!
+                [0.0, 1.0, 0.0, 0.0],
+            ],
+            dtype=torch.float64,
+        )
+        p = _write_st(
+            tmp_path / "moe_ext.safetensors",
+            {
+                "r_hi": base_r * 1e200,
+                "r_lo": base_r * 1e-200,
+                "e0": torch.eye(4, dtype=torch.float64) * 1e308,
+                "e1": torch.eye(4, dtype=torch.float64) * 1e308,
+            },
+        )
+        with donor_mod.open(p, budget_bytes=1024 * 1024) as donor:
+            rep = dissect_static_circuits(
+                donor,
+                schur_tensors=(),
+                moe_specs=(
+                    MoEGeometrySpec(
+                        name="hi", router_name="r_hi", expert_tensors={0: "e0", 1: "e1"}
+                    ),
+                    MoEGeometrySpec(name="lo", router_name="r_lo"),
+                ),
+            )
+            assert donor.resident_bytes() == 0
+
+        for m in rep.moe_geometry:
+            assert m.dead_router_rows == ()
+            assert (0, 2) in m.near_duplicate_router_pairs
+            assert (0, 1) not in m.near_duplicate_router_pairs
+            assert (1, 2) not in m.near_duplicate_router_pairs
+        assert rep.moe_geometry[0].dead_experts == ()
+        assert json.dumps(rep.to_json(), allow_nan=False)
+
+    def test_scaled_procrustes_extreme_scales_and_safe_norm_guards(self) -> None:
+        """Finding 7: scaled Procrustes stays exact at 1e200 and 1e-200; safe norm guards inf."""
+        assert _safe_fro_norm(np.array([np.inf, 1.0])) == math.inf
+        assert _safe_mean_sq(np.array([np.inf, 1.0])) == math.inf
+
+        rng = np.random.default_rng(12)
+        x = rng.standard_normal((24, 6))
+        q, _ = np.linalg.qr(rng.standard_normal((6, 6)))
+
+        for scale in (1e200, 1e-200):
+            a = x * scale
+            b = (x @ q) * (10.0 * scale)
+            rep = compare_donors({"a": a, "b": b})
+            pw = rep.pairwise[0]
+            assert math.isfinite(pw.scaled_procrustes_scale)
+            assert math.isclose(pw.scaled_procrustes_scale, 10.0, rel_tol=1e-10)
+            assert math.isfinite(pw.scaled_procrustes_rel_error)
+            assert pw.scaled_procrustes_rel_error < 1e-12
+            assert math.isclose(pw.debiased_cka, 1.0, abs_tol=1e-10)
+            assert canonical_dumps(rep.to_json())
+
+    def test_compare_donors_donor_predictions_shape_and_key_validation(self) -> None:
+        """Findings 8 & 15: strict shape and key validation on donor_predictions."""
+        rng = np.random.default_rng(19)
+        x = rng.standard_normal((20, 4))
+        y1 = rng.standard_normal((20, 1))
+        y2 = rng.standard_normal((20, 2))
+
+        # donor_predictions provided when probe_targets is None -> DonorError
+        with pytest.raises(DonorError) as exc1:
+            compare_donors(
+                {"a": x, "b": x}, probe_targets=None, donor_predictions={"c": {"a": y1, "b": y1}}
+            )
+        assert exc1.value.code == "donor.invalid"
+
+        # Unknown capability key in donor_predictions -> DonorError
+        with pytest.raises(DonorError) as exc2:
+            compare_donors(
+                {"a": x, "b": x},
+                probe_targets={"cap_real": y1},
+                donor_predictions={"cap_typo": {"a": y1, "b": y1}},
+            )
+        assert exc2.value.code == "donor.invalid"
+
+        # Unknown donor name in donor_predictions -> DonorError
+        with pytest.raises(DonorError) as exc3:
+            compare_donors(
+                {"a": x, "b": x},
+                probe_targets={"cap_real": y1},
+                donor_predictions={"cap_real": {"a": y1, "ghost": y1}},
+            )
+        assert exc3.value.code == "donor.invalid"
+
+        # Mismatched prediction column count between donors -> DonorError (not ValueError)
+        with pytest.raises(DonorError) as exc4:
+            compare_donors(
+                {"a": x, "b": x},
+                probe_targets={"cap_real": y1},
+                donor_predictions={"cap_real": {"a": y1, "b": y2}},
+            )
+        assert exc4.value.code == "donor.invalid"
+
+        # Predictions both (N, 2) while target is (N, 1) -> DonorError
+        with pytest.raises(DonorError) as exc5:
+            compare_donors(
+                {"a": x, "b": x},
+                probe_targets={"cap_real": y1},
+                donor_predictions={"cap_real": {"a": y2, "b": y2}},
+            )
+        assert exc5.value.code == "donor.invalid"
+
+    def test_static_dissection_finite_log_amplification_and_json_allow_nan_false(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 9: finite log_residual_amplification_bound & None overflow for JSON safety."""
+        p = _write_st(
+            tmp_path / "amp_overflow.safetensors",
+            {
+                "w0": torch.eye(4, dtype=torch.float64) * 1e200,
+                "w1": torch.eye(4, dtype=torch.float64) * 1e200,
+                "huge": torch.full((4, 4), 1e308, dtype=torch.float64),
+            },
+        )
+        with donor_mod.open(p, budget_bytes=1024 * 1024) as donor:
+            rep = dissect_static_circuits(
+                donor,
+                schur_tensors=("w0", "w1", "huge"),
+                layer_groups=(("w0", "w1"), ("huge",)),
+            )
+            assert donor.resident_bytes() == 0
+
+        # Group 0: w0*w1 ~ 1e400 (log_beta ~ 921); Group 1: huge ~ 4e308 (log_beta ~ 710)
+        assert math.isfinite(rep.log_residual_amplification_bound)
+        assert rep.log_residual_amplification_bound > 1600.0
+        assert rep.residual_amplification_upper is None
+
+        sb_huge = next(s for s in rep.schur_bounds if s.name == "huge")
+        assert sb_huge.l1_induced is None
+        assert sb_huge.schur_spectral_upper is None
+        assert sb_huge.spectral_upper is None
+
+        # Must serialize cleanly with strict RFC 8259 allow_nan=False!
+        raw_json = json.dumps(rep.to_json(), allow_nan=False)
+        parsed = json.loads(raw_json)
+        assert parsed["residual_amplification_upper"] is None
+        assert math.isfinite(parsed["log_residual_amplification_bound"])
+        assert canonical_dumps(rep.to_json())
+        assert "overflow" in rep.to_markdown()
+
+    def test_multicolumn_per_donor_targets_normalized_bayes_conflict(self) -> None:
+        """Finding 10: per-column centering prevents column offsets from masking conflict."""
+        rng = np.random.default_rng(33)
+        n = 40
+        x = rng.standard_normal((n, 6))
+        sig = x[:, :2]
+        # Huge per-column offsets (+1e4, -1e4), opposing zero-mean signals (+sig vs -sig)
+        offsets = np.array([[1e4, -1e4]], dtype=np.float64)
+        y_a = offsets + sig
+        y_b = offsets - sig
+
+        rep = compare_donors(
+            {"a": x, "b": x},
+            probe_targets={"multi_conf": {"a": y_a, "b": y_b}},
+        )
+        cap = rep.capabilities[0]
+        assert cap.classification == "conflicting_route_via_moe_or_branch"
+        assert cap.normalized_bayes_conflict > 0.9
+
+    def test_scalar_0d_donor_tensor_rejected_cleanly(self, tmp_path: Path) -> None:
+        """Finding 12: 0-D scalar donor tensor raises DonorError(shape_mismatch), not IndexError."""
+        p = _write_st(
+            tmp_path / "scalar.safetensors", {"s": torch.tensor(3.14, dtype=torch.float64)}
+        )
+        with donor_mod.open(p, budget_bytes=1024 * 1024) as donor:
+            with pytest.raises(DonorError) as exc1:
+                dissect_static_circuits(donor, schur_tensors=("s",))
+            assert exc1.value.code == "donor.shape_mismatch"
+            assert donor.resident_bytes() == 0
+
+            with pytest.raises(DonorError) as exc2:
+                dissect_static_circuits(
+                    donor,
+                    circuits=(VirtualCircuitSpec(name="sc", kind="linear", left_tensor="s"),),
+                    schur_tensors=(),
+                )
+            assert exc2.value.code == "donor.shape_mismatch"
+            assert donor.resident_bytes() == 0
+
+    def test_three_donors_with_duplicate_still_complementary(self) -> None:
+        """Finding 13: duplicating one complementary donor must not flip verdict to redundant."""
+        rng = np.random.default_rng(2027)
+        n = 80
+        z1 = rng.standard_normal((n, 5))
+        z2 = rng.standard_normal((n, 5))
+        w1 = rng.standard_normal((5,))
+        w2 = rng.standard_normal((5,))
+        y = z1 @ w1 + z2 @ w2
+
+        rep = compare_donors(
+            {"a": z1, "a_dup": z1.copy(), "b": z2},
+            probe_targets={
+                "shared_comp": y,
+                "per_donor_comp": {"a": y, "a_dup": y, "b": y},
+            },
+        )
+        caps = {c.name: c for c in rep.capabilities}
+        assert caps["shared_comp"].classification == "complementary_safe_to_graft"
+        assert caps["shared_comp"].marginal_info_gain["a"] < 0.05
+        assert caps["shared_comp"].marginal_info_gain["a_dup"] < 0.05
+        assert caps["shared_comp"].marginal_info_gain["b"] > 0.2
+        assert caps["per_donor_comp"].classification == "complementary_safe_to_graft"
+
+    def test_overflow_safe_means_on_1e308_arrays(self) -> None:
+        """Finding 14: 1e308 arrays must not overflow np.mean in CKA, grounding, or pooling."""
+        rng = np.random.default_rng(51)
+        x_base = rng.choice([-1.0, 1.0], size=(24, 4))
+        x_huge = x_base * 1e308
+        rep = compare_donors({"a": x_huge, "b": -x_huge})
+        pw = rep.pairwise[0]
+        assert math.isclose(pw.debiased_cka, 1.0, abs_tol=1e-10)
+        assert math.isclose(pw.direct_transfer_rel_error, 2.0, rel_tol=1e-10)
+        assert pw.procrustes_rel_error < 1e-12
+
+        # Grounding on constant 1e308 target -> target_variance == 0.0, zero RuntimeWarning
+        g = ground_donors({"a": {"l0": rng.standard_normal((24, 4))}}, np.full((24,), 1e308))
+        assert g.target_variance == 0.0
+        assert g.verdict == "no_donor_carries_signal"
+
+        # Cross-tokenizer mean pooling on 1e308 token representations
+        ra = np.full((2, 3), 1e308, dtype=np.float64)
+        rb = np.full((1, 3), 1e308, dtype=np.float64)
+        al = align_cross_tokenizer_anchors(
+            [(0, 4), (4, 8)], [(0, 8)], donor_a_reprs=ra, donor_b_reprs=rb, pooling="mean"
+        )
+        assert al.aligned_a is not None
+        assert bool(np.all(np.isfinite(al.aligned_a)))
+        np.testing.assert_allclose(al.aligned_a, np.full((1, 3), 1e308), rtol=1e-12)
+
+    def test_cross_tokenizer_alignment_post_init_validation(self) -> None:
+        """Finding 19: CrossTokenizerAlignment and AlignedAnchor reject empty/invalid fields."""
+        anc = AlignedAnchor(byte_span=(0, 4), donor_a_indices=(0,), donor_b_indices=(0,))
+
+        with pytest.raises(DonorError):
+            CrossTokenizerAlignment(anchors=(), pooling="mean")
+        with pytest.raises(DonorError):
+            CrossTokenizerAlignment(anchors=(anc,), pooling="median")  # type: ignore[arg-type]
+        with pytest.raises(DonorError):
+            CrossTokenizerAlignment(anchors=("not-an-anchor",), pooling="mean")  # type: ignore[arg-type]
+        with pytest.raises(DonorError):
+            CrossTokenizerAlignment(
+                anchors=(anc,), pooling="mean", aligned_a=np.ones((1, 2)), aligned_b=None
+            )
+        with pytest.raises(DonorError):
+            CrossTokenizerAlignment(
+                anchors=(anc,),
+                pooling="mean",
+                aligned_a=np.ones((2, 2)),
+                aligned_b=np.ones((1, 2)),
+            )
+        with pytest.raises(DonorError):
+            AlignedAnchor(byte_span=(5, 2), donor_a_indices=(0,), donor_b_indices=(0,))
+        with pytest.raises(DonorError):
+            AlignedAnchor(byte_span=(0, 4), donor_a_indices=(), donor_b_indices=(0,))

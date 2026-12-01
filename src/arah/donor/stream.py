@@ -63,6 +63,7 @@ ActivationProvenance = Literal["upstream-exact-probe", "local-synthetic-probe"]
 
 _PROVENANCES = frozenset({"upstream-exact-probe", "local-synthetic-probe"})
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_MAX_INT64 = (1 << 63) - 1
 _CKPT_KEYS = frozenset(
     {"layer_index", "shape", "dtype", "digest", "path", "probe_digest", "provenance"}
 )
@@ -75,17 +76,32 @@ def _canonical_zero(x: float) -> float:
     return 0.0 if x == 0.0 else x
 
 
+def _fmt_int_safe(value: int) -> str:
+    if value.bit_length() > 256:
+        return f"<int of {value.bit_length()} bits>"
+    return repr(value)
+
+
 def _check_strict_int(
     value: object,
     what: str,
     *,
     min_value: int | None = None,
+    max_value: int | None = None,
     code: str = "donor.invalid",
 ) -> int:
     if isinstance(value, bool | np.bool_) or type(value) is not int:
         raise DonorError(f"{what} must be an int (not bool), got {value!r}", code=code)
     if min_value is not None and value < min_value:
-        raise DonorError(f"{what} must be >= {min_value}, got {value!r}", code=code)
+        raise DonorError(
+            f"{what} must be >= {min_value}, got {_fmt_int_safe(value)}",
+            code=code,
+        )
+    if max_value is not None and value > max_value:
+        raise DonorError(
+            f"{what} must be <= {max_value}, got {_fmt_int_safe(value)}",
+            code=code,
+        )
     return value
 
 
@@ -194,6 +210,11 @@ def _check_real_finite_tensor(
             f"{what} must be non-empty, got shape {tuple(value.shape)}",
             code="donor.invalid",
         )
+    if value.device.type == "meta":
+        raise DonorError(
+            f"{what} must be a materialized tensor, got meta device",
+            code="donor.invalid",
+        )
     if value.is_floating_point() and not bool(torch.isfinite(value).all().item()):
         raise DonorError(
             f"{what} contains non-finite values (NaN or Inf)",
@@ -247,17 +268,40 @@ def _clear_inner_traceback_frames(
             stack.extend(cur.exceptions)
 
 
-def _shares_any_storage(tensor: torch.Tensor, views: Mapping[str, torch.Tensor]) -> bool:
-    """True when ``tensor`` shares underlying storage with any mmap view in ``views``."""
+def _storage_byte_range(tensor: torch.Tensor) -> tuple[int, int] | None:
+    """Return ``(start, end)`` byte range of ``tensor``'s underlying storage, or ``None``."""
+    storage = tensor.untyped_storage()
+    ptr = storage.data_ptr()
+    nbytes = storage.nbytes()
+    if ptr == 0 or nbytes <= 0:
+        return None
+    return (ptr, ptr + nbytes)
+
+
+def _shares_any_storage(obj: Any, views: Mapping[str, torch.Tensor]) -> bool:
+    """True when ``obj`` (tensor or nested container) shares or overlaps storage with ``views``."""
     if not views:
         return False
-    t_dev = tensor.device
-    t_ptr = tensor.untyped_storage().data_ptr()
-    if t_ptr == 0:
+    if isinstance(obj, torch.Tensor):
+        t_range = _storage_byte_range(obj)
+        if t_range is None:
+            return False
+        t_dev = obj.device
+        t_start, t_end = t_range
+        for v in views.values():
+            if v.device != t_dev:
+                continue
+            v_range = _storage_byte_range(v)
+            if v_range is None:
+                continue
+            v_start, v_end = v_range
+            if t_start < v_end and v_start < t_end:
+                return True
         return False
-    for v in views.values():
-        if v.device == t_dev and v.untyped_storage().data_ptr() == t_ptr:
-            return True
+    if isinstance(obj, tuple | list):
+        return any(_shares_any_storage(item, views) for item in obj)
+    if isinstance(obj, Mapping):
+        return any(_shares_any_storage(val, views) for val in obj.values())
     return False
 
 
@@ -333,8 +377,18 @@ class StreamBudget:
     cache_dir: Path | None = None
 
     def __post_init__(self) -> None:
-        _check_strict_int(self.ram_budget_bytes, "StreamBudget.ram_budget_bytes", min_value=1)
-        _check_strict_int(self.vram_budget_bytes, "StreamBudget.vram_budget_bytes", min_value=1)
+        _check_strict_int(
+            self.ram_budget_bytes,
+            "StreamBudget.ram_budget_bytes",
+            min_value=1,
+            max_value=_MAX_INT64,
+        )
+        _check_strict_int(
+            self.vram_budget_bytes,
+            "StreamBudget.vram_budget_bytes",
+            min_value=1,
+            max_value=_MAX_INT64,
+        )
         if self.cache_dir is not None:
             object.__setattr__(
                 self, "cache_dir", _check_path(self.cache_dir, "StreamBudget.cache_dir")
@@ -366,23 +420,38 @@ class ActivationCheckpoint:
     provenance: ActivationProvenance
 
     def __post_init__(self) -> None:
-        _check_strict_int(self.layer_index, "ActivationCheckpoint.layer_index", min_value=0)
-        if type(self.shape) is not tuple:
+        _check_strict_int(
+            self.layer_index,
+            "ActivationCheckpoint.layer_index",
+            min_value=0,
+            max_value=_MAX_INT64,
+        )
+        if type(self.shape) is not tuple or not self.shape:
             raise DonorError(
-                f"ActivationCheckpoint.shape must be a tuple of ints, "
-                f"got {type(self.shape).__name__}",
+                "ActivationCheckpoint.shape must be a non-empty tuple of positive ints, "
+                f"got {self.shape!r}",
                 code="donor.invalid",
             )
         for i, dim in enumerate(self.shape):
-            _check_strict_int(dim, f"ActivationCheckpoint.shape[{i}]", min_value=0)
+            _check_strict_int(
+                dim,
+                f"ActivationCheckpoint.shape[{i}]",
+                min_value=1,
+                max_value=_MAX_INT64,
+            )
         dtype_s = _check_utf8_str(self.dtype, "ActivationCheckpoint.dtype", allow_empty=False)
         try:
-            dtype_from_name(dtype_s)
+            dt = dtype_from_name(dtype_s)
         except Exception:
             raise DonorError(
                 f"ActivationCheckpoint.dtype is not a known arah dtype: {dtype_s!r}",
                 code="donor.invalid",
             ) from None
+        if dt == torch.bool or dt.is_complex:
+            raise DonorError(
+                f"ActivationCheckpoint.dtype must be a real non-bool dtype, got {dtype_s!r}",
+                code="donor.invalid",
+            )
         _check_hex64(self.digest, "ActivationCheckpoint.digest")
         if self.path is not None:
             object.__setattr__(self, "path", _check_path(self.path, "ActivationCheckpoint.path"))
@@ -468,8 +537,8 @@ def save_activation_checkpoint(
         cdir = _check_path(cache_dir, "cache_dir")
         import safetensors.torch
 
-        cdir.mkdir(parents=True, exist_ok=True)
-        fname = f"act_L{layer_index}_{act_digest[:16]}.safetensors"
+        key_digest = canonical_digest([act_digest, probe_digest, provenance])
+        fname = f"act_L{layer_index}_{act_digest[:16]}_{key_digest[:16]}.safetensors"
         target = cdir / fname
         meta = {
             "layer_index": str(layer_index),
@@ -477,16 +546,26 @@ def save_activation_checkpoint(
             "probe_digest": probe_digest,
             "provenance": provenance,
         }
-        fd, tmp_name = tempfile.mkstemp(prefix=".act_tmp_", suffix=".safetensors", dir=str(cdir))
-        os.close(fd)
-        tmp_path = Path(tmp_name)
         try:
-            safetensors.torch.save_file({"activation": t}, str(tmp_path), metadata=meta)
-            os.replace(tmp_path, target)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink()
-            raise
+            cdir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".act_tmp_", suffix=".safetensors", dir=str(cdir)
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                safetensors.torch.save_file({"activation": t}, str(tmp_path), metadata=meta)
+                os.replace(tmp_path, target)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                raise
+        except OSError as exc:
+            raise DonorError(
+                f"failed to save activation checkpoint to {cdir}: {exc}",
+                code="donor.io",
+                path=str(cdir),
+            ) from exc
         saved_path = target
 
     return ActivationCheckpoint(
@@ -501,7 +580,7 @@ def save_activation_checkpoint(
 
 
 def load_activation_checkpoint(checkpoint: ActivationCheckpoint) -> torch.Tensor:
-    """Load an :class:`ActivationCheckpoint` from disk and verify exact shape, dtype, and digest."""
+    """Load an :class:`ActivationCheckpoint` from disk and verify metadata, shape, dtype, digest."""
     if not isinstance(checkpoint, ActivationCheckpoint):
         raise DonorError(
             f"load_activation_checkpoint expects ActivationCheckpoint, "
@@ -521,23 +600,42 @@ def load_activation_checkpoint(checkpoint: ActivationCheckpoint) -> torch.Tensor
             path=str(checkpoint.path),
         )
 
-    import safetensors.torch
+    import safetensors
 
+    expected_meta = {
+        "layer_index": str(checkpoint.layer_index),
+        "digest": checkpoint.digest,
+        "probe_digest": checkpoint.probe_digest,
+        "provenance": checkpoint.provenance,
+    }
     try:
-        loaded = safetensors.torch.load_file(str(checkpoint.path), device="cpu")
+        with safetensors.safe_open(str(checkpoint.path), framework="pt", device="cpu") as f:
+            keys = set(f.keys())
+            if keys != {"activation"}:
+                raise DonorDigestError(
+                    f"activation checkpoint {checkpoint.path.name!r} must contain only "
+                    f"'activation' tensor, got {sorted(keys)}",
+                    code="donor.digest",
+                    path=str(checkpoint.path),
+                )
+            meta = f.metadata()
+            if meta is None or meta != expected_meta:
+                raise DonorDigestError(
+                    f"activation checkpoint {checkpoint.path.name!r} metadata missing or "
+                    "does not match checkpoint",
+                    code="donor.digest",
+                    path=str(checkpoint.path),
+                )
+            t = f.get_tensor("activation").clone(memory_format=torch.contiguous_format)
+    except DonorDigestError:
+        raise
     except Exception as exc:
         raise DonorDigestError(
             f"activation checkpoint {checkpoint.path.name!r} is corrupt or unreadable: {exc}",
             code="donor.digest",
             path=str(checkpoint.path),
         ) from None
-    if "activation" not in loaded:
-        raise DonorDigestError(
-            f"activation checkpoint {checkpoint.path.name!r} missing 'activation' tensor",
-            code="donor.digest",
-            path=str(checkpoint.path),
-        )
-    t = loaded["activation"]
+
     expected_dtype = dtype_from_name(checkpoint.dtype)
     if tuple(t.shape) != checkpoint.shape or t.dtype != expected_dtype:
         raise DonorDigestError(
@@ -555,7 +653,9 @@ def load_activation_checkpoint(checkpoint: ActivationCheckpoint) -> torch.Tensor
             code="donor.digest",
             path=str(checkpoint.path),
         )
-    return t.clone(memory_format=torch.contiguous_format)
+    return _check_real_finite_tensor(
+        t, f"activation checkpoint {checkpoint.path.name!r}", min_ndim=1
+    )
 
 
 @dataclass(frozen=True)
@@ -715,7 +815,9 @@ def stream_layers(
                     "probe_inputs digest does not match cached_input.probe_digest",
                     code="donor.digest",
                 )
-        hidden = load_activation_checkpoint(cached_input)
+        hidden = _check_real_finite_tensor(
+            load_activation_checkpoint(cached_input), "cached_input activation", min_ndim=1
+        )
         probe_digest = cached_input.probe_digest
         eff_provenance: ActivationProvenance = cached_input.provenance
     else:
@@ -760,6 +862,8 @@ def stream_layers(
             _assert_evicted(d_handle, f"before block {blk.block_index}")
             weights: dict[str, torch.Tensor] = {}
             next_hidden: torch.Tensor | None = None
+            raw_out: Any = None
+            checked_out: torch.Tensor | None = None
             try:
                 for tname in blk.tensor_names:
                     info = d_handle.info(tname)
@@ -792,11 +896,13 @@ def stream_layers(
                     next_hidden = checked_out.detach().clone()
                 else:
                     next_hidden = checked_out.detach()
-                del raw_out, checked_out
             except BaseException as exc:
+                next_hidden = None
                 _clear_inner_traceback_frames(exc, stop_at=outer_exc)
                 raise
             finally:
+                raw_out = None
+                checked_out = None
                 weights.clear()
                 del weights
                 if d_handle.resident_bytes() != 0:
@@ -999,6 +1105,10 @@ def stream_moe_block(
     with torch.no_grad():
         # Phase 1: Load ONLY the tiny router, compute top-k routing, immediately evict router view.
         router_view: torch.Tensor | None = None
+        logits: Any = None
+        checked_logits: torch.Tensor | None = None
+        top_vals: torch.Tensor | None = None
+        top_idx_raw: torch.Tensor | None = None
         try:
             router_view = d_handle.view(spec.router_name)
             bytes_paged += router_info.extent_bytes
@@ -1015,6 +1125,13 @@ def stream_moe_block(
                         path=spec.router_name,
                     ) from None
             else:
+                if not router_view.is_floating_point():
+                    raise DonorError(
+                        f"router tensor {spec.router_name!r} must be floating-point, "
+                        f"got dtype {router_view.dtype}",
+                        code="donor.invalid",
+                        path=spec.router_name,
+                    )
                 if router_view.ndim != 2:
                     raise DonorError(
                         f"router tensor {spec.router_name!r} must be 2-D, "
@@ -1035,21 +1152,30 @@ def stream_moe_block(
                     )
 
             checked_logits = _check_real_finite_tensor(logits, "router logits", min_ndim=2)
+            if not checked_logits.is_floating_point():
+                raise DonorError(
+                    f"router logits must be floating-point, got dtype {checked_logits.dtype}",
+                    code="donor.invalid",
+                    path=spec.router_name,
+                )
             if tuple(checked_logits.shape) != (n_tokens, n_experts):
                 raise DonorError(
                     f"router logits must have shape ({n_tokens}, {n_experts}), "
                     f"got {tuple(checked_logits.shape)}",
                     code="donor.invalid",
                 )
-            top_vals, top_idx = torch.topk(checked_logits, k=spec.top_k, dim=-1)
+            top_vals, top_idx_raw = torch.topk(checked_logits, k=spec.top_k, dim=-1)
             top_weights = torch.softmax(top_vals, dim=-1).detach().clone()
-            top_idx = top_idx.detach().clone()
-            del logits, checked_logits, top_vals
+            top_idx = top_idx_raw.detach().clone()
         except BaseException as exc:
             _clear_inner_traceback_frames(exc, stop_at=outer_exc)
             raise
         finally:
-            del router_view
+            router_view = None
+            logits = None
+            checked_logits = None
+            top_vals = None
+            top_idx_raw = None
             if d_handle.resident_bytes() != 0:
                 gc.collect()
 
@@ -1088,6 +1214,8 @@ def stream_moe_block(
         # Phase 2: Optional shared expert.
         if spec.shared_expert_names:
             shared_weights: dict[str, torch.Tensor] = {}
+            s_out: Any = None
+            checked_s: torch.Tensor | None = None
             try:
                 for tname in spec.shared_expert_names:
                     shared_weights[tname] = d_handle.view(tname)
@@ -1105,18 +1233,26 @@ def stream_moe_block(
                         path=f"moe[{spec.block_index}].shared",
                     ) from None
                 checked_s = _check_real_finite_tensor(s_out, "shared expert output", min_ndim=2)
+                if not checked_s.is_floating_point():
+                    raise DonorError(
+                        f"shared expert output must be floating-point, got dtype {checked_s.dtype}",
+                        code="donor.invalid",
+                        path=f"moe[{spec.block_index}].shared",
+                    )
                 if checked_s.shape[0] != n_tokens:
                     raise DonorError(
                         f"shared expert output rows ({checked_s.shape[0]}) != "
                         f"n_tokens ({n_tokens})",
-                        code="donor.invalid",
+                        code="donor.shape_mismatch",
+                        path=f"moe[{spec.block_index}].shared",
                     )
                 output_flat = checked_s.detach().clone()
-                del s_out, checked_s
             except BaseException as exc:
                 _clear_inner_traceback_frames(exc, stop_at=outer_exc)
                 raise
             finally:
+                s_out = None
+                checked_s = None
                 shared_weights.clear()
                 del shared_weights
                 if d_handle.resident_bytes() != 0:
@@ -1131,6 +1267,9 @@ def stream_moe_block(
             exp_gate = top_weights[tok_pos, k_pos].unsqueeze(-1)
 
             exp_weights: dict[str, torch.Tensor] = {}
+            raw_y: Any = None
+            checked_y: torch.Tensor | None = None
+            weighted: torch.Tensor | None = None
             try:
                 for tname in spec.expert_tensor_map[eid]:
                     exp_weights[tname] = d_handle.view(tname)
@@ -1148,26 +1287,70 @@ def stream_moe_block(
                         path=f"moe[{spec.block_index}].expert[{eid}]",
                     ) from None
 
+                if (
+                    isinstance(raw_y, torch.Tensor)
+                    and output_flat is not None
+                    and raw_y.device != output_flat.device
+                ):
+                    raise DonorError(
+                        f"expert {eid} output device {raw_y.device} does not match "
+                        f"expected device {output_flat.device}",
+                        code="donor.shape_mismatch",
+                        path=f"moe[{spec.block_index}].expert[{eid}]",
+                    )
                 checked_y = _check_real_finite_tensor(raw_y, f"expert[{eid}] output", min_ndim=2)
+                if not checked_y.is_floating_point():
+                    raise DonorError(
+                        f"expert {eid} output must be floating-point, got dtype {checked_y.dtype}",
+                        code="donor.invalid",
+                        path=f"moe[{spec.block_index}].expert[{eid}]",
+                    )
                 if checked_y.shape[0] != int(tok_pos.shape[0]):
                     raise DonorError(
                         f"expert {eid} output rows ({checked_y.shape[0]}) != routed tokens "
                         f"({int(tok_pos.shape[0])})",
-                        code="donor.invalid",
+                        code="donor.shape_mismatch",
+                        path=f"moe[{spec.block_index}].expert[{eid}]",
                     )
-                weighted = (checked_y * exp_gate.to(dtype=checked_y.dtype)).detach()
+                if output_flat is not None:
+                    if checked_y.shape[1:] != output_flat.shape[1:]:
+                        raise DonorError(
+                            f"expert {eid} output trailing shape {tuple(checked_y.shape[1:])} "
+                            f"does not match expected trailing shape "
+                            f"{tuple(output_flat.shape[1:])}",
+                            code="donor.shape_mismatch",
+                            path=f"moe[{spec.block_index}].expert[{eid}]",
+                        )
+                    if checked_y.device != output_flat.device:
+                        raise DonorError(
+                            f"expert {eid} output device {checked_y.device} does not match "
+                            f"expected device {output_flat.device}",
+                            code="donor.shape_mismatch",
+                            path=f"moe[{spec.block_index}].expert[{eid}]",
+                        )
+                gate_shape = (int(tok_pos.shape[0]),) + (1,) * (checked_y.ndim - 1)
+                gate_cast = exp_gate.reshape(gate_shape).to(
+                    dtype=checked_y.dtype, device=checked_y.device
+                )
+                weighted = (checked_y * gate_cast).detach()
                 if output_flat is None:
                     output_flat = torch.zeros(
                         (n_tokens, *checked_y.shape[1:]),
                         dtype=checked_y.dtype,
                         device=checked_y.device,
                     )
-                output_flat.index_add_(0, tok_pos, weighted.to(dtype=output_flat.dtype))
-                del raw_y, checked_y, weighted
+                output_flat.index_add_(
+                    0,
+                    tok_pos.to(device=output_flat.device),
+                    weighted.to(dtype=output_flat.dtype),
+                )
             except BaseException as exc:
                 _clear_inner_traceback_frames(exc, stop_at=outer_exc)
                 raise
             finally:
+                raw_y = None
+                checked_y = None
+                weighted = None
                 exp_weights.clear()
                 del exp_weights
                 if d_handle.resident_bytes() != 0:

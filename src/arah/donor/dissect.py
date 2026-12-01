@@ -45,7 +45,7 @@ from numpy.typing import NDArray
 from arah._canonical import canonical_digest, canonical_dumps
 from arah.errors import DonorError, EvalError, FeedbackError
 from arah.eval.controls import matched_random_overlay
-from arah.eval.shift import linear_smoother_null_r2, multi_target_bayes_conflict
+from arah.eval.shift import multi_target_bayes_conflict
 from arah.fb.solvers import ridge_fit
 
 if TYPE_CHECKING:
@@ -122,11 +122,20 @@ def _canonical_zero(x: float) -> float:
     return 0.0 if x == 0.0 else x
 
 
+def _fmt_int_safe(value: int) -> str:
+    if value.bit_length() > 256:
+        return f"<int of {value.bit_length()} bits>"
+    return repr(value)
+
+
 def _check_strict_int(value: object, what: str, *, min_value: int | None = None) -> int:
     if isinstance(value, bool | np.bool_) or type(value) is not int:
         raise DonorError(f"{what} must be an int (not bool), got {value!r}", code="donor.invalid")
     if min_value is not None and value < min_value:
-        raise DonorError(f"{what} must be >= {min_value}, got {value!r}", code="donor.invalid")
+        raise DonorError(
+            f"{what} must be >= {min_value}, got {_fmt_int_safe(value)}",
+            code="donor.invalid",
+        )
     return value
 
 
@@ -186,7 +195,9 @@ def _check_utf8_str(value: object, what: str, *, allow_empty: bool = False) -> s
 def _check_seed(seed: object, what: str = "seed") -> int:
     s = _check_strict_int(seed, what, min_value=0)
     if s > _MAX_SEED:
-        raise DonorError(f"{what} must be <= {_MAX_SEED}, got {s!r}", code="donor.invalid")
+        raise DonorError(
+            f"{what} must be <= {_MAX_SEED}, got {_fmt_int_safe(s)}", code="donor.invalid"
+        )
     return s
 
 
@@ -291,17 +302,87 @@ def _as_targets_2d(values: object, what: str, expected_rows: int) -> NDArray[np.
     raise DonorError(f"{what} must be 1-D or 2-D, got shape {arr.shape}", code="donor.invalid")
 
 
-def _power2_scale(max_abs_f: float) -> float:
+def _power2_exp(max_abs_f: float) -> int:
     if max_abs_f == 0.0 or not math.isfinite(max_abs_f):
-        return 1.0
+        return 0
     _, exp = math.frexp(max_abs_f)
-    return math.ldexp(1.0, max(-1022, min(1023, exp)))
+    return max(-1022, min(1023, exp))
+
+
+def _power2_scale(max_abs_f: float) -> float:
+    exp = _power2_exp(max_abs_f)
+    return 1.0 if exp == 0 else math.ldexp(1.0, exp)
+
+
+def _ldexp_or_none(val: float, exp: int) -> float | None:
+    if val == 0.0:
+        return 0.0
+    if not math.isfinite(val):
+        return None
+    try:
+        scaled = math.ldexp(val, exp)
+    except OverflowError:
+        return None
+    if not math.isfinite(scaled):
+        return None
+    return _canonical_zero(scaled)
+
+
+def _ldexp_or_inf(val: float, exp: int) -> float:
+    if val == 0.0:
+        return 0.0
+    if not math.isfinite(val):
+        return math.inf
+    try:
+        scaled = math.ldexp(val, exp)
+    except OverflowError:
+        return math.inf
+    if not math.isfinite(scaled):
+        return math.inf
+    return _canonical_zero(scaled)
+
+
+def _safe_mean(
+    arr: NDArray[np.float64],
+    *,
+    axis: int,
+    keepdims: bool = False,
+) -> NDArray[np.float64]:
+    """Power-of-2 scaled mean along ``axis`` that avoids overflow on ``1e308`` arrays."""
+    if arr.size == 0:
+        out = np.mean(arr, axis=axis, keepdims=True) if keepdims else np.mean(arr, axis=axis)
+        return np.asarray(out, dtype=np.float64)
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs == 0.0 or not math.isfinite(max_abs):
+        out = np.mean(arr, axis=axis, keepdims=True) if keepdims else np.mean(arr, axis=axis)
+        return np.asarray(out, dtype=np.float64)
+    s = _power2_scale(max_abs)
+    if s == 1.0:
+        out = np.mean(arr, axis=axis, keepdims=True) if keepdims else np.mean(arr, axis=axis)
+        return np.asarray(out, dtype=np.float64)
+    scaled = arr / s
+    out = np.mean(scaled, axis=axis, keepdims=True) if keepdims else np.mean(scaled, axis=axis)
+    return np.asarray(out * s, dtype=np.float64)
+
+
+def _scale_and_center(arr: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Scale by a power of 2 and center columns so neither mean nor subtraction can overflow."""
+    if arr.size == 0:
+        return arr
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs == 0.0 or not math.isfinite(max_abs):
+        return arr
+    s = _power2_scale(max_abs)
+    arr_s = arr / s if s != 1.0 else arr
+    return np.asarray(arr_s - np.mean(arr_s, axis=0, keepdims=True), dtype=np.float64)
 
 
 def _safe_mean_sq(arr: NDArray[np.float64]) -> float:
     if arr.size == 0:
         return 0.0
     max_abs = float(np.max(np.abs(arr)))
+    if not math.isfinite(max_abs):
+        return math.inf
     if max_abs == 0.0:
         return 0.0
     scaled = arr / max_abs
@@ -309,10 +390,29 @@ def _safe_mean_sq(arr: NDArray[np.float64]) -> float:
     return _canonical_zero((max_abs * ms_scaled) * max_abs)
 
 
+def _safe_centered_mean_sq(arr: NDArray[np.float64], *, axis: int) -> float:
+    """Compute ``mean((arr - mean(arr, axis=axis))**2)`` without overflow warnings."""
+    if arr.size == 0:
+        return 0.0
+    max_abs = float(np.max(np.abs(arr)))
+    if not math.isfinite(max_abs):
+        return math.inf
+    if max_abs == 0.0:
+        return 0.0
+    exp_s = _power2_exp(max_abs)
+    s = math.ldexp(1.0, exp_s)
+    scaled = arr / s if exp_s != 0 else arr
+    centered = scaled - np.mean(scaled, axis=axis, keepdims=True)
+    ms_scaled = _safe_mean_sq(centered)
+    return _ldexp_or_inf(ms_scaled, 2 * exp_s)
+
+
 def _safe_fro_norm(arr: NDArray[np.float64]) -> float:
     if arr.size == 0:
         return 0.0
     max_abs = float(np.max(np.abs(arr)))
+    if not math.isfinite(max_abs):
+        return math.inf
     if max_abs == 0.0:
         return 0.0
     scaled = arr / max_abs
@@ -401,6 +501,12 @@ def _stream_donor_matrix_f64(donor: Donor, name: str) -> NDArray[np.float64]:
             raise DonorError(
                 f"tensor {name!r} must be real numeric (not bool/complex), got {view.dtype}",
                 code="donor.invalid",
+                path=name,
+            )
+        if view.ndim == 0:
+            raise DonorError(
+                f"tensor {name!r} is a 0-D scalar; expected at least 1-D tensor",
+                code="donor.shape_mismatch",
                 path=name,
             )
         if view.numel() == 0:
@@ -496,6 +602,10 @@ def cheeger_spectral_conductance(
     sym_tol = max(1e-12, 1e-10 * max_w)
     if float(np.max(np.abs(w - w.T))) > sym_tol:
         raise DonorError("adjacency matrix must be symmetric", code="donor.invalid")
+    if max_w > 0.0:
+        s_w = _power2_scale(max_w)
+        if s_w != 1.0:
+            w = w / s_w
     w = 0.5 * (w + w.T)
 
     n = int(w.shape[0])
@@ -652,8 +762,8 @@ class VirtualCircuitReport:
     virtual_shape: tuple[int, int]
     core_shape: tuple[int, int]
     svd_kind: Literal["exact", "randomized"]
-    singular_values: tuple[float, ...]
-    spectral_norm: float
+    singular_values: tuple[float | None, ...]
+    spectral_norm: float | None
     effective_rank: float | None
     participation_ratio: float | None
 
@@ -670,8 +780,12 @@ class VirtualCircuitReport:
                 if self.participation_ratio is None
                 else _canonical_zero(self.participation_ratio)
             ),
-            "singular_values": [_canonical_zero(v) for v in self.singular_values],
-            "spectral_norm": _canonical_zero(self.spectral_norm),
+            "singular_values": [
+                None if v is None else _canonical_zero(v) for v in self.singular_values
+            ],
+            "spectral_norm": (
+                None if self.spectral_norm is None else _canonical_zero(self.spectral_norm)
+            ),
             "svd_kind": self.svd_kind,
             "virtual_shape": list(self.virtual_shape),
         }
@@ -683,21 +797,31 @@ class SchurBoundReport:
 
     name: str
     shape: tuple[int, int]
-    l1_induced: float
-    linf_induced: float
-    schur_spectral_upper: float
-    frobenius_norm: float
-    spectral_upper: float
+    l1_induced: float | None
+    linf_induced: float | None
+    schur_spectral_upper: float | None
+    frobenius_norm: float | None
+    spectral_upper: float | None
 
     def to_json(self) -> dict[str, Any]:
         return {
-            "frobenius_norm": _canonical_zero(self.frobenius_norm),
-            "l1_induced": _canonical_zero(self.l1_induced),
-            "linf_induced": _canonical_zero(self.linf_induced),
+            "frobenius_norm": (
+                None if self.frobenius_norm is None else _canonical_zero(self.frobenius_norm)
+            ),
+            "l1_induced": None if self.l1_induced is None else _canonical_zero(self.l1_induced),
+            "linf_induced": (
+                None if self.linf_induced is None else _canonical_zero(self.linf_induced)
+            ),
             "name": self.name,
-            "schur_spectral_upper": _canonical_zero(self.schur_spectral_upper),
+            "schur_spectral_upper": (
+                None
+                if self.schur_spectral_upper is None
+                else _canonical_zero(self.schur_spectral_upper)
+            ),
             "shape": list(self.shape),
-            "spectral_upper": _canonical_zero(self.spectral_upper),
+            "spectral_upper": (
+                None if self.spectral_upper is None else _canonical_zero(self.spectral_upper)
+            ),
         }
 
 
@@ -808,7 +932,7 @@ class StaticDissectionReport:
     donor_digest: str
     circuits: tuple[VirtualCircuitReport, ...]
     schur_bounds: tuple[SchurBoundReport, ...]
-    residual_amplification_upper: float
+    residual_amplification_upper: float | None
     log_residual_amplification_bound: float
     moe_geometry: tuple[MoEGeometryReport, ...]
     cheeger: CheegerReport | None
@@ -826,7 +950,11 @@ class StaticDissectionReport:
                 self.log_residual_amplification_bound
             ),
             "moe_geometry": [m.to_json() for m in self.moe_geometry],
-            "residual_amplification_upper": _canonical_zero(self.residual_amplification_upper),
+            "residual_amplification_upper": (
+                None
+                if self.residual_amplification_upper is None
+                else _canonical_zero(self.residual_amplification_upper)
+            ),
             "schur_bounds": [s.to_json() for s in self.schur_bounds],
         }
 
@@ -835,6 +963,9 @@ class StaticDissectionReport:
         return canonical_digest(self.to_json())
 
     def to_markdown(self, *, max_chars: int = 20_000) -> str:
+        def _fmt_opt(v: float | None) -> str:
+            return "overflow" if v is None else f"{v:.4g}"
+
         lines = [
             f"# Static Circuit Dissection (epistemic_tag={self.epistemic_tag}; forward_passes=0)",
             f"donor_digest={_sanitize_md_cell(self.donor_digest)[:16]} "
@@ -855,7 +986,7 @@ class StaticDissectionReport:
                 lines.append(
                     f"| {_sanitize_md_cell(c.name)} | {c.kind} | "
                     f"{c.virtual_shape[0]}x{c.virtual_shape[1]} | "
-                    f"{c.spectral_norm:.4g} | {er} | {pr} |"
+                    f"{_fmt_opt(c.spectral_norm)} | {er} | {pr} |"
                 )
         if self.schur_bounds:
             lines.extend(
@@ -869,8 +1000,8 @@ class StaticDissectionReport:
             for s in self.schur_bounds:
                 lines.append(
                     f"| {_sanitize_md_cell(s.name)} | {s.shape[0]}x{s.shape[1]} | "
-                    f"{s.l1_induced:.4g} | {s.linf_induced:.4g} | "
-                    f"{s.schur_spectral_upper:.4g} | {s.spectral_upper:.4g} |"
+                    f"{_fmt_opt(s.l1_induced)} | {_fmt_opt(s.linf_induced)} | "
+                    f"{_fmt_opt(s.schur_spectral_upper)} | {_fmt_opt(s.spectral_upper)} |"
                 )
         if self.moe_geometry:
             lines.extend(["", "## MoE Geometry"])
@@ -935,13 +1066,14 @@ def _dissect_virtual_circuit(
     if spec.transpose_left:
         mat_a = np.ascontiguousarray(mat_a.T)
     m, r_a = int(mat_a.shape[0]), int(mat_a.shape[1])
-    scale_a = _power2_scale(float(np.max(np.abs(mat_a))))
-    a_scaled = mat_a / scale_a if scale_a != 1.0 else mat_a
+    exp_a = _power2_exp(float(np.max(np.abs(mat_a))))
+    scale_a = math.ldexp(1.0, exp_a) if exp_a != 0 else 1.0
+    a_scaled = mat_a / scale_a if exp_a != 0 else mat_a
     del mat_a
 
     if spec.right_tensor is None:
         core = a_scaled
-        scale_total = scale_a
+        exp_total = exp_a
         virtual_shape = (m, r_a)
     else:
         # Compress A = Q_A R_A when m > r_a so we never materialize (m, n).
@@ -962,8 +1094,9 @@ def _dissect_virtual_circuit(
                 code="donor.invalid",
                 path=spec.name,
             )
-        scale_b = _power2_scale(float(np.max(np.abs(mat_b))))
-        b_scaled = mat_b / scale_b if scale_b != 1.0 else mat_b
+        exp_b = _power2_exp(float(np.max(np.abs(mat_b))))
+        scale_b = math.ldexp(1.0, exp_b) if exp_b != 0 else 1.0
+        b_scaled = mat_b / scale_b if exp_b != 0 else mat_b
         del mat_b
 
         if n > r_b:
@@ -974,7 +1107,7 @@ def _dissect_virtual_circuit(
         del b_scaled
 
         core = r_factor_a @ r_factor_b
-        scale_total = scale_a * scale_b
+        exp_total = exp_a + exp_b
         virtual_shape = (m, n)
 
     core_m, core_n = int(core.shape[0]), int(core.shape[1])
@@ -994,9 +1127,10 @@ def _dissect_virtual_circuit(
             participation_ratio=None,
         )
 
-    c_scale = _power2_scale(max_core)
-    core_norm = core / c_scale if c_scale != 1.0 else core
-    eff_scale = scale_total * c_scale
+    exp_c = _power2_exp(max_core)
+    c_scale = math.ldexp(1.0, exp_c) if exp_c != 0 else 1.0
+    core_norm = core / c_scale if exp_c != 0 else core
+    total_exp = exp_total + exp_c
 
     if r_core <= max(4 * top_k, _EXACT_SVD_THRESHOLD):
         sv_scaled = np.linalg.svd(core_norm, compute_uv=False)
@@ -1023,8 +1157,8 @@ def _dissect_virtual_circuit(
         pr = _participation_ratio_from_sv(sv_scaled)
         keep_sv = sv_scaled
 
-    sv_out = tuple(_canonical_zero(float(v) * eff_scale) for v in keep_sv.tolist())
-    spec_norm = sv_out[0] if sv_out else 0.0
+    sv_out = tuple(_ldexp_or_none(float(v), total_exp) for v in keep_sv.tolist())
+    spec_norm: float | None = sv_out[0] if sv_out else 0.0
     return VirtualCircuitReport(
         name=spec.name,
         kind=spec.kind,
@@ -1038,40 +1172,50 @@ def _dissect_virtual_circuit(
     )
 
 
-def _dissect_schur_bound(donor: Donor, tensor_name: str) -> SchurBoundReport:
+def _dissect_schur_bound(donor: Donor, tensor_name: str) -> tuple[SchurBoundReport, float | None]:
     mat = _stream_donor_matrix_f64(donor, tensor_name)
     m, n = int(mat.shape[0]), int(mat.shape[1])
     max_abs = float(np.max(np.abs(mat)))
     if max_abs == 0.0:
-        return SchurBoundReport(
-            name=tensor_name,
-            shape=(m, n),
-            l1_induced=0.0,
-            linf_induced=0.0,
-            schur_spectral_upper=0.0,
-            frobenius_norm=0.0,
-            spectral_upper=0.0,
+        return (
+            SchurBoundReport(
+                name=tensor_name,
+                shape=(m, n),
+                l1_induced=0.0,
+                linf_induced=0.0,
+                schur_spectral_upper=0.0,
+                frobenius_norm=0.0,
+                spectral_upper=0.0,
+            ),
+            None,
         )
-    s = _power2_scale(max_abs)
-    mat_s = mat / s if s != 1.0 else mat
+    exp_s = _power2_exp(max_abs)
+    s = math.ldexp(1.0, exp_s) if exp_s != 0 else 1.0
+    mat_s = mat / s if exp_s != 0 else mat
     abs_s = np.abs(mat_s)
     l1_s = float(np.max(np.sum(abs_s, axis=0)))
     linf_s = float(np.max(np.sum(abs_s, axis=1)))
     fro_s = math.sqrt(math.fsum((mat_s * mat_s).ravel().tolist()))
     schur_s = math.sqrt(l1_s * linf_s)
+    spec_s = min(schur_s, fro_s)
 
-    l1 = _canonical_zero(l1_s * s)
-    linf = _canonical_zero(linf_s * s)
-    schur = _canonical_zero(schur_s * s)
-    fro = _canonical_zero(fro_s * s)
-    return SchurBoundReport(
-        name=tensor_name,
-        shape=(m, n),
-        l1_induced=l1,
-        linf_induced=linf,
-        schur_spectral_upper=schur,
-        frobenius_norm=fro,
-        spectral_upper=_canonical_zero(min(schur, fro)),
+    l1 = _ldexp_or_none(l1_s, exp_s)
+    linf = _ldexp_or_none(linf_s, exp_s)
+    schur = _ldexp_or_none(schur_s, exp_s)
+    fro = _ldexp_or_none(fro_s, exp_s)
+    spec = _ldexp_or_none(spec_s, exp_s)
+    log_spec = _canonical_zero(math.log(spec_s) + float(exp_s) * math.log(2.0))
+    return (
+        SchurBoundReport(
+            name=tensor_name,
+            shape=(m, n),
+            l1_induced=l1,
+            linf_induced=linf,
+            schur_spectral_upper=schur,
+            frobenius_norm=fro,
+            spectral_upper=spec,
+        ),
+        log_spec,
     )
 
 
@@ -1084,7 +1228,13 @@ def _dissect_moe_geometry(donor: Donor, spec: MoEGeometrySpec) -> MoEGeometryRep
     if spec.router_name is not None:
         r_mat = _stream_donor_matrix_f64(donor, spec.router_name)
         n_rows = int(r_mat.shape[0])
-        norms = np.linalg.norm(r_mat, axis=1)
+        r_max = float(np.max(np.abs(r_mat)))
+        if r_max > 0.0:
+            r_scale = _power2_scale(r_max)
+            r_scaled = r_mat / r_scale if r_scale != 1.0 else r_mat
+        else:
+            r_scaled = r_mat
+        norms = np.linalg.norm(r_scaled, axis=1)
         pos_norms = norms[norms > 0.0]
         med_norm = float(np.median(pos_norms)) if pos_norms.size > 0 else 0.0
         dead_thresh = spec.dead_norm_ratio * med_norm
@@ -1095,40 +1245,50 @@ def _dissect_moe_geometry(donor: Donor, spec: MoEGeometrySpec) -> MoEGeometryRep
             else:
                 alive_rows.append(idx)
         if len(alive_rows) >= 2:
-            unit = r_mat[alive_rows] / norms[alive_rows, None]
+            unit = r_scaled[alive_rows] / norms[alive_rows, None]
             gram = np.clip(unit @ unit.T, -1.0, 1.0)
             off_vals: list[float] = []
             for a_i in range(len(alive_rows)):
                 for b_i in range(a_i + 1, len(alive_rows)):
                     c_val = float(gram[a_i, b_i])
                     off_vals.append(c_val)
-                    if abs(c_val) >= spec.duplicate_cosine_threshold:
+                    if c_val >= spec.duplicate_cosine_threshold:
                         dup_router.append((alive_rows[a_i], alive_rows[b_i]))
             mean_cos = _canonical_zero(math.fsum(off_vals) / float(len(off_vals)))
             max_cos = _canonical_zero(max(off_vals))
 
-    # Stream one expert tensor at a time -> Frobenius norm + compact orthonormal subspace Q_e.
+    # Stream one expert tensor at a time -> scaled Frobenius norm + compact orthonormal subspace.
     expert_ids = sorted(spec.expert_tensors)
-    expert_norms: dict[int, float] = {}
+    expert_scaled_fro: dict[int, tuple[float, int]] = {}
     expert_bases: dict[int, NDArray[np.float64]] = {}
     for eid in expert_ids:
         mat = _stream_donor_matrix_f64(donor, spec.expert_tensors[eid])
-        fnorm = _safe_fro_norm(mat)
-        expert_norms[eid] = fnorm
-        if fnorm > 0.0:
-            s = _power2_scale(float(np.max(np.abs(mat))))
-            mat_s = mat / s if s != 1.0 else mat
-            u, sv, _ = np.linalg.svd(mat_s, full_matrices=False)
-            if sv.size > 0 and float(sv[0]) > 0.0:
-                tol = max(mat.shape) * _F64_EPS * float(sv[0])
-                eff_r = min(spec.subspace_rank, int(np.sum(sv > tol)))
-                if eff_r > 0:
-                    expert_bases[eid] = np.ascontiguousarray(u[:, :eff_r], dtype=np.float64)
+        max_e = float(np.max(np.abs(mat)))
+        if max_e == 0.0:
+            expert_scaled_fro[eid] = (0.0, 0)
+            continue
+        exp_e = _power2_exp(max_e)
+        s = math.ldexp(1.0, exp_e) if exp_e != 0 else 1.0
+        mat_s = mat / s if exp_e != 0 else mat
+        fro_s = math.sqrt(math.fsum((mat_s * mat_s).ravel().tolist()))
+        expert_scaled_fro[eid] = (fro_s, exp_e)
+        u, sv, _ = np.linalg.svd(mat_s, full_matrices=False)
+        if sv.size > 0 and float(sv[0]) > 0.0:
+            tol = max(mat.shape) * _F64_EPS * float(sv[0])
+            eff_r = min(spec.subspace_rank, int(np.sum(sv > tol)))
+            if eff_r > 0:
+                expert_bases[eid] = np.ascontiguousarray(u[:, :eff_r], dtype=np.float64)
 
-    pos_e_norms = [v for v in expert_norms.values() if v > 0.0]
+    pos_exps = [exp_e for fro_s, exp_e in expert_scaled_fro.values() if fro_s > 0.0]
+    ref_exp = max(pos_exps) if pos_exps else 0
+    rel_norms = {
+        eid: (0.0 if fro_s == 0.0 else math.ldexp(fro_s, exp_e - ref_exp))
+        for eid, (fro_s, exp_e) in expert_scaled_fro.items()
+    }
+    pos_e_norms = [v for v in rel_norms.values() if v > 0.0]
     med_e_norm = float(np.median(pos_e_norms)) if pos_e_norms else 0.0
     e_dead_thresh = spec.dead_norm_ratio * med_e_norm
-    dead_experts = tuple(eid for eid in expert_ids if expert_norms[eid] <= e_dead_thresh)
+    dead_experts = tuple(eid for eid in expert_ids if rel_norms[eid] <= e_dead_thresh)
     dead_set = set(dead_experts)
     alive_experts = [eid for eid in expert_ids if eid not in dead_set and eid in expert_bases]
 
@@ -1242,16 +1402,18 @@ def dissect_static_circuits(
         _dissect_virtual_circuit(d_handle, spec, top_k=top_k, seed=s_seed) for spec in circuits
     )
 
-    schur_map: dict[str, SchurBoundReport] = {}
+    schur_map: dict[str, tuple[SchurBoundReport, float | None]] = {}
     schur_reports_list: list[SchurBoundReport] = []
+    schur_log_list: list[float | None] = []
     for tname in schur_list:
         if tname not in schur_map:
-            sb = _dissect_schur_bound(d_handle, tname)
-            schur_map[tname] = sb
+            sb, log_su = _dissect_schur_bound(d_handle, tname)
+            schur_map[tname] = (sb, log_su)
             schur_reports_list.append(sb)
+            schur_log_list.append(log_su)
 
     # Depth-L residual amplification upper bound: prod_{l=0}^{L-1} (1 + beta_l).
-    block_betas: list[float] = []
+    block_log_betas: list[float | None] = []
     if layer_groups is not None:
         if isinstance(layer_groups, str | bytes | bytearray) or not isinstance(
             layer_groups, Sequence
@@ -1265,34 +1427,46 @@ def dissect_static_circuits(
                     f"layer_groups[{g_idx}] must be a non-empty sequence of tensor names",
                     code="donor.invalid",
                 )
-            log_beta = 0.0
+            log_beta_terms: list[float] = []
             zero_beta = False
             for tname in grp:
                 t_s = _check_utf8_str(tname, f"layer_groups[{g_idx}]", allow_empty=False)
                 if t_s not in schur_map:
-                    sb = _dissect_schur_bound(d_handle, t_s)
-                    schur_map[t_s] = sb
+                    sb, log_su = _dissect_schur_bound(d_handle, t_s)
+                    schur_map[t_s] = (sb, log_su)
                     schur_reports_list.append(sb)
-                su = schur_map[t_s].spectral_upper
-                if su == 0.0:
+                    schur_log_list.append(log_su)
+                _, log_su = schur_map[t_s]
+                if log_su is None:
                     zero_beta = True
                 else:
-                    log_beta += math.log(su)
+                    log_beta_terms.append(log_su)
             if zero_beta:
-                block_betas.append(0.0)
-            elif log_beta > _LOG_MAX_F64:
-                block_betas.append(math.inf)
+                block_log_betas.append(None)
             else:
-                block_betas.append(math.exp(log_beta))
+                block_log_betas.append(math.fsum(log_beta_terms))
     else:
-        block_betas = [sb.spectral_upper for sb in schur_reports_list]
+        block_log_betas = list(schur_log_list)
 
-    if any(math.isinf(b) for b in block_betas):
-        log_amp = math.inf
-        amp_upper = math.inf
+    log_amp_terms: list[float] = []
+    for lb in block_log_betas:
+        if lb is None:
+            continue
+        if lb > 37.0:
+            log_amp_terms.append(lb)
+        elif lb < -745.0:
+            continue
+        else:
+            log_amp_terms.append(math.log1p(math.exp(lb)))
+    log_amp = _canonical_zero(math.fsum(log_amp_terms))
+    if log_amp <= _LOG_MAX_F64:
+        try:
+            exp_val = math.exp(log_amp)
+            amp_upper: float | None = _canonical_zero(exp_val) if math.isfinite(exp_val) else None
+        except OverflowError:
+            amp_upper = None
     else:
-        log_amp = _canonical_zero(math.fsum(math.log1p(b) for b in block_betas))
-        amp_upper = _canonical_zero(math.exp(log_amp)) if log_amp <= _LOG_MAX_F64 else math.inf
+        amp_upper = None
 
     moe_reports = tuple(_dissect_moe_geometry(d_handle, mspec) for mspec in moe_specs)
     cheeger_rep = (
@@ -1437,8 +1611,7 @@ def ground_donors(
             code="donor.invalid",
         )
 
-    y_mean = np.mean(y_arr, axis=0, keepdims=True)
-    target_var = _safe_mean_sq(y_arr - y_mean)
+    target_var = _safe_centered_mean_sq(y_arr, axis=0)
 
     # Validate all donor/layer matrices before running fits.
     parsed: list[tuple[str, str, NDArray[np.float64]]] = []
@@ -1498,12 +1671,7 @@ def ground_donors(
         mse_imp = _canonical_zero(ctrl_loo_mse - real_loo_mse)
         r2_imp = _canonical_zero(real_loo_r2 - ctrl_loo_r2)
 
-        # Compute exact linear_smoother_null_r2 (already matched by real_fit.null_r2_floor).
         null_floor = _canonical_zero(real_fit.null_r2_floor)
-        if n_samples <= 64 and not fit_intercept and real_fit.best_lambda > 0.0:
-            # Cross-check with exact hat matrix smoother floor on small systems if needed;
-            # ridge_fit already uses linear_smoother_null_r2 directly.
-            _ = linear_smoother_null_r2
 
         beats = (
             target_var > 0.0
@@ -1574,6 +1742,31 @@ class AlignedAnchor:
     donor_a_indices: tuple[int, ...]
     donor_b_indices: tuple[int, ...]
 
+    def __post_init__(self) -> None:
+        if type(self.byte_span) is not tuple or len(self.byte_span) != 2:
+            raise DonorError(
+                f"AlignedAnchor.byte_span must be a (start, end) tuple, got {self.byte_span!r}",
+                code="donor.invalid",
+            )
+        s = _check_strict_int(self.byte_span[0], "AlignedAnchor.byte_span[0]", min_value=0)
+        e = _check_strict_int(self.byte_span[1], "AlignedAnchor.byte_span[1]", min_value=1)
+        if e <= s:
+            raise DonorError(
+                f"AlignedAnchor.byte_span must satisfy start < end, got ({s}, {e})",
+                code="donor.invalid",
+            )
+        for field_name, idxs in (
+            ("donor_a_indices", self.donor_a_indices),
+            ("donor_b_indices", self.donor_b_indices),
+        ):
+            if type(idxs) is not tuple or not idxs:
+                raise DonorError(
+                    f"AlignedAnchor.{field_name} must be a non-empty tuple of ints",
+                    code="donor.invalid",
+                )
+            for i, idx in enumerate(idxs):
+                _check_strict_int(idx, f"AlignedAnchor.{field_name}[{i}]", min_value=0)
+
     def to_json(self) -> dict[str, Any]:
         return {
             "byte_span": list(self.byte_span),
@@ -1590,6 +1783,48 @@ class CrossTokenizerAlignment:
     pooling: PoolingMode
     aligned_a: NDArray[np.float64] | None = None
     aligned_b: NDArray[np.float64] | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.anchors) is not tuple or not self.anchors:
+            raise DonorError(
+                "CrossTokenizerAlignment.anchors must be a non-empty tuple of AlignedAnchor",
+                code="donor.invalid",
+            )
+        for i, anc in enumerate(self.anchors):
+            if not isinstance(anc, AlignedAnchor):
+                raise DonorError(
+                    f"CrossTokenizerAlignment.anchors[{i}] must be AlignedAnchor, "
+                    f"got {type(anc).__name__}",
+                    code="donor.invalid",
+                )
+        if type(self.pooling) is not str or self.pooling not in _POOLING_MODES:
+            raise DonorError(
+                f"CrossTokenizerAlignment.pooling must be one of {sorted(_POOLING_MODES)}, "
+                f"got {self.pooling!r}",
+                code="donor.invalid",
+            )
+        if (self.aligned_a is None) != (self.aligned_b is None):
+            raise DonorError(
+                "CrossTokenizerAlignment.aligned_a and aligned_b must both be set or both be None",
+                code="donor.invalid",
+            )
+        if self.aligned_a is not None and self.aligned_b is not None:
+            for fname, arr in (("aligned_a", self.aligned_a), ("aligned_b", self.aligned_b)):
+                if (
+                    not isinstance(arr, np.ndarray)
+                    or arr.ndim != 2
+                    or arr.shape[0] != len(self.anchors)
+                ):
+                    raise DonorError(
+                        f"CrossTokenizerAlignment.{fname} must be a 2-D ndarray with "
+                        f"{len(self.anchors)} rows",
+                        code="donor.invalid",
+                    )
+                if arr.shape[1] < 1 or arr.dtype.kind != "f" or not bool(np.all(np.isfinite(arr))):
+                    raise DonorError(
+                        f"CrossTokenizerAlignment.{fname} must be a non-empty finite float array",
+                        code="donor.invalid",
+                    )
 
     def pool(
         self,
@@ -1626,8 +1861,8 @@ class CrossTokenizerAlignment:
             sl_a = ra[list(anc.donor_a_indices)]
             sl_b = rb[list(anc.donor_b_indices)]
             if mode == "mean":
-                out_a[k] = np.mean(sl_a, axis=0)
-                out_b[k] = np.mean(sl_b, axis=0)
+                out_a[k] = _safe_mean(sl_a, axis=0)
+                out_b[k] = _safe_mean(sl_b, axis=0)
             elif mode == "sum":
                 out_a[k] = np.sum(sl_a, axis=0)
                 out_b[k] = np.sum(sl_b, axis=0)
@@ -1821,8 +2056,8 @@ def _debiased_hsic_linear(
 
 def _debiased_linear_cka(x: NDArray[np.float64], y: NDArray[np.float64]) -> float:
     """Unbiased linear CKA (Kornblith et al. 2019 / Song et al. 2012)."""
-    xc = x - np.mean(x, axis=0, keepdims=True)
-    yc = y - np.mean(y, axis=0, keepdims=True)
+    xc = _scale_and_center(x)
+    yc = _scale_and_center(y)
     if float(np.max(np.abs(xc))) == 0.0 or float(np.max(np.abs(yc))) == 0.0:
         return 0.0
     hsic_xy = _debiased_hsic_linear(xc, yc)
@@ -1839,8 +2074,8 @@ def _debiased_linear_cka(x: NDArray[np.float64], y: NDArray[np.float64]) -> floa
 def _canonical_principal_angles(
     x: NDArray[np.float64], y: NDArray[np.float64]
 ) -> tuple[float, ...]:
-    xc = x - np.mean(x, axis=0, keepdims=True)
-    yc = y - np.mean(y, axis=0, keepdims=True)
+    xc = _scale_and_center(x)
+    yc = _scale_and_center(y)
     if float(np.max(np.abs(xc))) == 0.0 or float(np.max(np.abs(yc))) == 0.0:
         return ()
     sx = _power2_scale(float(np.max(np.abs(xc))))
@@ -2083,6 +2318,7 @@ def compare_donors(
     m_donors = len(donor_names)
     if conflict_weights is None:
         pi_weights = [1.0 / float(m_donors)] * m_donors
+        pi_norm = np.full(m_donors, 1.0 / float(m_donors), dtype=np.float64)
     else:
         if isinstance(conflict_weights, str | bytes | bytearray) or not isinstance(
             conflict_weights, Sequence | np.ndarray
@@ -2091,18 +2327,84 @@ def compare_donors(
                 "conflict_weights must be a 1-D sequence of positive numbers", code="donor.invalid"
             )
         pi_arr = _to_f64_array(conflict_weights, "conflict_weights")
-        if (
-            pi_arr.ndim != 1
-            or pi_arr.size != m_donors
-            or bool(np.any(pi_arr < 0.0))
-            or float(np.sum(pi_arr)) <= 0.0
-        ):
+        if pi_arr.ndim != 1 or pi_arr.size != m_donors or bool(np.any(pi_arr < 0.0)):
             raise DonorError(
                 f"conflict_weights must have length {m_donors} with nonnegative entries "
                 "and positive sum",
                 code="donor.invalid",
             )
-        pi_weights = pi_arr.tolist()
+        pi_max = float(np.max(pi_arr))
+        if pi_max <= 0.0:
+            raise DonorError(
+                f"conflict_weights must have length {m_donors} with nonnegative entries "
+                "and positive sum",
+                code="donor.invalid",
+            )
+        pi_scale = _power2_scale(pi_max)
+        pi_scaled = pi_arr / pi_scale if pi_scale != 1.0 else pi_arr
+        pi_sum = float(math.fsum(pi_scaled.tolist()))
+        pi_norm = pi_scaled / pi_sum
+        pi_weights = pi_norm.tolist()
+
+    # Validate donor_predictions upfront before running pairwise work.
+    if donor_predictions is not None:
+        if probe_targets is None:
+            raise DonorError(
+                "donor_predictions cannot be provided when probe_targets is None",
+                code="donor.invalid",
+            )
+        if not isinstance(donor_predictions, Mapping):
+            raise DonorError("donor_predictions must be a mapping or None", code="donor.invalid")
+
+    cap_items: list[tuple[str, Any]] = []
+    if probe_targets is not None:
+        if isinstance(probe_targets, Mapping):
+            if not probe_targets:
+                raise DonorError("probe_targets mapping must be non-empty", code="donor.invalid")
+            cap_items = [
+                (_check_utf8_str(k, "capability name", allow_empty=False), probe_targets[k])
+                for k in sorted(probe_targets)
+            ]
+        else:
+            cap_items = [("default", probe_targets)]
+
+        if donor_predictions is not None:
+            cap_map = dict(cap_items)
+            for raw_cap_k, raw_pred_map in donor_predictions.items():
+                cap_k = _check_utf8_str(
+                    raw_cap_k, "donor_predictions capability name", allow_empty=False
+                )
+                if cap_k not in cap_map:
+                    raise DonorError(
+                        f"donor_predictions contains unknown capability {cap_k!r}; "
+                        f"expected subset of {sorted(cap_map)}",
+                        code="donor.invalid",
+                        path=cap_k,
+                    )
+                if isinstance(cap_map[cap_k], Mapping):
+                    raise DonorError(
+                        f"donor_predictions[{cap_k!r}] cannot be combined with per-donor "
+                        f"probe_targets[{cap_k!r}]",
+                        code="donor.invalid",
+                        path=cap_k,
+                    )
+                if not isinstance(raw_pred_map, Mapping):
+                    raise DonorError(
+                        f"donor_predictions[{cap_k!r}] must map every donor name",
+                        code="donor.invalid",
+                        path=cap_k,
+                    )
+                for raw_d in raw_pred_map:
+                    _check_utf8_str(
+                        raw_d, f"donor_predictions[{cap_k!r}] donor name", allow_empty=False
+                    )
+                if set(raw_pred_map.keys()) != set(donor_names):
+                    raise DonorError(
+                        f"donor_predictions[{cap_k!r}] keys must match donor_names "
+                        f"{list(donor_names)}",
+                        code="donor.invalid",
+                        path=cap_k,
+                    )
 
     # 1. Pairwise geometry: debiased CKA, principal angles, orthogonal & scaled Procrustes.
     pairwise: list[PairwiseDonorComparison] = []
@@ -2121,46 +2423,70 @@ def compare_donors(
             a_pad = _pad_to_dim(xa, d_max)
             b_pad = _pad_to_dim(xb, d_max)
 
-            direct_mse = _safe_mean_sq(a_pad - b_pad)
-            b_fro = _safe_fro_norm(b_pad)
-            a_fro = _safe_fro_norm(a_pad)
-            denom_fro = max(b_fro, a_fro)
-            direct_rel = (
-                _canonical_zero(_safe_fro_norm(a_pad - b_pad) / denom_fro)
-                if denom_fro > 0.0
-                else 0.0
-            )
+            max_a = float(np.max(np.abs(a_pad)))
+            max_b = float(np.max(np.abs(b_pad)))
+            exp_a = _power2_exp(max_a)
+            exp_b = _power2_exp(max_b)
+            sa = math.ldexp(1.0, exp_a) if exp_a != 0 else 1.0
+            sb = math.ldexp(1.0, exp_b) if exp_b != 0 else 1.0
+            a_s = a_pad / sa if exp_a != 0 else a_pad
+            b_s = b_pad / sb if exp_b != 0 else b_pad
+            a_s_fro = _safe_fro_norm(a_s)
+            b_s_fro = _safe_fro_norm(b_s)
 
-            # Orthogonal Procrustes: min_{Q^T Q = I} ||A Q - B||_F via SVD(A^T B) = U S V^T
-            sa = _power2_scale(float(np.max(np.abs(a_pad))))
-            sb = _power2_scale(float(np.max(np.abs(b_pad))))
-            a_s = a_pad / sa if sa != 1.0 else a_pad
-            b_s = b_pad / sb if sb != 1.0 else b_pad
-            u_p, sv_p, vt_p = np.linalg.svd(a_s.T @ b_s, full_matrices=False)
-            q_opt = u_p @ vt_p
-            aligned = a_pad @ q_opt
-            proc_mse = _safe_mean_sq(aligned - b_pad)
-            proc_rel = (
-                _canonical_zero(_safe_fro_norm(aligned - b_pad) / denom_fro)
-                if denom_fro > 0.0
-                else 0.0
-            )
-
-            # Exact Scaled Procrustes global optimal scale (orthogonal-gauge-transfer Theorem 2):
-            # s* = <A Q*, B>_F / ||A Q*||_F^2
-            if a_fro > 0.0:
-                inner_scaled = float(math.fsum(sv_p.tolist())) * sa * sb
-                a_sq = a_fro * a_fro
-                s_star = _canonical_zero(inner_scaled / a_sq) if a_sq > 0.0 else 1.0
-            else:
+            if max_a == 0.0 and max_b == 0.0:
+                direct_mse = 0.0
+                direct_rel = 0.0
+                proc_mse = 0.0
+                proc_rel = 0.0
                 s_star = 1.0
-            scaled_aligned = s_star * aligned
-            sproc_mse = _safe_mean_sq(scaled_aligned - b_pad)
-            sproc_rel = (
-                _canonical_zero(_safe_fro_norm(scaled_aligned - b_pad) / denom_fro)
-                if denom_fro > 0.0
-                else 0.0
-            )
+                sproc_mse = 0.0
+                sproc_rel = 0.0
+            else:
+                if max_a > 0.0 and max_b > 0.0:
+                    exp_ref = max(exp_a, exp_b)
+                elif max_a > 0.0:
+                    exp_ref = exp_a
+                else:
+                    exp_ref = exp_b
+
+                a_shift = math.ldexp(1.0, exp_a - exp_ref) if max_a > 0.0 else 0.0
+                b_shift = math.ldexp(1.0, exp_b - exp_ref) if max_b > 0.0 else 0.0
+                a_ref = a_s * a_shift if a_shift != 1.0 else a_s
+                b_ref = b_s * b_shift if b_shift != 1.0 else b_s
+                a_ref_fro = math.ldexp(a_s_fro, exp_a - exp_ref) if max_a > 0.0 else 0.0
+                b_ref_fro = math.ldexp(b_s_fro, exp_b - exp_ref) if max_b > 0.0 else 0.0
+                denom_ref = max(a_ref_fro, b_ref_fro)
+
+                direct_diff_ref = a_ref - b_ref
+                direct_mse = _ldexp_or_inf(_safe_mean_sq(direct_diff_ref), 2 * exp_ref)
+                direct_rel = _canonical_zero(_safe_fro_norm(direct_diff_ref) / denom_ref)
+
+                # Orthogonal Procrustes: min_{Q^T Q = I} ||A Q - B||_F via SVD(A^T B) = U S V^T
+                u_p, sv_p, vt_p = np.linalg.svd(a_s.T @ b_s, full_matrices=False)
+                q_opt = u_p @ vt_p
+                proc_diff_ref = (a_ref @ q_opt) - b_ref
+                proc_mse = _ldexp_or_inf(_safe_mean_sq(proc_diff_ref), 2 * exp_ref)
+                proc_rel = _canonical_zero(_safe_fro_norm(proc_diff_ref) / denom_ref)
+
+                # Exact Scaled Procrustes global optimal scale (orthogonal-gauge-transfer Thm 2):
+                # s* = <A Q*, B>_F / ||A Q*||_F^2 = (sb / sa) * sum(sv_p) / ||A_s||_F^2
+                if a_s_fro > 0.0:
+                    if max_b > 0.0:
+                        s_ratio = float(math.fsum(sv_p.tolist())) / (a_s_fro * a_s_fro)
+                        s_star = _ldexp_or_inf(s_ratio, exp_b - exp_a)
+                        sdiff_b = s_ratio * (a_s @ q_opt) - b_s
+                        sproc_mse = _ldexp_or_inf(_safe_mean_sq(sdiff_b), 2 * exp_b)
+                        sproc_num_ref = math.ldexp(_safe_fro_norm(sdiff_b), exp_b - exp_ref)
+                        sproc_rel = _canonical_zero(sproc_num_ref / denom_ref)
+                    else:
+                        s_star = 0.0
+                        sproc_mse = 0.0
+                        sproc_rel = 0.0
+                else:
+                    s_star = 1.0
+                    sproc_mse = _ldexp_or_inf(_safe_mean_sq(b_s), 2 * exp_b)
+                    sproc_rel = _canonical_zero(b_ref_fro / denom_ref)
 
             decouple_warn = (cka >= cka_hi) and (direct_rel >= dir_warn)
             note: str | None = None
@@ -2195,20 +2521,7 @@ def compare_donors(
 
     # 2. Capability marginal information gain & Lean-verified multi-target Bayes-conflict floor.
     capabilities: list[CapabilityComparison] = []
-    if probe_targets is not None:
-        if isinstance(probe_targets, Mapping):
-            if not probe_targets:
-                raise DonorError("probe_targets mapping must be non-empty", code="donor.invalid")
-            cap_items = [
-                (_check_utf8_str(k, "capability name", allow_empty=False), probe_targets[k])
-                for k in sorted(probe_targets)
-            ]
-        else:
-            cap_items = [("default", probe_targets)]
-
-        if donor_predictions is not None and not isinstance(donor_predictions, Mapping):
-            raise DonorError("donor_predictions must be a mapping or None", code="donor.invalid")
-
+    if cap_items:
         joint_x = np.concatenate([reps[d] for d in donor_names], axis=1)
 
         for cap_name, raw_target in cap_items:
@@ -2238,7 +2551,8 @@ def compare_donors(
                         )
                     per_d_targets[d_name] = yt
 
-                stacked = np.stack([per_d_targets[d].reshape(-1) for d in donor_names], axis=0)
+                stacked_3d = np.stack([per_d_targets[d] for d in donor_names], axis=0)
+                stacked = stacked_3d.reshape(m_donors, -1)
                 try:
                     conflict_floor = _canonical_zero(
                         multi_target_bayes_conflict(pi_weights, stacked)
@@ -2250,8 +2564,7 @@ def compare_donors(
                         path=cap_name,
                     ) from exc
 
-                pooled_mean = np.mean(stacked, axis=1, keepdims=True)
-                pooled_var = _safe_mean_sq(stacked - pooled_mean)
+                pooled_var = _safe_centered_mean_sq(stacked_3d, axis=1)
                 norm_conflict = (
                     _canonical_zero(conflict_floor / pooled_var)
                     if pooled_var > 0.0
@@ -2259,13 +2572,11 @@ def compare_donors(
                 )
 
                 # Evaluate against weighted consensus target y_bar = sum pi_m y_m.
-                pi_norm = np.asarray(pi_weights, dtype=np.float64)
-                pi_norm = pi_norm / float(np.sum(pi_norm))
                 y_bar = sum(
                     float(pi_norm[idx]) * per_d_targets[d] for idx, d in enumerate(donor_names)
                 )
                 assert isinstance(y_bar, np.ndarray)
-                y_bar_var = _safe_mean_sq(y_bar - np.mean(y_bar, axis=0, keepdims=True))
+                y_bar_var = _safe_centered_mean_sq(y_bar, axis=0)
                 joint_r2, _ = _ridge_predict_and_loo_r2(joint_x, y_bar, y_bar_var)
                 solo_r2: dict[str, float] = {}
                 marg_gain: dict[str, float] = {}
@@ -2278,16 +2589,13 @@ def compare_donors(
 
                 if norm_conflict > conf_thresh:
                     cls_label: CapabilityClassification = "conflicting_route_via_moe_or_branch"
-                elif (
-                    joint_r2 > max(solo_r2.values()) + comp_thresh
-                    and sum(1 for g in marg_gain.values() if g > comp_thresh) >= 2
-                ):
+                elif joint_r2 > max(solo_r2.values()) + comp_thresh:
                     cls_label = "complementary_safe_to_graft"
                 else:
                     cls_label = "redundant"
             else:
                 y_arr = _as_targets_2d(raw_target, f"probe_targets[{cap_name!r}]", n_samples)
-                y_var = _safe_mean_sq(y_arr - np.mean(y_arr, axis=0, keepdims=True))
+                y_var = _safe_centered_mean_sq(y_arr, axis=0)
                 joint_r2, _ = _ridge_predict_and_loo_r2(joint_x, y_arr, y_var)
 
                 solo_r2 = {}
@@ -2305,20 +2613,21 @@ def compare_donors(
                     donor_predictions.get(cap_name) if donor_predictions is not None else None
                 )
                 if explicit_preds is not None:
-                    if not isinstance(explicit_preds, Mapping) or set(explicit_preds.keys()) != set(
-                        donor_names
-                    ):
-                        raise DonorError(
-                            f"donor_predictions[{cap_name!r}] must map every donor name",
-                            code="donor.invalid",
-                            path=cap_name,
+                    pred_vecs: list[NDArray[np.float64]] = []
+                    for d in donor_names:
+                        p_arr = _as_targets_2d(
+                            explicit_preds[d],
+                            f"donor_predictions[{cap_name!r}][{d!r}]",
+                            n_samples,
                         )
-                    pred_vecs = [
-                        _as_targets_2d(
-                            explicit_preds[d], f"donor_predictions[{cap_name!r}][{d!r}]", n_samples
-                        ).reshape(-1)
-                        for d in donor_names
-                    ]
+                        if p_arr.shape[1] != y_arr.shape[1]:
+                            raise DonorError(
+                                f"donor_predictions[{cap_name!r}][{d!r}] has {p_arr.shape[1]} "
+                                f"target column(s), expected {y_arr.shape[1]}",
+                                code="donor.invalid",
+                                path=f"{cap_name}.{d}",
+                            )
+                        pred_vecs.append(p_arr.reshape(-1))
                     stacked = np.stack(pred_vecs, axis=0)
                 else:
                     stacked = np.stack([readouts[d].reshape(-1) for d in donor_names], axis=0)
@@ -2340,10 +2649,7 @@ def compare_donors(
                 )
 
                 max_solo = max(solo_r2.values())
-                is_complementary = (
-                    joint_r2 > max_solo + comp_thresh
-                    and sum(1 for g in marg_gain.values() if g > comp_thresh) >= 2
-                )
+                is_complementary = joint_r2 > max_solo + comp_thresh
                 if (
                     explicit_preds is not None
                     and norm_conflict > conf_thresh
