@@ -224,8 +224,11 @@ def bisect_regression(
 
     n_bonf = max(1, math.ceil(math.log2(n_commits)))
     step_alpha = a / n_bonf
-    if not (0.0 < step_alpha < 1.0):
-        raise _invalid(f"Bonferroni step_alpha underflowed for alpha={a!r}, len={n_commits}")
+    if not (0.0 < step_alpha < 1.0) or not math.isfinite(1.0 / step_alpha):
+        raise _invalid(
+            f"Bonferroni step_alpha underflowed or threshold overflowed for alpha={a!r}, "
+            f"len={n_commits}"
+        )
 
     runner = grapa_eprocess if method == "grapa" else paired_eb_eprocess
 

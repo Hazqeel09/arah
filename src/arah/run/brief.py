@@ -34,15 +34,27 @@ BriefAction = Literal["edit", "explore_branch", "acquire", "stop"]
 _TRUNCATED_SUFFIX = "\n...(truncated)"
 _FORBIDDEN_RAW_GATE_KEYS = frozenset(
     {
-        "raw_gate_score",
-        "raw_gate_mean",
-        "raw_score",
-        "mean_gate_score",
+        "baseline_gate_scores",
+        "control_mean_gains",
+        "edit_gate_scores",
+        "gate_delta",
+        "gate_deltas",
+        "gate_score",
         "gate_scores",
         "item_scores",
+        "marginal_gain_over_inference_only",
+        "marginal_gain_over_mechanical",
+        "mean_gain_over_baseline",
+        "mean_gate_score",
+        "per_item_gate_deltas",
+        "per_item_gate_scores",
         "per_item_scores",
-        "edit_gate_scores",
-        "baseline_gate_scores",
+        "raw_gate_delta",
+        "raw_gate_deltas",
+        "raw_gate_mean",
+        "raw_gate_score",
+        "raw_gate_scores",
+        "raw_score",
     }
 )
 
@@ -92,22 +104,45 @@ def _freeze_scalar(value: object, name: str) -> bool | int | float | str | None:
     )
 
 
+def _freeze_value(value: object, name: str) -> Any:
+    if isinstance(value, Mapping):
+        return _freeze_record_mapping(value, name)
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_value(item, f"{name}[{i}]") for i, item in enumerate(value))
+    return _freeze_scalar(value, name)
+
+
 def _freeze_record_mapping(raw: object, name: str) -> Mapping[str, Any]:
     if not isinstance(raw, Mapping):
         raise _invalid(f"{name} must be a mapping, got {type(raw).__name__}")
-    cleaned: dict[str, Any] = {}
-    for k, v in raw.items():
+    validated_keys: list[str] = []
+    for k in raw:
         if not isinstance(k, str) or not k.strip():
             raise _invalid(f"{name} keys must be non-empty str, got {k!r}")
-        if isinstance(v, Mapping):
-            cleaned[k] = _freeze_record_mapping(v, f"{name}[{k!r}]")
-        elif isinstance(v, list | tuple):
-            cleaned[k] = tuple(
-                _freeze_scalar(item, f"{name}[{k!r}][{i}]") for i, item in enumerate(v)
-            )
-        else:
-            cleaned[k] = _freeze_scalar(v, f"{name}[{k!r}]")
+        validated_keys.append(k)
+    cleaned: dict[str, Any] = {}
+    for k in sorted(validated_keys):
+        cleaned[k] = _freeze_value(raw[k], f"{name}[{k!r}]")
     return MappingProxyType(cleaned)
+
+
+def _reject_raw_gate_keys(value: Any, path: str) -> None:
+    if isinstance(value, Mapping):
+        for key, sub in value.items():
+            if isinstance(key, str) and key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
+                raise RunnerError(
+                    f"raw gate key {key!r} at {path} is forbidden in EpochBrief while "
+                    "search is open",
+                    code="run.leak",
+                    hint=(
+                        "expose only coarse gate decision, bucket, and threshold "
+                        "until close_search()"
+                    ),
+                )
+            _reject_raw_gate_keys(sub, f"{path}[{key!r}]")
+    elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        for i, item in enumerate(value):
+            _reject_raw_gate_keys(item, f"{path}[{i}]")
 
 
 def _thaw_value(value: Any) -> Any:
@@ -168,7 +203,7 @@ def _fmt_num(val: Any) -> str:
         return str(val)
     if isinstance(val, float):
         return f"{val:.6g}"
-    return _sanitize_md_cell(val)
+    return _sanitize_md_cell(_thaw_value(val))
 
 
 def _fit_max_chars(text: str, max_chars: int) -> str:
@@ -252,30 +287,20 @@ class EpochBrief:
 
         frozen_gate = _freeze_record_mapping(self.coarse_gate_status, "coarse_gate_status")
         if not self.search_closed:
-            for key in frozen_gate:
-                if key.lower() in _FORBIDDEN_RAW_GATE_KEYS:
-                    raise RunnerError(
-                        f"raw gate key {key!r} is forbidden in EpochBrief while search is open",
-                        code="run.leak",
-                        hint=(
-                            "expose only coarse gate decision, bucket, and threshold "
-                            "until close_search()"
-                        ),
-                    )
+            _reject_raw_gate_keys(frozen_gate, "coarse_gate_status")
         object.__setattr__(self, "coarse_gate_status", frozen_gate)
 
         if isinstance(self.top_error_regions, str | bytes) or not isinstance(
             self.top_error_regions, Sequence
         ):
             raise _invalid("top_error_regions must be a sequence of mappings")
-        object.__setattr__(
-            self,
-            "top_error_regions",
-            tuple(
-                _freeze_record_mapping(r, f"top_error_regions[{i}]")
-                for i, r in enumerate(self.top_error_regions)
-            ),
+        frozen_regions = tuple(
+            _freeze_record_mapping(r, f"top_error_regions[{i}]")
+            for i, r in enumerate(self.top_error_regions)
         )
+        if not self.search_closed:
+            _reject_raw_gate_keys(frozen_regions, "top_error_regions")
+        object.__setattr__(self, "top_error_regions", frozen_regions)
 
         if isinstance(self.ulp_fragility_warnings, str | bytes) or not isinstance(
             self.ulp_fragility_warnings, Sequence
@@ -287,7 +312,10 @@ class EpochBrief:
                 norm_warnings.append(MappingProxyType({"detail": w}))
             else:
                 norm_warnings.append(_freeze_record_mapping(w, f"ulp_fragility_warnings[{i}]"))
-        object.__setattr__(self, "ulp_fragility_warnings", tuple(norm_warnings))
+        frozen_warnings = tuple(norm_warnings)
+        if not self.search_closed:
+            _reject_raw_gate_keys(frozen_warnings, "ulp_fragility_warnings")
+        object.__setattr__(self, "ulp_fragility_warnings", frozen_warnings)
 
         if self.capacity_diagnosis is not None and not isinstance(self.capacity_diagnosis, str):
             raise _invalid("capacity_diagnosis must be a str or None")
@@ -434,10 +462,22 @@ def build_epoch_brief(
 ) -> EpochBrief:
     """Build a deterministic :class:`EpochBrief` from an :class:`~arah.run.loop.AuthoringRun`
     without leaking any raw gate scores."""
+    from arah.run.loop import ActionRecommendation as _ActionRecommendation
     from arah.run.loop import AuthoringRun as _AuthoringRun
 
     if not isinstance(run, _AuthoringRun):
         raise _invalid(f"run must be an AuthoringRun, got {type(run).__name__}")
+    if recommendation is not None and not isinstance(recommendation, _ActionRecommendation):
+        raise _invalid(
+            "recommendation must be an ActionRecommendation or None, "
+            f"got {type(recommendation).__name__}"
+        )
+    if isinstance(top_error_regions, str | bytes) or not isinstance(top_error_regions, Sequence):
+        raise _invalid("top_error_regions must be a sequence of mappings")
+    if isinstance(ulp_fragility_warnings, str | bytes) or not isinstance(
+        ulp_fragility_warnings, Sequence
+    ):
+        raise _invalid("ulp_fragility_warnings must be a sequence of mappings or strings")
 
     summary = run.summary()
     rec = run.recommend_next_action() if recommendation is None else recommendation

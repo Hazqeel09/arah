@@ -226,3 +226,141 @@ def test_brief_active_branch_and_validation() -> None:
             practice_trend="flat",
             coarse_gate_status={},
         )
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    [
+        "gate_score",
+        "gate_scores",
+        "raw_gate_score",
+        "raw_gate_scores",
+        "gate_delta",
+        "gate_deltas",
+        "raw_gate_delta",
+        "raw_gate_deltas",
+        "per_item_gate_scores",
+        "per_item_gate_deltas",
+        "mean_gain_over_baseline",
+        "control_mean_gains",
+        "marginal_gain_over_inference_only",
+        "marginal_gain_over_mechanical",
+        "  Raw_Gate_Score \t",
+        "  GATE_DELTA  ",
+        "Mean_Gain_Over_Baseline",
+    ],
+)
+def test_epoch_brief_recursive_case_whitespace_raw_gate_leak_guard(forbidden_key: str) -> None:
+    base_kwargs = {
+        "epoch": 1,
+        "pathway": "no-training-observed",
+        "search_closed": False,
+        "remaining_budgets": {"epochs": 5, "forward_passes": 100},
+        "practice_curve": (0.5,),
+        "practice_trend": "insufficient_data",
+    }
+
+    # Nested mapping & list inside coarse_gate_status
+    with pytest.raises(RunnerError) as exc_gate:
+        EpochBrief(
+            **base_kwargs,  # type: ignore[arg-type]
+            coarse_gate_status={"last_decision": "pass", "details": [{forbidden_key: 0.91}]},
+        )
+    assert exc_gate.value.code == "run.leak"
+
+    # Nested inside top_error_regions
+    with pytest.raises(RunnerError) as exc_reg:
+        EpochBrief(
+            **base_kwargs,  # type: ignore[arg-type]
+            coarse_gate_status={"last_decision": "pass"},
+            top_error_regions=({"region": "r0", "nested": {forbidden_key: [0.1, 0.2]}},),
+        )
+    assert exc_reg.value.code == "run.leak"
+
+    # Nested inside ulp_fragility_warnings
+    with pytest.raises(RunnerError) as exc_warn:
+        EpochBrief(
+            **base_kwargs,  # type: ignore[arg-type]
+            coarse_gate_status={"last_decision": "pass"},
+            ulp_fragility_warnings=({"tensor": "w1", "meta": [{"inner": {forbidden_key: 0.4}}]},),
+        )
+    assert exc_warn.value.code == "run.leak"
+
+
+def test_epoch_brief_allows_raw_gate_keys_after_search_closed() -> None:
+    brief = EpochBrief(
+        epoch=1,
+        pathway="no-training-observed",
+        search_closed=True,
+        remaining_budgets={"epochs": 0},
+        practice_curve=(0.5,),
+        practice_trend="insufficient_data",
+        coarse_gate_status={"last_decision": "pass", "mean_gain_over_baseline": 0.42},
+        top_error_regions=({"region": "r0", "gate_delta": 0.1},),
+        ulp_fragility_warnings=({"tensor": "w1", "raw_gate_scores": [0.9]},),
+    )
+    assert brief.search_closed is True
+
+
+def test_build_epoch_brief_validation_and_deterministic_nested_dict_order() -> None:
+    run = _sample_run()
+
+    # Reject str/bytes/non-Sequence ulp_fragility_warnings and top_error_regions
+    for bad_seq in ("single-string-warning", b"bytes-warning", 123, {"detail": "not-a-seq"}):
+        with pytest.raises(RunnerError):
+            build_epoch_brief(run, ulp_fragility_warnings=bad_seq)  # type: ignore[arg-type]
+        with pytest.raises(RunnerError):
+            build_epoch_brief(run, top_error_regions=bad_seq)  # type: ignore[arg-type]
+
+    # Reject non-ActionRecommendation recommendation
+    for bad_rec in ("stop", {"action": "stop"}, object()):
+        with pytest.raises(RunnerError):
+            build_epoch_brief(run, recommendation=bad_rec)  # type: ignore[arg-type]
+
+    # Reject nested raw gate leak via build_epoch_brief while search is open
+    with pytest.raises(RunnerError) as exc_leak:
+        build_epoch_brief(
+            run,
+            ulp_fragility_warnings=[{"tensor": "w1", "nested": {"  Gate_Score ": 0.88}}],
+        )
+    assert exc_leak.value.code == "run.leak"
+
+    # Deterministic Markdown regardless of nested dict insertion order
+    brief_a = EpochBrief(
+        epoch=2,
+        pathway="no-training-observed",
+        search_closed=False,
+        remaining_budgets={"forward_passes": 50, "epochs": 4},
+        practice_curve=(0.5, 0.7),
+        practice_trend="improving",
+        coarse_gate_status={"meta": {"z": 1, "a": 2}, "last_decision": "pass"},
+        top_error_regions=(
+            {
+                "region": "r0",
+                "direction": "up",
+                "magnitude": 0.2,
+                "counterfactual_preview": {"b": 2, "a": 1},
+            },
+        ),
+        ulp_fragility_warnings=({"tensor": "w1", "extra": {"k2": 2, "k1": 1}},),
+    )
+    brief_b = EpochBrief(
+        epoch=2,
+        pathway="no-training-observed",
+        search_closed=False,
+        remaining_budgets={"epochs": 4, "forward_passes": 50},
+        practice_curve=(0.5, 0.7),
+        practice_trend="improving",
+        coarse_gate_status={"last_decision": "pass", "meta": {"a": 2, "z": 1}},
+        top_error_regions=(
+            {
+                "counterfactual_preview": {"a": 1, "b": 2},
+                "magnitude": 0.2,
+                "direction": "up",
+                "region": "r0",
+            },
+        ),
+        ulp_fragility_warnings=({"extra": {"k1": 1, "k2": 2}, "tensor": "w1"},),
+    )
+    assert brief_a.to_markdown() == brief_b.to_markdown()
+    assert canonical_dumps(brief_a.to_json()) == canonical_dumps(brief_b.to_json())

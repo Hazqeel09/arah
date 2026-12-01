@@ -221,3 +221,16 @@ def test_bisect_regression_rejects_bad_eval_outputs() -> None:
         bisect_regression(chain, lambda c: [0.5] if c == "c0" else [True])  # type: ignore[list-item]
     with pytest.raises(RunnerError):
         bisect_regression(chain, lambda c: [0.5] if c == "c0" else [-5.0], low=-1.0, high=1.0)
+
+
+def test_bisect_regression_rejects_nonfinite_bonferroni_threshold() -> None:
+    called = False
+
+    def _eval(_cid: str) -> list[float]:
+        nonlocal called
+        called = True
+        return [0.5] * 20
+
+    with pytest.raises(RunnerError):
+        bisect_regression(["c0", "c1", "c2", "c3"], _eval, alpha=1e-315)
+    assert called is False

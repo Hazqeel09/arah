@@ -696,3 +696,226 @@ def test_authoring_run_budgets_target_inconclusive_and_branch_guards() -> None:
             forward_passes=5,
         )
     assert exc_bud.value.code == "run.budget"
+
+
+# --------------------------------------------------------------------------- Regression tests
+
+
+def test_submodular_greedy_bound_huge_k_and_underflow() -> None:
+    # Huge k = 10**400 must not overflow float conversion
+    res_huge_c1 = submodular_greedy_bound(10**400, 1.0, 1.0)
+    assert math.isclose(res_huge_c1, 1.0 - math.exp(-1.0), rel_tol=1e-15)
+    res_huge_c05 = submodular_greedy_bound(10**400, 0.5, 2.0)
+    assert math.isclose(res_huge_c05, (-math.expm1(-0.5) / 0.5) * 2.0, rel_tol=1e-15)
+
+    # Underflow case: c / k == 0.0 or k >= 2**54
+    assert submodular_greedy_bound(10**308, 1e-100, 1.0) == 1.0
+    assert submodular_greedy_bound(2, 5e-324, 1.0) == 1.0
+
+    # Strict finite-k >= asymptotic guarantee across boundary k values and tiny curvature
+    for k in (1, 2, 10, (1 << 53) - 1, 1 << 53, 1 << 54, 10**308, 10**400):
+        for c in (1e-100, 1e-12, 1e-6, 0.1, 0.5, 1.0):
+            finite_b = submodular_greedy_bound(k, c, 1.0)
+            asymp_b = submodular_greedy_bound(k, c, 1.0, asymptotic=True)
+            assert math.isfinite(finite_b)
+            assert finite_b >= asymp_b
+            assert finite_b <= 1.0
+
+
+def test_edit_family_prior_provenance_overflow_and_centered_loss_reversal() -> None:
+    prior = EditFamilyPrior(("a", "b"), eta=0.5)
+    assert prior.origin == "fitted"
+    with pytest.raises(AttributeError):
+        prior.origin = "exact"  # type: ignore[misc]
+
+    # Normalized initial_weights underflow -> RunnerError (not raw ValueError)
+    with pytest.raises(RunnerError):
+        EditFamilyPrior(("a", "b"), initial_weights=[1e-300, 1e100])
+
+    # Huge horizon -> RunnerError (not raw OverflowError)
+    with pytest.raises(RunnerError):
+        EditFamilyPrior(("a", "b"), horizon=10**400)
+
+    # Huge rounds in regret_ceiling -> RunnerError (not raw OverflowError)
+    with pytest.raises(RunnerError):
+        prior.regret_ceiling(rounds=10**400)
+
+    # Huge eta regret_ceiling computes (eta / 8.0) * rounds without spurious overflow
+    huge_eta_prior = EditFamilyPrior(("a", "b"), eta=1e308)
+    ceil_2 = huge_eta_prior.regret_ceiling(rounds=2)
+    assert math.isfinite(ceil_2)
+    assert math.isclose(ceil_2, 2.5e307, rel_tol=1e-12)
+
+    # Huge eta=1e308 must NOT permanently poison log-weights to -inf when losses reverse
+    huge_eta_prior.update({"a": 1.0, "b": 0.0})
+    huge_eta_prior.update({"a": 1.0, "b": 0.0})
+    assert huge_eta_prior.weights["a"] == 0.0
+    assert huge_eta_prior.weights["b"] == 1.0
+
+    # Reverse losses so "a" becomes strictly better in cumulative loss
+    huge_eta_prior.update({"a": 0.0, "b": 1.0})
+    huge_eta_prior.update({"a": 0.0, "b": 1.0})
+    assert math.isclose(huge_eta_prior.weights["a"], 0.5, abs_tol=1e-12)
+    assert math.isclose(huge_eta_prior.weights["b"], 0.5, abs_tol=1e-12)
+
+    huge_eta_prior.update({"a": 0.0, "b": 1.0})
+    assert huge_eta_prior.weights["a"] == 1.0
+    assert huge_eta_prior.weights["b"] == 0.0
+    assert all(math.isfinite(w) for w in huge_eta_prior.weights.values())
+
+
+def test_exploratory_branch_detached_head_cleanup_and_promotion(tmp_path: Path) -> None:
+    with Store.init(tmp_path) as store:
+        c0 = _make_commit(store, (), "root")
+        store.update_ref("main", c0, expected=None, author="tester", message="init")
+        store.set_head(c0)  # Detached HEAD
+        assert store.head().branch is None
+        assert store.head().commit == c0
+
+        limits = RunLimits(max_epochs=10, max_forward_passes=100, alpha=0.05)
+        run = AuthoringRun(limits, store=store, store_author="runner")
+
+        # Abort while HEAD was switched onto the exploratory branch -> restores detached HEAD to c0
+        run.begin_exploratory_branch("exp/detached-abort")
+        store.set_head("exp/detached-abort")
+        c_ab = _make_commit(store, (c0,), "aborted-step")
+        store.update_ref("exp/detached-abort", c_ab, expected=c0, author="tester", message="step")
+        run.abort_exploratory_branch()
+        assert "exp/detached-abort" not in store.branches()
+        assert store.head().branch is None
+        assert store.head().commit == c0
+
+        # Failed promotion while HEAD switched onto branch -> deletes branch & restores c0
+        run.begin_exploratory_branch("exp/detached-fail")
+        store.set_head("exp/detached-fail")
+        run.record_exploratory_step(edit_family="ridge_fit", practice_metric=0.4)
+        base_w, edit_w, ctrl_w = _weak_gate_scores(40)
+        rb = run.promote_exploratory_branch(
+            practice_metric=0.4,
+            baseline_gate_scores=base_w,
+            edit_gate_scores=edit_w,
+            matched_control_scores=ctrl_w,
+        )
+        assert rb.committed is False
+        assert "exp/detached-fail" not in store.branches()
+        assert store.head().branch is None
+        assert store.head().commit == c0
+
+        # Successful promotion while HEAD switched onto branch -> restores detached HEAD to tip c1
+        run.begin_exploratory_branch("exp/detached-promote")
+        store.set_head("exp/detached-promote")
+        c1 = _make_commit(store, (c0,), "promoted-step")
+        store.update_ref(
+            "exp/detached-promote", c1, expected=c0, author="tester", message="promoted"
+        )
+        run.record_exploratory_step(edit_family="ridge_fit", practice_metric=0.9)
+        base_s, edit_s, ctrl_s = _strong_gate_scores(80)
+        prom = run.promote_exploratory_branch(
+            practice_metric=0.9,
+            baseline_gate_scores=base_s,
+            edit_gate_scores=edit_s,
+            matched_control_scores=ctrl_s,
+        )
+        assert prom.committed is True
+        assert store.head().branch is None
+        assert store.head().commit == c1
+
+
+def test_dof_name_prevalidation_atomicity() -> None:
+    limits = RunLimits(max_epochs=10, max_forward_passes=100, max_edits=10, alpha=0.05)
+    dof = DoFLedger()
+    dof.fitted("taken_param", 1.0)
+    run = AuthoringRun(limits, dof_ledger=dof)
+
+    wealth_before = run.remaining_alpha_wealth
+    base, edit, controls = _strong_gate_scores(80)
+
+    # Duplicate dof_name on record_epoch fails atomically before gate/controller/counter mutation
+    with pytest.raises(RunnerError) as exc_rec:
+        run.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.85,
+            baseline_gate_scores=base,
+            edit_gate_scores=edit,
+            matched_control_scores=controls,
+            forward_passes=7,
+            dof_delta=1.0,
+            dof_name="taken_param",
+        )
+    assert exc_rec.value.code == "run.dof"
+    assert run.remaining_alpha_wealth == wealth_before
+    assert len(run.epochs) == 0
+    assert run.remaining_edits == 10
+    assert run.remaining_forward_passes == 100
+    assert run.prior.rounds == 0
+    assert dof.dof == 1
+
+    # Duplicate dof_name on record_exploratory_step (both against ledger & staged branch) is atomic
+    run.begin_exploratory_branch("exp/dof-atomic")
+    epochs_after_begin = len(run.epochs)
+    with pytest.raises(RunnerError) as exc_step_ledger:
+        run.record_exploratory_step(
+            edit_family="ridge_fit",
+            practice_metric=0.5,
+            forward_passes=5,
+            dof_delta=1.0,
+            dof_name="taken_param",
+        )
+    assert exc_step_ledger.value.code == "run.dof"
+    assert len(run.epochs) == epochs_after_begin
+    assert run.remaining_edits == 10
+    assert run.remaining_forward_passes == 100
+
+    run.record_exploratory_step(
+        edit_family="ridge_fit",
+        practice_metric=0.6,
+        forward_passes=4,
+        dof_delta=1.0,
+        dof_name="staged_param",
+    )
+    epochs_after_step1 = len(run.epochs)
+    with pytest.raises(RunnerError) as exc_step_dup:
+        run.record_exploratory_step(
+            edit_family="polish",
+            practice_metric=0.7,
+            forward_passes=3,
+            dof_delta=0.5,
+            dof_name="staged_param",
+        )
+    assert exc_step_dup.value.code == "run.dof"
+    assert len(run.epochs) == epochs_after_step1
+    assert run.remaining_edits == 9
+    assert run.remaining_forward_passes == 96
+
+    # External conflict introduced before promote_exploratory_branch fails atomically before gate
+    dof.fitted("staged_param", 2.0)
+    wealth_before_prom = run.remaining_alpha_wealth
+    with pytest.raises(RunnerError) as exc_prom:
+        run.promote_exploratory_branch(
+            practice_metric=0.9,
+            baseline_gate_scores=base,
+            edit_gate_scores=edit,
+            matched_control_scores=controls,
+            forward_passes=8,
+        )
+    assert exc_prom.value.code == "run.dof"
+    assert run.remaining_alpha_wealth == wealth_before_prom
+    assert len(run.epochs) == epochs_after_step1
+    assert run.remaining_forward_passes == 96
+    assert run.active_branch == "exp/dof-atomic"
+    assert dof.dof == 3
+
+
+@pytest.mark.parametrize("bad_ctrl", [{"ctrl": 123}, {"ctrl": "abc"}, {"ctrl": None}, {"ctrl": []}])
+def test_lower_is_better_negate_scores_rejects_non_sequence_mapping_values(
+    bad_ctrl: dict[str, object],
+) -> None:
+    run = AuthoringRun(RunLimits(max_epochs=5, max_forward_passes=50, higher_is_better=False))
+    with pytest.raises(RunnerError):
+        run.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.1,
+            baseline_gate_scores=[0.8] * 40,
+            edit_gate_scores=[0.1] * 40,
+            matched_control_scores=bad_ctrl,  # type: ignore[arg-type]
+        )

@@ -183,13 +183,13 @@ def _negate_scores(
 ) -> Any:
     if isinstance(scores, Mapping):
         return {
-            k: [_canon_zero(-_finite_float(v, f"{k}[{i}]")) for i, v in enumerate(seq)]
+            k: [_canon_zero(-v) for v in _float_sequence(seq, f"scores[{k!r}]")]
             for k, seq in scores.items()
         }
     if isinstance(scores, np.ndarray):
         if scores.ndim == 2:
             return [
-                [_canon_zero(-_finite_float(v, f"arm[{r}][{c}]")) for c, v in enumerate(row)]
+                [_canon_zero(-v) for v in _float_sequence(row, f"arm[{r}]")]
                 for r, row in enumerate(scores)
             ]
         return [_canon_zero(-v) for v in _float_sequence(scores, "scores")]
@@ -319,12 +319,18 @@ def submodular_greedy_bound(
 
     if c == 0.0:
         ratio = 1.0
-    elif asymp:
-        ratio = -math.expm1(-c) / c
-    elif k_val == 1:
-        ratio = 1.0
     else:
-        ratio = -math.expm1(k_val * math.log1p(-c / k_val)) / c
+        asymp_ratio = min(1.0, -math.expm1(-c) / c)
+        if asymp or k_val >= (1 << 54):
+            ratio = asymp_ratio
+        elif k_val == 1:
+            ratio = 1.0
+        else:
+            step = c / k_val
+            if step == 0.0:
+                ratio = asymp_ratio
+            else:
+                ratio = min(1.0, max(-math.expm1(k_val * math.log1p(-step)) / c, asymp_ratio))
 
     result = ratio * opt
     if not math.isfinite(result):
@@ -344,8 +350,6 @@ class EditFamilyPrior:
 
     Explicitly tagged ``origin = "fitted"`` for provenance transparency.
     """
-
-    origin: Literal["fitted"] = "fitted"
 
     def __init__(
         self,
@@ -372,12 +376,26 @@ class EditFamilyPrior:
             self._eta = _positive_float(eta, "eta")
         elif horizon is not None:
             t_hor = _int_value(horizon, "horizon", min_value=1)
-            self._eta = math.sqrt(8.0 * math.log(k) / t_hor) if k > 1 else 1.0
+            try:
+                t_float = float(t_hor)
+            except OverflowError as exc:
+                raise _invalid(f"horizon overflows float64, got {t_hor!r}") from exc
+            if not math.isfinite(t_float):
+                raise _invalid(f"horizon overflows float64, got {t_hor!r}")
+            if k > 1:
+                eta_val = math.sqrt(8.0 * math.log(k) / t_float)
+                if not (math.isfinite(eta_val) and eta_val > 0.0):
+                    raise _invalid(f"horizon {t_hor!r} caused learning rate eta underflow")
+                self._eta = eta_val
+            else:
+                self._eta = 1.0
         else:
             self._eta = 0.5
 
         if initial_weights is None:
             uniform = 1.0 / k
+            if not (math.isfinite(uniform) and uniform > 0.0):
+                raise _invalid("uniform initial_weights underflowed to 0.0")
             self._initial_weights: tuple[float, ...] = tuple(uniform for _ in range(k))
             self._uniform_initial = True
         else:
@@ -407,15 +425,28 @@ class EditFamilyPrior:
             total_w = math.fsum(raw_w)
             if not (math.isfinite(total_w) and total_w > 0.0):
                 raise _invalid("initial_weights sum must be finite and positive")
-            self._initial_weights = tuple(_canon_zero(w / total_w) for w in raw_w)
+            norm_w = tuple(_canon_zero(w / total_w) for w in raw_w)
+            if any(not (math.isfinite(w) and w > 0.0) for w in norm_w):
+                raise _invalid(
+                    "normalized initial_weights underflowed to 0.0; "
+                    "all weights must remain strictly positive"
+                )
+            self._initial_weights = norm_w
             self._uniform_initial = False
 
+        self._initial_log_weights: tuple[float, ...] = tuple(
+            math.log(w) for w in self._initial_weights
+        )
         self._weights: tuple[float, ...] = self._initial_weights
-        self._log_weights: tuple[float, ...] = tuple(math.log(w) for w in self._initial_weights)
+        self._log_weights: tuple[float, ...] = self._initial_log_weights
         self._rounds = 0
         self._cumulative_losses: dict[str, float] = dict.fromkeys(self._families, 0.0)
         self._cumulative_expected_loss = 0.0
         self._last_log_partition = 0.0
+
+    @property
+    def origin(self) -> Literal["fitted"]:
+        return "fitted"
 
     @property
     def families(self) -> tuple[str, ...]:
@@ -471,23 +502,42 @@ class EditFamilyPrior:
             math.fsum(w * g for w, g in zip(self._weights, loss_vec, strict=True))
         )
 
-        # Log-space Gibbs update: u_i = log(q_i) - eta * g_i, log Z = logsumexp(u)
-        unnorm = [lw - self._eta * g for lw, g in zip(self._log_weights, loss_vec, strict=True)]
+        # Single-step log partition function ln Z_t = logsumexp(log q_i - eta * g_i)
+        step_unnorm = [
+            lw - self._eta * g for lw, g in zip(self._log_weights, loss_vec, strict=True)
+        ]
+        step_m = max(step_unnorm)
+        if math.isfinite(step_m):
+            step_log_z = step_m + math.log(math.fsum(math.exp(u - step_m) for u in step_unnorm))
+        else:
+            step_log_z = -sys.float_info.max
+
+        # Compute log-weights from log(initial_weights) and centered cumulative losses
+        # L_i - min(L) so huge eta never permanently poisons log-weights to -inf on reversal.
+        new_cum = [
+            _canon_zero(self._cumulative_losses[fam] + g)
+            for fam, g in zip(self._families, loss_vec, strict=True)
+        ]
+        min_cum = min(new_cum)
+        unnorm = [
+            lw0 - self._eta * (cum_l - min_cum)
+            for lw0, cum_l in zip(self._initial_log_weights, new_cum, strict=True)
+        ]
         m = max(unnorm)
         sum_exp = math.fsum(math.exp(u - m) for u in unnorm)
-        log_z = m + math.log(sum_exp)
-        new_log_w = tuple(u - log_z for u in unnorm)
+        log_z_cum = m + math.log(sum_exp)
+        new_log_w = tuple(u - log_z_cum for u in unnorm)
         raw_new_w = [math.exp(lw) for lw in new_log_w]
         norm = math.fsum(raw_new_w)
         new_w = tuple(_canon_zero(w / norm) for w in raw_new_w)
 
         self._log_weights = new_log_w
         self._weights = new_w
-        self._last_log_partition = _canon_zero(log_z)
+        self._last_log_partition = _canon_zero(step_log_z)
         self._rounds += 1
         self._cumulative_expected_loss = _canon_zero(self._cumulative_expected_loss + expected_loss)
-        for fam, g in zip(self._families, loss_vec, strict=True):
-            self._cumulative_losses[fam] = _canon_zero(self._cumulative_losses[fam] + g)
+        for fam, cum_l in zip(self._families, new_cum, strict=True):
+            self._cumulative_losses[fam] = cum_l
         return self.weights
 
     def update_family(
@@ -509,11 +559,17 @@ class EditFamilyPrior:
     def regret_ceiling(self, rounds: int | None = None) -> float:
         """Exact Freund-Schapire Hedge regret ceiling ``ln(K)/eta + eta*T/8``."""
         t_val = self._rounds if rounds is None else _int_value(rounds, "rounds", min_value=0)
+        try:
+            t_float = float(t_val)
+        except OverflowError as exc:
+            raise _invalid(f"rounds overflows float64, got {t_val!r}") from exc
+        if not math.isfinite(t_float):
+            raise _invalid(f"rounds overflows float64, got {t_val!r}")
         if self._uniform_initial:
             prior_term = math.log(len(self._families))
         else:
-            prior_term = max(-math.log(w) for w in self._initial_weights)
-        bound = prior_term / self._eta + (self._eta * t_val) / 8.0
+            prior_term = max(-lw for lw in self._initial_log_weights)
+        bound = prior_term / self._eta + (self._eta / 8.0) * t_float
         if not math.isfinite(bound):
             raise _invalid("regret_ceiling overflowed float64")
         return _canon_zero(bound)
@@ -1022,13 +1078,23 @@ class AuthoringRun:
 
         return gate_fb, composite_e, online_step.rejected, ctrl_res.verdict, passed
 
+    def _existing_dof_names(self) -> set[str]:
+        doc = self._dof_ledger.to_json()
+        names: set[str] = {entry["name"] for entry in doc["fitted"]}
+        names.update(entry["name"] for entry in doc["author_choices"])
+        return names
+
     def _cleanup_store_branch(self, branch: _ExploratoryBranchState) -> None:
         if self._store is None:
             return
         try:
             head = self._store.head()
-            if head.branch == branch.name and branch.prev_branch is not None:
-                self._store.set_head(branch.prev_branch)
+            if head.branch == branch.name:
+                restore_target = (
+                    branch.prev_branch if branch.prev_branch is not None else branch.base_oid
+                )
+                if restore_target is not None:
+                    self._store.set_head(restore_target)
             tip = self._store.resolve(branch.name)
             self._store.delete_branch(branch.name, expected=tip, author=self._store_author)
         except ArahError as exc:
@@ -1126,6 +1192,13 @@ class AuthoringRun:
             raise _invalid(f"notes must be a str, got {type(notes).__name__}")
 
         epoch_idx = len(self._epochs)
+        entry_name = dof_name or f"epoch_{epoch_idx}_{fam}"
+        if dof_inc > 0.0 and entry_name in self._existing_dof_names():
+            raise _invalid(
+                f"DoF ledger already contains {entry_name!r}",
+                code="run.dof",
+            )
+
         gate_fb, composite_e, online_rej, ctrl_verdict, committed = self._evaluate_gate(
             epoch_index=epoch_idx,
             baseline_gate_scores=baseline_gate_scores,
@@ -1147,7 +1220,6 @@ class AuthoringRun:
         if committed:
             self._n_committed += 1
             if dof_inc > 0.0:
-                entry_name = dof_name or f"epoch_{epoch_idx}_{fam}"
                 try:
                     self._dof_ledger.fitted(entry_name, dof_inc)
                 except RoleError as exc:
@@ -1276,6 +1348,15 @@ class AuthoringRun:
             raise _invalid(f"notes must be a str, got {type(notes).__name__}")
 
         epoch_idx = len(self._epochs)
+        entry_name = dof_name or f"branch_{branch.name}_epoch_{epoch_idx}_{fam}"
+        if dof_inc > 0.0:
+            staged_names = {n for n, _ in branch.staged_dof}
+            if entry_name in staged_names or entry_name in self._existing_dof_names():
+                raise _invalid(
+                    f"DoF ledger or active exploratory branch already contains {entry_name!r}",
+                    code="run.dof",
+                )
+
         self._total_forward_passes += fp
         self._n_edits += 1
         self._update_practice_tracker(p_metric)
@@ -1283,7 +1364,6 @@ class AuthoringRun:
         branch.n_steps += 1
         branch.families.append(fam)
         if dof_inc > 0.0:
-            entry_name = dof_name or f"branch_{branch.name}_epoch_{epoch_idx}_{fam}"
             branch.staged_dof.append((entry_name, dof_inc))
 
         staged_total = float(self._dof_ledger.dof) + math.fsum(d for _, d in branch.staged_dof)
@@ -1352,6 +1432,17 @@ class AuthoringRun:
         if not isinstance(notes, str):
             raise _invalid(f"notes must be a str, got {type(notes).__name__}")
 
+        if branch.staged_dof:
+            existing = self._existing_dof_names()
+            seen_staged: set[str] = set()
+            for entry_name, _ in branch.staged_dof:
+                if entry_name in existing or entry_name in seen_staged:
+                    raise _invalid(
+                        f"DoF ledger already contains {entry_name!r}",
+                        code="run.dof",
+                    )
+                seen_staged.add(entry_name)
+
         epoch_idx = len(self._epochs)
         gate_fb, composite_e, online_rej, ctrl_verdict, promoted = self._evaluate_gate(
             epoch_index=epoch_idx,
@@ -1396,8 +1487,11 @@ class AuthoringRun:
                             author=self._store_author,
                             message=f"promote exploratory branch {branch.name}",
                         )
-                    if self._store.head().branch == branch.name and branch.prev_branch is not None:
-                        self._store.set_head(branch.prev_branch)
+                    if self._store.head().branch == branch.name:
+                        restore_target = (
+                            branch.prev_branch if branch.prev_branch is not None else tip
+                        )
+                        self._store.set_head(restore_target)
                 except ArahError as exc:
                     raise _invalid(
                         f"failed to promote exploratory store branch {branch.name!r}: {exc}",
