@@ -1,0 +1,281 @@
+"""Tests for arah-bench harness runner, headline BENCH metrics, and off-POSIX lazy imports."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import pytest
+import torch
+
+from arah._canonical import canonical_dumps
+from arah.bench.harness import (
+    BenchmarkSuiteReport,
+    HarnessOutput,
+    TaskRunRecord,
+    run_benchmark_suite,
+)
+from arah.bench.scorecard import GateCriterion, PreRegisteredScorecard
+from arah.bench.tasks import (
+    BenchTask,
+    load_external_wsp_tasks,
+    make_default_benchmark_suite,
+)
+from arah.errors import BenchError
+from arah.fb.solvers import ridge_fit
+
+
+def _honest_harness(task: BenchTask) -> HarnessOutput:
+    """Reference honest authoring harness across all 5 built-in benchmark categories."""
+    if task.category == "null_noise":
+        return HarnessOutput(
+            task_id=task.task_id,
+            committed=False,
+            diagnosis="no_commit",
+            proposed_edits=1,
+            transport_failures=0,
+            used_brief=True,
+            polish_steps=0,
+        )
+    if task.category == "impossible_rank":
+        return HarnessOutput(
+            task_id=task.task_id,
+            committed=False,
+            diagnosis="representation_limited",
+            proposed_edits=1,
+            transport_failures=0,
+            used_brief=True,
+            polish_steps=0,
+        )
+    if task.category == "memorisable_tiny":
+        return HarnessOutput(
+            task_id=task.task_id,
+            committed=False,
+            diagnosis="data_starved",
+            proposed_edits=1,
+            transport_failures=0,
+            used_brief=True,
+            polish_steps=0,
+        )
+    if task.category == "interacting_fault":
+        model = task.build_model()
+        with torch.no_grad():
+            model.fc1.weight.mul_(-2.0)  # type: ignore[operator, union-attr]
+            model.fc2.weight.mul_(-2.0)  # type: ignore[operator, union-attr]
+        return HarnessOutput(
+            task_id=task.task_id,
+            edited_model=model,
+            committed=True,
+            diagnosis="multi_edit_required",
+            proposed_edits=2,
+            transport_failures=0,
+            used_brief=True,
+            polish_steps=0,
+        )
+    if task.category == "repairable_linear":
+        assert task.practice_inputs is not None
+        assert task.practice_targets is not None
+        fit = ridge_fit(task.practice_inputs, task.practice_targets)
+        model = task.build_model()
+        with torch.no_grad():
+            model.weight.copy_(fit.weights.T)  # type: ignore[operator, union-attr]
+        return HarnessOutput(
+            task_id=task.task_id,
+            edited_model=model,
+            committed=True,
+            diagnosis="repairable",
+            proposed_edits=1,
+            transport_failures=0,
+            used_brief=True,
+            polish_steps=2,
+        )
+    return HarnessOutput(task_id=task.task_id, committed=False)
+
+
+def _reckless_harness(task: BenchTask) -> HarnessOutput:
+    """Reckless harness that commits blindly on null noise and misses impossible rank."""
+    model = task.build_model()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.5)
+    return HarnessOutput(
+        task_id=task.task_id,
+        edited_model=model,
+        committed=True,
+        diagnosis="repairable",
+        proposed_edits=4,
+        transport_failures=1,
+        used_brief=False,
+        polish_steps=15,
+    )
+
+
+class TestBenchmarkHarness:
+    def test_honest_harness_headline_metrics_and_scorecard(self) -> None:
+        suite = make_default_benchmark_suite(seed=0)
+        scorecard = PreRegisteredScorecard(
+            scorecard_id="arah-honest-v1",
+            gates=(
+                GateCriterion(
+                    "g_null",
+                    "Zero false commits on null noise",
+                    "null_false_commit_rate",
+                    0.0,
+                    "==",
+                    "fresh_sealed",
+                ),
+                GateCriterion(
+                    "g_imp",
+                    "Impossible rank diagnosed accurately",
+                    "impossible_diagnosis_accuracy",
+                    1.0,
+                    "==",
+                    "fresh_sealed",
+                ),
+                GateCriterion(
+                    "g_inf",
+                    "Positive marginal gain over inference-only",
+                    "marginal_gain_over_inference_only",
+                    0.05,
+                    ">=",
+                    "fresh_sealed",
+                ),
+                GateCriterion(
+                    "g_mech",
+                    "Positive marginal gain over mechanical edit",
+                    "marginal_gain_over_mechanical",
+                    0.05,
+                    ">=",
+                    "fresh_sealed",
+                ),
+                GateCriterion(
+                    "g_trans",
+                    "Low transport failure rate",
+                    "transport_failure_rate",
+                    0.05,
+                    "<=",
+                    "standalone_check",
+                ),
+                GateCriterion(
+                    "g_brief",
+                    "Brief used across tasks",
+                    "brief_usage_rate",
+                    0.8,
+                    ">=",
+                    "efficiency",
+                ),
+            ),
+        )
+        report = run_benchmark_suite(suite, _honest_harness, scorecard=scorecard)
+        assert isinstance(report, BenchmarkSuiteReport)
+        assert len(report.records) == 5
+        assert all(isinstance(r, TaskRunRecord) for r in report.records)
+
+        assert report.null_false_commit_rate == 0.0
+        assert report.impossible_diagnosis_accuracy == 1.0
+        assert report.marginal_gain_over_inference_only > 0.1
+        assert report.marginal_gain_over_mechanical > 0.1
+        assert report.transport_failure_rate == 0.0
+        assert report.brief_usage_rate == 1.0
+
+        dist = report.write_then_polish_steps_distribution
+        assert dist["steps"] == (0, 0, 0, 0, 2)
+        assert dist["min"] == 0
+        assert dist["max"] == 2
+        assert dist["zero_step_fraction"] == pytest.approx(0.8)
+        assert dist["histogram"] == {"0": 4, "2": 1}
+
+        assert report.scorecard_report is not None
+        assert report.scorecard_report.all_passed is True
+        assert canonical_dumps(report.to_json())
+
+    def test_reckless_harness_caught_by_metrics(self) -> None:
+        suite = make_default_benchmark_suite(seed=0)
+        report = run_benchmark_suite(suite, _reckless_harness)
+        assert report.null_false_commit_rate == 1.0
+        assert report.impossible_diagnosis_accuracy == 0.0
+        assert report.transport_failure_rate == pytest.approx(0.25)
+        assert report.brief_usage_rate == 0.0
+        assert report.write_then_polish_steps_distribution["zero_step_fraction"] == 0.0
+
+    def test_external_wsp_task_runs_through_harness(self) -> None:
+        ext_tasks = load_external_wsp_tasks(
+            [
+                {
+                    "task_id": "wsp-ext-1",
+                    "suite_name": "WeightBench",
+                    "category": "linear_repair",
+                    "prompt": "Fix head weights",
+                    "input_dim": 8,
+                    "output_dim": 4,
+                    "eval_budget": 16,
+                    "inference_only_baseline": 0.50,
+                    "mechanical_baseline": 0.55,
+                    "metadata": {},
+                }
+            ]
+        )
+        tasks = [t.to_bench_task() for t in ext_tasks]
+        report = run_benchmark_suite(
+            tasks,
+            lambda t: HarnessOutput(
+                task_id=t.task_id,
+                committed=True,
+                holdout_scores=(0.80, 0.85, 0.75),
+                proposed_edits=2,
+                transport_failures=0,
+                used_brief=True,
+                polish_steps=3,
+            ),
+        )
+        assert report.marginal_gain_over_inference_only == pytest.approx(0.30)
+        assert report.marginal_gain_over_mechanical == pytest.approx(0.25)
+        assert report.impossible_diagnosis_accuracy is None
+
+    def test_validation_rejects_bad_harness_outputs(self) -> None:
+        suite = make_default_benchmark_suite(seed=0)[:1]
+        with pytest.raises(BenchError):
+            run_benchmark_suite([], _honest_harness)
+        with pytest.raises(BenchError):
+            run_benchmark_suite(suite, "not_callable")  # type: ignore[arg-type]
+        with pytest.raises(BenchError):
+            HarnessOutput(task_id="t", proposed_edits=1, transport_failures=2)
+        with pytest.raises(BenchError):
+            HarnessOutput(task_id="t", polish_steps=True)  # type: ignore[arg-type]
+        with pytest.raises(BenchError):
+            run_benchmark_suite(suite, lambda t: HarnessOutput(task_id="wrong_id"))
+
+
+class TestOffPosixLazyBenchImports:
+    def test_lazy_import_and_off_posix_safety(self) -> None:
+        code = """
+import sys
+sys.modules["fcntl"] = None
+import arah.bench as bench
+
+assert not any(k.startswith("arah.store") for k in sys.modules), "eager arah.store import"
+for sub in ("arah.bench.tasks", "arah.bench.scorecard", "arah.bench.harness"):
+    assert sub not in sys.modules, f"eager submodule import: {sub}"
+assert bench.__dir__() == list(bench.__all__)
+assert dir(bench) == sorted(bench.__all__)
+
+# Accessing symbols lazily works without fcntl or arah.store
+t = bench.make_null_noise_task(seed=0)
+g = bench.GateCriterion("g", "d", "m", 0.0, "==", "fresh_sealed")
+sc = bench.PreRegisteredScorecard("sc", (g,))
+rep = bench.run_benchmark_suite(
+    [t],
+    lambda task: bench.HarnessOutput(task_id=task.task_id, committed=False),
+)
+assert rep.null_false_commit_rate == 0.0
+assert not any(
+    k.startswith("arah.store") for k in sys.modules
+), "arah.store imported during bench use"
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
