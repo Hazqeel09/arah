@@ -521,3 +521,50 @@ def test_torchlean_rejects_unsound_axioms_and_detects_staleness(tmp_path: Path) 
     assert TorchLeanAdapter.check_staleness(receipt, tl_file) is TheoremLinkStatus.audited
     tl_file.write_text("theorem net_safe : True := by trivial\n", encoding="utf-8")
     assert TorchLeanAdapter.check_staleness(receipt, tl_file) is TheoremLinkStatus.stale
+
+
+def test_parse_print_axioms_crlf_output(tmp_path: Path) -> None:
+    lean_file = tmp_path / "CrlfAxioms.lean"
+    lean_file.write_text("theorem crlf_thm : True := trivial\n", encoding="utf-8")
+    ref = LeanTheoremAdapter.check_registered(lean_file, "crlf_thm")
+
+    receipt_depends = LeanTheoremAdapter.verify_audit_output(
+        ref,
+        build_exit_code=0,
+        axioms_output="'crlf_thm' depends on axioms: [propext, Classical.choice, Quot.sound]\r\n",
+        current_file_sha256=ref.file_sha256,
+    )
+    assert receipt_depends.is_sealed is True
+    assert receipt_depends.status is TheoremLinkStatus.audited
+    assert receipt_depends.axioms_used == ("propext", "Classical.choice", "Quot.sound")
+
+    receipt_none = LeanTheoremAdapter.verify_audit_output(
+        ref,
+        build_exit_code=0,
+        axioms_output="'crlf_thm' does not depend on any axioms\r\n",
+        current_file_sha256=ref.file_sha256,
+    )
+    assert receipt_none.is_sealed is True
+    assert receipt_none.status is TheoremLinkStatus.audited
+    assert receipt_none.axioms_used == ()
+
+
+def test_multipart_section_pops_cleanly_without_trapping_outer_namespace(tmp_path: Path) -> None:
+    lean_file = tmp_path / "MultiPartSection.lean"
+    lean_file.write_text(
+        """namespace Outer
+section Sub.Sec
+theorem inside_sec : True := trivial
+end Sub.Sec
+end Outer
+
+theorem after_outer : True := trivial
+""",
+        encoding="utf-8",
+    )
+
+    ref_inside = LeanTheoremAdapter.check_registered(lean_file, "inside_sec")
+    assert ref_inside.declaration_name == "Outer.inside_sec"
+
+    ref_after = LeanTheoremAdapter.check_registered(lean_file, "after_outer")
+    assert ref_after.declaration_name == "after_outer"

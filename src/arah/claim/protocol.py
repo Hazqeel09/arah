@@ -706,7 +706,7 @@ def compile_and_verify_protocol(
     non_calib_proposal_items: set[str] = set()
     fresh_eval_items: set[str] = set()
     fresh_decision_consumed_items: set[str] = set()
-    pending_decision_batches: list[tuple[str | None, set[str]]] = []
+    pending_decisions: list[tuple[str | None, set[str]]] = []
 
     holdout_queried: bool = False
     holdout_query_count: int = 0
@@ -714,7 +714,6 @@ def compile_and_verify_protocol(
     freeze_lock_channel: InfoChannel | None = None
 
     gate_decision_count: int = 0
-    pending_unconsumed_decisions: int = 0
 
     calibration_fed_proposal: bool = False
     tainted_calibration_items: set[str] = set()
@@ -849,8 +848,13 @@ def compile_and_verify_protocol(
                 "protocol.human_feedback_leak",
                 f"step {step.step_id!r} consumed dashboard/operator-tainted channel "
                 "for future proposals",
-                next(iter(read_set & human_leak_tainted_channels)),
+                next(ch for ch in step.reads if ch in human_leak_tainted_channels),
             )
+
+        decision_written = InfoChannel.gate_decision in write_set
+        decision_read = InfoChannel.gate_decision in read_set
+        decision_consumed = False
+        fresh_decision_reuse_violated = False
 
         # --- Rule 2: Item reuse / panel rebundling ---
         if item_set:
@@ -948,7 +952,7 @@ def compile_and_verify_protocol(
                 is_eval_batch_step = (
                     InfoChannel.gate_raw in read_set
                     or InfoChannel.holdout in read_set
-                    or InfoChannel.gate_decision in write_set
+                    or decision_written
                 )
                 if is_eval_batch_step:
                     reused = item_set & fresh_eval_items
@@ -963,22 +967,19 @@ def compile_and_verify_protocol(
                             else InfoChannel.gate_decision,
                         )
                     fresh_eval_items |= item_set
-                    if InfoChannel.gate_decision in write_set:
-                        pending_decision_batches.append((step.panel_id, set(item_set)))
-                elif InfoChannel.gate_decision in read_set:
+                elif decision_read:
                     # Consuming an emitted decision for the same batch once is valid;
                     # re-querying previously consumed items or querying directly twice is reuse.
                     matched_batch_idx: int | None = None
-                    if pending_unconsumed_decisions > 0:
-                        for b_idx, (b_panel, b_items) in enumerate(pending_decision_batches):
-                            if item_set <= b_items and (
-                                b_panel is None or step.panel_id == b_panel
-                            ):
-                                matched_batch_idx = b_idx
-                                break
+                    for b_idx, (b_panel, b_items) in enumerate(pending_decisions):
+                        if item_set <= b_items and (b_panel is None or step.panel_id == b_panel):
+                            matched_batch_idx = b_idx
+                            break
                     if matched_batch_idx is not None:
-                        pending_decision_batches.pop(matched_batch_idx)
+                        pending_decisions.pop(matched_batch_idx)
+                        decision_consumed = True
                     elif item_set & (fresh_eval_items | fresh_decision_consumed_items):
+                        fresh_decision_reuse_violated = True
                         _add_violation(
                             step.step_id,
                             "protocol.item_reuse_or_rebundle",
@@ -1038,14 +1039,18 @@ def compile_and_verify_protocol(
                 tainted_calibration_untracked = True
 
         # --- Rule 6: Decision-only reuse budget & continuous-score channel violations ---
-        decision_written = InfoChannel.gate_decision in write_set
-        decision_read = InfoChannel.gate_decision in read_set
         if decision_written:
             gate_decision_count += 1
-            pending_unconsumed_decisions += 1
-        elif decision_read:
-            if pending_unconsumed_decisions > 0:
-                pending_unconsumed_decisions -= 1
+            pending_decisions.append((step.panel_id, set(item_set)))
+        elif decision_read and not decision_consumed:
+            if pending_decisions and not fresh_decision_reuse_violated:
+                pop_idx = 0
+                if step.panel_id is not None:
+                    for b_idx, (b_panel, _b_items) in enumerate(pending_decisions):
+                        if b_panel == step.panel_id:
+                            pop_idx = b_idx
+                            break
+                pending_decisions.pop(pop_idx)
             else:
                 gate_decision_count += 1
 

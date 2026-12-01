@@ -984,3 +984,99 @@ def test_thresholdout_budgeted_valid_and_practice_leak_violation() -> None:
     assert any(
         v.code == "protocol.decision_budget_or_channel_violation" for v in bad_cert.violations
     )
+
+
+def test_fresh_batches_empty_item_read_consumes_pending_decision_no_desync() -> None:
+    spec = _valid_fresh_batches_spec()
+
+    for a1_panel in ("b1", None):
+        cert = compile_and_verify_protocol(
+            spec,
+            [
+                ProtocolStep(
+                    step_id="e1",
+                    actor=ActorRole.evaluator,
+                    action="eval_b1",
+                    reads=(InfoChannel.gate_raw,),
+                    writes=(InfoChannel.gate_decision,),
+                    panel_id="b1",
+                    item_digests=("b1_1", "b1_2"),
+                ),
+                ProtocolStep(
+                    step_id="a1",
+                    actor=ActorRole.author,
+                    action="consume_b1_empty_items",
+                    reads=(InfoChannel.gate_decision,),
+                    panel_id=a1_panel,
+                    item_digests=(),
+                    influences_future_proposal=True,
+                ),
+                ProtocolStep(
+                    step_id="e2",
+                    actor=ActorRole.evaluator,
+                    action="eval_b2",
+                    reads=(InfoChannel.gate_raw,),
+                    writes=(InfoChannel.gate_decision,),
+                    panel_id="b2",
+                    item_digests=("b2_1", "b2_2"),
+                ),
+                ProtocolStep(
+                    step_id="a2",
+                    actor=ActorRole.author,
+                    action="requery_b1_items",
+                    reads=(InfoChannel.gate_decision,),
+                    panel_id="b1",
+                    item_digests=("b1_1", "b1_2"),
+                    influences_future_proposal=True,
+                ),
+            ],
+        )
+        assert cert.passed is False
+        assert any(
+            v.step_id == "a2" and v.code == "protocol.item_reuse_or_rebundle"
+            for v in cert.violations
+        )
+
+
+def test_human_feedback_leak_channel_selection_is_deterministic() -> None:
+    spec = _valid_fresh_batches_spec()
+
+    def _run(read_order: tuple[InfoChannel, ...]) -> ProtocolComplianceCertificate:
+        return compile_and_verify_protocol(
+            spec,
+            [
+                ProtocolStep(
+                    step_id="dash_taint",
+                    actor=ActorRole.dashboard,
+                    action="export_diagnostics",
+                    reads=(InfoChannel.gate_raw,),
+                    writes=(InfoChannel.practice, InfoChannel.calibration),
+                    influences_future_proposal=False,
+                ),
+                ProtocolStep(
+                    step_id="author_read",
+                    actor=ActorRole.author,
+                    action="propose_from_two_tainted_channels",
+                    reads=read_order,
+                    influences_future_proposal=True,
+                ),
+            ],
+        )
+
+    cert_cal_first = _run((InfoChannel.calibration, InfoChannel.practice))
+    human_viols_cal = [
+        v
+        for v in cert_cal_first.violations
+        if v.step_id == "author_read" and v.code == "protocol.human_feedback_leak"
+    ]
+    assert len(human_viols_cal) == 1
+    assert human_viols_cal[0].channel is InfoChannel.calibration
+
+    cert_prac_first = _run((InfoChannel.practice, InfoChannel.calibration))
+    human_viols_prac = [
+        v
+        for v in cert_prac_first.violations
+        if v.step_id == "author_read" and v.code == "protocol.human_feedback_leak"
+    ]
+    assert len(human_viols_prac) == 1
+    assert human_viols_prac[0].channel is InfoChannel.practice

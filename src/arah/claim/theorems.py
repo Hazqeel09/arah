@@ -90,11 +90,11 @@ _RECEIPT_KEYS = frozenset(
 #   'Foo.bar' depends on axioms: [propext, Classical.choice, Quot.sound]
 #   'Foo.bar' does not depend on any axioms
 _AXIOMS_DEPENDS_RE = re.compile(
-    r"^[ \t]*'(\S+)'[ \t]+depends[ \t]+on[ \t]+axioms:[ \t]*\[([^\]]*)\][ \t]*$",
+    r"^[ \t]*'(\S+)'[ \t]+depends[ \t]+on[ \t]+axioms:[ \t]*\[([^\]]*)\][ \t]*\r?$",
     re.MULTILINE,
 )
 _AXIOMS_NONE_RE = re.compile(
-    r"^[ \t]*'(\S+)'[ \t]+does[ \t]+not[ \t]+depend[ \t]+on[ \t]+any[ \t]+axioms[ \t]*$",
+    r"^[ \t]*'(\S+)'[ \t]+does[ \t]+not[ \t]+depend[ \t]+on[ \t]+any[ \t]+axioms[ \t]*\r?$",
     re.MULTILINE,
 )
 
@@ -380,7 +380,7 @@ def _find_lean_declaration_statement(source: str, declaration_name: str) -> tupl
         offsets.append(pos)
         pos += len(ln)
 
-    # Track namespace/section scope stack: entries are ("ns", [parts]) or ("sec", name|None).
+    # Track namespace/section scope stack: entries are ("ns", [parts]) or ("sec", [parts]).
     scope_stack: list[tuple[str, list[str]]] = []
     exact_matches: list[tuple[int, str]] = []
     local_matches: list[tuple[int, str]] = []
@@ -394,7 +394,7 @@ def _find_lean_declaration_statement(source: str, declaration_name: str) -> tupl
         sec_m = _SECTION_RE.match(line)
         if sec_m is not None:
             sec_name = sec_m.group(1)
-            scope_stack.append(("sec", [sec_name] if sec_name else []))
+            scope_stack.append(("sec", sec_name.split(".") if sec_name else []))
             continue
 
         end_m = _END_RE.match(line)
