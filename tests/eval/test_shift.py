@@ -34,6 +34,7 @@ from arah.eval.shift import (
     goodhart_chi2_bound,
     kish_cluster_neff,
     kish_ess,
+    linear_smoother_null_r2,
     loo_leverage_residuals,
     manski_ate_bounds,
     mcshane_whitney_envelope,
@@ -788,3 +789,118 @@ def test_shift_strict_validation_complex_nested_bool_ragged_huge_int_bad_keys() 
         cluster_leakage_diagnostic(np.array(5), 0.2)  # type: ignore[arg-type]
     with pytest.raises(ShiftError):
         check_shift({"x": np.array(1.0)}, {"x": np.array(2.0)})  # type: ignore[dict-item]
+
+
+# --- Regression tests for Fix Round 2 ----------------------------------------------------
+
+
+@pytest.mark.parametrize("alpha", [1e-200, 1e-310])
+def test_weighted_conformal_quantile_tiny_alpha_no_zero_div_or_overflow(alpha: float) -> None:
+    scores = [1.0, 2.0, 3.0, 4.0]
+    weights = [1.0, 1.0, 1.0, 1.0]
+
+    # Diagnostic mode allow_trivial=True must not raise ZeroDivisionError or OverflowError
+    res = weighted_conformal_quantile(scores, weights, alpha, allow_trivial=True)
+    assert res.trivial_barrier_violated is True
+    assert res.nontrivial_guaranteed is False
+    assert math.isfinite(res.quantile)
+    assert res.quantile == 4.0
+    assert math.isfinite(res.trivial_mass_lower_bound)
+    assert res.trivial_mass_lower_bound > 0.0
+    assert res.coverage_upper <= 1.0
+
+    # Strict mode allow_trivial=False raises ShiftError("eval.wcp_ess_trivial") cleanly
+    with pytest.raises(ShiftError) as ei:
+        weighted_conformal_quantile(scores, weights, alpha, allow_trivial=False)
+    assert ei.value.code == "eval.wcp_ess_trivial"
+
+
+def test_huge_int_pos_int_callers_raise_shift_error() -> None:
+    huge = 10**400
+
+    with pytest.raises(ShiftError) as ei1:
+        y_randomization_null_r2(5.0, huge)
+    assert ei1.value.code == "eval.shift_invalid"
+
+    with pytest.raises(ShiftError) as ei2:
+        kish_cluster_neff(huge, 5, 0.5)
+    assert ei2.value.code == "eval.shift_invalid"
+
+    with pytest.raises(ShiftError) as ei3:
+        cluster_leakage_diagnostic([huge], 0.2)
+    assert ei3.value.code == "eval.shift_invalid"
+
+    # Also catch sum(cluster_sizes) overflowing float64 even when individual ints fit
+    with pytest.raises(ShiftError) as ei3b:
+        cluster_leakage_diagnostic([10**308, 10**308], 0.2)
+    assert ei3b.value.code == "eval.shift_invalid"
+
+    with pytest.raises(ShiftError) as ei4:
+        check_shift({"x": [0.0, 1.0]}, {"x": [0.5, 1.5]}, n_bins=huge)
+    assert ei4.value.code == "eval.shift_invalid"
+
+
+def test_zero_times_inf_short_circuits_no_nan() -> None:
+    # goodhart_chi2_bound: chi2 overflows to inf while error_std == 0.0 -> 0.0 (never NaN)
+    gb = goodhart_chi2_bound([0.5, 0.5], [1.0 - 1e-315, 1e-315], error_std=0.0)
+    assert math.isinf(gb.chi2)
+    assert gb.chi2_gap_bound == 0.0
+    assert not math.isnan(gb.chi2_gap_bound)
+    assert gb.subgaussian_kl_bound == 0.0
+    assert not math.isnan(gb.subgaussian_kl_bound)
+
+    # tv_risk_shift_envelope: hi - lo overflows to inf while tv == 0.0 -> 0.0 (never NaN)
+    env = tv_risk_shift_envelope(0.0, -1e308, 1e308)
+    assert env == 0.0
+    assert not math.isnan(env)
+
+    # manski_ate_bounds: high - low overflows to inf while q1 + q0 == 0.0 -> width == 0.0
+    mb = manski_ate_bounds(1.0, 0.0, 0.0, 0.0, low=-1e308, high=1e308)
+    assert mb.width == 0.0
+    assert not math.isnan(mb.width)
+    assert mb.ate_lower == pytest.approx(1.0)
+    assert mb.ate_upper == pytest.approx(1.0)
+    assert mb.sign_identifiable is True
+
+
+def test_linear_smoother_null_r2_vs_idempotent_projection() -> None:
+    # Non-idempotent shrinkage smoother H = 0.5 * I:
+    # tr(H^T H) / n = 0.25, strictly distinct from tr(H) / n = 0.5!
+    h_shrink = 0.5 * np.eye(6)
+    assert linear_smoother_null_r2(h_shrink) == pytest.approx(0.25)
+
+    # Ridge smoother H = X (X^T X + lam I)^(-1) X^T: tr(H^T H)/n < tr(H)/n
+    rng = np.random.default_rng(99)
+    x = rng.normal(size=(20, 5))
+    h_ridge = x @ np.linalg.inv(x.T @ x + 3.0 * np.eye(5)) @ x.T
+    expected_ridge = float(np.trace(h_ridge.T @ h_ridge) / 20.0)
+    assert linear_smoother_null_r2(h_ridge) == pytest.approx(expected_ridge, rel=1e-12)
+    assert linear_smoother_null_r2(h_ridge) < float(np.trace(h_ridge) / 20.0)
+
+    # Symmetric idempotent OLS projection P = X (X^T X)^(-1) X^T:
+    # linear_smoother_null_r2(P) == y_randomization_null_r2(tr(P), n) == rank(P) / n
+    p_ols = x @ np.linalg.pinv(x)
+    assert linear_smoother_null_r2(p_ols) == pytest.approx(
+        y_randomization_null_r2(float(np.trace(p_ols)), 20), rel=1e-12
+    )
+    assert linear_smoother_null_r2(p_ols) == pytest.approx(5.0 / 20.0, rel=1e-12)
+
+    # Zero matrix and non-symmetric matrix
+    assert linear_smoother_null_r2(np.zeros((4, 4))) == 0.0
+    h_nonsym = np.array([[0.5, 0.5], [0.0, 0.5]])
+    assert linear_smoother_null_r2(h_nonsym) == pytest.approx((0.25 + 0.25 + 0.25) / 2.0)
+
+    # Strict input validation
+    for bad in (
+        [0.5, 0.5],
+        np.ones((2, 3)),
+        np.empty((0, 0)),
+        [[float("nan"), 0.0], [0.0, 1.0]],
+        [[1.0 + 1j, 0.0], [0.0, 1.0]],
+        [[True, 0.0], [0.0, 1.0]],
+        [[0.5, 0.5], [0.5]],
+        "not-a-matrix",
+    ):
+        with pytest.raises(ShiftError) as ei:
+            linear_smoother_null_r2(bad)  # type: ignore[arg-type]
+        assert ei.value.code == "eval.shift_invalid"

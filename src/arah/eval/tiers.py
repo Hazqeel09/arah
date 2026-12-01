@@ -13,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -162,6 +163,32 @@ def _check_int(value: object, what: str, *, code: str = "eval.holdout_invalid") 
     if isinstance(value, bool) or not isinstance(value, int):
         raise HoldoutError(f"{what} must be an int, got {value!r}", code=code)
     return value
+
+
+def _is_store(target: object) -> bool:
+    """Lazily detect :class:`arah.store.repo.Store` without importing ``arah.store`` or
+    ``fcntl``."""
+    mod = sys.modules.get("arah.store.repo")
+    if mod is None:
+        return False
+    store_cls = getattr(mod, "Store", None)
+    return isinstance(store_cls, type) and isinstance(target, store_cls)
+
+
+def _check_ledger_target(target: object) -> None:
+    if target is None or _is_store(target):
+        return
+    if not isinstance(target, str | os.PathLike):
+        raise HoldoutError(
+            f"ledger_target must be a file path, Store, or None, got {type(target).__name__}",
+            code="eval.holdout_invalid",
+        )
+    raw = os.fspath(target)
+    if not isinstance(raw, str) or not raw:
+        raise HoldoutError(
+            f"ledger_target path must be a non-empty str path, got {target!r}",
+            code="eval.holdout_invalid",
+        )
 
 
 def _check_timestamp(
@@ -1183,6 +1210,7 @@ class HoldoutGuard:
         _check_donor_exposure(donor_exposure)
         if earliest_item_date is not None:
             _check_iso_date(earliest_item_date, "earliest_item_date")
+        _check_ledger_target(ledger_target)
 
         self._power = certification_power(holdout_ref.n, alpha=alpha, delta=delta)
         self._alpha = self._power.alpha
@@ -1283,26 +1311,44 @@ class HoldoutGuard:
         """Inspect ``self._ledger.queries`` touching ``self._item_ids``.
 
         Returns ``(own_queries, external_exposed_items, external_decisions)``:
-        - *own holdout queries* match ``holdout-guard:{self._holdout_digest}:...`` on the exact
-          same ``self._item_ids`` set (so renamed panels sharing the exact item set count toward
-          ``max_queries`` across reloads).
+        - *own holdout queries* must have ``kind == "selection"``, ``candidates is None``, exact
+          ``q.items == self._item_ids``, non-empty ``cfg`` extracted from
+          ``q.unseal == f"holdout-guard-eval:{cfg}"``, and exact
+          ``q.decision == f"holdout-guard:{self._holdout_digest}:{own_queries}:{cfg}"``.
+          Furthermore, the first own query (``own_queries == 0``) must match an issued holdout
+          :class:`~arah.meter.RoleLabel` at the exact query index
+          (``lab.role == "holdout" and lab.panel == q.panel and lab.queries_total == q_idx``),
+          preventing forged decision strings on ``selection``/``tuning``/``calibration``/
+          ``evaluation`` panels from masquerading as own holdout queries.
         - *external exposure* is any other query touching any item of ``self._item_ids`` (including
-          prior decisions, later external queries, or holdout-guard queries on a subset/superset).
+          prior decisions, forged queries, later external queries, or holdout-guard queries on a
+          subset/superset).
         """
-        own_prefix = f"holdout-guard:{self._holdout_digest}:"
+        unseal_prefix = "holdout-guard-eval:"
+        holdout_label_anchors = {
+            (lab.panel, lab.queries_total) for lab in self._ledger.labels() if lab.role == "holdout"
+        }
         own_queries = 0
         ext_items: set[str] = set()
         ext_decisions: set[str] = set()
-        for q in self._ledger.queries:
+        for q_idx, q in enumerate(self._ledger.queries):
             overlap = q.items & self._item_ids
             if not overlap:
                 continue
-            if (
-                q.decision.startswith(own_prefix)
+            cfg = (
+                q.unseal[len(unseal_prefix) :]
+                if q.unseal is not None and q.unseal.startswith(unseal_prefix)
+                else ""
+            )
+            is_own = (
+                q.kind == "selection"
+                and q.candidates is None
                 and q.items == self._item_ids
-                and q.unseal is not None
-                and q.unseal.startswith("holdout-guard-eval:")
-            ):
+                and bool(cfg)
+                and q.decision == f"holdout-guard:{self._holdout_digest}:{own_queries}:{cfg}"
+                and (own_queries > 0 or (q.panel, q_idx) in holdout_label_anchors)
+            )
+            if is_own:
                 own_queries += 1
             else:
                 ext_items.update(overlap)

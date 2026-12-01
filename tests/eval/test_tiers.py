@@ -1020,3 +1020,222 @@ def test_tiers_negative_zero_canonical_and_strict_input_validation() -> None:
         HoldoutGuard(ref, 123, threshold=0.5)  # type: ignore[arg-type]
     with pytest.raises(HoldoutError):
         HoldoutGuard(ref, "abc", threshold=0.5)
+
+
+# --- Regression tests for Fix Round 2 ----------------------------------------------------
+
+
+def test_holdout_guard_rejects_forged_decision_string_spoofing(tmp_path: Path) -> None:
+    items = _make_items(20)
+    ids = [it.digest for it in items]
+    holdout_ids = ids[:10]
+    other_ids = ids[10:]
+
+    # 1) Spoofing via selection / tuning / calibration panels with exact forged decision+unseal
+    for role, kind in [
+        ("selection", "selection"),
+        ("selection", "tuning"),
+        ("calibration", "calibration"),
+    ]:
+        ledger = ExposureLedger()
+        forged_ref = DatasetRef.of(f"forged_{role}_{kind}", role, holdout_ids)  # type: ignore[arg-type]
+        holdout_ref = DatasetRef.of("real_holdout", "holdout", holdout_ids)
+        ledger.register(forged_ref, holdout_ids)
+        ledger.query(
+            forged_ref,
+            decision=f"holdout-guard:{holdout_ref.items_digest}:0:spoof",
+            n_items=forged_ref.n,
+            kind=kind,  # type: ignore[arg-type]
+            unseal="holdout-guard-eval:spoof",
+        )
+        guard = HoldoutGuard(holdout_ref, holdout_ids, threshold=0.5, ledger=ledger, max_queries=5)
+        with pytest.raises(HoldoutError) as ei:
+            guard.evaluate(0.9, config_digest="real-cfg")
+        assert ei.value.code == "eval.holdout_exposed"
+
+    # 2) Spoofing via evaluation panel EVEN AFTER ExposureLedger.label(eval_ref)
+    ledger_eval = ExposureLedger()
+    eval_ref = DatasetRef.of("eval_panel", "evaluation", holdout_ids)
+    holdout_ref = DatasetRef.of("real_holdout", "holdout", holdout_ids)
+    ledger_eval.register(eval_ref, holdout_ids)
+    ledger_eval.label(eval_ref)
+    ledger_eval.query(
+        eval_ref,
+        decision=f"holdout-guard:{holdout_ref.items_digest}:0:spoof",
+        n_items=eval_ref.n,
+        kind="selection",
+        unseal="holdout-guard-eval:spoof",
+    )
+    guard_eval = HoldoutGuard(
+        holdout_ref, holdout_ids, threshold=0.5, ledger=ledger_eval, max_queries=5
+    )
+    with pytest.raises(HoldoutError) as ei_eval:
+        guard_eval.evaluate(0.9, config_digest="real-cfg")
+    assert ei_eval.value.code == "eval.holdout_exposed"
+
+    # 3) Forged query directly on holdout_ref without preceding RoleLabel at q_idx
+    ledger_unlabelled = ExposureLedger()
+    ledger_unlabelled.register(holdout_ref, holdout_ids)
+    ledger_unlabelled.query(
+        holdout_ref,
+        decision=f"holdout-guard:{holdout_ref.items_digest}:0:spoof",
+        n_items=holdout_ref.n,
+        kind="selection",
+        unseal="holdout-guard-eval:spoof",
+    )
+    guard_unlab = HoldoutGuard(
+        holdout_ref, holdout_ids, threshold=0.5, ledger=ledger_unlabelled, max_queries=5
+    )
+    with pytest.raises(HoldoutError) as ei_unlab:
+        guard_unlab.evaluate(0.9, config_digest="real-cfg")
+    assert ei_unlab.value.code == "eval.holdout_exposed"
+
+    # 4) Forged second query after legitimate query #0 (wrong kind, candidates, cfg, empty cfg, seq)
+    for bad_kwargs in [
+        {
+            "decision": f"holdout-guard:{holdout_ref.items_digest}:1:cfg2",
+            "kind": "tuning",
+            "unseal": "holdout-guard-eval:cfg2",
+            "candidates": None,
+        },
+        {
+            "decision": f"holdout-guard:{holdout_ref.items_digest}:1:cfg2",
+            "kind": "selection",
+            "unseal": "holdout-guard-eval:cfg2",
+            "candidates": 4,
+        },
+        {
+            "decision": f"holdout-guard:{holdout_ref.items_digest}:1:cfg2",
+            "kind": "selection",
+            "unseal": "holdout-guard-eval:different-cfg",
+            "candidates": None,
+        },
+        {
+            "decision": f"holdout-guard:{holdout_ref.items_digest}:1:",
+            "kind": "selection",
+            "unseal": "holdout-guard-eval:",
+            "candidates": None,
+        },
+        {
+            "decision": f"holdout-guard:{holdout_ref.items_digest}:99:cfg2",
+            "kind": "selection",
+            "unseal": "holdout-guard-eval:cfg2",
+            "candidates": None,
+        },
+    ]:
+        led_post = ExposureLedger()
+        g_post = HoldoutGuard(
+            holdout_ref, holdout_ids, threshold=0.5, ledger=led_post, max_queries=5
+        )
+        d0 = g_post.evaluate(0.8, config_digest="cfg0")
+        assert d0.passed is True
+        led_post.query(
+            holdout_ref,
+            decision=str(bad_kwargs["decision"]),
+            n_items=holdout_ref.n,
+            kind=bad_kwargs["kind"],  # type: ignore[arg-type]
+            unseal=str(bad_kwargs["unseal"]),
+            candidates=bad_kwargs["candidates"],  # type: ignore[arg-type]
+        )
+        with pytest.raises(HoldoutError) as ei_post:
+            g_post.evaluate(0.9, config_digest="cfg-after")
+        assert ei_post.value.code == "eval.holdout_exposed"
+
+    # 5) Store rebase updates RoleLabel.queries_total accurately so own query stays valid
+    store_dir = tmp_path / "rebase_store"
+    store_dir.mkdir()
+    store = Store.init(store_dir)
+    prac_ref = DatasetRef.of("practice_panel", "selection", other_ids)
+    init_led = ExposureLedger()
+    init_led.register(prac_ref, other_ids)
+    init_led.register(holdout_ref, holdout_ids)
+    anchor = init_led.save(store, author="tester", message="init")
+
+    writer_a = ExposureLedger.load(store, digest=anchor)
+    writer_b = ExposureLedger.load(store, digest=anchor)
+
+    # Writer A commits an unrelated practice query first
+    writer_a.query(prac_ref, decision="hp-search", n_items=prac_ref.n, kind="tuning")
+    writer_a.save(store, author="tester", message="practice query")
+
+    # Writer B evaluates holdout and saves, rebasing its RoleLabel + holdout query after practice
+    g_b = HoldoutGuard(
+        holdout_ref,
+        holdout_ids,
+        threshold=0.5,
+        ledger=writer_b,
+        ledger_target=store,
+        max_queries=2,
+    )
+    dec_b1 = g_b.evaluate(0.8, config_digest="rebased-1")
+    assert dec_b1.passed is True
+
+    reloaded = ExposureLedger.load(store, digest=anchor)
+    g_reloaded = HoldoutGuard(
+        holdout_ref,
+        holdout_ids,
+        threshold=0.5,
+        ledger=reloaded,
+        ledger_target=store,
+        max_queries=2,
+    )
+    assert g_reloaded.queries_used == 1
+    assert g_reloaded.remaining_queries == 1
+    dec_b2 = g_reloaded.evaluate(0.7, config_digest="rebased-2")
+    assert dec_b2.exposure_label == "reused-tainted"
+    assert g_reloaded.queries_used == 2
+
+
+def test_holdout_guard_validates_ledger_target_up_front(tmp_path: Path) -> None:
+    items = _make_items(5)
+    ids = [it.digest for it in items]
+    ref = DatasetRef.of("target_val_holdout", "holdout", ids)
+
+    class _BytesPath:
+        def __fspath__(self) -> bytes:
+            return b"/tmp/bytes-path"
+
+    for bad_target in (123, b"/tmp/raw.jsonl", "", object(), _BytesPath()):
+        ledger = ExposureLedger()
+        with pytest.raises(HoldoutError) as ei:
+            HoldoutGuard(
+                ref,
+                ids,
+                threshold=0.5,
+                ledger=ledger,
+                ledger_target=bad_target,  # type: ignore[arg-type]
+            )
+        assert ei.value.code == "eval.holdout_invalid"
+        # Failed __init__ must not mutate the passed-in ledger
+        assert ledger.to_json()["events"] == []
+
+    # Valid targets: None, str, Path, and Store
+    HoldoutGuard(ref, ids, threshold=0.5, ledger_target=None)
+    HoldoutGuard(ref, ids, threshold=0.5, ledger_target=str(tmp_path / "str.jsonl"))
+    HoldoutGuard(ref, ids, threshold=0.5, ledger_target=tmp_path / "path.jsonl")
+    store_dir = tmp_path / "valid_store"
+    store_dir.mkdir()
+    store = Store.init(store_dir)
+    HoldoutGuard(ref, ids, threshold=0.5, ledger_target=store)
+
+    # Off-POSIX safety: ledger_target validation works without importing arah.store or fcntl
+    code = (
+        "import sys\n"
+        "sys.modules['fcntl'] = None\n"
+        "from arah.errors import HoldoutError\n"
+        "from arah.eval.tiers import HoldoutGuard, TierItem\n"
+        "from arah.meter import DatasetRef\n"
+        "it = TierItem.from_bytes('a', b'a')\n"
+        "ref = DatasetRef.of('h', 'holdout', [it.digest])\n"
+        "HoldoutGuard(ref, [it.digest], threshold=0.5, ledger_target='ok.jsonl')\n"
+        "try:\n"
+        "    HoldoutGuard(ref, [it.digest], threshold=0.5, ledger_target=123)\n"
+        "except HoldoutError as e:\n"
+        "    assert e.code == 'eval.holdout_invalid'\n"
+        "else:\n"
+        "    raise AssertionError('expected HoldoutError')\n"
+        "assert 'arah.store' not in sys.modules\n"
+        "assert 'arah.store.repo' not in sys.modules\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr

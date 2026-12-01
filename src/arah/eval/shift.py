@@ -49,6 +49,7 @@ __all__ = [
     "goodhart_chi2_bound",
     "kish_cluster_neff",
     "kish_ess",
+    "linear_smoother_null_r2",
     "loo_leverage_residuals",
     "manski_ate_bounds",
     "mcshane_whitney_envelope",
@@ -87,6 +88,9 @@ def _check_finite_float(
     return out
 
 
+_MAX_SHIFT_BINS = 1_000_000
+
+
 def _check_pos_int(
     value: object,
     what: str,
@@ -99,6 +103,22 @@ def _check_pos_int(
     out = int(value)
     if out < 1:
         raise exc_cls(f"{what} must be >= 1, got {value!r}", code=code)
+    return out
+
+
+def _int_to_finite_float(
+    value: int,
+    what: str,
+    *,
+    exc_cls: type[EvalError] = ShiftError,
+    code: str = "eval.shift_invalid",
+) -> float:
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise exc_cls(f"{what} overflows float64, got {value!r}", code=code) from exc
+    if not math.isfinite(out):
+        raise exc_cls(f"{what} overflows float64, got {value!r}", code=code)
     return out
 
 
@@ -290,6 +310,11 @@ def check_shift(
             code="eval.shift_covariates",
         )
     bins = _check_pos_int(n_bins, "n_bins")
+    if bins > _MAX_SHIFT_BINS:
+        raise ShiftError(
+            f"n_bins must be <= {_MAX_SHIFT_BINS}, got {bins!r}",
+            code="eval.shift_invalid",
+        )
 
     checked_lip: dict[str, float] = {}
     if lipschitz_bounds is not None:
@@ -554,7 +579,7 @@ def weighted_conformal_quantile(
         raise ShiftError("allow_trivial must be a bool", code="eval.shift_invalid")
 
     ess = kish_ess(p)
-    trivial_violated = ess.n_eff < (1.0 / a)
+    trivial_violated = (ess.n_eff * a) < 1.0
     trivial_floor = (1.0 - a * ess.n_eff) / ((1.0 - a) * ess.n_eff) if trivial_violated else 0.0
     empirical_trivial = math.fsum(p[p > a].tolist())
 
@@ -634,7 +659,7 @@ def weighted_conformal_quantile(
         trivial_barrier_violated=trivial_violated,
         trivial_mass_lower_bound=trivial_floor,
         empirical_trivial_mass=empirical_trivial,
-        nontrivial_guaranteed=ess.n_eff >= (1.0 / (a * a)),
+        nontrivial_guaranteed=((ess.n_eff * a) * a) >= 1.0,
     )
 
 
@@ -712,7 +737,7 @@ def tv_risk_shift_envelope(tv: float, loss_min: float, loss_max: float) -> float
         raise ShiftError(
             f"loss_min ({lo!r}) must be <= loss_max ({hi!r})", code="eval.shift_invalid"
         )
-    return float((hi - lo) * t)
+    return 0.0 if t == 0.0 else float((hi - lo) * t)
 
 
 def ben_david_bound(source_risk: float, tv: float, joint_ideal_risk: float) -> float:
@@ -834,12 +859,17 @@ def cluster_leakage_diagnostic(
         raise ShiftError(f"test_fraction must lie in (0, 1), got {f!r}", code="eval.shift_invalid")
 
     g_count = len(sizes)
+    sizes_f = [_int_to_finite_float(m, "cluster size") for m in sizes]
     n_total = sum(sizes)
-    mbar = float(n_total) / float(g_count)
+    n_total_f = _int_to_finite_float(n_total, "sum(cluster_sizes)")
+    mbar = n_total_f / float(g_count)
     log_1mf = math.log1p(-f)
 
-    colls = [0.0 if m == 1 else -math.expm1((m - 1) * log_1mf) for m in sizes]
-    p_coll = math.fsum(m * c for m, c in zip(sizes, colls, strict=True)) / float(n_total)
+    colls = [
+        0.0 if m == 1 else -math.expm1((mf - 1.0) * log_1mf)
+        for m, mf in zip(sizes, sizes_f, strict=True)
+    ]
+    p_coll = math.fsum(mf * c for mf, c in zip(sizes_f, colls, strict=True)) / n_total_f
     p_unif = math.fsum(colls) / float(g_count)
     jensen_ceiling = 0.0 if mbar == 1.0 else -math.expm1((mbar - 1.0) * log_1mf)
     redundancy_floor = f * (1.0 - 1.0 / mbar)
@@ -859,25 +889,58 @@ def cluster_leakage_diagnostic(
 def kish_cluster_neff(n_clusters: int, cluster_size: int | float, icc_rho: float) -> float:
     """Exact intra-cluster Kish effective sample size ``G * m / (1 + (m - 1) * rho)``."""
     g = _check_pos_int(n_clusters, "n_clusters")
+    g_f = _int_to_finite_float(g, "n_clusters")
     m = _check_finite_float(cluster_size, "cluster_size")
     if m < 1.0:
         raise ShiftError(f"cluster_size must be >= 1, got {m!r}", code="eval.shift_invalid")
     rho = _check_finite_float(icc_rho, "icc_rho")
     if not (0.0 <= rho <= 1.0):
         raise ShiftError(f"icc_rho must lie in [0, 1], got {rho!r}", code="eval.shift_invalid")
-    return float((g * m) / (1.0 + (m - 1.0) * rho))
+    return float(g_f * (m / (1.0 + (m - 1.0) * rho)))
 
 
-def y_randomization_null_r2(hat_matrix_trace: float, n_samples: int) -> float:
-    """Exact Rucker-Rucker-Meringer Y-randomization null ``R^2 = tr(P) / n``."""
-    tr = _check_finite_float(hat_matrix_trace, "hat_matrix_trace")
+def y_randomization_null_r2(projection_trace: float, n_samples: int) -> float:
+    """Exact Rucker-Rucker-Meringer Y-randomization null ``R^2 = tr(P) / n``.
+
+    Matches ``Formal.Stats.SplitLeakage`` Theorem 3. This identity is exact strictly for
+    **symmetric idempotent projections** (``P^T = P``, ``P^2 = P``, e.g., OLS or orthogonal
+    subspace projections), where ``tr(P^T P) = tr(P) = rank(P)``.
+
+    For a general (non-idempotent) linear or ridge smoother ``H``, use
+    :func:`linear_smoother_null_r2`, which computes ``tr(H^T H) / n = ||H||_F^2 / n``.
+    """
+    tr = _check_finite_float(projection_trace, "projection_trace")
     n = _check_pos_int(n_samples, "n_samples")
-    if tr < 0.0 or tr > float(n):
+    n_f = _int_to_finite_float(n, "n_samples")
+    if tr < 0.0 or tr > n_f:
         raise ShiftError(
-            f"hat_matrix_trace must lie in [0, n_samples], got {tr!r} for n={n}",
+            f"projection_trace must lie in [0, n_samples], got {tr!r} for n={n}",
             code="eval.shift_invalid",
         )
-    return float(tr / float(n))
+    return float(tr / n_f)
+
+
+def linear_smoother_null_r2(hat_matrix: ArrayLike) -> float:
+    """Exact null ``E[||H y||^2] / E[||y||^2] = tr(H^T H) / n = ||H||_F^2 / n`` for any linear
+    or ridge smoother ``H`` under isotropic zero-mean noise ``y``.
+
+    Unlike :func:`y_randomization_null_r2` (which equals ``tr(P) / n`` strictly for symmetric
+    idempotent projections ``P^T = P = P^2``), this holds for arbitrary square matrices ``H``
+    (for instance, ``H = 0.5 * I`` yields ``0.25``, distinct from ``tr(H) / n = 0.5``).
+    """
+    h = _to_numeric_array(hat_matrix, "hat_matrix")
+    if h.ndim != 2 or h.shape[0] == 0 or h.shape[0] != h.shape[1]:
+        raise ShiftError(
+            f"hat_matrix must be a non-empty square 2D array, got shape {h.shape}",
+            code="eval.shift_invalid",
+        )
+    n = float(h.shape[0])
+    max_abs = float(np.max(np.abs(h)))
+    if max_abs == 0.0:
+        return 0.0
+    scaled = h / max_abs
+    frob_sq_scaled = math.fsum((scaled * scaled).ravel().tolist())
+    return float((max_abs * (frob_sq_scaled / n)) * max_abs)
 
 
 @dataclass(frozen=True)
@@ -1193,8 +1256,8 @@ def goodhart_chi2_bound(
     kl = max(0.0, math.fsum(kl_terms))
     rel_ess = 1.0 / (1.0 + chi2)
     n_eff = float(q.size) * rel_ess
-    chi2_bound = sigma * math.sqrt(chi2)
-    kl_bound = sigma * math.sqrt(2.0 * kl)
+    chi2_bound = 0.0 if sigma == 0.0 else sigma * math.sqrt(chi2)
+    kl_bound = 0.0 if sigma == 0.0 else sigma * math.sqrt(2.0 * kl)
     catastrophic = kl > 0.0 and chi2 > ratio * kl
 
     return GoodhartBound(
@@ -1344,7 +1407,7 @@ def manski_ate_bounds(
 
     ate_lo = lo1 - hi0
     ate_hi = hi1 - lo0
-    width = (b - a) * (q1 + q0)
+    width = 0.0 if (q1 + q0) == 0.0 else (b - a) * (q1 + q0)
     wall = (q1 + q0) >= 1.0
     sign_id = (not wall) and (ate_lo > 0.0 or ate_hi < 0.0)
 
