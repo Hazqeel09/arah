@@ -12,6 +12,7 @@ from torch import nn
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.errors import EvalError
 from arah.eval.contracts import (
+    ContractVerdict,
     Counterexample,
     EquivarianceContract,
     EvidenceKind,
@@ -21,6 +22,8 @@ from arah.eval.contracts import (
     InvarianceContract,
     ShapeDtypeContract,
     StabilityContract,
+    _summarize_value,
+    _tensor_norm_f64,
     check_contract,
     tol_for_dtype,
 )
@@ -621,3 +624,340 @@ def test_exact_contract_refuses_explicit_tolerances_and_verdict_invariants() -> 
             hardware_env=env,
             inputs_digest=hex64,
         )
+
+
+# ---------------------------------------------------------------- Fix Round 1 regression tests
+
+
+def test_stability_rejects_empty_nonfinite_and_overflow_perturbations() -> None:
+    c = StabilityContract("stab", eps=1e-3, lipschitz_bound=2.0, seed=0, n_perturb=4)
+
+    # Empty floating-point input -> EvalError("eval.contract")
+    with pytest.raises(EvalError) as exc:
+        check_contract(lambda x: x, c, [torch.empty(0, 3, dtype=torch.float32)])
+    assert exc.value.code == "eval.contract"
+
+    # Non-finite inputs (NaN, +Inf, -Inf) -> EvalError("eval.contract")
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(EvalError) as exc:
+            check_contract(lambda x: x, c, [torch.tensor([1.0, bad_val], dtype=torch.float32)])
+        assert exc.value.code == "eval.contract"
+
+    # Perturbation overflow in float16 -> non-finite delta / x_pert -> EvalError("eval.contract")
+    c_overflow_delta = StabilityContract("ov_d", eps=1e6, lipschitz_bound=2.0, seed=0, n_perturb=2)
+    with pytest.raises(EvalError) as exc:
+        check_contract(
+            lambda x: x, c_overflow_delta, [torch.tensor([1.0, 2.0], dtype=torch.float16)]
+        )
+    assert exc.value.code == "eval.contract"
+
+    c_overflow_xpert = StabilityContract(
+        "ov_x", eps=1000.0, lipschitz_bound=2.0, seed=0, n_perturb=4
+    )
+    with pytest.raises(EvalError) as exc:
+        check_contract(
+            lambda x: x,
+            c_overflow_xpert,
+            [torch.tensor([65504.0, 65504.0], dtype=torch.float16)],
+        )
+    assert exc.value.code == "eval.contract"
+
+
+def test_stability_complex_outputs_bool_rejection_and_nonfinite_allowed_never_pass() -> None:
+    # _tensor_norm_f64 preserves imaginary component on complex tensors
+    imag_vec = torch.tensor([0.0 + 3.0j, 0.0 + 4.0j], dtype=torch.complex64)
+    assert math.isclose(_tensor_norm_f64(imag_vec, "l2"), 5.0, rel_tol=1e-6)
+    assert math.isclose(_tensor_norm_f64(imag_vec, "linf"), 4.0, rel_tol=1e-6)
+    assert math.isclose(_tensor_norm_f64(imag_vec, "l1"), 7.0, rel_tol=1e-6)
+
+    # Purely imaginary linear map f(x) = 5j * x has Lipschitz constant 5.0 (must fail bound 2.0!)
+    x = torch.tensor([1.0, -2.0, 0.5], dtype=torch.float64)
+    for norm in ("l2", "linf", "l1"):
+        v_fail = check_contract(
+            lambda t: (5.0 * t).to(torch.complex128) * 1j,
+            StabilityContract(f"cplx_fail_{norm}", eps=1e-3, lipschitz_bound=2.0, norm=norm),
+            [x],
+        )
+        assert not v_fail.passed
+        assert v_fail.counterexample is not None
+        assert v_fail.counterexample.reason == "lipschitz_exceeded"
+
+        v_ok = check_contract(
+            lambda t: (2.0 * t).to(torch.complex128) * 1j,
+            StabilityContract(f"cplx_ok_{norm}", eps=1e-3, lipschitz_bound=2.01, norm=norm),
+            [x],
+        )
+        assert v_ok.passed
+
+    # torch.bool output cleanly returns type_mismatch counterexample (both on y and y_pert)
+    v_bool_y = check_contract(
+        lambda t: t > 0,
+        StabilityContract("bool_y", eps=1e-2, lipschitz_bound=1.0),
+        [x],
+    )
+    assert not v_bool_y.passed
+    assert v_bool_y.counterexample is not None
+    assert v_bool_y.counterexample.reason == "type_mismatch"
+
+    calls = {"n": 0}
+
+    def bool_on_pert(t: torch.Tensor) -> torch.Tensor:
+        calls["n"] += 1
+        return t if calls["n"] == 1 else (t > 0)
+
+    v_bool_pert = check_contract(
+        bool_on_pert,
+        StabilityContract("bool_pert", eps=1e-2, lipschitz_bound=1.0, n_perturb=2),
+        [x],
+    )
+    assert not v_bool_pert.passed
+    assert v_bool_pert.counterexample is not None
+    assert v_bool_pert.counterexample.reason == "type_mismatch"
+
+    # Overflowing allowed = lipschitz_bound * delta_norm -> inf MUST NOT pass
+    v_inf_allowed = check_contract(
+        lambda t: t,
+        StabilityContract("inf_allowed", eps=1e10, lipschitz_bound=1e308, n_perturb=2),
+        [torch.tensor([1.0, 2.0], dtype=torch.float64)],
+    )
+    assert not v_inf_allowed.passed
+    assert v_inf_allowed.counterexample is not None
+    assert v_inf_allowed.counterexample.reason == "lipschitz_exceeded"
+
+
+def test_int64_and_uint64_exact_difference_no_float64_precision_loss_and_summary() -> None:
+    # 2**60 vs 2**60 + 1 collapses in float64, must NEVER yield max_abs_err=0.0 or pass!
+    a_i64 = torch.tensor([1 << 60], dtype=torch.int64)
+    b_i64 = torch.tensor([(1 << 60) + 1], dtype=torch.int64)
+
+    v_i64_tol = check_contract(
+        lambda _x: a_i64,
+        IdentityContract("i64_tol", reference=lambda _x: b_i64, exact=False),
+        [torch.tensor([0])],
+    )
+    assert not v_i64_tol.passed
+    assert v_i64_tol.max_abs_err == 1.0
+    assert v_i64_tol.max_rel_err > 0.0
+    assert v_i64_tol.counterexample is not None
+    assert v_i64_tol.counterexample.reason == "tolerance_exceeded"
+
+    v_i64_exact = check_contract(
+        lambda _x: a_i64,
+        IdentityContract("i64_exact", reference=lambda _x: b_i64, exact=True),
+        [torch.tensor([0])],
+    )
+    assert not v_i64_exact.passed
+    assert v_i64_exact.max_abs_err == 1.0
+    assert v_i64_exact.counterexample is not None
+    # Must be bit_mismatch, NEVER signed_zero_mismatch for integer tensors!
+    assert v_i64_exact.counterexample.reason == "bit_mismatch"
+
+    # uint64: 2**63 + 1 vs 2**63 + 2
+    u1 = (1 << 63) + 1
+    u2 = (1 << 63) + 2
+    a_u64 = torch.tensor([u1], dtype=torch.uint64)
+    b_u64 = torch.tensor([u2], dtype=torch.uint64)
+
+    v_u64_tol = check_contract(
+        lambda _x: a_u64,
+        IdentityContract("u64_tol", reference=lambda _x: b_u64, exact=False),
+        [torch.tensor([0])],
+    )
+    assert not v_u64_tol.passed
+    assert v_u64_tol.max_abs_err == 1.0
+    assert v_u64_tol.max_rel_err > 0.0
+
+    v_u64_exact = check_contract(
+        lambda _x: a_u64,
+        IdentityContract("u64_exact", reference=lambda _x: b_u64, exact=True),
+        [torch.tensor([0])],
+    )
+    assert not v_u64_exact.passed
+    assert v_u64_exact.max_abs_err == 1.0
+    assert v_u64_exact.counterexample is not None
+    assert v_u64_exact.counterexample.reason == "bit_mismatch"
+
+    # Extreme signed int64 difference (-2**63 vs 2**63 - 1) without overflow
+    v_extreme = check_contract(
+        lambda _x: torch.tensor([-(1 << 63)], dtype=torch.int64),
+        IdentityContract(
+            "i64_extreme",
+            reference=lambda _x: torch.tensor([(1 << 63) - 1], dtype=torch.int64),
+            exact=False,
+        ),
+        [torch.tensor([0])],
+    )
+    assert not v_extreme.passed
+    assert v_extreme.max_abs_err == float((1 << 64) - 1)
+
+    # _summarize_value for uint64 must not wrap to signed int64
+    summary = _summarize_value(torch.tensor([u1, u2 + 3], dtype=torch.uint64))
+    assert f"min={u1}" in summary
+    assert f"max={u2 + 3}" in summary
+    assert "-" not in summary
+
+
+def test_stability_refuses_exhaustive_true() -> None:
+    domain_inputs = [
+        torch.tensor([0.0, 0.0], dtype=torch.float32),
+        torch.tensor([1.0, 1.0], dtype=torch.float32),
+    ]
+    domain = FiniteDomain("d2", 2, domain_digest=FiniteDomain.digest_of(domain_inputs))
+    with pytest.raises(EvalError) as exc:
+        check_contract(
+            lambda x: x,
+            StabilityContract("stab_exh", eps=1e-2, lipschitz_bound=2.0),
+            domain_inputs,
+            exact_domain=domain,
+            exhaustive=True,
+        )
+    assert exc.value.code == "eval.contract"
+
+
+def test_negative_inf_passed_nonfinite_neg_zero_counterexample_and_hw_json_hardening() -> None:
+    env = HardwareEnv.capture("cpu", dtype=torch.float32)
+    hex64 = "d" * 64
+
+    # -inf rejected whenever min_value is not None (even with allow_non_finite=True)
+    for bad_abs, bad_rel in [(float("-inf"), 0.0), (0.0, float("-inf"))]:
+        with pytest.raises(EvalError) as exc:
+            Counterexample(
+                index=0,
+                reason="mismatch",
+                inputs_digest=hex64,
+                expected_summary="a",
+                actual_summary="b",
+                max_abs_err=bad_abs,
+                max_rel_err=bad_rel,
+                tolerance=(0.0, 0.0),
+                dtype="float32",
+                hardware_env=env,
+            )
+        assert exc.value.code == "eval.invalid"
+
+    # passed=True rejects non-finite max_abs_err or NaN max_rel_err
+    for bad_abs, bad_rel in [
+        (float("nan"), 0.0),
+        (float("inf"), 0.0),
+        (0.0, float("nan")),
+        (float("-inf"), 0.0),
+    ]:
+        with pytest.raises(EvalError) as exc:
+            ContractVerdict(
+                contract_name="c",
+                passed=True,
+                evidence_kind=EvidenceKind.sampled,
+                n_checked=1,
+                max_abs_err=bad_abs,
+                max_rel_err=bad_rel,
+                tolerance=None,
+                counterexample=None,
+                hardware_env=env,
+                inputs_digest=hex64,
+            )
+        assert exc.value.code == "eval.invalid"
+
+    # passed=True allows finite max_abs_err with +inf max_rel_err (e.g. expected == 0)
+    ok_inf_rel = ContractVerdict(
+        contract_name="c",
+        passed=True,
+        evidence_kind=EvidenceKind.sampled,
+        n_checked=1,
+        max_abs_err=1e-7,
+        max_rel_err=float("inf"),
+        tolerance=(1e-6, 1e-6),
+        counterexample=None,
+        hardware_env=env,
+        inputs_digest=hex64,
+    )
+    assert math.isinf(ok_inf_rel.max_rel_err)
+
+    # -0.0 normalized to +0.0 so canonical JSON never emits -0x0.0p+0
+    ce_zero = Counterexample(
+        index=0,
+        reason="mismatch",
+        inputs_digest=hex64,
+        expected_summary="a",
+        actual_summary="b",
+        max_abs_err=-0.0,
+        max_rel_err=-0.0,
+        tolerance=(-0.0, -0.0),
+        dtype="float32",
+        hardware_env=env,
+    )
+    assert math.copysign(1.0, ce_zero.max_abs_err) == 1.0  # type: ignore[arg-type]
+    assert math.copysign(1.0, ce_zero.max_rel_err) == 1.0  # type: ignore[arg-type]
+    assert "-0x0.0p+0" not in canonical_dumps(ce_zero.to_json())
+
+    verdict_zero = ContractVerdict(
+        contract_name="c",
+        passed=True,
+        evidence_kind=EvidenceKind.sampled,
+        n_checked=1,
+        max_abs_err=-0.0,
+        max_rel_err=-0.0,
+        tolerance=(-0.0, -0.0),
+        counterexample=None,
+        hardware_env=env,
+        inputs_digest=hex64,
+    )
+    assert "-0x0.0p+0" not in canonical_dumps(verdict_zero.to_json())
+
+    # Counterexample rejects payload_truncated=True with non-None payload
+    with pytest.raises(EvalError) as exc:
+        Counterexample(
+            index=0,
+            reason="mismatch",
+            inputs_digest=hex64,
+            expected_summary="a",
+            actual_summary="b",
+            max_abs_err=1.0,
+            max_rel_err=1.0,
+            tolerance=(0.0, 0.0),
+            dtype="float32",
+            hardware_env=env,
+            payload="1",
+            payload_truncated=True,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # Counterexample.replay_input() wraps malformed tensor payloads into EvalError("eval.invalid")
+    bad_payloads = [
+        canonical_dumps({"__arah_tensor__": True}),
+        canonical_dumps(
+            {"__arah_tensor__": True, "dtype": "float32", "shape": [2], "data_b64": "!!!not_b64!!!"}
+        ),
+        canonical_dumps(
+            {"__arah_tensor__": True, "dtype": "float32", "shape": [2], "data_b64": "AAAA"}
+        ),
+        canonical_dumps(
+            {"__arah_tensor__": True, "dtype": "float32", "shape": [-1], "data_b64": ""}
+        ),
+        canonical_dumps(
+            {"__arah_tensor__": True, "dtype": "not_a_dtype", "shape": [1], "data_b64": "AAAA"}
+        ),
+    ]
+    for bad_p in bad_payloads:
+        ce_bad = Counterexample(
+            index=0,
+            reason="mismatch",
+            inputs_digest=hex64,
+            expected_summary="a",
+            actual_summary="b",
+            max_abs_err=1.0,
+            max_rel_err=1.0,
+            tolerance=None,
+            dtype="float32",
+            hardware_env=env,
+            payload=bad_p,
+        )
+        with pytest.raises(EvalError) as exc:
+            ce_bad.replay_input()
+        assert exc.value.code == "eval.invalid"
+
+    # LOW #1: HardwareEnv.from_json rejects integer dtype_eps
+    bad_hw = env.to_json()
+    bad_hw["dtype_eps"] = 1
+    with pytest.raises(EvalError) as exc:
+        HardwareEnv.from_json(bad_hw)
+    assert exc.value.code == "eval.invalid"

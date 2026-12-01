@@ -11,6 +11,7 @@ POSIX-only flags, and zero global PyTorch hooks installed at import time.
 from __future__ import annotations
 
 import base64
+import contextvars
 import enum
 import hashlib
 import math
@@ -18,7 +19,7 @@ import numbers
 import platform
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
@@ -110,11 +111,13 @@ def _require_real(
     out = float(value)
     if not allow_non_finite and not math.isfinite(out):
         raise EvalError(f"{field} must be finite, got {value!r}", code="eval.invalid")
-    if min_value is not None and math.isfinite(out):
+    if min_value is not None and not math.isnan(out):
         if strict_min and out <= min_value:
             raise EvalError(f"{field} must be > {min_value}, got {value!r}", code="eval.invalid")
         if not strict_min and out < min_value:
             raise EvalError(f"{field} must be >= {min_value}, got {value!r}", code="eval.invalid")
+        if min_value >= 0.0 and out == 0.0:
+            out = 0.0
     return out
 
 
@@ -314,6 +317,12 @@ class HardwareEnv:
     def from_json(cls, data: Mapping[str, Any]) -> HardwareEnv:
         """Strictly deserialize from a JSON object."""
         d = _require_keys(data, _HW_KEYS, "HardwareEnv")
+        raw_eps = d["dtype_eps"]
+        if raw_eps is not None and type(raw_eps) is not float:
+            raise EvalError(
+                f"HardwareEnv.dtype_eps must be a float or None in JSON, got {raw_eps!r}",
+                code="eval.invalid",
+            )
         return cls(
             python_version=d["python_version"],
             torch_version=d["torch_version"],
@@ -330,7 +339,7 @@ class HardwareEnv:
             bf16_reduced_precision=d["bf16_reduced_precision"],
             dtype=d["dtype"],
             dtype_bits=d["dtype_bits"],
-            dtype_eps=d["dtype_eps"],
+            dtype_eps=raw_eps,
         )
 
 
@@ -421,9 +430,31 @@ def _encode_payload_obj(obj: Any) -> Any:
 def _decode_payload_obj(obj: Any) -> Any:
     if isinstance(obj, dict):
         if obj.get("__arah_tensor__") is True:
+            if (
+                not isinstance(obj.get("dtype"), str)
+                or not isinstance(obj.get("shape"), list)
+                or not isinstance(obj.get("data_b64"), str)
+            ):
+                raise EvalError(
+                    "malformed tensor payload: requires str 'dtype', list 'shape', str 'data_b64'",
+                    code="eval.invalid",
+                )
             dt = dtype_from_name(obj["dtype"])
-            shape = tuple(int(d) for d in obj["shape"])
-            raw = base64.b64decode(obj["data_b64"].encode("ascii"))
+            raw_shape = obj["shape"]
+            if any(type(d) is not int or d < 0 for d in raw_shape):
+                raise EvalError(
+                    f"malformed tensor payload shape: {raw_shape!r}",
+                    code="eval.invalid",
+                )
+            shape = tuple(raw_shape)
+            raw = base64.b64decode(obj["data_b64"].encode("ascii"), validate=True)
+            expected_nbytes = math.prod(shape) * int(torch.empty((), dtype=dt).element_size())
+            if len(raw) != expected_nbytes:
+                raise EvalError(
+                    f"malformed tensor payload byte length: expected {expected_nbytes}, "
+                    f"got {len(raw)}",
+                    code="eval.invalid",
+                )
             if math.prod(shape) == 0:
                 return torch.empty(shape, dtype=dt)
             u8 = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
@@ -432,6 +463,11 @@ def _decode_payload_obj(obj: Any) -> Any:
                 return torch.view_as_complex(u8.view(real_dt).reshape(*shape, 2)).clone()
             return u8.view(dt).reshape(shape).clone()
         if "__arah_tuple__" in obj and len(obj) == 1:
+            if not isinstance(obj["__arah_tuple__"], list):
+                raise EvalError(
+                    "malformed tuple payload: '__arah_tuple__' must be a list",
+                    code="eval.invalid",
+                )
             return tuple(_decode_payload_obj(x) for x in obj["__arah_tuple__"])
         if "__arah_repr__" in obj and len(obj) == 1:
             return obj["__arah_repr__"]
@@ -538,11 +574,12 @@ def _summarize_value(val: Any) -> str:
             n_nan = int(torch.isnan(x).sum().item())
             n_inf = int(torch.isinf(x).sum().item())
             return f"Tensor(shape={shape}, dtype={dt}, nan={n_nan}, inf={n_inf})"
-        x64 = x.to(torch.int64)
-        return (
-            f"Tensor(shape={shape}, dtype={dt}, "
-            f"min={int(x64.min().item())}, max={int(x64.max().item())})"
-        )
+        arr = x.cpu().numpy()
+        if x.dtype == torch.bool:
+            return (
+                f"Tensor(shape={shape}, dtype={dt}, min={bool(arr.min())}, max={bool(arr.max())})"
+            )
+        return f"Tensor(shape={shape}, dtype={dt}, min={int(arr.min())}, max={int(arr.max())})"
     if isinstance(val, tuple):
         return "tuple(" + ", ".join(_summarize_value(v) for v in val[:4]) + ")"
     return f"{type(val).__name__}({val!r})"[:120]
@@ -652,6 +689,11 @@ class Counterexample:
             )
         _require_bool(self.payload_truncated, "Counterexample.payload_truncated")
         _require_int(self.max_payload_bytes, "Counterexample.max_payload_bytes", min_value=1)
+        if self.payload_truncated and self.payload is not None:
+            raise EvalError(
+                "Counterexample cannot have payload_truncated=True while payload is present",
+                code="eval.invalid",
+            )
         if self.payload is not None:
             if type(self.payload) is not str:
                 raise EvalError("Counterexample.payload must be str or None", code="eval.invalid")
@@ -670,9 +712,18 @@ class Counterexample:
             )
         try:
             decoded = canonical_loads(self.payload)
-        except ArahError as exc:
+            return _decode_payload_obj(decoded)
+        except EvalError:
+            raise
+        except (
+            ArahError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RuntimeError,
+            UnicodeEncodeError,
+        ) as exc:
             raise EvalError(f"invalid counterexample payload: {exc}", code="eval.invalid") from None
-        return _decode_payload_obj(decoded)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -958,6 +1009,11 @@ SupportedContract = (
 # --------------------------------------------------------------------------- ContractVerdict
 
 
+_VERDICT_TOKEN = object()
+_ALLOW_SEALED_VERDICT: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_eval_allow_sealed_verdict", default=None
+)
+
 _VERDICT_KEYS = frozenset(
     {
         "contract_name",
@@ -988,6 +1044,7 @@ class ContractVerdict:
     counterexample: Counterexample | None
     hardware_env: HardwareEnv
     inputs_digest: str
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.contract_name, "ContractVerdict.contract_name")
@@ -1016,6 +1073,17 @@ class ContractVerdict:
         mre = _require_real(
             self.max_rel_err, "ContractVerdict.max_rel_err", min_value=0.0, allow_non_finite=True
         )
+        if self.passed:
+            if not math.isfinite(mae):
+                raise EvalError(
+                    f"ContractVerdict with passed=True requires finite max_abs_err, got {mae!r}",
+                    code="eval.invalid",
+                )
+            if math.isnan(mre):
+                raise EvalError(
+                    f"ContractVerdict with passed=True cannot have NaN max_rel_err, got {mre!r}",
+                    code="eval.invalid",
+                )
         object.__setattr__(self, "max_abs_err", mae)
         object.__setattr__(self, "max_rel_err", mre)
         if self.tolerance is not None:
@@ -1048,6 +1116,49 @@ class ContractVerdict:
                 code="eval.invalid",
             )
         _require_hex64(self.inputs_digest, "ContractVerdict.inputs_digest")
+        if _ALLOW_SEALED_VERDICT.get() is _VERDICT_TOKEN:
+            object.__setattr__(self, "_verified_token", _VERDICT_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    @classmethod
+    def _from_verified(
+        cls,
+        *,
+        contract_name: str,
+        passed: bool,
+        evidence_kind: EvidenceKind,
+        n_checked: int,
+        max_abs_err: float,
+        max_rel_err: float,
+        tolerance: tuple[float, float] | None,
+        counterexample: Counterexample | None,
+        hardware_env: HardwareEnv,
+        inputs_digest: str,
+        token: object,
+    ) -> ContractVerdict:
+        """Build a verifier-sealed verdict (reserved for verifiers holding ``_VERDICT_TOKEN``)."""
+        if token is not _VERDICT_TOKEN:
+            raise EvalError(
+                "_from_verified requires the verifier token; verdicts are not self-sealable",
+                code="eval.invalid",
+            )
+        reset = _ALLOW_SEALED_VERDICT.set(_VERDICT_TOKEN)
+        try:
+            return cls(
+                contract_name=contract_name,
+                passed=passed,
+                evidence_kind=evidence_kind,
+                n_checked=n_checked,
+                max_abs_err=max_abs_err,
+                max_rel_err=max_rel_err,
+                tolerance=tolerance,
+                counterexample=counterexample,
+                hardware_env=hardware_env,
+                inputs_digest=inputs_digest,
+            )
+        finally:
+            _ALLOW_SEALED_VERDICT.reset(reset)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1154,6 +1265,100 @@ def _resolve_tolerance(
     )
 
 
+def _is_int_or_bool_tensor(t: torch.Tensor) -> bool:
+    return not (t.is_floating_point() or t.is_complex())
+
+
+def _exact_int_errors_and_check(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    atol: float,
+    rtol: float,
+) -> tuple[float, float, bool]:
+    """Compute exact integer/bool errors without float64 precision loss."""
+    a_np = actual.detach().cpu().numpy()
+    e_np = expected.detach().cpu().numpy()
+    if a_np.size == 0:
+        return 0.0, 0.0, True
+
+    a_is_u64 = a_np.dtype == np.uint64
+    e_is_u64 = e_np.dtype == np.uint64
+    a_is_signed = np.issubdtype(a_np.dtype, np.signedinteger)
+    e_is_signed = np.issubdtype(e_np.dtype, np.signedinteger)
+
+    if (a_is_u64 and e_is_signed) or (e_is_u64 and a_is_signed):
+        max_diff_int = 0
+        max_rel = 0.0
+        ok = True
+        for av, ev in zip(a_np.reshape(-1).tolist(), e_np.reshape(-1).tolist(), strict=True):
+            d = abs(int(av) - int(ev))
+            ea = abs(int(ev))
+            if d > max_diff_int:
+                max_diff_int = d
+            if ea == 0:
+                if d > 0:
+                    max_rel = float("inf")
+            else:
+                rel = d / ea
+                if rel > max_rel:
+                    max_rel = rel
+            if ok:
+                if atol == 0.0 and rtol == 0.0:
+                    if d != 0:
+                        ok = False
+                else:
+                    thresh = atol + rtol * float(ea)
+                    if math.isnan(thresh) or (math.isfinite(thresh) and d > math.floor(thresh)):
+                        ok = False
+        return float(max_diff_int), max_rel, ok
+
+    if a_is_u64 or e_is_u64:
+        au = a_np.astype(np.uint64, copy=False)
+        eu = e_np.astype(np.uint64, copy=False)
+        diff_u64 = np.maximum(au, eu) - np.minimum(au, eu)
+        e_abs_u64 = eu
+    else:
+        ai = a_np.astype(np.int64, copy=False)
+        ei = e_np.astype(np.int64, copy=False)
+        hi = np.maximum(ai, ei)
+        lo = np.minimum(ai, ei)
+        with np.errstate(over="ignore"):
+            diff_u64 = hi.view(np.uint64) - lo.view(np.uint64)
+            e_abs_u64 = np.where(ei >= 0, ei.view(np.uint64), np.uint64(0) - ei.view(np.uint64))
+
+    max_diff_int = int(diff_u64.max())
+    max_abs = float(max_diff_int)
+
+    zero_mask = e_abs_u64 == 0
+    nonzero_mask = ~zero_mask
+    max_rel = 0.0
+    if bool(nonzero_mask.any()):
+        rels = diff_u64[nonzero_mask].astype(np.float64) / e_abs_u64[nonzero_mask].astype(
+            np.float64
+        )
+        max_rel = float(rels.max())
+    if bool((zero_mask & (diff_u64 > 0)).any()):
+        max_rel = float("inf")
+
+    if atol == 0.0 and rtol == 0.0:
+        ok = max_diff_int == 0
+    elif max_diff_int < (1 << 53):
+        thresh_arr = atol + rtol * e_abs_u64.astype(np.float64)
+        ok = bool((diff_u64.astype(np.float64) <= thresh_arr).all())
+    else:
+        ok = True
+        for d_val, ea_val in zip(
+            diff_u64.reshape(-1).tolist(), e_abs_u64.reshape(-1).tolist(), strict=True
+        ):
+            thresh_f = atol + rtol * float(ea_val)
+            if math.isnan(thresh_f) or (math.isfinite(thresh_f) and d_val > math.floor(thresh_f)):
+                ok = False
+                break
+
+    return max_abs, max_rel, ok
+
+
 def _compute_errors(
     actual: torch.Tensor, expected: torch.Tensor
 ) -> tuple[float, float, torch.Tensor, torch.Tensor]:
@@ -1240,7 +1445,21 @@ def _compare_tensors(
             dtype=dt_str,
         )
 
-    max_abs, max_rel, abs_diff, e_abs = _compute_errors(actual, expected)
+    both_int_or_bool = _is_int_or_bool_tensor(actual) and _is_int_or_bool_tensor(expected)
+    eff_atol, eff_rtol = (
+        (0.0, 0.0) if exact else _resolve_tolerance(actual.dtype, expected.dtype, atol, rtol, cond)
+    )
+
+    if both_int_or_bool:
+        max_abs, max_rel, ok = _exact_int_errors_and_check(
+            actual, expected, atol=eff_atol, rtol=eff_rtol
+        )
+    else:
+        max_abs, max_rel, abs_diff, e_abs = _compute_errors(actual, expected)
+        if actual.numel() == 0:
+            ok = True
+        else:
+            ok = bool((abs_diff <= (eff_atol + eff_rtol * e_abs)).all().item())
 
     if exact:
         same_bits = _tensor_le_bytes(actual) == _tensor_le_bytes(expected)
@@ -1253,7 +1472,8 @@ def _compare_tensors(
                 tolerance=(0.0, 0.0),
                 dtype=dt_str,
             )
-        reason = "signed_zero_mismatch" if max_abs == 0.0 else "bit_mismatch"
+        is_fp_or_complex = actual.is_floating_point() or actual.is_complex()
+        reason = "signed_zero_mismatch" if (is_fp_or_complex and max_abs == 0.0) else "bit_mismatch"
         return _CompareOutcome(
             passed=False,
             reason=reason,
@@ -1263,11 +1483,6 @@ def _compare_tensors(
             dtype=dt_str,
         )
 
-    eff_atol, eff_rtol = _resolve_tolerance(actual.dtype, expected.dtype, atol, rtol, cond)
-    if actual.numel() == 0:
-        ok = True
-    else:
-        ok = bool((abs_diff <= (eff_atol + eff_rtol * e_abs)).all().item())
     return _CompareOutcome(
         passed=ok,
         reason="ok" if ok else "tolerance_exceeded",
@@ -1279,14 +1494,74 @@ def _compare_tensors(
 
 
 def _tensor_norm_f64(t: torch.Tensor, norm: NormKind) -> float:
-    x = t.detach().cpu().to(torch.float64).reshape(-1)
+    x = t.detach().cpu()
     if x.numel() == 0:
         return 0.0
+    if x.is_complex():
+        if x.is_conj():
+            x = x.resolve_conj()
+        if x.is_neg():
+            x = x.resolve_neg()
+        c128 = x.to(torch.complex128).reshape(-1)
+        if norm == "l2":
+            return float(
+                torch.linalg.vector_norm(torch.view_as_real(c128).reshape(-1), ord=2).item()
+            )
+        mag = c128.abs()
+        if norm == "linf":
+            return float(mag.max().item())
+        return float(mag.sum().item())
+    x64 = x.to(torch.float64).reshape(-1)
     if norm == "l2":
-        return float(torch.linalg.vector_norm(x, ord=2).item())
+        return float(torch.linalg.vector_norm(x64, ord=2).item())
     if norm == "linf":
-        return float(x.abs().max().item())
-    return float(x.abs().sum().item())
+        return float(x64.abs().max().item())
+    return float(x64.abs().sum().item())
+
+
+def _tensor_diff_norm_f64(a: torch.Tensor, b: torch.Tensor, norm: NormKind) -> float:
+    """Compute ``||a - b||_norm`` in float64/complex128 or exact integer difference."""
+    if a.numel() == 0:
+        return 0.0
+    if a.is_complex() or b.is_complex():
+        ac = a.detach().cpu()
+        bc = b.detach().cpu()
+        if ac.is_conj():
+            ac = ac.resolve_conj()
+        if ac.is_neg():
+            ac = ac.resolve_neg()
+        if bc.is_conj():
+            bc = bc.resolve_conj()
+        if bc.is_neg():
+            bc = bc.resolve_neg()
+        return _tensor_norm_f64(ac.to(torch.complex128) - bc.to(torch.complex128), norm)
+    if a.is_floating_point() or b.is_floating_point():
+        return _tensor_norm_f64(
+            a.detach().cpu().to(torch.float64) - b.detach().cpu().to(torch.float64), norm
+        )
+    # Exact integer differences without float64 precision loss or uint64 underflow
+    a_np = a.detach().cpu().numpy()
+    b_np = b.detach().cpu().numpy()
+    a_u64 = a_np.dtype == np.uint64
+    b_u64 = b_np.dtype == np.uint64
+    a_signed = np.issubdtype(a_np.dtype, np.signedinteger)
+    b_signed = np.issubdtype(b_np.dtype, np.signedinteger)
+    if (a_u64 and b_signed) or (b_u64 and a_signed):
+        diffs = [
+            float(abs(int(av) - int(bv)))
+            for av, bv in zip(a_np.reshape(-1).tolist(), b_np.reshape(-1).tolist(), strict=True)
+        ]
+        return _tensor_norm_f64(torch.tensor(diffs, dtype=torch.float64), norm)
+    if a_u64 or b_u64:
+        au = a_np.astype(np.uint64, copy=False)
+        bu = b_np.astype(np.uint64, copy=False)
+        diff_u64 = np.maximum(au, bu) - np.minimum(au, bu)
+    else:
+        ai = a_np.astype(np.int64, copy=False)
+        bi = b_np.astype(np.int64, copy=False)
+        with np.errstate(over="ignore"):
+            diff_u64 = np.maximum(ai, bi).view(np.uint64) - np.minimum(ai, bi).view(np.uint64)
+    return _tensor_norm_f64(torch.from_numpy(diff_u64.astype(np.float64)), norm)
 
 
 def _combine_err(current: float, new: float) -> float:
@@ -1380,6 +1655,12 @@ def check_contract(
 
     # Anti-fake-exhaustive gate
     if exhaustive:
+        if isinstance(contract, StabilityContract):
+            raise EvalError(
+                "exhaustive=True is not supported for StabilityContract "
+                "(perturbation sampling is inherently finite/sampled)",
+                code="eval.contract",
+            )
         if exact_domain is None:
             raise EvalError(
                 "exhaustive=True requires a valid FiniteDomain in exact_domain",
@@ -1517,7 +1798,7 @@ def check_contract(
                         max_payload_bytes=max_payload_bytes,
                     )
 
-    return ContractVerdict(
+    return ContractVerdict._from_verified(
         contract_name=contract.name,
         passed=passed,
         evidence_kind=evidence_kind,
@@ -1528,6 +1809,7 @@ def check_contract(
         counterexample=first_ce,
         hardware_env=env,
         inputs_digest=overall_inputs_digest,
+        token=_VERDICT_TOKEN,
     )
 
 
@@ -1570,16 +1852,31 @@ def _check_stability(
             "StabilityContract requires floating-point torch.Tensor inputs",
             code="eval.contract",
         )
+    if x.numel() == 0:
+        raise EvalError(
+            "StabilityContract requires non-empty floating-point torch.Tensor inputs",
+            code="eval.contract",
+        )
+    if not _is_finite_tensor(x):
+        raise EvalError(
+            "StabilityContract requires finite torch.Tensor inputs",
+            code="eval.contract",
+        )
     y = model(x)
-    if not isinstance(y, torch.Tensor):
+    if not isinstance(y, torch.Tensor) or y.dtype == torch.bool:
+        bad_dt = (
+            dtype_name(y.dtype)
+            if isinstance(y, torch.Tensor) and y.dtype in _KNOWN_DTYPES
+            else "unknown"
+        )
         return (
             False,
             "type_mismatch",
             float("inf"),
             float("inf"),
-            "Tensor",
+            "numeric Tensor",
             _summarize_value(y),
-            "unknown",
+            bad_dt,
         )
     dt_str = dtype_name(y.dtype) if y.dtype in _KNOWN_DTYPES else str(y.dtype)
     if not _is_finite_tensor(y):
@@ -1606,21 +1903,47 @@ def _check_stability(
         gen = torch.Generator(device="cpu").manual_seed(gen_seed)
         raw_z = torch.randn(x.shape, generator=gen, dtype=torch.float64)
         z_norm = _tensor_norm_f64(raw_z, contract.norm)
-        if z_norm == 0.0:
+        if not math.isfinite(z_norm) or z_norm <= 0.0:
             raw_z = torch.ones(x.shape, dtype=torch.float64)
             z_norm = _tensor_norm_f64(raw_z, contract.norm)
         delta = (raw_z * (contract.eps / z_norm)).to(dtype=x.dtype, device=x.device)
-        x_pert = x + delta
-        delta_actual = x_pert - x
-        delta_norm = _tensor_norm_f64(delta_actual, contract.norm)
-        if delta_norm == 0.0:
+        if not _is_finite_tensor(delta):
             raise EvalError(
-                f"StabilityContract perturbation eps={contract.eps} underflowed to zero "
+                f"StabilityContract perturbation eps={contract.eps} produced non-finite delta "
                 f"in {x.dtype}",
                 code="eval.contract",
             )
+        x_pert = x + delta
+        if not _is_finite_tensor(x_pert):
+            raise EvalError(
+                f"StabilityContract perturbed input x + delta is non-finite in {x.dtype}",
+                code="eval.contract",
+            )
+        delta_actual = x_pert - x
+        if not _is_finite_tensor(delta_actual):
+            raise EvalError(
+                f"StabilityContract actual perturbation (x + delta) - x is non-finite in {x.dtype}",
+                code="eval.contract",
+            )
+        delta_norm = _tensor_norm_f64(delta_actual, contract.norm)
+        if not math.isfinite(delta_norm) or delta_norm <= 0.0:
+            raise EvalError(
+                f"StabilityContract perturbation eps={contract.eps} produced invalid "
+                f"delta_norm={delta_norm} in {x.dtype}",
+                code="eval.contract",
+            )
         y_pert = model(x_pert)
-        if not isinstance(y_pert, torch.Tensor) or y_pert.shape != y.shape:
+        if not isinstance(y_pert, torch.Tensor) or y_pert.dtype == torch.bool:
+            return (
+                False,
+                "type_mismatch",
+                float("inf"),
+                float("inf"),
+                _summarize_value(y),
+                _summarize_value(y_pert),
+                dt_str,
+            )
+        if y_pert.shape != y.shape:
             return (
                 False,
                 "shape_mismatch",
@@ -1641,18 +1964,29 @@ def _check_stability(
                 _summarize_value(y_pert),
                 dt_str,
             )
-        diff_norm = _tensor_norm_f64(y_pert - y, contract.norm)
+        diff_norm = _tensor_diff_norm_f64(y_pert, y, contract.norm)
         allowed = contract.lipschitz_bound * delta_norm
         ratio = diff_norm / delta_norm
-        excess = max(0.0, diff_norm - allowed)
-        max_ratio = max(max_ratio, ratio)
-        max_excess = max(max_excess, excess)
-        if diff_norm > allowed and failed_reason == "ok":
-            failed_reason = "lipschitz_exceeded"
-            failed_actual_desc = (
-                f"||f(x+d)-f(x)||_{contract.norm}={diff_norm:.6g}, "
-                f"||d||_{contract.norm}={delta_norm:.6g}, ratio={ratio:.6g}"
-            )
+        if not math.isfinite(diff_norm) or not math.isfinite(allowed) or not (diff_norm <= allowed):
+            if math.isnan(diff_norm) or math.isnan(allowed):
+                excess = float("nan")
+                ratio = float("nan") if math.isnan(diff_norm) else ratio
+            elif not math.isfinite(diff_norm) or not math.isfinite(allowed):
+                excess = float("inf")
+            else:
+                excess = max(0.0, diff_norm - allowed)
+            max_ratio = _combine_err(max_ratio, ratio)
+            max_excess = _combine_err(max_excess, excess)
+            if failed_reason == "ok":
+                failed_reason = "lipschitz_exceeded"
+                failed_actual_desc = (
+                    f"||f(x+d)-f(x)||_{contract.norm}={diff_norm:.6g}, "
+                    f"||d||_{contract.norm}={delta_norm:.6g}, ratio={ratio:.6g}"
+                )
+        else:
+            excess = max(0.0, diff_norm - allowed)
+            max_ratio = _combine_err(max_ratio, ratio)
+            max_excess = _combine_err(max_excess, excess)
 
     expected_desc = (
         f"||f(x+d)-f(x)||_{contract.norm} <= {contract.lipschitz_bound:.6g} * ||d||_{contract.norm}"

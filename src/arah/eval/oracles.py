@@ -20,8 +20,12 @@ This module implements:
 
 from __future__ import annotations
 
+import collections
+import ctypes
 import functools
 import inspect
+import math
+import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -36,6 +40,7 @@ from torch.utils._pytree import tree_leaves
 from arah.claims import _VERIFIER_TOKEN, Claim, Exactness, Status
 from arah.errors import EvalError, OracleError
 from arah.eval.contracts import (
+    _VERDICT_TOKEN,
     ContractVerdict,
     Counterexample,
     EvidenceKind,
@@ -461,11 +466,15 @@ class FalsifiabilityResult:
             self.detection_rate, "FalsifiabilityResult.detection_rate", min_value=0.0
         )
         mdr = _require_real(
-            self.min_detection_rate, "FalsifiabilityResult.min_detection_rate", min_value=0.0
+            self.min_detection_rate,
+            "FalsifiabilityResult.min_detection_rate",
+            min_value=0.0,
+            strict_min=True,
         )
         if dr > 1.0 or mdr > 1.0:
             raise EvalError(
-                "FalsifiabilityResult detection rates must be in [0.0, 1.0]",
+                "FalsifiabilityResult detection rates must be in [0.0, 1.0] "
+                "(min_detection_rate in (0.0, 1.0])",
                 code="eval.invalid",
             )
         object.__setattr__(self, "detection_rate", dr)
@@ -494,6 +503,35 @@ class FalsifiabilityResult:
             ):
                 raise EvalError(
                     f"invalid mutation outcome entry {pair!r}",
+                    code="eval.invalid",
+                )
+        if self.falsifiable:
+            if not self.baseline_passed:
+                raise EvalError(
+                    "FalsifiabilityResult cannot be falsifiable=True when baseline_passed=False",
+                    code="eval.invalid",
+                )
+            if not self.deterministic:
+                raise EvalError(
+                    "FalsifiabilityResult cannot be falsifiable=True when deterministic=False",
+                    code="eval.invalid",
+                )
+            if self.n_mutations_tested < 1:
+                raise EvalError(
+                    "FalsifiabilityResult cannot be falsifiable=True with n_mutations_tested < 1",
+                    code="eval.invalid",
+                )
+            expected_dr = self.n_detected / self.n_mutations_tested
+            if not math.isclose(dr, expected_dr):
+                raise EvalError(
+                    f"FalsifiabilityResult detection_rate ({dr}) does not match "
+                    f"n_detected / n_mutations_tested ({expected_dr})",
+                    code="eval.invalid",
+                )
+            if dr < mdr:
+                raise EvalError(
+                    f"FalsifiabilityResult cannot be falsifiable=True when detection_rate ({dr}) "
+                    f"< min_detection_rate ({mdr})",
                     code="eval.invalid",
                 )
 
@@ -596,7 +634,12 @@ def _clone_detached(obj: Any) -> Any:
     if isinstance(obj, torch.Tensor):
         return obj.detach().clone()
     if isinstance(obj, tuple):
-        return tuple(_clone_detached(x) for x in obj)
+        cloned = tuple(_clone_detached(x) for x in obj)
+        if type(obj) is not tuple and hasattr(type(obj), "_fields"):
+            make = getattr(type(obj), "_make", None)
+            if callable(make):
+                return make(cloned)
+        return cloned
     if isinstance(obj, list):
         return [_clone_detached(x) for x in obj]
     if isinstance(obj, dict):
@@ -661,14 +704,31 @@ class _OracleWatch:
                         found.append(name)
         return found
 
-    def numpy_hits(self, arr: np.ndarray[Any, Any]) -> list[str]:
-        if arr.nbytes == 0:
+    def cpu_addr_hits(self, addr: int, end: int) -> list[str]:
+        if end <= addr:
             return []
-        addr = int(arr.__array_interface__["data"][0])
-        end = addr + int(arr.nbytes)
         out: list[str] = []
         for lo, hi, name in self.cpu_ranges:
             if max(addr, lo) < min(end, hi) and name not in out:
+                out.append(name)
+        return out
+
+    def numpy_hits(self, arr: np.ndarray[Any, Any]) -> list[str]:
+        if arr.size == 0 or arr.nbytes == 0:
+            return []
+        addr, end = np.lib.array_utils.byte_bounds(arr)
+        return self.cpu_addr_hits(int(addr), int(end))
+
+    def storage_hits(self, storage: torch.UntypedStorage) -> list[str]:
+        if storage.nbytes() == 0:
+            return []
+        key = (str(storage.device), int(storage.data_ptr()))
+        cands = self.index.get(key)
+        if not cands:
+            return []
+        out: list[str] = []
+        for name, _lay in cands:
+            if name not in out:
                 out.append(name)
         return out
 
@@ -782,12 +842,12 @@ def _inspect_callable_closure(
             closure_leaks.append(detail)
 
     visited: set[int] = set()
-    stack: list[tuple[Any, int]] = [(oracle, 0)]
+    queue: collections.deque[tuple[Any, int]] = collections.deque([(oracle, 0)])
     nodes = 0
 
-    while stack and nodes < _MAX_CLOSURE_NODES:
-        obj, depth = stack.pop()
-        if obj is None or isinstance(obj, bool | int | float | str | bytes):
+    while queue and nodes < _MAX_CLOSURE_NODES:
+        obj, depth = queue.popleft()
+        if obj is None or isinstance(obj, bool | int | float | complex | str | bytes | bytearray):
             continue
         oid = id(obj)
         if oid in visited:
@@ -815,48 +875,118 @@ def _inspect_callable_closure(
                 record(hit, f"closure:{hit} (numpy_view)")
             continue
 
+        if isinstance(obj, torch.UntypedStorage):
+            for hit in watch.storage_hits(obj):
+                record(hit, f"closure:{hit} (storage)")
+            continue
+
+        if isinstance(obj, torch.storage.TypedStorage):
+            us = getattr(obj, "_untyped_storage", None)
+            if isinstance(us, torch.UntypedStorage):
+                for hit in watch.storage_hits(us):
+                    record(hit, f"closure:{hit} (storage)")
+            continue
+
+        if isinstance(obj, memoryview):
+            try:
+                mv_nbytes = obj.nbytes
+            except ValueError:
+                continue
+            if mv_nbytes > 0:
+                checked_mv = False
+                try:
+                    view = np.asarray(obj)
+                    for hit in watch.numpy_hits(view):
+                        record(hit, f"closure:{hit} (memoryview)")
+                    checked_mv = True
+                except (ValueError, TypeError, BufferError):
+                    pass
+                if not checked_mv:
+                    try:
+                        addr = ctypes.addressof(ctypes.c_char.from_buffer(obj))
+                        for hit in watch.cpu_addr_hits(addr, addr + mv_nbytes):
+                            record(hit, f"closure:{hit} (memoryview)")
+                    except (ValueError, TypeError, BufferError):
+                        pass
+            if depth < _MAX_CLOSURE_DEPTH:
+                backing = obj.obj
+                if backing is not None:
+                    queue.append((backing, depth + 1))
+            continue
+
         if depth >= _MAX_CLOSURE_DEPTH:
             continue
 
         next_depth = depth + 1
 
+        if isinstance(
+            obj,
+            type | types.ModuleType | types.CodeType | types.FrameType | types.TracebackType,
+        ):
+            continue
+
         if isinstance(obj, functools.partial):
-            stack.append((obj.func, next_depth))
-            stack.append((obj.args, next_depth))
-            stack.append((obj.keywords, next_depth))
+            queue.append((obj.func, next_depth))
+            queue.append((obj.args, next_depth))
+            queue.append((obj.keywords, next_depth))
             continue
 
-        if isinstance(obj, list | tuple | set | frozenset):
+        if isinstance(obj, list | tuple | set | frozenset | collections.deque):
             for item in obj:
-                stack.append((item, next_depth))
-            continue
+                queue.append((item, next_depth))
+            if type(obj).__module__ == "builtins":
+                continue
 
-        if isinstance(obj, dict):
-            for v in obj.values():
-                stack.append((v, next_depth))
-            continue
+        if isinstance(obj, Mapping):
+            try:
+                map_items = list(obj.items())
+            except Exception:
+                map_items = []
+            for k, v in map_items:
+                queue.append((k, next_depth))
+                queue.append((v, next_depth))
+            if type(obj).__module__ == "builtins":
+                continue
 
-        if callable(obj) and not isinstance(obj, type):
-            if hasattr(obj, "__self__"):
-                stack.append((obj.__self__, next_depth))
-            if hasattr(obj, "__func__"):
-                stack.append((obj.__func__, next_depth))
-            if hasattr(obj, "__wrapped__"):
-                stack.append((obj.__wrapped__, next_depth))
-            if hasattr(obj, "__defaults__") and obj.__defaults__ is not None:
-                stack.append((obj.__defaults__, next_depth))
-            if hasattr(obj, "__kwdefaults__") and obj.__kwdefaults__ is not None:
-                stack.append((obj.__kwdefaults__, next_depth))
+        if callable(obj):
+            for attr in ("__self__", "__func__", "__wrapped__", "__defaults__", "__kwdefaults__"):
+                val = getattr(obj, attr, None)
+                if val is not None:
+                    queue.append((val, next_depth))
             try:
                 cv = inspect.getclosurevars(obj)
             except (TypeError, ValueError):
                 cv = None
             if cv is not None:
                 for val in cv.nonlocals.values():
-                    stack.append((val, next_depth))
-            # Callable instance attributes (e.g. a class implementing __call__)
-            if not inspect.isroutine(obj) and hasattr(obj, "__dict__"):
-                stack.append((obj.__dict__, next_depth))
+                    queue.append((val, next_depth))
+                for val in cv.globals.values():
+                    queue.append((val, next_depth))
+
+        obj_dict = getattr(obj, "__dict__", None)
+        if isinstance(obj_dict, dict):
+            for k, v in obj_dict.items():
+                queue.append((k, next_depth))
+                queue.append((v, next_depth))
+
+        if not inspect.isroutine(obj) and type(obj).__module__ != "builtins":
+            for cls in type(obj).__mro__:
+                raw_slots = cls.__dict__.get("__slots__")
+                if raw_slots is None:
+                    continue
+                slot_names = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+                for sname in slot_names:
+                    if not isinstance(sname, str) or sname in ("__dict__", "__weakref__"):
+                        continue
+                    if sname.startswith("__") and not sname.endswith("__"):
+                        mangled = f"_{cls.__name__.lstrip('_')}{sname}"
+                    else:
+                        mangled = sname
+                    try:
+                        sval = object.__getattribute__(obj, mangled)
+                    except AttributeError:
+                        continue
+                    queue.append((sval, next_depth))
 
     return leaked_params, closure_leaks
 
@@ -1006,6 +1136,19 @@ def _eval_oracle(model: nn.Module, oracle: Callable[[Any, Any], Any], items: Seq
     return passed
 
 
+def _is_effective_param_change(
+    param: torch.Tensor, orig_cpu: torch.Tensor, orig_digest: str
+) -> bool:
+    """Return True iff ``param`` changed numerically (ignoring sign-only +0.0 <-> -0.0 flips)."""
+    cur = param.detach()
+    if tensor_digest(cur) == orig_digest:
+        return False
+    cur_cpu = cur.cpu()
+    return not (
+        (cur_cpu.is_floating_point() or cur_cpu.is_complex()) and torch.equal(cur_cpu, orig_cpu)
+    )
+
+
 def check_oracle_falsifiability(
     model: nn.Module,
     oracle: Callable[[Any, Any], Any],
@@ -1018,9 +1161,10 @@ def check_oracle_falsifiability(
 ) -> FalsifiabilityResult:
     """Primary oracle gate: mutate ``model`` deterministically and verify ``oracle`` fails.
 
-    Snapshots every parameter of ``model`` before testing and restores every parameter
-    bit-identically in ``finally`` (even if ``oracle`` or ``model`` raises). Also verifies
-    baseline passage and oracle determinism on a repeated baseline call.
+    Snapshots every parameter and registered buffer of ``model`` before testing and restores
+    all of them bit-identically in ``finally`` (even if ``oracle`` or ``model`` raises or
+    mutates state during baseline or mutation evaluation). Also verifies baseline passage and
+    oracle determinism on a repeated baseline call.
     """
     if not isinstance(model, nn.Module):
         raise OracleError(
@@ -1055,95 +1199,103 @@ def check_oracle_falsifiability(
     items = _normalize_probe_items(inputs)
     raw_model = _unwrap(model)
 
-    # Snapshot every unique registered parameter tensor
-    snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
+    # Snapshot every unique registered parameter and buffer tensor
+    all_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
+    param_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
     for g in _groups(raw_model):
         t = g.first.tensor
+        copy = _cpu_copy(t)
+        if copy is None:
+            kind_lbl = "parameter" if isinstance(t, nn.Parameter) else "buffer"
+            raise OracleError(
+                f"{kind_lbl} {g.names[0]!r} is on the meta device and cannot be snapshotted",
+                code="eval.invalid",
+                path=g.names[0],
+            )
+        entry = (g.names[0], t, copy, tensor_digest(t.detach()))
+        all_snapshots.append(entry)
         if isinstance(t, nn.Parameter):
-            copy = _cpu_copy(t)
-            if copy is None:
-                raise OracleError(
-                    f"parameter {g.names[0]!r} is on the meta device and cannot be falsified",
-                    code="eval.invalid",
-                    path=g.names[0],
-                )
-            snapshots.append((g.names[0], t, copy, tensor_digest(t.detach())))
+            param_snapshots.append(entry)
 
     def restore_all() -> None:
         with torch.no_grad():
-            for _name, param, copy, _orig_d in reversed(snapshots):
-                _write_values(param, copy)
+            for _name, tensor, copy, _orig_d in reversed(all_snapshots):
+                _write_values(tensor, copy)
 
     def verify_restored() -> None:
-        for name, param, _copy, orig_d in snapshots:
-            if tensor_digest(param.detach()) != orig_d:
+        for name, tensor, _copy, orig_d in all_snapshots:
+            if tensor_digest(tensor.detach()) != orig_d:
                 raise OracleError(
-                    f"failed to restore parameter {name!r} bit-identically "
+                    f"failed to restore model tensor {name!r} bit-identically "
                     "after falsifiability check",
                     code="eval.oracle",
                     path=name,
                 )
-
-    # Baseline + determinism check
-    base1 = _eval_oracle(raw_model, oracle, items)
-    base2 = _eval_oracle(raw_model, oracle, items)
-    if base1 != base2:
-        res_nd = FalsifiabilityResult(
-            falsifiable=False,
-            baseline_passed=base1,
-            deterministic=False,
-            detection_rate=0.0,
-            min_detection_rate=mdr,
-            n_mutations_tested=0,
-            n_detected=0,
-            mutation_outcomes=(),
-            seed=seed,
-        )
-        if strict:
-            raise OracleError(
-                "oracle is nondeterministic: repeated baseline calls disagreed",
-                code="eval.oracle_nondeterministic",
-                hint="make the oracle deterministic on identical (inputs, output)",
-            )
-        return res_nd
-
-    if not base1:
-        res_bf = FalsifiabilityResult(
-            falsifiable=False,
-            baseline_passed=False,
-            deterministic=True,
-            detection_rate=0.0,
-            min_detection_rate=mdr,
-            n_mutations_tested=0,
-            n_detected=0,
-            mutation_outcomes=(),
-            seed=seed,
-        )
-        if strict:
-            raise OracleError(
-                "oracle failed on the unmutated baseline model (always-False or mismatched oracle)",
-                code="eval.oracle_unfalsifiable",
-                hint=(
-                    "ensure the oracle passes on the unmodified subject model "
-                    "before falsifiability testing"
-                ),
-            )
-        return res_bf
 
     outcomes: list[tuple[str, str]] = []
     n_effective = 0
     n_detected = 0
 
     try:
+        # Baseline + determinism check (also guarded by finally restoration)
+        base1 = _eval_oracle(raw_model, oracle, items)
+        base2 = _eval_oracle(raw_model, oracle, items)
+        if base1 != base2:
+            res_nd = FalsifiabilityResult(
+                falsifiable=False,
+                baseline_passed=base1,
+                deterministic=False,
+                detection_rate=0.0,
+                min_detection_rate=mdr,
+                n_mutations_tested=0,
+                n_detected=0,
+                mutation_outcomes=(),
+                seed=seed,
+            )
+            if strict:
+                raise OracleError(
+                    "oracle is nondeterministic: repeated baseline calls disagreed",
+                    code="eval.oracle_nondeterministic",
+                    hint="make the oracle deterministic on identical (inputs, output)",
+                )
+            return res_nd
+
+        if not base1:
+            res_bf = FalsifiabilityResult(
+                falsifiable=False,
+                baseline_passed=False,
+                deterministic=True,
+                detection_rate=0.0,
+                min_detection_rate=mdr,
+                n_mutations_tested=0,
+                n_detected=0,
+                mutation_outcomes=(),
+                seed=seed,
+            )
+            if strict:
+                raise OracleError(
+                    "oracle failed on the unmutated baseline model "
+                    "(always-False or mismatched oracle)",
+                    code="eval.oracle_unfalsifiable",
+                    hint=(
+                        "ensure the oracle passes on the unmodified subject model "
+                        "before falsifiability testing"
+                    ),
+                )
+            return res_bf
+
+        # Restore any buffers/weights touched during baseline before applying mutations
+        restore_all()
+
         for mut_idx, mut_name in enumerate(mut_list):
             try:
-                for p_idx, (_name, param, _copy, _orig_d) in enumerate(snapshots):
+                for p_idx, (_name, param, _copy, _orig_d) in enumerate(param_snapshots):
                     mut_seed = seed * 1_000_003 + mut_idx * 10_007 + p_idx * 997 + 31
                     _apply_mutation(param, mut_name, mut_seed)
 
                 changed = any(
-                    tensor_digest(param.detach()) != orig_d
-                    for _name, param, _copy, orig_d in snapshots
+                    _is_effective_param_change(param, copy, orig_d)
+                    for _name, param, copy, orig_d in param_snapshots
                 )
                 if not changed:
                     outcomes.append((mut_name, "no_op"))
@@ -1261,10 +1413,28 @@ def verify_contract_claim(
         )
     _require_bool(require_oracle_gate, "require_oracle_gate")
 
+    if verdict._verified_token is not _VERDICT_TOKEN:
+        raise EvalError(
+            "cannot promote unverified or deserialized ContractVerdict to checked claim; "
+            "re-run check_contract or a sealed arah verifier",
+            code="eval.unverified",
+        )
+
     if not verdict.passed:
         raise EvalError(
             f"cannot promote failed contract verdict {verdict.contract_name!r} to checked claim",
             code="eval.contract_failed",
+        )
+
+    if not math.isfinite(verdict.max_abs_err):
+        raise EvalError(
+            f"cannot promote verdict with non-finite max_abs_err ({verdict.max_abs_err!r})",
+            code="eval.invalid",
+        )
+    if math.isnan(verdict.max_rel_err):
+        raise EvalError(
+            f"cannot promote verdict with NaN max_rel_err ({verdict.max_rel_err!r})",
+            code="eval.invalid",
         )
 
     if require_oracle_gate and oracle_gate is None:
@@ -1304,6 +1474,23 @@ def verify_contract_claim(
                 code="eval.invalid",
             )
 
+    if verdict.evidence_kind is EvidenceKind.bound_verified and not isinstance(
+        evidence, BoundVerifiedEvidence
+    ):
+        raise EvalError(
+            "verdict with evidence_kind='bound_verified' requires a matching "
+            "BoundVerifiedEvidence descriptor",
+            code="eval.invalid",
+        )
+    if verdict.evidence_kind is EvidenceKind.model_checked and not isinstance(
+        evidence, ModelCheckedEvidence
+    ):
+        raise EvalError(
+            "verdict with evidence_kind='model_checked' requires a matching "
+            "ModelCheckedEvidence descriptor",
+            code="eval.invalid",
+        )
+
     if evidence is not None:
         if not isinstance(
             evidence,
@@ -1318,6 +1505,34 @@ def verify_contract_claim(
             raise EvalError(
                 f"evidence kind {evidence.kind.value!r} does not match verdict.evidence_kind "
                 f"{verdict.evidence_kind.value!r}",
+                code="eval.invalid",
+            )
+        if evidence.counterexample is not None:
+            raise EvalError(
+                "passing claim evidence descriptor cannot carry a counterexample",
+                code="eval.invalid",
+            )
+        if evidence.hardware_env != verdict.hardware_env:
+            raise EvalError(
+                "evidence.hardware_env does not match verdict.hardware_env",
+                code="eval.invalid",
+            )
+        if isinstance(evidence, SampledEvidence):
+            if evidence.n_samples != verdict.n_checked:
+                raise EvalError(
+                    f"SampledEvidence.n_samples ({evidence.n_samples}) does not match "
+                    f"verdict.n_checked ({verdict.n_checked})",
+                    code="eval.invalid",
+                )
+            if evidence.inputs_digest != verdict.inputs_digest:
+                raise EvalError(
+                    "SampledEvidence.inputs_digest does not match verdict.inputs_digest",
+                    code="eval.invalid",
+                )
+        elif isinstance(evidence, ExhaustiveEvidence) and evidence.domain_size != verdict.n_checked:
+            raise EvalError(
+                f"ExhaustiveEvidence.domain_size ({evidence.domain_size}) does not match "
+                f"verdict.n_checked ({verdict.n_checked})",
                 code="eval.invalid",
             )
 
@@ -1335,6 +1550,12 @@ def verify_contract_claim(
                 f"exceeds error_bound ({bound_f})",
                 code="eval.bound_exceeded",
             )
+        if isinstance(evidence, BoundVerifiedEvidence) and not (evidence.sound_bound <= bound_f):
+            raise EvalError(
+                f"BoundVerifiedEvidence.sound_bound ({evidence.sound_bound}) "
+                f"exceeds error_bound ({bound_f})",
+                code="eval.bound_exceeded",
+            )
         bound_out = bound_f
     else:
         if error_bound is not None:
@@ -1347,6 +1568,16 @@ def verify_contract_claim(
             raise EvalError(
                 "cannot promote exact claim when verdict.max_abs_err is "
                 f"{verdict.max_abs_err} != 0.0",
+                code="eval.bound_exceeded",
+            )
+        if (
+            ex is Exactness.exact
+            and isinstance(evidence, BoundVerifiedEvidence)
+            and evidence.sound_bound != 0.0
+        ):
+            raise EvalError(
+                "cannot promote exact claim when BoundVerifiedEvidence.sound_bound is "
+                f"{evidence.sound_bound} != 0.0",
                 code="eval.bound_exceeded",
             )
         bound_out = None
