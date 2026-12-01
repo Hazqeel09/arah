@@ -218,7 +218,13 @@ def _wasserstein1_1d_exact(x: NDArray[np.float64], y: NDArray[np.float64]) -> fl
     left = all_vals[:-1]
     cdf_x = np.searchsorted(xs, left, side="right") / float(xs.size)
     cdf_y = np.searchsorted(ys, left, side="right") / float(ys.size)
-    return float(math.fsum((np.abs(cdf_x - cdf_y) * deltas).tolist()))
+    diff_cdf = np.abs(cdf_x - cdf_y)
+    return float(
+        math.fsum(
+            0.0 if d_cdf == 0.0 else d_cdf * delta
+            for d_cdf, delta in zip(diff_cdf.tolist(), deltas.tolist(), strict=True)
+        )
+    )
 
 
 # --- 1. Multi-Covariate Shift & Disjoint-Support Diagnosis -------------------------------
@@ -396,7 +402,7 @@ def check_shift(
                     disjoint = overlap == 0.0
 
             lip_c = checked_lip.get(name)
-            lip_shift = None if lip_c is None else float(lip_c * w1)
+            lip_shift = None if lip_c is None else (0.0 if lip_c == 0.0 else float(lip_c * w1))
             cov_res = CovariateShift(
                 name=name,
                 kind="numeric",
@@ -1090,7 +1096,7 @@ def mcshane_whitney_envelope(
 
     # Verify L-Lipschitz consistency: |y_i - y_j| <= L * d(x_i, x_j)
     y_diff = np.abs(y[:, None] - y[None, :])
-    allowed = lip * d_train
+    allowed = np.zeros_like(d_train) if lip == 0.0 else lip * d_train
     scale = max(1.0, float(np.max(np.abs(y))), float(np.max(allowed)))
     violation = float(np.max(y_diff - allowed))
     if violation > 1e-12 * scale:
@@ -1100,8 +1106,13 @@ def mcshane_whitney_envelope(
             hint="increase lipschitz constant L or check for noisy/conflicting training labels",
         )
 
-    lower = np.max(y[None, :] - lip * d_query, axis=1)
-    upper = np.min(y[None, :] + lip * d_query, axis=1)
+    if lip == 0.0:
+        m_queries = d_query.shape[0]
+        lower = np.full(m_queries, float(np.max(y)), dtype=np.float64)
+        upper = np.full(m_queries, float(np.min(y)), dtype=np.float64)
+    else:
+        lower = np.max(y[None, :] - lip * d_query, axis=1)
+        upper = np.min(y[None, :] + lip * d_query, axis=1)
     query_inversion = float(np.max(lower - upper))
     if query_inversion > 1e-12 * scale:
         raise ShiftError(
@@ -1115,7 +1126,9 @@ def mcshane_whitney_envelope(
     midpoint = 0.5 * (lower + upper)
     half_width = np.maximum(0.0, 0.5 * (upper - lower))
     nearest_dist = np.min(d_query, axis=1)
-    nearest_bound = lip * nearest_dist
+    nearest_bound = (
+        np.zeros(d_query.shape[0], dtype=np.float64) if lip == 0.0 else lip * nearest_dist
+    )
 
     for arr in (lower, upper, midpoint, half_width, nearest_dist, nearest_bound):
         arr.setflags(write=False)
@@ -1345,7 +1358,8 @@ def simpson_reversal_check(
     if not (0.0 <= q <= 1.0):
         raise ShiftError(f"p_ctrl_s1 must lie in [0, 1], got {q!r}", code="eval.shift_invalid")
 
-    agg = p * d1 + (1.0 - p) * d2 + (p - q) * (b1 - b2)
+    confounding = 0.0 if p == q else (p - q) * (b1 - b2)
+    agg = p * d1 + (1.0 - p) * d2 + confounding
     imbalance = abs(p - q)
     base_gap = abs(b1 - b2)
     threshold = (min(abs(d1), abs(d2)) / base_gap) if base_gap > 0.0 else math.inf

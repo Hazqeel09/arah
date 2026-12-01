@@ -890,10 +890,19 @@ def test_linear_smoother_null_r2_vs_idempotent_projection() -> None:
     h_nonsym = np.array([[0.5, 0.5], [0.0, 0.5]])
     assert linear_smoother_null_r2(h_nonsym) == pytest.approx((0.25 + 0.25 + 0.25) / 2.0)
 
+    # Overflow-avoiding scaling: 1e154 * I_4 -> 1e308 finite; 1e200 * I_4 -> +inf cleanly
+    r2_scaled = linear_smoother_null_r2(1e154 * np.eye(4))
+    assert math.isfinite(r2_scaled)
+    assert r2_scaled == pytest.approx(1e308, rel=1e-12)
+    r2_inf = linear_smoother_null_r2(1e200 * np.eye(4))
+    assert math.isinf(r2_inf)
+    assert r2_inf > 0.0
+
     # Strict input validation
     for bad in (
         [0.5, 0.5],
         np.ones((2, 3)),
+        np.ones((2, 2, 2)),
         np.empty((0, 0)),
         [[float("nan"), 0.0], [0.0, 1.0]],
         [[1.0 + 1j, 0.0], [0.0, 1.0]],
@@ -904,3 +913,62 @@ def test_linear_smoother_null_r2_vs_idempotent_projection() -> None:
         with pytest.raises(ShiftError) as ei:
             linear_smoother_null_r2(bad)  # type: ignore[arg-type]
         assert ei.value.code == "eval.shift_invalid"
+
+
+# --- Regression tests for Fix Round 3 ----------------------------------------------------
+
+
+def test_zero_times_inf_sibling_short_circuits_no_nan() -> None:
+    # 1) check_shift: w1 overflows to inf while lipschitz_bounds == 0.0 -> 0.0 (never NaN)
+    rep = check_shift({"x": [-1e308]}, {"x": [1e308]}, lipschitz_bounds={"x": 0.0})
+    assert rep.covariates["x"].wasserstein1 is not None
+    assert math.isinf(rep.covariates["x"].wasserstein1)
+    assert rep.covariates["x"].lipschitz_risk_shift == 0.0
+    assert not math.isnan(rep.covariates["x"].lipschitz_risk_shift)
+
+    # Identical extreme values: 0.0 * inf inside W1 integral also stays 0.0 (never NaN)
+    rep_same = check_shift({"x": [-1e308, 1e308]}, {"x": [-1e308, 1e308]})
+    assert rep_same.covariates["x"].wasserstein1 == 0.0
+
+    # 2) simpson_reversal_check: b1 - b2 overflows to inf while p == q -> no NaN
+    simp = simpson_reversal_check(0.1, 0.2, 1e308, -1e308, p_treat_s1=0.5, p_ctrl_s1=0.5)
+    assert simp.aggregated_effect == pytest.approx(0.15)
+    assert not math.isnan(simp.aggregated_effect)
+    assert simp.reversed is False
+    assert simp.imbalance == 0.0
+    assert simp.imbalance_threshold == 0.0
+
+    # 3) mcshane_whitney_envelope: L == 0.0 with overflowing distances -> constant envelope, no NaN
+    env = mcshane_whitney_envelope(
+        np.array([[-1e308], [1e308]]),
+        np.array([3.0, 3.0]),
+        np.array([[0.0], [1e308]]),
+        lipschitz=0.0,
+    )
+    np.testing.assert_array_equal(env.lower, np.array([3.0, 3.0]))
+    np.testing.assert_array_equal(env.upper, np.array([3.0, 3.0]))
+    np.testing.assert_array_equal(env.midpoint, np.array([3.0, 3.0]))
+    np.testing.assert_array_equal(env.half_width, np.array([0.0, 0.0]))
+    np.testing.assert_array_equal(env.nearest_train_bound, np.array([0.0, 0.0]))
+
+    # Even when nearest_train_dist itself is inf, nearest_train_bound stays 0.0 (never NaN)
+    env_far = mcshane_whitney_envelope(
+        np.array([[-1e308]]),
+        np.array([3.0]),
+        np.array([[1e308]]),
+        lipschitz=0.0,
+    )
+    assert math.isinf(float(env_far.nearest_train_dist[0]))
+    np.testing.assert_array_equal(env_far.lower, np.array([3.0]))
+    np.testing.assert_array_equal(env_far.upper, np.array([3.0]))
+    np.testing.assert_array_equal(env_far.nearest_train_bound, np.array([0.0]))
+
+    # L == 0.0 with non-constant y_train and overflowing d_train MUST still raise inconsistency!
+    with pytest.raises(ShiftError) as ei:
+        mcshane_whitney_envelope(
+            np.array([[-1e308], [1e308]]),
+            np.array([0.0, 1.0]),
+            np.array([[0.0]]),
+            lipschitz=0.0,
+        )
+    assert ei.value.code == "eval.lipschitz_inconsistent"

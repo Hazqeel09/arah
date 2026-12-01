@@ -1195,7 +1195,15 @@ def test_holdout_guard_validates_ledger_target_up_front(tmp_path: Path) -> None:
         def __fspath__(self) -> bytes:
             return b"/tmp/bytes-path"
 
-    for bad_target in (123, b"/tmp/raw.jsonl", "", object(), _BytesPath()):
+    class _IntPath:
+        def __fspath__(self) -> int:
+            return 123
+
+    class _NonePath:
+        def __fspath__(self) -> None:
+            return None
+
+    for bad_target in (123, b"/tmp/raw.jsonl", "", object(), _BytesPath(), _IntPath(), _NonePath()):
         ledger = ExposureLedger()
         with pytest.raises(HoldoutError) as ei:
             HoldoutGuard(
@@ -1239,3 +1247,69 @@ def test_holdout_guard_validates_ledger_target_up_front(tmp_path: Path) -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+# --- Regression tests for Fix Round 3 ----------------------------------------------------
+
+
+def test_holdout_guard_rejects_post_query0_forged_non_holdout_panels_and_allows_renames() -> None:
+    items = _make_items(20)
+    ids = [it.digest for it in items]
+    holdout_ids = ids[:10]
+    holdout_ref = DatasetRef.of("orig_holdout", "holdout", holdout_ids)
+
+    # Post-query-0 forged queries on selection, calibration, and evaluation panels MUST ALWAYS
+    # be classified as external exposure even when matching the exact holdout-guard schema!
+    for role in ("selection", "calibration", "evaluation"):
+        ledger = ExposureLedger()
+        guard = HoldoutGuard(holdout_ref, holdout_ids, threshold=0.5, ledger=ledger, max_queries=5)
+        d0 = guard.evaluate(0.8, config_digest="cfg0")
+        assert d0.passed is True
+        assert guard.queries_used == 1
+
+        forged_ref = DatasetRef.of(f"forged_post_{role}", role, holdout_ids)  # type: ignore[arg-type]
+        ledger.register(forged_ref, holdout_ids)
+        ledger.query(
+            forged_ref,
+            decision=f"holdout-guard:{holdout_ref.items_digest}:1:spoof",
+            n_items=forged_ref.n,
+            kind="selection",
+            unseal="holdout-guard-eval:spoof",
+        )
+
+        with pytest.raises(HoldoutError) as ei:
+            guard.evaluate(0.9, config_digest="cfg-after-spoof")
+        assert ei.value.code == "eval.holdout_exposed"
+
+        # Audit mode still succeeds and marks reused-tainted
+        audit_dec = guard.evaluate(0.9, config_digest="cfg-audit", audit=True)
+        assert audit_dec.exposure_label == "reused-tainted"
+
+    # Renamed holdout panels (role == "holdout") continue to work cleanly post-query-0
+    ledger_ok = ExposureLedger()
+    g1 = HoldoutGuard(holdout_ref, holdout_ids, threshold=0.5, ledger=ledger_ok, max_queries=3)
+    d1 = g1.evaluate(0.8, config_digest="legit-0")
+    assert d1.passed is True
+    assert g1.queries_used == 1
+
+    renamed_ref = DatasetRef.of("renamed_holdout_panel", "holdout", holdout_ids)
+    g2 = HoldoutGuard(renamed_ref, holdout_ids, threshold=0.5, ledger=ledger_ok, max_queries=3)
+    assert g2.queries_used == 1
+    assert g2.remaining_queries == 2
+    d2 = g2.evaluate(0.6, config_digest="legit-1")
+    assert d2.passed is True
+    assert d2.exposure_label == "reused-tainted"
+    assert g2.queries_used == 2
+    assert g2.remaining_queries == 1
+
+    renamed_ref_2 = DatasetRef.of("renamed_holdout_panel_2", "holdout", holdout_ids)
+    g3 = HoldoutGuard(renamed_ref_2, holdout_ids, threshold=0.5, ledger=ledger_ok, max_queries=3)
+    d3 = g3.evaluate(0.4, config_digest="legit-2")
+    assert d3.passed is False
+    assert d3.exposure_label == "reused-tainted"
+    assert g3.queries_used == 3
+    assert g3.remaining_queries == 0
+
+    with pytest.raises(HoldoutError) as ei_budget:
+        g3.evaluate(0.9, config_digest="legit-3")
+    assert ei_budget.value.code == "eval.holdout_exposed"

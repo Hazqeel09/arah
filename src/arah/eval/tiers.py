@@ -183,7 +183,13 @@ def _check_ledger_target(target: object) -> None:
             f"ledger_target must be a file path, Store, or None, got {type(target).__name__}",
             code="eval.holdout_invalid",
         )
-    raw = os.fspath(target)
+    try:
+        raw = os.fspath(target)
+    except TypeError as exc:
+        raise HoldoutError(
+            f"ledger_target path must return a non-empty str from __fspath__, got {target!r}",
+            code="eval.holdout_invalid",
+        ) from exc
     if not isinstance(raw, str) or not raw:
         raise HoldoutError(
             f"ledger_target path must be a non-empty str path, got {target!r}",
@@ -1311,20 +1317,26 @@ class HoldoutGuard:
         """Inspect ``self._ledger.queries`` touching ``self._item_ids``.
 
         Returns ``(own_queries, external_exposed_items, external_decisions)``:
-        - *own holdout queries* must have ``kind == "selection"``, ``candidates is None``, exact
-          ``q.items == self._item_ids``, non-empty ``cfg`` extracted from
-          ``q.unseal == f"holdout-guard-eval:{cfg}"``, and exact
+        - *own holdout queries* must target a panel registered with ``role == "holdout"``, have
+          ``kind == "selection"``, ``candidates is None``, exact ``q.items == self._item_ids``,
+          non-empty ``cfg`` extracted from ``q.unseal == f"holdout-guard-eval:{cfg}"``, and exact
           ``q.decision == f"holdout-guard:{self._holdout_digest}:{own_queries}:{cfg}"``.
           Furthermore, the first own query (``own_queries == 0``) must match an issued holdout
           :class:`~arah.meter.RoleLabel` at the exact query index
           (``lab.role == "holdout" and lab.panel == q.panel and lab.queries_total == q_idx``),
           preventing forged decision strings on ``selection``/``tuning``/``calibration``/
-          ``evaluation`` panels from masquerading as own holdout queries.
+          ``evaluation`` panels (both before and after query #0) from masquerading as own holdout
+          queries.
         - *external exposure* is any other query touching any item of ``self._item_ids`` (including
           prior decisions, forged queries, later external queries, or holdout-guard queries on a
           subset/superset).
         """
         unseal_prefix = "holdout-guard-eval:"
+        holdout_panels: set[str] = {
+            ev["ref"]["name"]
+            for ev in self._ledger.to_json()["events"]
+            if ev["op"] == "register" and ev["ref"]["role"] == "holdout"
+        }
         holdout_label_anchors = {
             (lab.panel, lab.queries_total) for lab in self._ledger.labels() if lab.role == "holdout"
         }
@@ -1341,7 +1353,8 @@ class HoldoutGuard:
                 else ""
             )
             is_own = (
-                q.kind == "selection"
+                q.panel in holdout_panels
+                and q.kind == "selection"
                 and q.candidates is None
                 and q.items == self._item_ids
                 and bool(cfg)
