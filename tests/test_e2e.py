@@ -156,17 +156,20 @@ def test_public_api_surface() -> None:
             "AuditReport",
             "Basis",
             "BufferDecl",
+            "CapabilityRegistry",
             "Claim",
             "CommitLimits",
             "DriftEntry",
             "EvalBudget",
             "Exactness",
             "Harness",
+            "HoldoutGuard",
             "Manifest",
             "Module",
             "Overlay",
             "Recipe",
             "Region",
+            "ReportGuard",
             "Status",
             "Store",
             "Transaction",
@@ -181,7 +184,10 @@ def test_public_api_surface() -> None:
             "buffer",
             "cast",
             "certify_training_free",
+            "check_contract",
             "checkout",
+            "claim",
+            "compare_arms",
             "compress",
             "digest",
             "donor",
@@ -190,6 +196,7 @@ def test_public_api_surface() -> None:
             "edit",
             "empirical",
             "errors",
+            "eval",
             "exact",
             "load",
             "recipe",
@@ -202,6 +209,7 @@ def test_public_api_surface() -> None:
             "track",
             "untrack",
             "verify",
+            "verify_contract_claim",
             "weight",
             "with_budget",
         ]
@@ -225,12 +233,16 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
         "or m == 'arah.edit' or m.startswith('arah.edit.') "
         "or m == 'arah.history' or m.startswith('arah.history.') "
+        "or m == 'arah.eval' or m.startswith('arah.eval.') "
+        "or m == 'arah.claim' or m.startswith('arah.claim.') "
         "or m in ('arah.donor.handle', 'arah.donor.convert', 'arah.donor.inspect', "
         "'arah.compress.artifact', 'arah.compress.certificate', 'arah.compress.plan', "
         "'arah.compress.runtime', 'arah.compress.pareto', "
         "'arah.meter', 'arah.reach', 'arah.training_free')]\n"
         "assert not bad, bad\n"
-        "for name in ('Store', 'edit', 'donor', 'compress', 'with_budget', 'trace_reach', "
+        "for name in ('Store', 'edit', 'donor', 'compress', 'eval', 'claim', "
+        "'check_contract', 'verify_contract_claim', 'HoldoutGuard', 'compare_arms', "
+        "'CapabilityRegistry', 'ReportGuard', 'with_budget', 'trace_reach', "
         "'certify_training_free'):\n"
         "    assert name in dir(arah), name\n"
         "print('ok')\n"

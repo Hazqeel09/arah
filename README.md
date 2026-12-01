@@ -12,8 +12,9 @@ PyTorch made *training* a solved engineering problem. Arah aims to do the same f
 be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
-> **Status: early, in active development.** Phase 1 (the core), Phase 2a (edit history) and INH 7a
-> (the donor compiler) are done; later phases are planned. See [what works today](#what-works-today)
+> **Status: early, in active development.** Phase 1 (the core), Phase 2a (edit history), INH 7a
+> (the donor compiler), and Phase 3 + CLAIM 1–5 (contracts, honest evaluation, and evidence-gated
+> claims) are done; later phases are planned. See [what works today](#what-works-today)
 > and the [roadmap](docs/roadmap.md). APIs will change. Not yet on PyPI.
 
 ## Why
@@ -236,6 +237,83 @@ with arah.donor.open(st_path, digest=sidecar["dest_sha256"], budget_bytes=BUDGET
         assert "inh.compile" in store.commit(commit_id).extensions and store.fsck().ok
 ```
 
+### Evaluation & claims
+
+Contracts verify exact or tolerance-bounded identities behind independent, falsifiable oracle
+gates; edits are compared against matched random, inference-only, and mechanical controls under
+anytime-valid e-processes; and `ReportGuard` renders every reported number directly from
+verifier-sealed ledger records:
+
+```python
+import torch
+from torch import nn
+
+import arah
+from arah.claim import LedgerRecord
+from arah.eval import (
+    IdentityContract,
+    evaluate_edit_against_controls,
+    run_oracle_gate,
+)
+from arah.recipe import literal, zeros
+
+
+class DoubleFirst(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(2, 1)
+        arah.author(
+            self,
+            {
+                "proj.weight": arah.weight(literal([[2.0, 0.0]]), why="double x[0]", author="you"),
+                "proj.bias": arah.weight(zeros(), why="zero offset", author="you", shape=(1,)),
+            },
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x)
+
+
+model = DoubleFirst()
+xs = [torch.tensor([[1.0, 3.0]]), torch.tensor([[-2.5, 4.0]])]
+
+
+def ref(x: torch.Tensor) -> torch.Tensor:
+    return 2.0 * x[:, :1]
+
+
+verdict = arah.check_contract(model, IdentityContract("double_x0", reference=ref, exact=True), xs)
+gate = run_oracle_gate(model, lambda x, y: bool(torch.allclose(y, ref(x))), xs[0], seed=0)
+claim = arah.verify_contract_claim(
+    "proj doubles x[0] exactly", arah.Exactness.exact, verdict, oracle_gate=gate
+)
+assert claim.status is arah.Status.checked
+
+base = [0.50] * 32
+edited = [0.80] * 32
+ctrl = evaluate_edit_against_controls(
+    baseline_scores=base,
+    edit_scores=edited,
+    matched_control_scores={"matched_random": [0.51] * 32},
+    inference_only_scores=[0.55] * 32,
+    mechanical_edit_scores=[0.52] * 32,
+)
+assert ctrl.beats_all_controls
+
+rec = LedgerRecord.from_verified_claim(
+    "double_eval",
+    claim,
+    values={"gain": round(ctrl.mean_gain_over_baseline, 2)},
+    exposure_label="fresh-to-author",
+    artifact_digest=arah.digest(model.proj.weight.detach()),
+)
+report = arah.ReportGuard([rec]).render(
+    "Verified gain {{record:double_eval.gain}} over matched controls on fresh-to-author items.",
+    declared_claims=("double_eval",),
+)
+assert "0.3" in report.text
+```
+
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
 - **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
 - **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
@@ -252,23 +330,25 @@ with arah.donor.open(st_path, digest=sidecar["dest_sha256"], budget_bytes=BUDGET
 - **Claims follow a status ladder** taken from mathematical practice: `speculative`, `heuristic`, `checked`, `formal`, `withdrawn`. `checked` and `formal` can only be granted by verifiers, never self-declared. A file cannot grant them either: when loaded, they are downgraded to `heuristic`, with the stored evidence kept as unverified.
 - **Edit transactions and history.** Track a model against a content-addressed `.arah/` store with `track` and `with model.edit(why, author=...) as tx:`. Every commit records its parent, tree, rationale, measured gradient label (`detected`, `declared`, or `unknown`), harness record, checks and sparse high-magnitude diff alarms. Ref updates use compare-and-swap under `flock`, failed transactions roll back atomically in place, and history is inspectable via `log`, `show`, `diff`, `blame`, `checkout`, `switch`, `revert`, `verify_commit`, `fsck` and the `arah` CLI.
 - **Donor compiler (INH 7a).** Open safetensors, sharded checkpoints, torch zip archives and TorchScript archives lazily with `arah.donor.open` (never executing pickle code), pin by SHA-256, inspect descriptively with shuffled baselines (`arah.donor.inspect`), stream-convert to safetensors (`arah.donor.convert`), search per-tensor compression formats on a measured Pareto frontier with oracle and random controls (`arah.compress`), certify exact dyadic weight errors and parameter partitions (`certify`), build verified low-memory runtimes (`build_runtime`, `verify_runtime_effective`), meter forward passes and dataset exposure (`arah.with_budget`), trace reach (`arah.trace_reach`), certify training-free runs by measurement (`arah.certify_training_free`), and commit compiled artifacts into `.arah/` (`commit_compiled`).
+- **Evaluation & evidence-gated claims (EVAL + CLAIM 1–5).** Verify exact/numeric contracts behind independent, falsifiable oracle gates (`arah.check_contract`, `arah.eval.run_oracle_gate`, `arah.verify_contract_claim`); isolate practice/gate/calibration/holdout tiers with cluster-aware splits, LOFO/LOGO, and store-backed decision-only `arah.HoldoutGuard`; detect covariate shift, Kish-ESS conformal barriers, surrogate paradoxes, Goodhart bounds, and linear-smoother null $R^2$ floors (`arah.eval`); gate edits against matched random, inference-only, and mechanical controls with GRAPA/empirical-Bernstein e-processes and online e-GAI/e-LOND/e-closure controllers; refuse confounded multi-factor or self-judging comparisons (`arah.compare_arms`); bind claims to artifact/config digests and reach traces (`arah.claim`), certify exact dyadic weight gaps and $2\delta$ margins (`TwoLayerClaim`), apply e-BH family certification, track maturity with executable `AssumptionSpec` revalidation (`arah.CapabilityRegistry`), and render WSP-12-audited reports without hand-typed numbers (`arah.ReportGuard`).
 
 ## What arah does not claim
 
 - Rebuild determinism covers the weights, not forward kernels: the same weights can give different outputs on different hardware or library versions.
 - Recipes with user code or transcendental constructions are flagged as not portable.
-- The holdout guard planned for a later phase is bookkeeping, not security.
+- The holdout guard is bookkeeping, not security.
 
 ## What's next
 
-Phases 2b to 9 are planned, not built:
+Remaining phases are planned, not yet built:
 
-- edit-shape constructions and value-relative overlays;
-- contracts with independent, falsifiable oracles;
-- honest evaluation (matched controls, anytime-valid commit gates, holdout guard);
-- theorem links to Lean;
-- inheriting, selecting, transplanting and growing pretrained donor parts (INH 7b);
-- cross-model transfer that can be folded into the weights exactly.
+- Phase 2b edit-shape constructions and value-relative overlays;
+- epoch runner, located feedback, and capacity diagnosis (RUN, FB, CAP);
+- inheriting, selecting, transplanting, growing, and out-of-core dissecting donor parts (INH 7b);
+- target-aware profiling and typed architecture search (TGT, ARCH);
+- theorem links to Lean and provenance interop (CLAIM 6–7);
+- cross-model trajectory alignment and null-space weight imprinting (XFER);
+- compiled recipe sources and MCP agent harness (SRC, BENCH).
 
 The full plan, with the research behind each item, is in [`docs/roadmap.md`](docs/roadmap.md).
 
