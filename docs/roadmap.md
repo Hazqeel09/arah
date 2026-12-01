@@ -360,7 +360,7 @@ The items below make each of those failures detectable, or impossible.
 
 Each comes as a one-off script. None records which donor weights were used, why, against which controls, or whether the transplanted part still computes what it computed in the donor. The case study (lessons 1, 2, 3, 7, 10) showed which records a real donor compiler needed.
 
-**Design.** Items are split into two milestones: **7a, the donor compiler** (items 1, 2, 6, 8, 9) and **7b, selection and transplant** (items 3, 4, 5, 7, 10, 11, 12).
+**Design.** Items are split into two milestones: **7a, the donor compiler** (items 1, 2, 6, 8, 9) and **7b, selection, out-of-core dissection and cross-family synthesis** (items 3, 4, 5, 7, 10, 11, 12, 13).
 
 1. **Donor handles: lazy, pinned and bounded** (7a ✅; includes the Phase 2b lazy-import and layout items).
    - `arah.donor.open(path, digest=…, budget_bytes=…)` reads the header only and streams the content digest. It never calls `read_bytes()` on a multi-gigabyte file and never uses `torch.load(weights_only=False)`.
@@ -442,10 +442,16 @@ Each comes as a one-off script. None records which donor weights were used, why,
     - a **mandatory ground-truth-only control arm** at matched budget, because noisy teacher pseudo-labels can actively degrade global generalization relative to clean targets.
 
     A distilled model can never be presented as written.
+13. **Out-of-core partial-model dissection & cross-family mechanistic synthesis** (7b; *beyond current practice*). Enables an LLM to inspect, selectively activate small slices of, and synthesize strengths across giant heterogeneous donors (e.g. combining DeepSeek-style MLA/MoE, GLM-style dense/GQA, and Kimi-style long-context/MoE models) on consumer hardware (e.g. 8 GB VRAM GPU + 16 GB system RAM) where no full donor fits in memory:
+    - **Zero-forward static circuit & expert geometry** (`0 VRAM`, `< 512 MB RAM`): streamed virtual QK/OV and MLA latent circuit spectra (`W_Q^T W_K`, `W_O W_V`, `W_DKV`/`W_UK`/`W_UV`), MoE router cosine geometry, inter-expert principal angles, dead/redundant expert detection, and single-pass `O(mn)` Schur spectral-norm & depth-`L` residual perturbation amplification certificates (`WeightPerturb`).
+    - **Out-of-core streaming slice & sparse-MoE activation (`arah.donor.stream`)**: streams one block or `[a..b]` window at a time from mmap (`Donor.view()`) into a strictly budgeted VRAM staging buffer scheduled by TGT's exact live-buffer schedule (`one-shot-registers`), running a compact Kiefer–Wolfowitz D-optimal probe set (`ExperimentalDesign`) and caching compact boundary activations `H_l` on disk while evicting block weights back to `resident_bytes == 0`. For MoE blocks, runs the tiny router first and **pages only the triggered active expert byte-ranges off disk**, skipping 90–97% of the checkpoint while producing bit-exact activations, per-expert skill/routing maps, and single-head/single-expert causal ablations.
+    - **Cross-tokenizer anchor alignment & comparative dissection (`arah.donor.compare_donors`)**: aligns heterogeneous vocabularies via UTF-8 byte-span / semantic anchor pooling, compares layers across different architectures and widths via debiased linear CKA, canonical principal angles, and Procrustes residuals, computes marginal information gain across donors (`PortfolioBounds`), and computes the exact **multi-target Bayes-conflict floor** `C(π, P, y)` (`DistributionShift`) to distinguish complementary circuits (safe to project/graft) from conflicting skills (must be routed via an MoE gate or dedicated `ARCH.3` branch rather than averaged).
+    - **Training-free cross-family synthesis**: translates mechanistic profiles (effective rank -> MLA `d_c`, head entropy -> GQA/sliding-window split, expert co-activation -> compact MoE topology) into a novel target `ArchSpec` sized for the user's GPU (`ARCH` + `TGT`), projects aligned circuits across widths via Orthogonal Procrustes + Woodbury/PRESS LOO-auto-regularized ridge (`ground` + `FB.4` `ridge_fit`), grafts multi-donor skills sequentially into preserved activation null spaces (`FB.4` `null_space_fit`) to avoid forgetting, and verifies discrete top-k token stability via exact `2δ` argmax margin certificates (`WeightPerturb` + `CLAIM.5`).
+    - **Epistemic honesty guard**: partial-slice outputs are tagged `"static-weight-only"` or `"local-slice-activated"` (never `"end-to-end-verified"`); superiority claims require full end-to-end execution of the synthesized compact model on sealed `EVAL` tiers against matched controls.
 
 Licensing is out of scope. The project using arah owns license compliance for its donors; arah records only donor provenance (digests and sources).
 
-**Status.** 🔨 In progress. Milestone 7a (donor compiler: items 1, 2 (`inspect`), 6, 8, 9) is implemented ✅; milestone 7b (selection, transplant, growth, merges, representation grounding) is planned ⬜.
+**Status.** 🔨 In progress. Milestone 7a (donor compiler: items 1, 2 (`inspect`), 6, 8, 9) is implemented ✅; milestone 7b (selection, transplant, growth, merges, representation grounding, out-of-core partial-model dissection & cross-family synthesis) is planned ⬜.
 
 ---
 
