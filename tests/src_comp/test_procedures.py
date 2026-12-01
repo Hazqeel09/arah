@@ -246,3 +246,129 @@ def test_procedure_library_forbids_raw_weight_deltas_and_invalid_inputs() -> Non
         )
     with pytest.raises(SourceError):
         DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="bad\ud800pattern")
+
+
+def test_procedure_library_rejects_matrices_large_vectors_substrings_and_embedded_steps() -> None:
+    lib = ProcedureLibrary()
+    run = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=100))
+
+    # 1. 2D numeric matrix under benign key
+    # 2. Large numeric vector (len > 8) under benign key
+    # 3. Forbidden weight/lora/delta/tensor/grad/param_values key substrings
+    for bad_sig in (
+        {"fault_pattern": "bias", "matrix": [[0.1, 0.2], [0.3, 0.4]]},
+        {"fault_pattern": "bias", "vec": [0.1] * 1000},
+        {"fault_pattern": "bias", "lora_a": 1},
+        {"fault_pattern": "bias", "my_weights": 1},
+        {"fault_pattern": "bias", "layer_grad": 0.5},
+        {"fault_pattern": "bias", "param_values": [0.1, 0.2]},
+        {"fault_pattern": "bias", "delta_w_layer0": 0.1},
+    ):
+        with pytest.raises(SourceError) as exc1:
+            lib.mine_from_run(run, model_family="m1", diagnostic_signature=bad_sig)
+        assert exc1.value.code == "src.raw_weights_forbidden"
+
+        with pytest.raises(SourceError) as exc2:
+            lib.match(bad_sig)
+        assert exc2.value.code == "src.raw_weights_forbidden"
+
+    # 4. Embedded numeric arrays/brackets or forbidden weight keywords in edit_pipeline
+    pre = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="bias")
+    for bad_step in (
+        "apply_raw_weights:[0.1,0.2,0.3]",
+        "inject_array:[0.1,0.2,0.3]",
+        "load_state_dict",
+        "apply_lora_delta",
+        "step_0.1,0.2,0.3,0.4",
+    ):
+        with pytest.raises(SourceError) as exc_step:
+            compute_procedure_digest(pre, (bad_step,))
+        assert exc_step.value.code == "src.raw_weights_forbidden"
+
+        with pytest.raises(SourceError) as exc_proc:
+            RepairProcedure(
+                procedure_id="proc-bad",
+                name="bad",
+                precondition=pre,
+                edit_pipeline=(bad_step,),
+                preservation_checks=(),
+                source_families=(),
+                verified_families=(),
+                successes=1,
+                failures=0,
+                false_repairs=0,
+                mean_eval_cost_ratio=1.0,
+                procedure_digest="a" * 64,
+            )
+        assert exc_proc.value.code == "src.raw_weights_forbidden"
+
+
+def test_procedures_from_json_rejects_strings_non_iterables_and_forged_digest() -> None:
+    # DiagnosticPrecondition.from_json rejects str/int for capacity_verdicts
+    for bad_cv in ("abc", 123, {"a": 1}):
+        with pytest.raises(SourceError) as exc:
+            DiagnosticPrecondition.from_json(
+                {
+                    "capacity_verdicts": bad_cv,
+                    "fault_pattern": "bias",
+                    "min_causal_share": 0.0,
+                    "max_epistasis_ratio": None,
+                }
+            )
+        assert exc.value.code == "src.invalid"
+
+    # RepairProcedure.from_json rejects str/int for list fields
+    pre = DiagnosticPrecondition(capacity_verdicts=("underfitting_head",), fault_pattern="bias")
+    pipe = ("ridge_fit",)
+    valid_proc = RepairProcedure(
+        procedure_id="proc-valid",
+        name="valid_proc",
+        precondition=pre,
+        edit_pipeline=pipe,
+        preservation_checks=("matched_controls",),
+        source_families=("mlp_v1",),
+        verified_families=("mlp_v1",),
+        successes=1,
+        failures=0,
+        false_repairs=0,
+        mean_eval_cost_ratio=1.0,
+        procedure_digest=compute_procedure_digest(pre, pipe, ("matched_controls",)),
+    )
+    base_json = valid_proc.to_json()
+
+    for field, bad_val in (
+        ("edit_pipeline", "ridge_fit"),
+        ("edit_pipeline", 123),
+        ("preservation_checks", "abc"),
+        ("source_families", "mlp_v1"),
+        ("verified_families", 456),
+    ):
+        bad_json = dict(base_json)
+        bad_json[field] = bad_val
+        with pytest.raises(SourceError) as exc:
+            RepairProcedure.from_json(bad_json)
+        assert exc.value.code == "src.invalid"
+
+    # Forged / tampered procedure_digest rejected with src.digest_mismatch
+    with pytest.raises(SourceError) as exc_dig:
+        RepairProcedure(
+            procedure_id="proc-forged",
+            name="forged",
+            precondition=pre,
+            edit_pipeline=pipe,
+            preservation_checks=("matched_controls",),
+            source_families=("mlp_v1",),
+            verified_families=("mlp_v1",),
+            successes=1,
+            failures=0,
+            false_repairs=0,
+            mean_eval_cost_ratio=1.0,
+            procedure_digest="0" * 64,
+        )
+    assert exc_dig.value.code == "src.digest_mismatch"
+
+    tampered = dict(base_json)
+    tampered["edit_pipeline"] = ["null_space_fit"]
+    with pytest.raises(SourceError) as exc_tamp:
+        RepairProcedure.from_json(tampered)
+    assert exc_tamp.value.code == "src.digest_mismatch"

@@ -14,6 +14,8 @@ Off-POSIX safe: pure Python stdlib + :mod:`arah._canonical` + :mod:`arah.errors`
 from __future__ import annotations
 
 import math
+import numbers
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -36,7 +38,11 @@ _FORBIDDEN_WEIGHT_KEYS = frozenset(
     {
         "delta_w",
         "delta_weights",
+        "grad",
+        "grads",
+        "lora",
         "param_delta",
+        "param_values",
         "raw_delta",
         "raw_weights",
         "state_dict",
@@ -47,6 +53,27 @@ _FORBIDDEN_WEIGHT_KEYS = frozenset(
         "weight_tensor",
         "weights",
     }
+)
+
+_FORBIDDEN_WEIGHT_KEY_SUBSTRINGS = (
+    "weight",
+    "lora",
+    "delta_w",
+    "raw_delta",
+    "param_delta",
+    "param_value",
+    "tensor",
+    "state_dict",
+    "grad",
+    "ndarray",
+    "checkpoint",
+    "safetensor",
+)
+
+_MAX_NUMERIC_SEQ_LEN = 8
+_EMBEDDED_NUM_LIST_RE = re.compile(
+    r"(?:[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*,\s*){2,}"
+    r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 )
 
 
@@ -137,8 +164,56 @@ def _check_str_tuple(
     return tuple(items)
 
 
-def _reject_raw_weights(obj: Any, path: str, seen: frozenset[int] = frozenset()) -> None:
-    """Enforce the model-agnostic invariant: reject raw weight deltas, tensors, or ndarrays."""
+def _is_real_number(value: object) -> bool:
+    return (
+        isinstance(value, numbers.Real)
+        and not isinstance(value, bool)
+        and type(value).__name__ != "bool_"
+    )
+
+
+def _key_is_forbidden_weight(key: str) -> bool:
+    low = key.strip().lower()
+    if low in _FORBIDDEN_WEIGHT_KEYS:
+        return True
+    return any(sub in low for sub in _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS)
+
+
+def _validate_edit_step(step: str, path: str) -> None:
+    low = step.lower()
+    if low in _FORBIDDEN_WEIGHT_KEYS or any(sub in low for sub in _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS):
+        raise SourceError(
+            f"edit_pipeline step {step!r} references raw weights/tensors, which is forbidden",
+            code="src.raw_weights_forbidden",
+            path=path,
+        )
+    if any(ch in step for ch in ("[", "]", "{", "}")) or _EMBEDDED_NUM_LIST_RE.search(step):
+        raise SourceError(
+            f"edit_pipeline step {step!r} contains embedded numeric array/object payload, "
+            "which is forbidden",
+            code="src.raw_weights_forbidden",
+            path=path,
+        )
+
+
+def _require_json_list_or_tuple(value: object, name: str) -> tuple[Any, ...]:
+    if not isinstance(value, list | tuple):
+        raise SourceError(
+            f"{name} must be a list or tuple, got {type(value).__name__}",
+            code="src.invalid",
+        )
+    return tuple(value)
+
+
+def _reject_raw_weights(
+    obj: Any,
+    path: str,
+    seen: frozenset[int] = frozenset(),
+    *,
+    _in_sequence: bool = False,
+) -> None:
+    """Enforce the model-agnostic invariant: reject raw weight deltas, tensors, matrices,
+    large numeric vectors, or embedded payloads."""
     cls_mod = type(obj).__module__
     cls_name = type(obj).__name__
     if (cls_mod.startswith("torch") and cls_name in ("Tensor", "Parameter")) or (
@@ -168,20 +243,35 @@ def _reject_raw_weights(obj: Any, path: str, seen: frozenset[int] = frozenset())
                     path=path,
                 )
             _check_utf8_str(k, f"{path} key")
-            if k.strip().lower() in _FORBIDDEN_WEIGHT_KEYS:
+            if _key_is_forbidden_weight(k):
                 raise SourceError(
                     f"forbidden raw-weight key {k!r} at {path}; ProcedureLibrary stores only "
                     "model-agnostic diagnostic/edit procedures, never raw weight deltas",
                     code="src.raw_weights_forbidden",
                     path=f"{path}[{k!r}]",
                 )
-            _reject_raw_weights(v, f"{path}[{k!r}]", inner)
+            _reject_raw_weights(v, f"{path}[{k!r}]", inner, _in_sequence=False)
     elif isinstance(obj, Sequence) and not isinstance(obj, str):
         if id(obj) in seen:
             raise SourceError(f"cyclic structure at {path}", code="src.invalid", path=path)
         inner = seen | {id(obj)}
+        n_nums = sum(1 for item in obj if _is_real_number(item))
+        if _in_sequence and n_nums > 0:
+            raise SourceError(
+                f"2D+ numeric matrix/array at {path} is forbidden in ProcedureLibrary; "
+                "store only model-agnostic symbolic procedures",
+                code="src.raw_weights_forbidden",
+                path=path,
+            )
+        if n_nums > _MAX_NUMERIC_SEQ_LEN:
+            raise SourceError(
+                f"numeric vector of length {n_nums} (> {_MAX_NUMERIC_SEQ_LEN}) at {path} is "
+                "forbidden in ProcedureLibrary; store only model-agnostic symbolic procedures",
+                code="src.raw_weights_forbidden",
+                path=path,
+            )
         for i, item in enumerate(obj):
-            _reject_raw_weights(item, f"{path}[{i}]", inner)
+            _reject_raw_weights(item, f"{path}[{i}]", inner, _in_sequence=True)
 
 
 def _spec_merge_key(precondition: DiagnosticPrecondition, edit_pipeline: tuple[str, ...]) -> str:
@@ -205,6 +295,8 @@ def compute_procedure_digest(
             code="src.invalid",
         )
     pipe = _check_str_tuple(edit_pipeline, "edit_pipeline", allow_empty=False)
+    for idx, step in enumerate(pipe):
+        _validate_edit_step(step, f"edit_pipeline[{idx}]")
     checks = _check_str_tuple(
         preservation_checks,
         "preservation_checks",
@@ -332,7 +424,9 @@ class DiagnosticPrecondition:
                 code="src.invalid",
             )
         return cls(
-            capacity_verdicts=tuple(data["capacity_verdicts"]),
+            capacity_verdicts=_require_json_list_or_tuple(
+                data["capacity_verdicts"], "DiagnosticPrecondition.capacity_verdicts"
+            ),
             fault_pattern=data["fault_pattern"],
             min_causal_share=data["min_causal_share"],
             max_epistasis_ratio=data["max_epistasis_ratio"],
@@ -370,12 +464,8 @@ class RepairProcedure:
         pipe = _check_str_tuple(
             self.edit_pipeline, "RepairProcedure.edit_pipeline", allow_empty=False
         )
-        for step in pipe:
-            if step.lower() in _FORBIDDEN_WEIGHT_KEYS:
-                raise SourceError(
-                    f"edit_pipeline step {step!r} references raw weights, which is forbidden",
-                    code="src.raw_weights_forbidden",
-                )
+        for idx, step in enumerate(pipe):
+            _validate_edit_step(step, f"RepairProcedure.edit_pipeline[{idx}]")
         checks = _check_str_tuple(
             self.preservation_checks,
             "RepairProcedure.preservation_checks",
@@ -414,6 +504,12 @@ class RepairProcedure:
             raise SourceError(
                 f"RepairProcedure.procedure_digest must be 64 lowercase hex chars, got {dig!r}",
                 code="src.invalid",
+            )
+        expected_digest = compute_procedure_digest(self.precondition, pipe, checks)
+        if dig != expected_digest:
+            raise SourceError(
+                f"RepairProcedure.procedure_digest mismatch: expected {expected_digest}, got {dig}",
+                code="src.digest_mismatch",
             )
 
         object.__setattr__(self, "procedure_id", pid)
@@ -496,10 +592,18 @@ class RepairProcedure:
             procedure_id=data["procedure_id"],
             name=data["name"],
             precondition=DiagnosticPrecondition.from_json(data["precondition"]),
-            edit_pipeline=tuple(data["edit_pipeline"]),
-            preservation_checks=tuple(data["preservation_checks"]),
-            source_families=tuple(data["source_families"]),
-            verified_families=tuple(data["verified_families"]),
+            edit_pipeline=_require_json_list_or_tuple(
+                data["edit_pipeline"], "RepairProcedure.edit_pipeline"
+            ),
+            preservation_checks=_require_json_list_or_tuple(
+                data["preservation_checks"], "RepairProcedure.preservation_checks"
+            ),
+            source_families=_require_json_list_or_tuple(
+                data["source_families"], "RepairProcedure.source_families"
+            ),
+            verified_families=_require_json_list_or_tuple(
+                data["verified_families"], "RepairProcedure.verified_families"
+            ),
             successes=data["successes"],
             failures=data["failures"],
             false_repairs=data["false_repairs"],

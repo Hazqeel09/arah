@@ -7,6 +7,8 @@ import subprocess
 import sys
 from typing import Any
 
+import pytest
+
 from arah.claim.report import LedgerRecord, ReportGuard
 from arah.claims import Status
 from arah.errors import ForwardBudgetError, SourceError
@@ -524,3 +526,181 @@ def test_src_comp_off_posix_and_lazy_import_isolation() -> None:
                 for root in forbidden_roots:
                     assert mod != root, f"{filename} eagerly imports from {mod}"
                     assert not mod.startswith(f"{root}."), f"{filename} eagerly imports from {mod}"
+
+
+def test_mcp_server_hardening_against_non_arah_crashes_and_huge_id() -> None:
+    server = ArahMCPServer()
+
+    # 1. 10**400 for a "number" schema parameter must return -32602 (never OverflowError)
+    ovf_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "arah_surrogate_paradox_check",
+                "arguments": {"rho_ts": 10**400, "rho_sy": 0.5},
+            },
+        }
+    )
+    assert ovf_resp["error"]["code"] == -32602
+    assert ovf_resp["error"]["data"]["code"] == "src.mcp_type_error"
+
+    # 2. Depth-1500 nested JSON structure must return -32600 (never RecursionError)
+    nested: Any = 1
+    for _ in range(1500):
+        nested = [nested]
+    deep_resp = server.handle_request(
+        {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"deep": nested}}
+    )
+    assert deep_resp["error"]["code"] == -32600
+
+    # 3. Malformed edit_family_rankings in arah_build_epoch_brief returns clean JSON-RPC error
+    for bad_rankings in (
+        [123],
+        [["only_one"]],
+        [["too", 1.0, "many"]],
+        [[123, 0.5]],
+        [["fam", "not_a_number"]],
+        [["fam", True]],
+        [["fam", 10**400]],
+    ):
+        rk_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "arah_build_epoch_brief",
+                    "arguments": {"epoch": 1, "edit_family_rankings": bad_rankings},
+                },
+            }
+        )
+        assert "error" in rk_resp
+        assert rk_resp["error"]["code"] in (-32602, -32002)
+
+    # 4 & 5. Unexpected tool exceptions (RuntimeError, ZeroDivisionError) -> clean -32603
+    def _crash_tool(args: Any) -> dict[str, Any]:
+        if args["kind"] == "div0":
+            return {"v": 1 / 0}
+        raise RuntimeError("unexpected boom")
+
+    server.register_tool(
+        "crash_tool",
+        "Tool that triggers unexpected exceptions.",
+        {
+            "type": "object",
+            "properties": {"kind": {"type": "string"}},
+            "required": ["kind"],
+        },
+        _crash_tool,
+    )
+    for kind in ("runtime", "div0"):
+        c_resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "crash_tool", "arguments": {"kind": kind}},
+            }
+        )
+        assert c_resp["error"]["code"] == -32603
+        assert c_resp["error"]["data"]["code"] == "src.mcp_internal_error"
+        assert json.dumps(c_resp, allow_nan=False)
+
+    # MEDIUM 16: Huge integer id (10**5000) falls back to id=None so json.dumps succeeds
+    huge_id_resp = server.handle_request({"jsonrpc": "2.0", "id": 10**5000, "method": "initialize"})
+    assert huge_id_resp["id"] is None
+    assert huge_id_resp["error"]["code"] == -32600
+    assert json.dumps(huge_id_resp, allow_nan=False)
+
+
+def test_mcp_server_register_tool_duplicates_schema_strictness_init_and_enum() -> None:
+    # LOW 17: Invalid authoring_run and report_guard types rejected in __init__
+    with pytest.raises(SourceError) as exc_ar:
+        ArahMCPServer(authoring_run="not_a_run")  # type: ignore[arg-type]
+    assert exc_ar.value.code == "src.invalid"
+
+    with pytest.raises(SourceError) as exc_rg:
+        ArahMCPServer(report_guard=123)  # type: ignore[arg-type]
+    assert exc_rg.value.code == "src.invalid"
+
+    server = ArahMCPServer()
+
+    # HIGH 15: Duplicate tool registration (including built-in names) rejected unless overwrite=True
+    with pytest.raises(SourceError) as exc_dup:
+        server.register_tool(
+            "arah_ridge_fit",
+            "Attempt to hijack built-in tool",
+            {"type": "object", "properties": {}},
+            lambda _a: {"hijacked": True},
+        )
+    assert exc_dup.value.code == "src.conflict"
+
+    # Explicit overwrite=True is allowed
+    server.register_tool(
+        "custom_tool",
+        "First registration",
+        {"type": "object", "properties": {"v": {"type": "integer"}}},
+        lambda a: {"v": a.get("v", 0)},
+    )
+    with pytest.raises(SourceError) as exc_dup2:
+        server.register_tool(
+            "custom_tool",
+            "Duplicate registration",
+            {"type": "object", "properties": {}},
+            lambda _a: {},
+        )
+    assert exc_dup2.value.code == "src.conflict"
+    server.register_tool(
+        "custom_tool",
+        "Explicit overwrite",
+        {"type": "object", "properties": {"v": {"type": "integer"}}},
+        lambda a: {"v": a.get("v", 1)},
+        overwrite=True,
+    )
+
+    # HIGH 15: additionalProperties=True conflicts with allow_unknown_params=False
+    with pytest.raises(SourceError) as exc_ap:
+        server.register_tool(
+            "bypass_attempt",
+            "Try to bypass allow_unknown_params=False",
+            {"type": "object", "properties": {}, "additionalProperties": True},
+            lambda _a: {},
+            allow_unknown_params=False,
+        )
+    assert exc_ap.value.code == "src.invalid"
+
+    # LOW 18: Type-aware enum check rejects bool (True/False) for integer enum [0, 1]
+    server.register_tool(
+        "enum_tool",
+        "Integer enum tool",
+        {
+            "type": "object",
+            "properties": {"flag": {"enum": [0, 1]}},
+            "required": ["flag"],
+        },
+        lambda a: {"flag": a["flag"]},
+    )
+    for good_val in (0, 1):
+        ok = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": f"ok-{good_val}",
+                "method": "tools/call",
+                "params": {"name": "enum_tool", "arguments": {"flag": good_val}},
+            }
+        )
+        assert ok["result"]["structuredContent"] == {"flag": good_val}
+
+    for bad_bool in (True, False):
+        bad = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": f"bad-{bad_bool}",
+                "method": "tools/call",
+                "params": {"name": "enum_tool", "arguments": {"flag": bad_bool}},
+            }
+        )
+        assert bad["error"]["code"] == -32602
+        assert bad["error"]["data"]["code"] == "src.mcp_invalid_params"

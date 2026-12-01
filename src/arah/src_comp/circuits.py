@@ -43,6 +43,7 @@ from arah.eval.contracts import (
     check_contract,
 )
 from arah.recipe._crtrig import cr_cos_sin_turns
+from arah.recipe.base import Neg
 from arah.recipe.base import to_json as construction_to_json
 from arah.recipe.composite import dft
 from arah.recipe.elementary import literal
@@ -264,29 +265,70 @@ class SE3FrameCircuit(nn.Module):
         w2 = a2.to(work_dtype)
 
         v1 = w1 - w0
-        n1 = torch.linalg.vector_norm(v1, ord=2, dim=-1, keepdim=True)
-        if bool((n1 <= self._eps).any().item()):
+        v2 = w2 - w0
+        if not bool(torch.isfinite(v1).all().item()) or not bool(torch.isfinite(v2).all().item()):
             raise SourceError(
-                "degenerate 3D anchors: p0 and p1 are coincident (||p1 - p0|| <= eps)",
+                "anchor differences overflowed to non-finite values",
+                code="src.nonfinite",
+            )
+
+        anchor_scale1 = torch.maximum(
+            w0.abs().amax(dim=-1, keepdim=True),
+            w1.abs().amax(dim=-1, keepdim=True),
+        )
+        scale1 = v1.abs().amax(dim=-1, keepdim=True)
+        if bool(((scale1 <= 0.0) | (scale1 <= self._eps * anchor_scale1)).any().item()):
+            raise SourceError(
+                "degenerate 3D anchors: p0 and p1 are coincident (||p1 - p0|| <= eps * scale)",
                 code="src.degenerate_frame",
                 hint="provide three distinct, non-collinear 3D anchor points",
             )
-        e1 = v1 / n1
+        v1_scaled = v1 / scale1
+        n1_scaled = torch.linalg.vector_norm(v1_scaled, ord=2, dim=-1, keepdim=True)
+        e1 = v1_scaled / n1_scaled
 
-        v2 = w2 - w0
-        proj = torch.sum(v2 * e1, dim=-1, keepdim=True)
-        u2 = v2 - proj * e1
-        n2 = torch.linalg.vector_norm(u2, ord=2, dim=-1, keepdim=True)
-        if bool((n2 <= self._eps).any().item()):
+        anchor_scale2 = torch.maximum(
+            w0.abs().amax(dim=-1, keepdim=True),
+            w2.abs().amax(dim=-1, keepdim=True),
+        )
+        scale2 = v2.abs().amax(dim=-1, keepdim=True)
+        if bool(((scale2 <= 0.0) | (scale2 <= self._eps * anchor_scale2)).any().item()):
             raise SourceError(
-                "degenerate 3D anchors: p0, p1, p2 are collinear (||u2|| <= eps)",
+                "degenerate 3D anchors: p0 and p2 are coincident (||p2 - p0|| <= eps * scale)",
+                code="src.degenerate_frame",
+                hint="provide three distinct, non-collinear 3D anchor points",
+            )
+        v2_scaled = v2 / scale2
+        n2_scaled = torch.linalg.vector_norm(v2_scaled, ord=2, dim=-1, keepdim=True)
+        v2_unit = v2_scaled / n2_scaled
+
+        proj = torch.sum(v2_unit * e1, dim=-1, keepdim=True)
+        u2 = v2_unit - proj * e1
+        u2_scale = u2.abs().amax(dim=-1, keepdim=True)
+        if bool((u2_scale <= 0.0).any().item()):
+            raise SourceError(
+                "degenerate 3D anchors: p0, p1, p2 are collinear (|sin(theta)| <= eps)",
                 code="src.degenerate_frame",
                 hint="provide three non-collinear 3D anchor points spanning a 2D plane",
             )
-        e2 = u2 / n2
+        u2_scaled = u2 / u2_scale
+        u2_norm_scaled = torch.linalg.vector_norm(u2_scaled, ord=2, dim=-1, keepdim=True)
+        sin_theta = u2_scale * u2_norm_scaled
+        if bool((sin_theta <= self._eps).any().item()):
+            raise SourceError(
+                "degenerate 3D anchors: p0, p1, p2 are collinear (|sin(theta)| <= eps)",
+                code="src.degenerate_frame",
+                hint="provide three non-collinear 3D anchor points spanning a 2D plane",
+            )
+        e2 = u2_scaled / u2_norm_scaled
         e3 = torch.linalg.cross(e1, e2, dim=-1)
 
         r_mat = torch.stack((e1, e2, e3), dim=-1)
+        if not bool(torch.isfinite(r_mat).all().item()):
+            raise SourceError(
+                "SE(3) frame construction produced non-finite rotation matrix",
+                code="src.nonfinite",
+            )
         return r_mat.to(out_dtype), a0
 
     def _align_frame_for_points(
@@ -712,6 +754,35 @@ class POCSProjectionLayer(nn.Module):
                 )
         return xt
 
+    @staticmethod
+    def _safe_diff_dist_unit(
+        diff: torch.Tensor,
+        eps: float,
+        degenerate_msg: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not bool(torch.isfinite(diff).all().item()):
+            raise SourceError(
+                "pairwise coordinate difference overflowed to non-finite values",
+                code="src.nonfinite",
+            )
+        scale = diff.abs().amax(dim=-1, keepdim=True)
+        if bool((scale <= 0.0).any().item()):
+            raise SourceError(degenerate_msg, code="src.degenerate_coords")
+        diff_scaled = diff / scale
+        norm_scaled = torch.linalg.vector_norm(diff_scaled, ord=2, dim=-1, keepdim=True)
+        unit = diff_scaled / norm_scaled
+        dist = scale * norm_scaled
+        if not bool(torch.isfinite(dist).all().item()) or not bool(
+            torch.isfinite(unit).all().item()
+        ):
+            raise SourceError(
+                "pairwise distance computation overflowed to non-finite values",
+                code="src.nonfinite",
+            )
+        if bool((dist <= eps).any().item()):
+            raise SourceError(degenerate_msg, code="src.degenerate_coords")
+        return dist, unit
+
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         """Project ``coords`` of shape ``(..., N, D)`` onto clearance and rigid-distance sets."""
         xt = self._validate_coords(coords)
@@ -727,54 +798,101 @@ class POCSProjectionLayer(nn.Module):
                 disp = torch.zeros_like(x)
                 for i, j in clr_pairs:
                     diff = x[..., j, :] - x[..., i, :]
-                    dist = torch.linalg.vector_norm(diff, ord=2, dim=-1, keepdim=True)
-                    if bool((dist <= self._eps).any().item()):
-                        raise SourceError(
-                            f"coincident points at clearance pair ({i}, {j}) (dist <= eps)",
-                            code="src.degenerate_coords",
-                        )
+                    dist, unit = self._safe_diff_dist_unit(
+                        diff,
+                        self._eps,
+                        f"coincident points at clearance pair ({i}, {j}) (dist <= eps)",
+                    )
                     deficit = torch.clamp(self._min_clearance - dist, min=0.0)
-                    push = 0.5 * deficit * (diff / dist)
+                    push = 0.5 * deficit * unit
                     disp[..., i, :] = disp[..., i, :] - push
                     disp[..., j, :] = disp[..., j, :] + push
-                disp_norm = torch.linalg.vector_norm(disp, ord=2, dim=-1, keepdim=True)
+                if not bool(torch.isfinite(disp).all().item()):
+                    raise SourceError(
+                        "clearance displacement overflowed to non-finite values",
+                        code="src.nonfinite",
+                    )
+                disp_scale = disp.abs().amax(dim=-1, keepdim=True)
+                disp_safe = torch.where(disp_scale > 0.0, disp_scale, torch.ones_like(disp_scale))
+                disp_norm = disp_scale * torch.linalg.vector_norm(
+                    disp / disp_safe, ord=2, dim=-1, keepdim=True
+                )
+                if not bool(torch.isfinite(disp_norm).all().item()):
+                    raise SourceError(
+                        "clearance displacement norm overflowed to non-finite values",
+                        code="src.nonfinite",
+                    )
                 scale = torch.where(
                     disp_norm > self._max_clearance_step,
                     self._max_clearance_step / torch.clamp(disp_norm, min=self._eps),
                     torch.ones_like(disp_norm),
                 )
                 x = x + disp * scale
+                if not bool(torch.isfinite(x).all().item()):
+                    raise SourceError(
+                        "POCS clearance step produced non-finite coordinates",
+                        code="src.nonfinite",
+                    )
 
             # Sub-step B: inner exact rigid pairwise-distance projections (runs last!)
             if self._distance_constraints:
                 for _inner in range(self._inner_rigid_iters):
                     for i, j, target_dist in self._distance_constraints:
                         diff = x[..., j, :] - x[..., i, :]
-                        dist = torch.linalg.vector_norm(diff, ord=2, dim=-1, keepdim=True)
-                        if bool((dist <= self._eps).any().item()):
-                            raise SourceError(
-                                f"coincident points at distance constraint ({i}, {j}) "
-                                "(dist <= eps)",
-                                code="src.degenerate_coords",
-                            )
-                        corr = 0.5 * (dist - target_dist) * (diff / dist)
+                        dist, unit = self._safe_diff_dist_unit(
+                            diff,
+                            self._eps,
+                            f"coincident points at distance constraint ({i}, {j}) (dist <= eps)",
+                        )
+                        corr = 0.5 * (dist - target_dist) * unit
                         x[..., i, :] = x[..., i, :] + corr
                         x[..., j, :] = x[..., j, :] - corr
+                        if not bool(torch.isfinite(x).all().item()):
+                            raise SourceError(
+                                "POCS rigid-distance step produced non-finite coordinates",
+                                code="src.nonfinite",
+                            )
 
-        return x.to(xt.dtype)
+        out = x.to(xt.dtype)
+        if not bool(torch.isfinite(out).all().item()):
+            raise SourceError(
+                "POCS projection overflowed output dtype to non-finite values",
+                code="src.nonfinite",
+            )
+        return out
 
     def constraint_violations(self, coords: torch.Tensor) -> dict[str, float]:
         """Measure maximum rigid-distance error and clearance violation on ``coords``."""
         xt = self._validate_coords(coords).detach().to(torch.float64)
+
+        def _safe_dist(diff: torch.Tensor) -> torch.Tensor:
+            if not bool(torch.isfinite(diff).all().item()):
+                raise SourceError(
+                    "pairwise coordinate difference overflowed to non-finite values",
+                    code="src.nonfinite",
+                )
+            sc = diff.abs().amax(dim=-1, keepdim=True)
+            sc_safe = torch.where(sc > 0.0, sc, torch.ones_like(sc))
+            norm_s: torch.Tensor = torch.linalg.vector_norm(
+                diff / sc_safe, ord=2, dim=-1, keepdim=True
+            )
+            d: torch.Tensor = (sc * norm_s).squeeze(-1)
+            if not bool(torch.isfinite(d).all().item()):
+                raise SourceError(
+                    "pairwise distance overflowed to non-finite values",
+                    code="src.nonfinite",
+                )
+            return d
+
         max_dist_err = 0.0
         for i, j, target in self._distance_constraints:
-            d = torch.linalg.vector_norm(xt[..., j, :] - xt[..., i, :], ord=2, dim=-1)
+            d = _safe_dist(xt[..., j, :] - xt[..., i, :])
             err = float((d - target).abs().max().item())
             max_dist_err = max(max_dist_err, err)
         max_clr_viol = 0.0
         if self._min_clearance is not None:
             for i, j in self._active_clearance_pairs(int(xt.shape[-2])):
-                d = torch.linalg.vector_norm(xt[..., j, :] - xt[..., i, :], ord=2, dim=-1)
+                d = _safe_dist(xt[..., j, :] - xt[..., i, :])
                 viol = float(torch.clamp(self._min_clearance - d, min=0.0).max().item())
                 max_clr_viol = max(max_clr_viol, viol)
         return {
@@ -959,8 +1077,8 @@ class FourierModAddCircuit(nn.Module):
         )
         imag_recipe = Recipe(
             spec=spec_mat,
-            base=dft(p, "imag", "backward"),
-            why=f"Exact DFT sine basis for mod-{p} Fourier addition circuit",
+            base=Neg(dft(p, "imag", "backward")),
+            why=f"Exact DFT sine basis (+sin(2*pi*j*k/p)) for mod-{p} Fourier addition circuit",
             author="arah.src_comp",
         )
         return {
@@ -1396,6 +1514,198 @@ class FiniteStateTransitionCircuit(nn.Module):
         }
 
 
+def _validate_ir_params(
+    kind: IRKind,
+    params: Mapping[str, Any],
+    round_trip_exact: bool,
+) -> dict[str, Any]:
+    """Strictly validate typed schema, bounds, UTF-8 keys, and finiteness of IR ``params``."""
+    clean_keys: dict[str, Any] = {}
+    for k, v in params.items():
+        k_str = _check_utf8_str(k, "SymbolicProgramIR.params key")
+        clean_keys[k_str] = v
+
+    if "round_trip_exact" in clean_keys:
+        rt_param = clean_keys["round_trip_exact"]
+        if type(rt_param) is not bool:
+            raise SourceError(
+                "SymbolicProgramIR.params['round_trip_exact'] must be a bool",
+                code="src.invalid",
+            )
+        if rt_param is not round_trip_exact:
+            raise SourceError(
+                "SymbolicProgramIR.params['round_trip_exact'] conflicts with "
+                "SymbolicProgramIR.round_trip_exact",
+                code="src.invalid",
+            )
+
+    if kind == "mod_add_fourier":
+        allowed = {"modulus_p", "active_freqs", "round_trip_exact"}
+        required = {"modulus_p", "active_freqs"}
+        unknown = sorted(set(clean_keys) - allowed)
+        missing = sorted(required - set(clean_keys))
+        if unknown or missing:
+            raise SourceError(
+                f"SymbolicProgramIR(kind='mod_add_fourier') invalid params keys: "
+                f"missing={missing}, unknown={unknown}",
+                code="src.invalid",
+            )
+        p = _check_int(
+            clean_keys["modulus_p"], "SymbolicProgramIR.params['modulus_p']", min_value=2
+        )
+        raw_freqs = clean_keys["active_freqs"]
+        if (
+            isinstance(raw_freqs, str | bytes)
+            or not isinstance(raw_freqs, list | tuple)
+            or len(raw_freqs) == 0
+        ):
+            raise SourceError(
+                "SymbolicProgramIR.params['active_freqs'] must be a non-empty sequence of ints",
+                code="src.invalid",
+            )
+        freqs = [
+            _check_int(
+                f,
+                f"SymbolicProgramIR.params['active_freqs'][{idx}]",
+                min_value=1,
+                max_value=p - 1,
+            )
+            for idx, f in enumerate(raw_freqs)
+        ]
+        if len(set(freqs)) != len(freqs):
+            raise SourceError(
+                "SymbolicProgramIR.params['active_freqs'] must not contain duplicates",
+                code="src.invalid",
+            )
+        out: dict[str, Any] = {"active_freqs": freqs, "modulus_p": p}
+        if "round_trip_exact" in clean_keys:
+            out["round_trip_exact"] = round_trip_exact
+        return out
+
+    if kind == "linear_threshold":
+        allowed = {"weights", "bias", "in_features", "round_trip_exact"}
+        required = {"weights", "bias", "in_features"}
+        unknown = sorted(set(clean_keys) - allowed)
+        missing = sorted(required - set(clean_keys))
+        if unknown or missing:
+            raise SourceError(
+                f"SymbolicProgramIR(kind='linear_threshold') invalid params keys: "
+                f"missing={missing}, unknown={unknown}",
+                code="src.invalid",
+            )
+        raw_w = clean_keys["weights"]
+        if isinstance(raw_w, str | bytes) or not isinstance(raw_w, list | tuple) or len(raw_w) == 0:
+            raise SourceError(
+                "SymbolicProgramIR.params['weights'] must be a non-empty sequence of finite floats",
+                code="src.invalid",
+            )
+        weights = [
+            _check_finite_float(v, f"SymbolicProgramIR.params['weights'][{idx}]")
+            for idx, v in enumerate(raw_w)
+        ]
+        bias = _check_finite_float(clean_keys["bias"], "SymbolicProgramIR.params['bias']")
+        in_features = _check_int(
+            clean_keys["in_features"], "SymbolicProgramIR.params['in_features']", min_value=1
+        )
+        if in_features != len(weights):
+            raise SourceError(
+                f"SymbolicProgramIR.params['in_features'] ({in_features}) must match "
+                f"len(weights) ({len(weights)})",
+                code="src.invalid",
+            )
+        out = {"bias": bias, "in_features": in_features, "weights": weights}
+        if "round_trip_exact" in clean_keys:
+            out["round_trip_exact"] = round_trip_exact
+        return out
+
+    # finite_state_transition
+    allowed = {
+        "transitions",
+        "state_outputs",
+        "initial_state",
+        "n_states",
+        "n_symbols",
+        "round_trip_exact",
+    }
+    required = {"transitions", "state_outputs", "initial_state", "n_states", "n_symbols"}
+    unknown = sorted(set(clean_keys) - allowed)
+    missing = sorted(required - set(clean_keys))
+    if unknown or missing:
+        raise SourceError(
+            f"SymbolicProgramIR(kind='finite_state_transition') invalid params keys: "
+            f"missing={missing}, unknown={unknown}",
+            code="src.invalid",
+        )
+    n_states = _check_int(
+        clean_keys["n_states"], "SymbolicProgramIR.params['n_states']", min_value=1
+    )
+    n_symbols = _check_int(
+        clean_keys["n_symbols"], "SymbolicProgramIR.params['n_symbols']", min_value=1
+    )
+    init_state = _check_int(
+        clean_keys["initial_state"],
+        "SymbolicProgramIR.params['initial_state']",
+        min_value=0,
+        max_value=n_states - 1,
+    )
+    raw_trans = clean_keys["transitions"]
+    if (
+        isinstance(raw_trans, str | bytes)
+        or not isinstance(raw_trans, list | tuple)
+        or len(raw_trans) != n_states
+    ):
+        raise SourceError(
+            f"SymbolicProgramIR.params['transitions'] must be a sequence of {n_states} rows",
+            code="src.invalid",
+        )
+    transitions: list[list[int]] = []
+    for s_idx, row in enumerate(raw_trans):
+        if (
+            isinstance(row, str | bytes)
+            or not isinstance(row, list | tuple)
+            or len(row) != n_symbols
+        ):
+            raise SourceError(
+                f"SymbolicProgramIR.params['transitions'][{s_idx}] must have length {n_symbols}",
+                code="src.invalid",
+            )
+        transitions.append(
+            [
+                _check_int(
+                    nxt,
+                    f"SymbolicProgramIR.params['transitions'][{s_idx}][{sym}]",
+                    min_value=0,
+                    max_value=n_states - 1,
+                )
+                for sym, nxt in enumerate(row)
+            ]
+        )
+    raw_outs = clean_keys["state_outputs"]
+    if (
+        isinstance(raw_outs, str | bytes)
+        or not isinstance(raw_outs, list | tuple)
+        or len(raw_outs) != n_states
+    ):
+        raise SourceError(
+            f"SymbolicProgramIR.params['state_outputs'] must be a sequence of {n_states} ints",
+            code="src.invalid",
+        )
+    state_outputs = [
+        _check_int(v, f"SymbolicProgramIR.params['state_outputs'][{idx}]", min_value=0)
+        for idx, v in enumerate(raw_outs)
+    ]
+    out = {
+        "initial_state": init_state,
+        "n_states": n_states,
+        "n_symbols": n_symbols,
+        "state_outputs": state_outputs,
+        "transitions": transitions,
+    }
+    if "round_trip_exact" in clean_keys:
+        out["round_trip_exact"] = round_trip_exact
+    return out
+
+
 @dataclass(frozen=True)
 class SymbolicProgramIR:
     """Recovered canonical symbolic intermediate representation for inverse compilation."""
@@ -1408,6 +1718,7 @@ class SymbolicProgramIR:
     table_bits: int
     compression_ratio: float
     ir_digest: str
+    round_trip_exact: bool = True
 
     def __post_init__(self) -> None:
         if self.kind not in _VALID_IR_KINDS:
@@ -1418,6 +1729,12 @@ class SymbolicProgramIR:
             )
         if not isinstance(self.params, Mapping):
             raise SourceError("SymbolicProgramIR.params must be a mapping", code="src.invalid")
+        if type(self.round_trip_exact) is not bool:
+            raise SourceError(
+                "SymbolicProgramIR.round_trip_exact must be a bool",
+                code="src.invalid",
+            )
+        validated_params = _validate_ir_params(self.kind, self.params, self.round_trip_exact)
         _check_utf8_str(self.expression, "SymbolicProgramIR.expression")
         _check_int(self.input_domain_size, "SymbolicProgramIR.input_domain_size", min_value=1)
         _check_int(
@@ -1433,7 +1750,7 @@ class SymbolicProgramIR:
             strict_min=True,
         )
         _check_utf8_str(self.ir_digest, "SymbolicProgramIR.ir_digest")
-        object.__setattr__(self, "params", _freeze_json(self.params))
+        object.__setattr__(self, "params", _freeze_json(validated_params))
         object.__setattr__(self, "compression_ratio", cr)
 
     @property
@@ -1451,6 +1768,7 @@ class SymbolicProgramIR:
             "kind": self.kind,
             "params": _thaw_json(self.params),
             "program_description_bits": self.program_description_bits,
+            "round_trip_exact": self.round_trip_exact,
             "table_bits": self.table_bits,
         }
 
@@ -1486,51 +1804,84 @@ class InverseCompileResult:
         }
 
 
-def _eval_binary_label(donor: Callable[[Any], Any], x_vec: np.ndarray) -> int:
+def _extract_binary_raw(donor: Callable[[Any], Any], x_vec: np.ndarray) -> tuple[str, float | int]:
+    """Evaluate donor on ``x_vec`` and return ``('float', scalar_float)`` or ``('label', 0|1)``."""
     with torch.no_grad():
         try:
             out = donor(torch.from_numpy(x_vec.copy()))
+        except ArahError:
+            raise
         except Exception:
             out = donor(x_vec.tolist())
     if isinstance(out, torch.Tensor):
         t = out.detach().cpu()
-        if t.numel() == 1:
-            v = float(t.reshape(()).item())
-            return (
-                1
-                if v > 0.5
-                else (1 if (v >= 0.0 and t.is_floating_point() and v != 0.0) else int(v >= 0.5))
+        if t.is_complex():
+            raise SourceError(
+                f"linear_threshold donor returned complex tensor dtype={t.dtype}",
+                code="src.invalid",
             )
-        if t.ndim >= 1 and t.shape[-1] == 2:
-            return int(t.argmax(dim=-1).reshape(-1)[0].item())
+        if t.is_floating_point() and not bool(torch.isfinite(t).all().item()):
+            raise SourceError(
+                "linear_threshold donor returned non-finite tensor output",
+                code="src.nonfinite",
+            )
+        if t.numel() == 1:
+            if t.dtype == torch.bool:
+                return ("label", 1 if bool(t.reshape(()).item()) else 0)
+            if t.is_floating_point():
+                fv = float(t.reshape(()).item())
+                if not math.isfinite(fv):
+                    raise SourceError(
+                        "linear_threshold donor returned non-finite output",
+                        code="src.nonfinite",
+                    )
+                return ("float", fv)
+            return ("label", 1 if int(t.reshape(()).item()) > 0 else 0)
+        if t.ndim >= 1 and t.shape[-1] == 2 and t.numel() == 2:
+            return ("label", int(t.argmax(dim=-1).reshape(-1)[0].item()))
         raise SourceError(
             f"linear_threshold donor returned unsupported tensor shape {tuple(t.shape)}",
             code="src.invalid",
         )
-    if isinstance(out, bool):
-        return 1 if out else 0
+    if isinstance(out, bool | np.bool_):
+        return ("label", 1 if bool(out) else 0)
     if isinstance(out, int | np.integer):
-        iv = int(out)
-        return 1 if iv > 0 else 0
+        return ("label", 1 if int(out) > 0 else 0)
     if isinstance(out, float | np.floating):
         fv = float(out)
         if not math.isfinite(fv):
             raise SourceError(
                 "linear_threshold donor returned non-finite output", code="src.nonfinite"
             )
-        return 1 if fv >= 0.5 else 0
+        return ("float", fv)
     raise SourceError(
         f"linear_threshold donor returned unsupported type {type(out).__name__}",
         code="src.invalid",
     )
 
 
+def _eval_binary_label(
+    donor: Callable[[Any], Any],
+    x_vec: np.ndarray,
+    *,
+    threshold: float = 0.5,
+) -> int:
+    thresh = _check_finite_float(threshold, "threshold")
+    tag, val = _extract_binary_raw(donor, x_vec)
+    if tag == "float":
+        return 1 if float(val) >= thresh else 0
+    return int(val)
+
+
 def _decompile_linear_threshold(
     donor: Callable[[Any], Any],
     domain_inputs: Sequence[Any],
+    *,
+    threshold: float | None = None,
 ) -> SymbolicProgramIR:
     if not callable(donor):
         raise SourceError("donor must be callable for linear_threshold", code="src.invalid")
+    explicit_thresh = None if threshold is None else _check_finite_float(threshold, "threshold")
     rows: list[np.ndarray] = []
     for i, item in enumerate(domain_inputs):
         if isinstance(item, torch.Tensor):
@@ -1572,7 +1923,20 @@ def _decompile_linear_threshold(
     x_mat = np.vstack(rows)
     n = int(x_mat.shape[0])
 
-    labels = np.array([_eval_binary_label(donor, x_mat[i]) for i in range(n)], dtype=np.int64)
+    raw_outs = [_extract_binary_raw(donor, x_mat[i]) for i in range(n)]
+    if explicit_thresh is not None:
+        eff_thresh = explicit_thresh
+    else:
+        float_vals = [float(val) for tag, val in raw_outs if tag == "float"]
+        # Probabilities in [0, 1] use standard 0.5 cutoff; signed logits outside [0, 1] use 0.0
+        eff_thresh = 0.0 if any(v < 0.0 or v > 1.0 for v in float_vals) else 0.5
+    labels = np.array(
+        [
+            (1 if float(val) >= eff_thresh else 0) if tag == "float" else int(val)
+            for tag, val in raw_outs
+        ],
+        dtype=np.int64,
+    )
     y_signed = np.where(labels == 1, 1.0, -1.0)
 
     # Initial closed-form ridge fit via arah.fb.solvers.ridge_fit
@@ -1621,6 +1985,7 @@ def _decompile_linear_threshold(
             quantized_ints = [int(v) for v in w_cand.tolist()] + [int(b_cand)]
             break
 
+    donor_exact = bool(np.array_equal(_preds(w, b), labels))
     w_list = [_canon_zero(float(v)) for v in w.tolist()]
     b_clean = _canon_zero(float(b))
 
@@ -1635,6 +2000,7 @@ def _decompile_linear_threshold(
     params: dict[str, Any] = {
         "bias": b_clean,
         "in_features": d,
+        "round_trip_exact": donor_exact,
         "weights": w_list,
     }
     digest = canonical_digest({"kind": "linear_threshold", "params": params})
@@ -1647,6 +2013,7 @@ def _decompile_linear_threshold(
         table_bits=table_bits,
         compression_ratio=float(table_bits) / float(prog_bits),
         ir_digest=digest,
+        round_trip_exact=donor_exact,
     )
 
 
@@ -1778,6 +2145,14 @@ def _decompile_finite_state(
     prog_bits = n_states * alphabet_size * state_bits + n_states * out_bits + 8
     table_bits = max(1, len(seqs) * out_bits)
 
+    def _run_dfa(seq: tuple[int, ...]) -> int:
+        st = 0
+        for sym in seq:
+            st = transitions[st][sym]
+        return state_outputs[st]
+
+    donor_exact = all(_run_dfa(s) == exp for s, exp in zip(seqs, dom_outputs, strict=True))
+
     expr = (
         f"DFA(n_states={n_states}, n_symbols={alphabet_size}, "
         f"initial_state=0, transitions={transitions}, state_outputs={state_outputs})"
@@ -1786,6 +2161,7 @@ def _decompile_finite_state(
         "initial_state": 0,
         "n_states": n_states,
         "n_symbols": alphabet_size,
+        "round_trip_exact": donor_exact,
         "state_outputs": state_outputs,
         "transitions": transitions,
     }
@@ -1799,6 +2175,7 @@ def _decompile_finite_state(
         table_bits=table_bits,
         compression_ratio=float(table_bits) / float(prog_bits),
         ir_digest=digest,
+        round_trip_exact=donor_exact,
     )
 
 
@@ -1810,6 +2187,7 @@ def decompile_to_symbolic_ir(
     modulus_p: int | None = None,
     n_symbols: int | None = None,
     energy_threshold: float = 0.95,
+    threshold: float | None = None,
 ) -> SymbolicProgramIR:
     """Decompile donor weights or behavior into a compact :class:`SymbolicProgramIR`.
 
@@ -1847,6 +2225,7 @@ def decompile_to_symbolic_ir(
             table_bits=table_bits,
             compression_ratio=float(table_bits) / float(prog_bits),
             ir_digest=digest,
+            round_trip_exact=dec.round_trip_exact,
         )
 
     if (
@@ -1860,7 +2239,7 @@ def decompile_to_symbolic_ir(
         )
 
     if kind == "linear_threshold":
-        return _decompile_linear_threshold(donor, domain_inputs)
+        return _decompile_linear_threshold(donor, domain_inputs, threshold=threshold)
 
     return _decompile_finite_state(donor, domain_inputs, n_symbols=n_symbols)
 
@@ -2013,10 +2392,41 @@ def recompile_portable(
         program = mod
         recipe_spec = raw_spec
 
-    # Verify on domain inputs
+    # Verify on domain inputs, gating exactness & evidence_kind on BOTH donor round-trip exactness
+    # and compiled-artifact verification.
+    donor_exact = bool(ir.round_trip_exact and ir.params.get("round_trip_exact", True))
     verdict: ContractVerdict | None = None
-    exact_on_domain = True
+    exact_on_domain = False
     ev_kind: Literal["exhaustive", "sampled"] = "sampled"
+
+    def _coerce_ref_int(val: Any) -> int:
+        if ir.kind == "linear_threshold":
+            if isinstance(val, torch.Tensor):
+                t = val.detach().cpu()
+                if t.is_floating_point():
+                    if not bool(torch.isfinite(t).all().item()):
+                        raise SourceError(
+                            "reference_fn returned non-finite tensor output",
+                            code="src.nonfinite",
+                        )
+                    if t.numel() == 1:
+                        return 1 if float(t.reshape(()).item()) >= 0.5 else 0
+                    if t.ndim >= 1 and t.shape[-1] == 2 and t.numel() == 2:
+                        return int(t.argmax(dim=-1).reshape(-1)[0].item())
+                if t.numel() == 1:
+                    return 1 if int(t.reshape(()).item()) > 0 else 0
+                if t.ndim >= 1 and t.shape[-1] == 2 and t.numel() == 2:
+                    return int(t.argmax(dim=-1).reshape(-1)[0].item())
+            if isinstance(val, float | np.floating):
+                fv = float(val)
+                if not math.isfinite(fv):
+                    raise SourceError(
+                        "reference_fn returned non-finite output", code="src.nonfinite"
+                    )
+                return 1 if fv >= 0.5 else 0
+        if isinstance(val, torch.Tensor):
+            return int(val.detach().cpu().reshape(()).item())
+        return int(val)
 
     if verify_inputs is not None:
         if (
@@ -2045,10 +2455,7 @@ def recompile_portable(
             )
 
         def _ref_wrap(x: torch.Tensor) -> torch.Tensor:
-            val = reference_fn(x)
-            if isinstance(val, torch.Tensor):
-                return val.detach().cpu().reshape(()).to(torch.int64)
-            return torch.tensor(int(val), dtype=torch.int64)
+            return torch.tensor(_coerce_ref_int(reference_fn(x)), dtype=torch.int64)
 
         use_exhaustive = exact_domain is not None
         verdict = check_contract(
@@ -2058,7 +2465,7 @@ def recompile_portable(
             exact_domain=exact_domain if use_exhaustive else None,
             exhaustive=use_exhaustive,
         )
-        exact_on_domain = verdict.passed
+        exact_on_domain = bool(donor_exact and verdict.passed)
         if use_exhaustive and exact_on_domain and verdict.evidence_kind is EvidenceKind.exhaustive:
             ev_kind = "exhaustive"
     elif ir.kind == "mod_add_fourier":
@@ -2082,8 +2489,8 @@ def recompile_portable(
             exact_domain=dom,
             exhaustive=True,
         )
-        exact_on_domain = verdict.passed
-        if exact_on_domain:
+        exact_on_domain = bool(donor_exact and verdict.passed)
+        if exact_on_domain and verdict.evidence_kind is EvidenceKind.exhaustive:
             ev_kind = "exhaustive"
 
     # Evaluate held-out / longer-composition accuracy
@@ -2104,12 +2511,7 @@ def recompile_portable(
         hits = 0
         for x in held_out_inputs:
             pred = _eval_compiled_scalar(program, target, ir.kind, x)
-            exp_raw = ref(x)
-            exp = (
-                int(exp_raw.detach().cpu().reshape(()).item())
-                if isinstance(exp_raw, torch.Tensor)
-                else int(exp_raw)
-            )
+            exp = _coerce_ref_int(ref(x))
             if pred == exp:
                 hits += 1
         held_out_acc = float(hits) / float(len(held_out_inputs))

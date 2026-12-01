@@ -49,8 +49,11 @@ _JSONRPC_PARSE_ERROR = -32700
 _JSONRPC_INVALID_REQUEST = -32600
 _JSONRPC_METHOD_NOT_FOUND = -32601
 _JSONRPC_INVALID_PARAMS = -32602
+_JSONRPC_INTERNAL_ERROR = -32603
 _JSONRPC_BUDGET_ERROR = -32001
 _JSONRPC_ARAH_ERROR = -32002
+
+_MAX_JSON_DEPTH = 64
 
 _VALID_LOOP_ACTIONS = frozenset(
     {
@@ -103,8 +106,20 @@ def _check_bool(value: object, name: str) -> bool:
     return value
 
 
-def _validate_json_tree(obj: Any, path: str, seen: frozenset[int] = frozenset()) -> Any:
-    """Validate that ``obj`` is strictly finite, UTF-8-clean, acyclic JSON data."""
+def _validate_json_tree(
+    obj: Any,
+    path: str,
+    seen: frozenset[int] = frozenset(),
+    *,
+    _depth: int = 0,
+    max_depth: int = _MAX_JSON_DEPTH,
+) -> Any:
+    """Validate that ``obj`` is strictly finite, UTF-8-clean, bounded-depth, acyclic JSON data."""
+    if _depth > max_depth:
+        raise SourceError(
+            f"{path} exceeds maximum JSON nesting depth ({max_depth})",
+            code="src.invalid",
+        )
     if obj is None or isinstance(obj, bool):
         return obj
     if type(obj) is int:
@@ -133,13 +148,18 @@ def _validate_json_tree(obj: Any, path: str, seen: frozenset[int] = frozenset())
         out: dict[str, Any] = {}
         for k, v in obj.items():
             k_str = _check_utf8_str(k, f"{path} key", allow_empty=True)
-            out[k_str] = _validate_json_tree(v, f"{path}.{k_str}", inner)
+            out[k_str] = _validate_json_tree(
+                v, f"{path}.{k_str}", inner, _depth=_depth + 1, max_depth=max_depth
+            )
         return out
     if isinstance(obj, list | tuple):
         if id(obj) in seen:
             raise SourceError(f"{path} contains a cyclic structure", code="src.invalid")
         inner = seen | {id(obj)}
-        return [_validate_json_tree(v, f"{path}[{i}]", inner) for i, v in enumerate(obj)]
+        return [
+            _validate_json_tree(v, f"{path}[{i}]", inner, _depth=_depth + 1, max_depth=max_depth)
+            for i, v in enumerate(obj)
+        ]
     raise SourceError(
         f"{path} has unsupported JSON type {type(obj).__name__}",
         code="src.invalid",
@@ -483,13 +503,30 @@ def _matches_schema_type(value: Any, expected: str | Sequence[str]) -> bool:
             return True
         if t == "integer" and type(value) is int:
             return True
-        if t == "number" and type(value) in (int, float) and math.isfinite(float(value)):
-            return True
+        if t == "number" and type(value) in (int, float):
+            try:
+                if math.isfinite(float(value)):
+                    return True
+            except OverflowError:
+                return False
         if t == "string" and type(value) is str:
             return True
         if t == "array" and isinstance(value, list):
             return True
         if t == "object" and isinstance(value, Mapping):
+            return True
+    return False
+
+
+def _matches_enum(value: Any, enum_vals: Sequence[Any]) -> bool:
+    """Type-aware JSON enum membership (prevents ``bool`` matching integer ``0``/``1``)."""
+    for opt in enum_vals:
+        if type(value) is bool or type(opt) is bool:
+            if type(value) is type(opt) and value == opt:
+                return True
+        elif (type(value) is type(opt) and value == opt) or (
+            isinstance(value, int | float) and isinstance(opt, int | float) and value == opt
+        ):
             return True
     return False
 
@@ -505,8 +542,8 @@ def _validate_tool_arguments(spec: ToolSpec, arguments: Any) -> dict[str, Any]:
 
     props = spec.input_schema.get("properties", {})
     required = spec.input_schema.get("required", [])
-    allow_extra = spec.allow_unknown_params or bool(
-        spec.input_schema.get("additionalProperties", False)
+    allow_extra = spec.allow_unknown_params and bool(
+        spec.input_schema.get("additionalProperties", True)
     )
 
     if not allow_extra:
@@ -535,7 +572,12 @@ def _validate_tool_arguments(spec: ToolSpec, arguments: Any) -> dict[str, Any]:
                         f"got {type(val).__name__}",
                         code="src.mcp_type_error",
                     )
-            if isinstance(p_schema, Mapping) and "enum" in p_schema and val not in p_schema["enum"]:
+            if (
+                isinstance(p_schema, Mapping)
+                and "enum" in p_schema
+                and isinstance(p_schema["enum"], list | tuple)
+                and not _matches_enum(val, p_schema["enum"])
+            ):
                 raise SourceError(
                     f"tool {spec.name!r} parameter {k!r} must be one of {p_schema['enum']!r}, "
                     f"got {val!r}",
@@ -585,6 +627,24 @@ class ArahMCPServer:
                 "procedure_library must be a ProcedureLibrary or None",
                 code="src.invalid",
             )
+        if authoring_run is not None:
+            from arah.run.loop import AuthoringRun as _AuthoringRun
+
+            if not isinstance(authoring_run, _AuthoringRun):
+                raise SourceError(
+                    f"authoring_run must be an AuthoringRun or None, "
+                    f"got {type(authoring_run).__name__}",
+                    code="src.invalid",
+                )
+        if report_guard is not None:
+            from arah.claim.report import ReportGuard as _ReportGuard
+
+            if not isinstance(report_guard, _ReportGuard):
+                raise SourceError(
+                    f"report_guard must be a ReportGuard or None, "
+                    f"got {type(report_guard).__name__}",
+                    code="src.invalid",
+                )
         self._procedure_library = (
             procedure_library if procedure_library is not None else ProcedureLibrary()
         )
@@ -609,6 +669,7 @@ class ArahMCPServer:
         handler: Callable[[Mapping[str, Any]], Mapping[str, Any]],
         *,
         allow_unknown_params: bool = False,
+        overwrite: bool = False,
     ) -> None:
         """Register a custom sandboxed tool with strict JSON-schema parameter allowlists."""
         tname = _check_utf8_str(name, "tool name")
@@ -618,13 +679,35 @@ class ArahMCPServer:
         if not callable(handler):
             raise SourceError("handler must be callable", code="src.invalid")
         allow_unk = _check_bool(allow_unknown_params, "allow_unknown_params")
+        overwrite_flag = _check_bool(overwrite, "overwrite")
+        if not overwrite_flag and tname in self._tools:
+            raise SourceError(
+                f"tool {tname!r} is already registered; pass overwrite=True to replace it",
+                code="src.conflict",
+            )
 
         schema_copy = dict(_validate_json_tree(parameters_schema, "parameters_schema"))
         if schema_copy.get("type") != "object":
             schema_copy["type"] = "object"
         if "properties" not in schema_copy or not isinstance(schema_copy["properties"], Mapping):
             schema_copy["properties"] = {}
-        if "additionalProperties" not in schema_copy:
+        if "additionalProperties" in schema_copy:
+            add_props = _check_bool(
+                schema_copy["additionalProperties"], "parameters_schema.additionalProperties"
+            )
+            if not allow_unk and add_props:
+                raise SourceError(
+                    "parameters_schema cannot set additionalProperties=True when "
+                    "allow_unknown_params=False",
+                    code="src.invalid",
+                )
+            if allow_unk and not add_props:
+                raise SourceError(
+                    "parameters_schema cannot set additionalProperties=False when "
+                    "allow_unknown_params=True",
+                    code="src.invalid",
+                )
+        else:
             schema_copy["additionalProperties"] = allow_unk
 
         self._tools[tname] = ToolSpec(
@@ -686,6 +769,15 @@ class ArahMCPServer:
                 _check_utf8_str(req_id, "id", allow_empty=True)
             except SourceError as exc:
                 return _jsonrpc_error(None, _JSONRPC_INVALID_REQUEST, str(exc))
+        elif type(req_id) is int:
+            try:
+                str(req_id)
+            except ValueError:
+                return _jsonrpc_error(
+                    None,
+                    _JSONRPC_INVALID_REQUEST,
+                    "request id exceeds integer serialization limit",
+                )
 
         try:
             encoded_req = _strict_json_dumps(request).encode("utf-8")
@@ -781,6 +873,16 @@ class ArahMCPServer:
                     _JSONRPC_ARAH_ERROR,
                     str(exc),
                     data={"code": exc.code, "hint": exc.hint, "path": exc.path},
+                )
+            except Exception as exc:
+                safe_msg = f"internal tool error: {type(exc).__name__}: {exc}".encode(
+                    "utf-8", errors="replace"
+                ).decode("utf-8")
+                return _jsonrpc_error(
+                    req_id,
+                    _JSONRPC_INTERNAL_ERROR,
+                    safe_msg,
+                    data={"code": "src.mcp_internal_error"},
                 )
             mcp_result = {
                 "content": [{"text": text_out, "type": "text"}],
@@ -1064,6 +1166,35 @@ class ArahMCPServer:
                     notes=args.get("notes", ""),
                 )
             else:
+                raw_rankings = args.get("edit_family_rankings", ())
+                parsed_rankings: list[tuple[str, float]] = []
+                for idx, pair in enumerate(raw_rankings):
+                    if not isinstance(pair, list | tuple) or len(pair) != 2:
+                        raise SourceError(
+                            f"edit_family_rankings[{idx}] must be a 2-element [name, score] list",
+                            code="src.invalid",
+                        )
+                    fam_name = _check_utf8_str(pair[0], f"edit_family_rankings[{idx}][0]")
+                    raw_score = pair[1]
+                    if isinstance(raw_score, bool) or not isinstance(raw_score, int | float):
+                        raise SourceError(
+                            f"edit_family_rankings[{idx}][1] must be a finite number",
+                            code="src.invalid",
+                        )
+                    try:
+                        score_f = float(raw_score)
+                    except OverflowError as exc:
+                        raise SourceError(
+                            f"edit_family_rankings[{idx}][1] overflows float64",
+                            code="src.overflow",
+                        ) from exc
+                    if not math.isfinite(score_f):
+                        raise SourceError(
+                            f"edit_family_rankings[{idx}][1] must be finite",
+                            code="src.invalid",
+                        )
+                    parsed_rankings.append((fam_name, 0.0 if score_f == 0.0 else score_f))
+
                 brief = EpochBrief(
                     epoch=args.get("epoch", 0),
                     pathway=args.get("pathway", "no-training-observed"),
@@ -1077,9 +1208,7 @@ class ArahMCPServer:
                     capacity_diagnosis=args.get("capacity_diagnosis"),
                     next_action=args.get("next_action", "edit"),
                     next_action_reason=args.get("next_action_reason", ""),
-                    edit_family_rankings=tuple(
-                        (pair[0], pair[1]) for pair in args.get("edit_family_rankings", ())
-                    ),
+                    edit_family_rankings=tuple(parsed_rankings),
                     active_branch=args.get("active_branch"),
                     notes=args.get("notes", ""),
                 )

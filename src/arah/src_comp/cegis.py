@@ -22,7 +22,12 @@ from arah.claims import Claim, Exactness
 from arah.errors import EvalError, ShiftError, SourceError
 from arah.eval.contracts import (
     ContractVerdict,
+    EquivarianceContract,
     FiniteDomain,
+    IdentityContract,
+    InvarianceContract,
+    ShapeDtypeContract,
+    StabilityContract,
     SupportedContract,
     check_contract,
 )
@@ -33,6 +38,14 @@ from arah.eval.oracles import (
 )
 from arah.eval.sequential import EProcessResult, grapa_eprocess
 from arah.eval.shift import mcshane_whitney_envelope
+
+_SUPPORTED_CONTRACT_TYPES = (
+    ShapeDtypeContract,
+    InvarianceContract,
+    EquivarianceContract,
+    IdentityContract,
+    StabilityContract,
+)
 
 __all__ = [
     "CEGISResult",
@@ -144,6 +157,79 @@ def _flatten_point(item: Any, fallback_index: int) -> tuple[float, ...]:
         if ok and vals:
             return tuple(vals)
     return (_canon_zero(float(fallback_index)),)
+
+
+def _flatten_anchor_strict(item: Any, name: str) -> tuple[float, ...]:
+    """Strictly extract finite 1D numeric coordinates for a training anchor."""
+    if isinstance(item, torch.Tensor):
+        t = item.detach().cpu()
+        if t.numel() == 0 or t.is_complex() or t.dtype == torch.bool:
+            raise SourceError(
+                f"{name} must be a non-empty real numeric tensor",
+                code="src.invalid",
+            )
+        arr = t.to(torch.float64).reshape(-1).numpy()
+        if not bool(np.all(np.isfinite(arr))):
+            raise SourceError(
+                f"{name} contains non-finite values (NaN or Inf)",
+                code="src.nonfinite",
+            )
+        return tuple(_canon_zero(float(v)) for v in arr.tolist())
+    if isinstance(item, np.ndarray):
+        if (
+            item.size == 0
+            or np.iscomplexobj(item)
+            or item.dtype == np.bool_
+            or item.dtype.kind not in "iuf"
+        ):
+            raise SourceError(
+                f"{name} must be a non-empty real numeric ndarray",
+                code="src.invalid",
+            )
+        arr = np.asarray(item, dtype=np.float64).reshape(-1)
+        if not bool(np.all(np.isfinite(arr))):
+            raise SourceError(
+                f"{name} contains non-finite values (NaN or Inf)",
+                code="src.nonfinite",
+            )
+        return tuple(_canon_zero(float(v)) for v in arr.tolist())
+    if isinstance(item, int | float | np.integer | np.floating) and not isinstance(
+        item, bool | np.bool_
+    ):
+        try:
+            fv = float(item)
+        except OverflowError as exc:
+            raise SourceError(f"{name} overflows float64", code="src.nonfinite") from exc
+        if not math.isfinite(fv):
+            raise SourceError(f"{name} must be finite (no NaN/Inf)", code="src.nonfinite")
+        return (_canon_zero(fv),)
+    if isinstance(item, Sequence) and not isinstance(item, str | bytes):
+        if len(item) == 0:
+            raise SourceError(f"{name} must be non-empty", code="src.invalid")
+        vals: list[float] = []
+        for j, v in enumerate(item):
+            if isinstance(v, bool | np.bool_ | complex | np.complexfloating) or not isinstance(
+                v, int | float | np.integer | np.floating
+            ):
+                raise SourceError(
+                    f"{name}[{j}] must be a real numeric value, got {type(v).__name__}",
+                    code="src.invalid",
+                )
+            try:
+                fv = float(v)
+            except OverflowError as exc:
+                raise SourceError(f"{name}[{j}] overflows float64", code="src.nonfinite") from exc
+            if not math.isfinite(fv):
+                raise SourceError(
+                    f"{name}[{j}] contains non-finite value {v!r}",
+                    code="src.nonfinite",
+                )
+            vals.append(_canon_zero(fv))
+        return tuple(vals)
+    raise SourceError(
+        f"{name} must be a finite numeric point, got {type(item).__name__}",
+        code="src.invalid",
+    )
 
 
 # --------------------------------------------------------------------------- Data classes
@@ -261,29 +347,28 @@ def _generalize_counterexample(
         )
 
     dim = len(center)
-    # Build Lipschitz-consistent anchor set matching center dimension
-    xs: list[list[float]] = []
-    ys: list[float] = []
+    # Always anchor the current round's McShane-Whitney region at the freshly observed
+    # counterexample (center, err_val), then include any dimension-matched external anchors
+    # that are L-Lipschitz consistent with the fresh observation and each other.
+    xs: list[list[float]] = [list(center)]
+    ys: list[float] = [err_val]
     for ax, ay in zip(anchor_xs, anchor_ys, strict=True):
-        if len(ax) == dim:
-            xs.append(list(ax))
-            ys.append(ay)
-
-    if not xs:
-        xs = [list(center)]
-        ys = [err_val]
-    else:
-        # Try including the newly observed counterexample if it is L-Lipschitz consistent
-        c_arr = np.asarray(center, dtype=np.float64)
+        if len(ax) != dim:
+            continue
+        ax_l = list(ax)
+        ax_arr = np.asarray(ax_l, dtype=np.float64)
         consistent = True
-        for ax_l, ay_l in zip(xs, ys, strict=True):
-            dist = float(np.linalg.norm(c_arr - np.asarray(ax_l, dtype=np.float64)))
-            if abs(err_val - ay_l) > lipschitz * dist + 1e-12 * max(1.0, abs(err_val), abs(ay_l)):
+        duplicate = False
+        for ex_l, ey_l in zip(xs, ys, strict=True):
+            dist = float(np.linalg.norm(ax_arr - np.asarray(ex_l, dtype=np.float64)))
+            if abs(ay - ey_l) > lipschitz * dist + 1e-12 * max(1.0, abs(ay), abs(ey_l)):
                 consistent = False
                 break
-        if consistent:
-            xs.append(list(center))
-            ys.append(err_val)
+            if dist == 0.0 and ay == ey_l:
+                duplicate = True
+        if consistent and not duplicate:
+            xs.append(ax_l)
+            ys.append(ay)
 
     x_train_arr = np.asarray(xs, dtype=np.float64)
     y_train_arr = np.asarray(ys, dtype=np.float64)
@@ -308,7 +393,23 @@ def _generalize_counterexample(
         n_anc = 1
 
     margin = max(0.0, lo - tol_thresh)
-    radius = _canon_zero(margin / lipschitz) if lipschitz > 0.0 else (0.0 if margin == 0.0 else 1.0)
+    if margin == 0.0:
+        radius = 0.0
+    else:
+        try:
+            raw_radius = margin / lipschitz
+        except OverflowError as exc:
+            raise SourceError(
+                f"counterexample radius overflowed for margin={margin!r}, lipschitz={lipschitz!r}",
+                code="src.overflow",
+            ) from exc
+        if not math.isfinite(raw_radius):
+            raise SourceError(
+                f"counterexample radius overflowed float64 for margin={margin!r}, "
+                f"lipschitz={lipschitz!r}",
+                code="src.overflow",
+            )
+        radius = _canon_zero(raw_radius)
 
     return CounterexampleRegion(
         center=center,
@@ -359,6 +460,12 @@ def run_cegis(
     """
     if not callable(model):
         raise SourceError(f"model must be callable, got {type(model).__name__}", code="src.invalid")
+    if not isinstance(contract, _SUPPORTED_CONTRACT_TYPES):
+        raise SourceError(
+            f"contract must be a supported arah.eval.contracts contract, "
+            f"got {type(contract).__name__}",
+            code="src.invalid",
+        )
     if not callable(proposer_fn):
         raise SourceError(
             f"proposer_fn must be callable, got {type(proposer_fn).__name__}",
@@ -379,7 +486,9 @@ def run_cegis(
         alpha, "alpha", min_value=0.0, strict_min=True, max_value=1.0, strict_max=True
     )
     lip_f = (
-        None if lipschitz is None else _check_finite_float(lipschitz, "lipschitz", min_value=0.0)
+        None
+        if lipschitz is None
+        else _check_finite_float(lipschitz, "lipschitz", min_value=0.0, strict_min=True)
     )
     if exact_domain is not None and not isinstance(exact_domain, FiniteDomain):
         raise SourceError(
@@ -434,7 +543,7 @@ def run_cegis(
                 code="src.invalid",
             )
         for idx, (ax, ay) in enumerate(zip(train_anchors, train_errors, strict=True)):
-            anchor_xs.append(_flatten_point(ax, idx))
+            anchor_xs.append(_flatten_anchor_strict(ax, f"train_anchors[{idx}]"))
             anchor_ys.append(_check_finite_float(ay, f"train_errors[{idx}]", min_value=0.0))
 
     current_model: Callable[[Any], Any] = model
@@ -527,6 +636,16 @@ def run_cegis(
                 low=0.0,
                 high=1.0,
             )
+            if not ep_res.rejected:
+                return CEGISResult(
+                    converged=False,
+                    n_rounds=round_idx,
+                    evidence_kind="sampled",
+                    final_verdict=verdict,
+                    failing_regions=tuple(regions),
+                    claim=None,
+                    eprocess_result=ep_res,
+                )
             samp_ev = SampledEvidence(
                 n_samples=verdict.n_checked,
                 seed=0,
@@ -561,9 +680,6 @@ def run_cegis(
             anchor_ys=anchor_ys,
         )
         regions.append(region)
-        if train_anchors is None:
-            anchor_xs.append(region.center)
-            anchor_ys.append(region.lower_bound)
 
         if round_idx < rounds_max:
             updated = proposer_fn(verdict, region)
@@ -575,6 +691,9 @@ def run_cegis(
                         code="src.invalid",
                     )
                 current_model = updated
+            # Prior-model anchors are stale once proposer_fn mutates or replaces current_model.
+            anchor_xs.clear()
+            anchor_ys.clear()
 
     assert last_verdict is not None
     return CEGISResult(

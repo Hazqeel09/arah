@@ -203,12 +203,17 @@ def test_fourier_mod_add_circuit_exhaustive_exactness_and_recipe(p: int) -> None
     assert torch.equal(circuit.predict(a, b), circuit.predict(ab))
     assert torch.equal(circuit.predict(a, b), (a + b) % p)
 
-    # Recipe spec is genuine rebuildable arah.recipe JSON
+    # Recipe spec is genuine rebuildable arah.recipe JSON with exact sign alignment
     spec = circuit.to_recipe_spec()
     real_rec = Recipe.from_json(spec["recipes"]["dft_real"])
     imag_rec = Recipe.from_json(spec["recipes"]["dft_imag"])
-    assert tuple(real_rec.materialize().shape) == (p, p)
-    assert tuple(imag_rec.materialize().shape) == (p, p)
+    real_mat = real_rec.materialize()
+    imag_mat = imag_rec.materialize()
+    assert tuple(real_mat.shape) == (p, p)
+    assert tuple(imag_mat.shape) == (p, p)
+    cols = list(circuit.active_freqs)
+    assert torch.equal(real_mat[:, cols], circuit.cos_table)
+    assert torch.equal(imag_mat[:, cols], circuit.sin_table)
 
 
 def test_decompile_mod_add_circuit_clean_noisy_and_corrupted() -> None:
@@ -409,3 +414,228 @@ def test_circuits_strict_input_validation() -> None:
     # Zero-param nn.Module sanity check
     mod = nn.Identity()
     assert sum(p.numel() for p in mod.parameters()) == 0
+
+
+def test_se3_frame_circuit_scale_invariance_and_relative_collinearity() -> None:
+    circuit = SE3FrameCircuit()
+
+    # 1. Extreme large float64 scale (1e200): must NOT overflow norm
+    p0 = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float64)
+    p1 = torch.tensor([1e200, 0.0, 0.0], dtype=torch.float64)
+    p2 = torch.tensor([0.0, 1e200, 0.0], dtype=torch.float64)
+    r_big, _ = circuit.build_frame(p0, p1, p2)
+    assert bool(torch.isfinite(r_big).all().item())
+    assert torch.allclose(r_big, torch.eye(3, dtype=torch.float64), atol=1e-12)
+
+    # 2. Extreme small float64 scale (1e-200): must NOT underflow to zero
+    p1_tiny = torch.tensor([1e-200, 0.0, 0.0], dtype=torch.float64)
+    p2_tiny = torch.tensor([0.0, 1e-200, 0.0], dtype=torch.float64)
+    r_tiny, _ = circuit.build_frame(p0, p1_tiny, p2_tiny)
+    assert bool(torch.isfinite(r_tiny).all().item())
+    assert torch.allclose(r_tiny, torch.eye(3, dtype=torch.float64), atol=1e-12)
+
+    # 3. Float32 large scale (1e20): 1e20^2 overflows fp32 without max-abs scaling
+    circuit_f32 = SE3FrameCircuit(dtype=torch.float32)
+    r_f32, _ = circuit_f32.build_frame(
+        torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32),
+        torch.tensor([1e20, 0.0, 0.0], dtype=torch.float32),
+        torch.tensor([0.0, 1e20, 0.0], dtype=torch.float32),
+    )
+    assert bool(torch.isfinite(r_f32).all().item())
+    assert torch.allclose(r_f32, torch.eye(3, dtype=torch.float32), atol=1e-6)
+
+    # 4. Difference overflow ([-1e308, 1e308]) raises src.nonfinite
+    with pytest.raises(SourceError) as exc_ovf:
+        circuit.build_frame(
+            torch.tensor([-1e308, 0.0, 0.0], dtype=torch.float64),
+            torch.tensor([1e308, 0.0, 0.0], dtype=torch.float64),
+            torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64),
+        )
+    assert exc_ovf.value.code == "src.nonfinite"
+
+    # 5. Large-scale collinear anchors (1e8) must be rejected via relative collinearity
+    with pytest.raises(SourceError) as exc_col:
+        circuit.build_frame(
+            torch.tensor([0.0, 0.0, 0.0], dtype=torch.float64),
+            torch.tensor([1e8, 2e8, 3e8], dtype=torch.float64),
+            torch.tensor([2e8, 4e8, 6e8], dtype=torch.float64),
+        )
+    assert exc_col.value.code == "src.degenerate_frame"
+
+
+def test_pocs_projection_layer_overflow_and_underflow_safety() -> None:
+    # 1. Large coordinates (1e200) must not produce NaN/Inf in clearance repulsion
+    layer_clr = POCSProjectionLayer(min_clearance=1.0, n_iters=2)
+    coords_big = torch.tensor([[0.0, 0.0, 0.0], [1e200, 1e200, 1e200]], dtype=torch.float64)
+    out_big = layer_clr(coords_big)
+    assert bool(torch.isfinite(out_big).all().item())
+
+    # 2. Tiny coordinates (1e-200) with small eps must not underflow norm to zero
+    layer_tiny = POCSProjectionLayer([(0, 1, 1e-199)], n_iters=1, inner_rigid_iters=2, eps=1e-250)
+    coords_tiny = torch.tensor([[0.0, 0.0, 0.0], [1e-200, 0.0, 0.0]], dtype=torch.float64)
+    out_tiny = layer_tiny(coords_tiny)
+    assert bool(torch.isfinite(out_tiny).all().item())
+
+    # 3. Overflowing coordinate differences ([-1e308, 1e308]) raise src.nonfinite
+    layer_dist = POCSProjectionLayer([(0, 1, 1.0)], n_iters=1)
+    with pytest.raises(SourceError) as exc1:
+        layer_dist(torch.tensor([[-1e308, 0.0, 0.0], [1e308, 0.0, 0.0]], dtype=torch.float64))
+    assert exc1.value.code == "src.nonfinite"
+
+    # 4. Overflowing Euclidean norm (1.5e308 * sqrt(3) > DBL_MAX) raises src.nonfinite
+    with pytest.raises(SourceError) as exc2:
+        layer_clr(torch.tensor([[0.0, 0.0, 0.0], [1.5e308, 1.5e308, 1.5e308]], dtype=torch.float64))
+    assert exc2.value.code == "src.nonfinite"
+
+
+def test_inverse_compiler_honest_exactness_for_zero_donor_and_xor() -> None:
+    # 1. All-zero logit table is NOT modular addition: must NEVER claim exhaustive exactness
+    ir_zero = decompile_to_symbolic_ir(np.zeros((7, 7, 7)), "mod_add_fourier", modulus_p=7)
+    assert ir_zero.round_trip_exact is False
+    for target in ("python", "torch_exact_recipe"):
+        res = recompile_portable(ir_zero, target=target)  # type: ignore[arg-type]
+        assert res.exact_on_domain is False
+        assert res.held_out_accuracy == 0.0
+        assert res.evidence_kind == "sampled"
+
+    # 2. Non-separable XOR donor for linear_threshold: must NEVER claim exact_on_domain=True
+    xor_inputs = [
+        torch.tensor([0.0, 0.0], dtype=torch.float64),
+        torch.tensor([0.0, 1.0], dtype=torch.float64),
+        torch.tensor([1.0, 0.0], dtype=torch.float64),
+        torch.tensor([1.0, 1.0], dtype=torch.float64),
+    ]
+
+    def _xor_donor(x: torch.Tensor) -> torch.Tensor:
+        return torch.tensor(int((x[0].item() > 0.5) != (x[1].item() > 0.5)), dtype=torch.int64)
+
+    ir_xor = decompile_to_symbolic_ir(_xor_donor, "linear_threshold", xor_inputs)
+    assert ir_xor.round_trip_exact is False
+    res_no_ver = recompile_portable(ir_xor, target="python")
+    assert res_no_ver.exact_on_domain is False
+    assert res_no_ver.held_out_accuracy == 0.0
+    assert res_no_ver.evidence_kind == "sampled"
+
+    xor_dom = FiniteDomain(
+        name="xor_2d",
+        size=len(xor_inputs),
+        domain_digest=FiniteDomain.digest_of(xor_inputs),
+    )
+    res_ver = recompile_portable(
+        ir_xor,
+        target="python",
+        verify_inputs=xor_inputs,
+        reference_fn=_xor_donor,
+        exact_domain=xor_dom,
+    )
+    assert res_ver.exact_on_domain is False
+    assert res_ver.evidence_kind == "sampled"
+
+
+def test_linear_threshold_sigmoid_classifier_and_nan_rejection() -> None:
+    # Sigmoid classifier: torch.sigmoid(2*x - 2) >= 0.5 iff x >= 1
+    def _sig_donor(x: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(2.0 * x[0] - 2.0)
+
+    train_in = [
+        torch.tensor([float(v)], dtype=torch.float64)
+        for v in np.linspace(-3.0, 5.0, 41)
+        if abs(v - 1.0) > 0.05
+    ]
+    held_in = [torch.tensor([v], dtype=torch.float64) for v in (-2.5, 0.0, 0.5, 1.5, 3.0)]
+
+    ir = decompile_to_symbolic_ir(_sig_donor, "linear_threshold", train_in)
+    assert ir.round_trip_exact is True
+    res = recompile_portable(
+        ir,
+        target="python",
+        verify_inputs=train_in,
+        reference_fn=_sig_donor,
+        held_out_inputs=held_in,
+        held_out_reference_fn=_sig_donor,
+    )
+    assert res.exact_on_domain is True
+    assert res.held_out_accuracy == 1.0
+    assert res.callable_program([0.0]) == 0
+    assert res.callable_program([2.0]) == 1
+
+    # NaN / Inf tensor outputs (both 1-element and 2-element logits) must raise src.nonfinite
+    probe = [torch.tensor([1.0], dtype=torch.float64)]
+    for bad_donor in (
+        lambda _x: torch.tensor(float("nan"), dtype=torch.float64),
+        lambda _x: torch.tensor(float("inf"), dtype=torch.float64),
+        lambda _x: torch.tensor([float("nan"), 1.0], dtype=torch.float64),
+        lambda _x: torch.tensor([0.0, float("-inf")], dtype=torch.float64),
+    ):
+        with pytest.raises(SourceError) as exc_info:
+            decompile_to_symbolic_ir(bad_donor, "linear_threshold", probe)
+        assert exc_info.value.code == "src.nonfinite"
+
+
+def test_symbolic_program_ir_strict_params_schema_validation() -> None:
+    from arah.src_comp.circuits import SymbolicProgramIR
+
+    def _make_ir(
+        kind: str, params: dict[str, object], round_trip_exact: bool = True
+    ) -> SymbolicProgramIR:
+        return SymbolicProgramIR(
+            kind=kind,  # type: ignore[arg-type]
+            params=params,
+            expression="expr",
+            input_domain_size=10,
+            program_description_bits=8,
+            table_bits=20,
+            compression_ratio=2.5,
+            ir_digest="a" * 64,
+            round_trip_exact=round_trip_exact,
+        )
+
+    # Missing modulus_p / active_freqs, negative modulus_p
+    for bad_params in (
+        {},
+        {"modulus_p": 5},
+        {"modulus_p": -5, "active_freqs": [1]},
+        {"modulus_p": 5, "active_freqs": [99]},
+    ):
+        with pytest.raises(SourceError) as exc:
+            _make_ir("mod_add_fourier", bad_params)
+        assert exc.value.code == "src.invalid"
+
+    # Linear threshold NaN weights/bias, mismatched in_features
+    for bad_lt in (
+        {"weights": [float("nan")], "bias": 0.0, "in_features": 1},
+        {"weights": [1.0], "bias": float("nan"), "in_features": 1},
+        {"weights": [1.0, 2.0], "bias": 0.0, "in_features": 1},
+        {"weights": [], "bias": 0.0, "in_features": 0},
+    ):
+        with pytest.raises(SourceError) as exc:
+            _make_ir("linear_threshold", bad_lt)
+        assert exc.value.code == "src.invalid"
+
+    # Finite state transition out-of-range targets [[99]]
+    for bad_fsm in (
+        {
+            "transitions": [[99]],
+            "state_outputs": [0],
+            "initial_state": 0,
+            "n_states": 1,
+            "n_symbols": 1,
+        },
+        {
+            "transitions": [[0]],
+            "state_outputs": [-1],
+            "initial_state": 0,
+            "n_states": 1,
+            "n_symbols": 1,
+        },
+        {
+            "transitions": [[0]],
+            "state_outputs": [0],
+            "initial_state": 5,
+            "n_states": 1,
+            "n_symbols": 1,
+        },
+    ):
+        with pytest.raises(SourceError) as exc:
+            _make_ir("finite_state_transition", bad_fsm)
+        assert exc.value.code == "src.invalid"
