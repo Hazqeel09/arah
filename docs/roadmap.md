@@ -51,10 +51,10 @@ Legend: ✅ Shipped · 🚧 In Progress · 📋 Planned
 | **FB** | Forward-only causal ablation, counterfactual previews, 1-ULP stability, Woodbury/PRESS ridge, AlphaEdit null-space & exact-ℚ solvers, epistasis & D-optimal probes | ✅ Shipped | `EVAL`, `HIST` |
 | **CAP** | Probe-class-scoped capacity diagnostics, controlled capacity-vs-data scaling, competing-hypothesis experiment planner | ✅ Shipped | `FB`, `EVAL` |
 | **RUN** | Epoch-based authoring runner, exploratory branches, Hedge edit-family prior, bounded deterministic briefs, VoI stopping, behavioral `git-bisect` | ✅ Shipped | `EVAL`, `CLAIM (1–5)`, `FB`, `CAP` |
-| **INH (7b)** | Out-of-core streaming dissection, representation grounding, controlled selection, surgical transplant, function-preserving growth, multi-parent merges | 🚧 In Progress | `INH (7a)`, `EVAL`, `FB` |
-| **CORE (2b)** | Rebuildable edit-shape algebra (`low_rank`, `project_out`, `rope`, `hadamard`, etc.), value-relative overlays, symmetry-aware edits, algorithmic stage provenance | 🚧 In Progress | `CORE (1)`, `HIST` |
-| **BENCH** | Pre-registered benchmark suite (`arah-bench`) measuring harness efficacy, feedback lift, null-task false-commit rates, and external WSP suites | 📋 Planned | `RUN`, `FB`, `INH (7b)` |
-| **TGT** | Deployment target profiling (local & edge), roofline attribution, exact DAG live-buffer memory scheduling, step-aware mixed precision | 📋 Planned | `RUN`, `FB` |
+| **INH (7b)** | Out-of-core streaming dissection, representation grounding, controlled selection, surgical transplant, function-preserving growth, multi-parent merges | ✅ Shipped | `INH (7a)`, `EVAL`, `FB` |
+| **CORE (2b)** | Rebuildable edit-shape algebra (`add`, `scale`, `rank1_update`, `project_out`, `prune_mask`, `write_key`), bit-identical recipe compilation, behavioral patch composition | ✅ Shipped | `CORE (1)`, `HIST` |
+| **BENCH** | Pre-registered benchmark suite (`arah-bench`) measuring harness efficacy, feedback lift, null-task false-commit rates, and external WSP suites | ✅ Shipped | `RUN`, `FB`, `INH (7b)` |
+| **TGT** | Deployment target profiling (local & edge), roofline/Amdahl/successive-halving bounds, exact DAG live-buffer memory scheduling, step-aware mixed precision | ✅ Shipped | `RUN`, `FB` |
 | **ARCH** | Compositional `ArchSpec` DAGs, typed `ArchOp` diffs with computed equivalence classes, Pareto archive, matched-capacity architecture shootouts | 📋 Planned | `INH (7b)`, `TGT`, `RUN` |
 | **XFER** | Sink/geometry preflight, multi-layer trajectory Procrustes alignment, multi-donor null-space weight imprinting, zero-donor standalone verification | 📋 Planned | `INH (7b)`, `FB`, `CLAIM (1–5)` |
 | **CLAIM (6–7)** | Pluggable formal theorem adapters (Lean 4 kernel audit, TorchLean) and provenance interop (Sigstore/in-toto, CycloneDX ML-BOM, model cards) | 📋 Planned | `CLAIM (1–5)` |
@@ -115,40 +115,34 @@ Orchestrates weight authoring as an inspectable, budgeted, epoch-driven loop.
 - **Structured epoch execution:** `AuthoringRun` and `RunLimits` enforce token, forward-pass, edit, wall-time, and holdout budgets; run cheap-first cascades and online `e-GAI` commit gates against matched controls; support exploratory multi-edit branches over `HIST` and explicitly labeled `write-then-polish` pathways; and adapt edit-family selection with a Hedge / KL mirror-descent prior.
 - **Bounded memory & debugging:** deterministic, bounded per-epoch briefs built directly from ledger state (frontier, do-not-repeat signatures, located feedback, capacity flags); value-of-information stopping; and `O(log N)` e-value-gated behavioral `git-bisect` (`bisect_regression`, `bisect_store_commits`) to isolate regression-inducing commits.
 
----
-
-## In Progress & Upcoming Pillars (🚧 / 📋)
-
-### INH 7b: Out-of-Core Dissection, Surgical Transplant, Growth & Merging (🚧)
+### INH 7b: Out-of-Core Dissection, Surgical Transplant, Growth & Merging
 Extends the donor compiler from whole-checkpoint compression to selective inheritance and cross-family synthesis—even when donors exceed local VRAM.
 
-- **Representation grounding (`ground`)**: single metered forward pass per donor with Woodbury LOO ridge probes against random-projection controls to identify which intermediate layers carry task-relevant signals.
-- **Controlled selection (`select`)**: records every candidate's signal *and* measured outcome (reporting capture fraction vs. random and oracle arms), enforcing matched-per-layer random, magnitude-only, and calibration-swap controls.
-- **Surgical transplants & function-preserving growth**: `plan_transplant` with exact or probe-certified local-equivalence contracts; float-exact growth transforms (`widen_replicate` on dyadic splits, `insert_identity_block`, `permute_units`, certified residual rotation) with explicit floating-point preconditions.
-- **Multi-parent merges & labeled distillation**: alignment-tracked merges gated by Krogh–Vedelsby ensemble ambiguity; optional labeled `trained` distillation preceded by surrogate-paradox signal audits and mandatory 3-arm teacher ablations.
-- **Out-of-core streaming dissection (`donor.stream`, `compare_donors`)**: zero-VRAM static circuit and MoE router geometry inspection; progressive surgical subgraph extraction (`100% → 50% → 20% → standalone`); block-by-block mmap streaming into a strictly budgeted VRAM staging buffer (paging only triggered MoE experts); cross-tokenizer anchor alignment; multi-target Bayes-conflict detection to route conflicting skills into separate branches/experts; and isolated subprocess `sys.meta_path` zero-donor standalone verification.
+- **Out-of-core streaming & static dissection (`arah.donor.stream`, `arah.donor.dissect`)**: block-by-block safetensors streaming into strictly budgeted RAM/VRAM staging (`stream_layers`, `stream_moe_block`) with zero resident retention between blocks and sparse MoE expert skipping; zero-forward static virtual QK/OV circuit, Schur spectral bound, MoE router geometry, and Cheeger modularity dissection (`dissect_static_circuits`, `cheeger_spectral_conductance`); representation grounding (`ground_donors`) with Woodbury LOO ridge probes against random controls; and cross-family comparative dissection (`compare_donors`, `align_cross_tokenizer_anchors`) with Bayes-conflict routing.
+- **Controlled selection, surgical transplants & float-exact growth (`arah.donor.select`, `arah.donor.transplant`, `arah.donor.growth`)**: grounded `Rationale`-backed unit selection under matched random, magnitude-only, and calibration-swap controls (`select_donor_units`); `plan_transplant`, `check_local_equivalence`, surgical pruning cliff ladders (`evaluate_surgical_ladder`), and 3-arm teacher ablations; and float-exact structural growth transforms (`widen_replicate`, `insert_identity_block`, `permute_units`, `verify_on_probes`).
+- **Multi-parent merges & standalone certification (`arah.donor.merge`)**: Krogh–Vedelsby ensemble ambiguity verification (`krogh_vedelsby_check`), weight-gap-certified parent merges (`merge_parent_weights`), and isolated `sys.meta_path` subprocess standalone certification (`certify_standalone_subprocess`).
 
-### CORE 2b: Rebuildable Edit Algebra & Algorithmic Provenance (🚧)
-Expands the recipe language so high-level edits from `FB`, `INH`, and `RUN` remain compact, expressive, and deterministically rebuildable.
+### CORE 2b: Rebuildable Edit Algebra & Behavioral Patch Composition
+Expands the edit layer so high-level edits from `FB`, `INH`, and `RUN` remain compact, serializable, and deterministically rebuildable.
 
-- **Edit-shape constructions:** `rank_one`, `low_rank`, `project_out`, `scale_rows`/`scale_cols`, `permute`, `sparse_table`, `block_diag`, `band`/`tril`, `rope`, `hadamard`, `centering`, `index_table`, `stack`, and `alias`.
-- **Value-relative & symmetry-aware overlays:** deterministic relative updates (`delta`, `project_out(current)`) and equivariance-checked coupled edits (e.g., permuting experts jointly with router rows and biases; preserving tied weights).
-- **Fitted-at-inference & unrolled-stage provenance:** first-class tracking of inference-time fitted components (requiring written-weights-only ablations) and unrolled algorithmic stages (Sinkhorn, mirror descent, alternating projections) with iteration budgets, tolerances, and convergence certificates; chunked materialization for huge single tensors.
+- **Typed edit algebra (`arah.edit.algebra`)**: canonical-JSON-serializable edit operations (`AddOp`, `ScaleOp`, `Rank1UpdateOp`, `ProjectOutOp`, `PruneMaskOp`, `WriteKeyOp`) compiled via `compile_edit_recipe` into bit-identical `Recipe`s with exact dyadic weight-gap certification (`apply_edit_op_certified`).
+- **Behavioral patch composition (`compose_patches`)**: verifies individual target and preservation contracts, detects cross-patch weight and behavioral interference, performs dependency-respecting automatic reordering when order resolves conflict, and emits structured `ConflictDiagnosis` reports when joint solves or routing are required.
 
-### BENCH: Pre-Registered Benchmark Harness (`arah-bench`) (📋)
+### BENCH: Pre-Registered Benchmark Harness (`arah-bench`)
 Empirically tests whether Arah's harness and located feedback improve weight-space authoring, rather than asserting it.
 
-- **Core & feedback suites:** frozen tasks (planted faults, write-from-spec, policy steering, localized edits, deliberately unlearnable/shifted data-limited tasks, and null tasks) across model tiers × harnesses × controls at matched token, forward-pass, and gate budgets (≥ 5 seeds per cell).
-- **Pre-registered non-inferiority & null-task criteria:** verifies non-inferiority against frontier baselines on sealed holdouts, superiority over matched random search, controlled false-commit rates on null tasks, and measured fraction of runs requiring zero gradient descent.
-- **External suite compatibility:** matched-budget evaluation adapters for public weight-space programming benchmarks (e.g., WeightBench and successor suites) plus a Pareto efficiency benchmark suite for architecture editing (`ARCH`).
+- **Frozen diagnostic & external WSP tasks (`arah.bench.tasks`)**: deterministic built-in tasks (`make_null_noise_task`, `make_impossible_rank_task`, `make_interacting_fault_task`, `make_repairable_linear_task`, `make_memorisable_tiny_task`) plus external WSP benchmark adapters (`load_external_wsp_tasks`).
+- **Pre-registered scorecards & holdout-isolated evaluation (`arah.bench.scorecard`, `arah.bench.harness`)**: immutable, digest-locked `PreRegisteredScorecard`s separating `fresh_sealed` from `regression_only` and `efficiency` gates, evaluated by `run_benchmark_suite` with automatic holdout stripping, single-use `HoldoutGuard` enforcement, matched controls, null false-commit rate, and impossible-task diagnosis accuracy.
 
-### TGT: Deployment Target Profiling, Roofline & Memory Scheduling (📋)
+### TGT: Deployment Target Profiling, Roofline & Exact Scheduling
 Brings hardware-grounded efficiency feedback into the same authoring loop as quality.
 
-- **Declared `arah.Target` profiles:** named device/runtime targets (e.g., `gpu-fp16`, `x86-cpu`, `edge-executorch-int8`) measured via `torch.profiler`/Kineto or remote edge runners (ETDump/ETRecord) with hardware fingerprints and parity checks; calibrated latency predictors are allowed only as `fitted` estimates and never as efficiency claims.
-- **Model-attributed bottlenecks:** maps kernel timings and roofline classification (compute- vs. memory-bound) back to Arah regions, recipes, and blocks, reporting per-block Amdahl ceilings.
-- **Memory & precision scheduling:** decomposes peak memory into weights vs. per-stage activations via exact DAG minimum-register / live-buffer scheduling, and pairs per-step ULP stability with target kernel latency for step-aware mixed-precision execution in iterative models.
-- **Pareto-gated efficiency commits:** requires measured multi-target Pareto improvements beating matched random controls—never accepting FLOPs alone as a proxy for latency.
+- **Declared target profiles (`arah.tgt.profile`)**: named hardware presets (`rtx_5060_8gb_16gb_ram`, `rtx_3090_24gb`, `edge_cpu_4gb`, `datacenter_h100_80gb`) and `profile_model_on_target` reporting per-module weight/activation VRAM, FLOPs, measured wall latency, roofline floor, streaming recommendations, and bottleneck attribution.
+- **Analytical ceilings & exact scheduling (`arah.tgt.roofline`, `arah.tgt.schedule`)**: Amdahl speedup bounds (`amdahl_speedup_bound`), compute/memory/PCIe roofline analysis (`roofline_analysis`), budget-conserved successive halving plans (`successive_halving_budget`), exact minimum live-buffer DAG execution scheduling (`minimum_live_buffer_schedule`), and Lipschitz-certified step-aware mixed-precision planning (`plan_step_aware_precision`).
+
+---
+
+## Upcoming Pillars (📋)
 
 ### ARCH: Typed Architecture Editing & Matched-Capacity Shootouts (📋)
 Supports architecture-level edits that inherit weights from existing models rather than restarting from scratch.
@@ -188,8 +182,8 @@ Broadens weight authorship sources and standardizes safe agent access.
 | 3 | Donor Compiler | `INH (7a)` | ✅ Shipped | Safe lazy loading, certified compression, reach tracing, and measured training-free verification. |
 | 4 | Evaluation & Claims | `EVAL`, `CLAIM (1–5)` | ✅ Shipped | Controls, isolated tiers, holdout guards, and artifact-bound claims before iterative editing. |
 | 5a | Runner, Feedback & Capacity | `FB`, `CAP`, `RUN` | ✅ Shipped | Forward-only causal localization, closed-form solvers, capacity diagnosis, and epoch runner. |
-| 5b | Inheritance & Edit Algebra | `INH (7b)`, `CORE (2b)` | 🚧 In Progress | Out-of-core dissection, transplants, growth, merges, and rich value-relative recipe ops. |
-| 6 | Targets & Profiling | `TGT`, `BENCH` | 📋 Planned | Hardware-grounded efficiency feedback and pre-registered harness validation. |
+| 5b | Inheritance & Edit Algebra | `INH (7b)`, `CORE (2b)` | ✅ Shipped | Out-of-core dissection, transplants, growth, merges, and rebuildable typed edit algebra. |
+| 6 | Targets & Profiling | `TGT`, `BENCH` | ✅ Shipped | Hardware-grounded efficiency feedback, exact scheduling, and pre-registered harness validation. |
 | 7 | Architecture Search | `ARCH` | 📋 Planned | Typed architecture diffs over inherited weights, gated by `TGT`, `FB`, and `RUN`. |
 | 8 | Verification, Transfer & Sources | `CLAIM (6–7)`, `XFER`, `SRC` | 📋 Planned | Formal proof adapters, supply-chain signing, cross-model weight imprinting, compiled sources, and MCP server. |
 
