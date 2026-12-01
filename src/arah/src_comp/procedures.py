@@ -57,18 +57,18 @@ _FORBIDDEN_WEIGHT_KEYS = frozenset(
 
 _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS = (
     "weight",
-    "lora",
     "delta_w",
     "raw_delta",
     "param_delta",
     "param_value",
     "tensor",
     "state_dict",
-    "grad",
     "ndarray",
     "checkpoint",
     "safetensor",
 )
+
+_FORBIDDEN_WEIGHT_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(?:lora|grads?|gradient)(?:$|[^a-z0-9])")
 
 _MAX_NUMERIC_SEQ_LEN = 8
 _EMBEDDED_NUM_LIST_RE = re.compile(
@@ -172,16 +172,21 @@ def _is_real_number(value: object) -> bool:
     )
 
 
-def _key_is_forbidden_weight(key: str) -> bool:
-    low = key.strip().lower()
+def _has_forbidden_weight_identifier(text: str) -> bool:
+    low = text.strip().lower()
     if low in _FORBIDDEN_WEIGHT_KEYS:
         return True
-    return any(sub in low for sub in _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS)
+    if any(sub in low for sub in _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS):
+        return True
+    return _FORBIDDEN_WEIGHT_TOKEN_RE.search(low) is not None
+
+
+def _key_is_forbidden_weight(key: str) -> bool:
+    return _has_forbidden_weight_identifier(key)
 
 
 def _validate_edit_step(step: str, path: str) -> None:
-    low = step.lower()
-    if low in _FORBIDDEN_WEIGHT_KEYS or any(sub in low for sub in _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS):
+    if _has_forbidden_weight_identifier(step):
         raise SourceError(
             f"edit_pipeline step {step!r} references raw weights/tensors, which is forbidden",
             code="src.raw_weights_forbidden",

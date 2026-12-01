@@ -364,7 +364,13 @@ class SE3FrameCircuit(nn.Module):
             out = torch.matmul(shifted, r_b)
         else:
             out = torch.matmul(shifted.unsqueeze(-2), r_b).squeeze(-2)
-        return out.to(xw.dtype)
+        out = out.to(xw.dtype)
+        if not bool(torch.isfinite(out).all().item()):
+            raise SourceError(
+                "to_local produced non-finite coordinates (numerical overflow)",
+                code="src.nonfinite",
+            )
+        return out
 
     def to_world(
         self,
@@ -383,7 +389,13 @@ class SE3FrameCircuit(nn.Module):
             out = torch.matmul(xl_w, rt) + t_b.to(r_b.dtype)
         else:
             out = torch.matmul(xl_w.unsqueeze(-2), rt).squeeze(-2) + t_b.to(r_b.dtype)
-        return out.to(xl.dtype)
+        out = out.to(xl.dtype)
+        if not bool(torch.isfinite(out).all().item()):
+            raise SourceError(
+                "to_world produced non-finite coordinates (numerical overflow)",
+                code="src.nonfinite",
+            )
+        return out
 
     def forward(
         self,
@@ -1583,7 +1595,7 @@ def _validate_ir_params(
         return out
 
     if kind == "linear_threshold":
-        allowed = {"weights", "bias", "in_features", "round_trip_exact"}
+        allowed = {"weights", "bias", "in_features", "round_trip_exact", "threshold"}
         required = {"weights", "bias", "in_features"}
         unknown = sorted(set(clean_keys) - allowed)
         missing = sorted(required - set(clean_keys))
@@ -1616,6 +1628,10 @@ def _validate_ir_params(
         out = {"bias": bias, "in_features": in_features, "weights": weights}
         if "round_trip_exact" in clean_keys:
             out["round_trip_exact"] = round_trip_exact
+        if "threshold" in clean_keys:
+            out["threshold"] = _check_finite_float(
+                clean_keys["threshold"], "SymbolicProgramIR.params['threshold']"
+            )
         return out
 
     # finite_state_transition
@@ -1860,19 +1876,6 @@ def _extract_binary_raw(donor: Callable[[Any], Any], x_vec: np.ndarray) -> tuple
     )
 
 
-def _eval_binary_label(
-    donor: Callable[[Any], Any],
-    x_vec: np.ndarray,
-    *,
-    threshold: float = 0.5,
-) -> int:
-    thresh = _check_finite_float(threshold, "threshold")
-    tag, val = _extract_binary_raw(donor, x_vec)
-    if tag == "float":
-        return 1 if float(val) >= thresh else 0
-    return int(val)
-
-
 def _decompile_linear_threshold(
     donor: Callable[[Any], Any],
     domain_inputs: Sequence[Any],
@@ -1924,12 +1927,16 @@ def _decompile_linear_threshold(
     n = int(x_mat.shape[0])
 
     raw_outs = [_extract_binary_raw(donor, x_mat[i]) for i in range(n)]
+    float_vals = [float(val) for tag, val in raw_outs if tag == "float"]
+    recorded_thresh: float | None = None
     if explicit_thresh is not None:
         eff_thresh = explicit_thresh
+        recorded_thresh = _canon_zero(eff_thresh)
     else:
-        float_vals = [float(val) for tag, val in raw_outs if tag == "float"]
         # Probabilities in [0, 1] use standard 0.5 cutoff; signed logits outside [0, 1] use 0.0
         eff_thresh = 0.0 if any(v < 0.0 or v > 1.0 for v in float_vals) else 0.5
+        if float_vals:
+            recorded_thresh = _canon_zero(eff_thresh)
     labels = np.array(
         [
             (1 if float(val) >= eff_thresh else 0) if tag == "float" else int(val)
@@ -2003,6 +2010,8 @@ def _decompile_linear_threshold(
         "round_trip_exact": donor_exact,
         "weights": w_list,
     }
+    if recorded_thresh is not None:
+        params["threshold"] = recorded_thresh
     digest = canonical_digest({"kind": "linear_threshold", "params": params})
     return SymbolicProgramIR(
         kind="linear_threshold",
@@ -2021,15 +2030,47 @@ def _eval_seq_output(donor: Callable[[Any], Any], seq: tuple[int, ...]) -> int:
     with torch.no_grad():
         try:
             out = donor(torch.tensor(seq, dtype=torch.int64))
+        except ArahError:
+            raise
         except Exception:
             out = donor(seq)
     if isinstance(out, torch.Tensor):
         t = out.detach().cpu()
+        if t.is_complex():
+            raise SourceError(
+                f"finite_state_transition donor returned complex tensor dtype={t.dtype}",
+                code="src.invalid",
+            )
+        if t.is_floating_point() and not bool(torch.isfinite(t).all().item()):
+            raise SourceError(
+                "finite_state_transition donor returned non-finite tensor output",
+                code="src.nonfinite",
+            )
+        if t.numel() == 0:
+            raise SourceError(
+                "finite_state_transition donor returned empty tensor",
+                code="src.invalid",
+            )
         if t.numel() == 1:
+            if t.dtype == torch.bool:
+                return 1 if bool(t.reshape(()).item()) else 0
+            if t.is_floating_point():
+                fv = float(t.reshape(()).item())
+                if not fv.is_integer():
+                    raise SourceError(
+                        f"finite_state_transition donor returned non-integer scalar {fv!r}",
+                        code="src.invalid",
+                    )
+                return _check_int(int(fv), "donor(seq)", min_value=0)
             return _check_int(int(t.reshape(()).item()), "donor(seq)", min_value=0)
         return int(t.argmax(dim=-1).reshape(-1)[0].item())
-    if isinstance(out, bool):
-        return 1 if out else 0
+    if isinstance(out, bool | np.bool_):
+        return 1 if bool(out) else 0
+    if isinstance(out, float | np.floating) and not math.isfinite(float(out)):
+        raise SourceError(
+            "finite_state_transition donor returned non-finite output",
+            code="src.nonfinite",
+        )
     return _check_int(out, "donor(seq)", min_value=0)
 
 
@@ -2343,6 +2384,61 @@ def _eval_compiled_scalar(
         return int(program(xt).reshape(()).item())
 
 
+def _extract_ref_scalar(val: Any, kind: IRKind) -> tuple[str, float | int]:
+    """Validate and extract a scalar reference output as ``('float', x)`` or ``('label', i)``."""
+    if isinstance(val, torch.Tensor):
+        t = val.detach().cpu()
+        if t.is_complex():
+            raise SourceError(
+                f"reference_fn returned complex tensor dtype={t.dtype}",
+                code="src.invalid",
+            )
+        if t.is_floating_point() and not bool(torch.isfinite(t).all().item()):
+            raise SourceError(
+                "reference_fn returned non-finite tensor output",
+                code="src.nonfinite",
+            )
+        if t.numel() == 0:
+            raise SourceError("reference_fn returned empty tensor", code="src.invalid")
+        if kind == "linear_threshold":
+            if t.numel() == 1:
+                if t.dtype == torch.bool:
+                    return ("label", 1 if bool(t.reshape(()).item()) else 0)
+                if t.is_floating_point():
+                    return ("float", float(t.reshape(()).item()))
+                return ("label", 1 if int(t.reshape(()).item()) > 0 else 0)
+            if t.ndim >= 1 and t.shape[-1] == 2 and t.numel() == 2:
+                return ("label", int(t.argmax(dim=-1).reshape(-1)[0].item()))
+            raise SourceError(
+                f"reference_fn returned unsupported tensor shape {tuple(t.shape)}",
+                code="src.invalid",
+            )
+        if t.numel() == 1:
+            if t.dtype == torch.bool:
+                return ("label", 1 if bool(t.reshape(()).item()) else 0)
+            return ("label", int(t.reshape(()).item()))
+        return ("label", int(t.argmax(dim=-1).reshape(-1)[0].item()))
+    if isinstance(val, complex | np.complexfloating):
+        raise SourceError("reference_fn returned complex output", code="src.invalid")
+    if isinstance(val, bool | np.bool_):
+        return ("label", 1 if bool(val) else 0)
+    if isinstance(val, int | np.integer):
+        return ("label", (1 if int(val) > 0 else 0) if kind == "linear_threshold" else int(val))
+    if isinstance(val, float | np.floating):
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise SourceError("reference_fn returned non-finite output", code="src.nonfinite")
+        if kind == "linear_threshold":
+            return ("float", fv)
+        return ("label", int(fv))
+    if kind == "linear_threshold":
+        raise SourceError(
+            f"reference_fn returned unsupported type {type(val).__name__}",
+            code="src.invalid",
+        )
+    return ("label", int(val))
+
+
 def recompile_portable(
     ir: SymbolicProgramIR,
     *,
@@ -2352,6 +2448,7 @@ def recompile_portable(
     held_out_inputs: Sequence[Any] | None = None,
     held_out_reference_fn: Callable[[Any], Any] | None = None,
     exact_domain: FiniteDomain | None = None,
+    threshold: float | None = None,
 ) -> InverseCompileResult:
     """Recompile a :class:`SymbolicProgramIR` into pure portable Python or a compact zero-donor
     PyTorch module with a rebuildable ``arah.recipe`` specification.
@@ -2375,6 +2472,7 @@ def recompile_portable(
         raise SourceError("held_out_reference_fn must be callable or None", code="src.invalid")
     if exact_domain is not None and not isinstance(exact_domain, FiniteDomain):
         raise SourceError("exact_domain must be a FiniteDomain or None", code="src.invalid")
+    explicit_thresh = None if threshold is None else _check_finite_float(threshold, "threshold")
 
     recipe_spec: Mapping[str, Any] | None = None
     program: Callable[..., Any]
@@ -2399,35 +2497,7 @@ def recompile_portable(
     exact_on_domain = False
     ev_kind: Literal["exhaustive", "sampled"] = "sampled"
 
-    def _coerce_ref_int(val: Any) -> int:
-        if ir.kind == "linear_threshold":
-            if isinstance(val, torch.Tensor):
-                t = val.detach().cpu()
-                if t.is_floating_point():
-                    if not bool(torch.isfinite(t).all().item()):
-                        raise SourceError(
-                            "reference_fn returned non-finite tensor output",
-                            code="src.nonfinite",
-                        )
-                    if t.numel() == 1:
-                        return 1 if float(t.reshape(()).item()) >= 0.5 else 0
-                    if t.ndim >= 1 and t.shape[-1] == 2 and t.numel() == 2:
-                        return int(t.argmax(dim=-1).reshape(-1)[0].item())
-                if t.numel() == 1:
-                    return 1 if int(t.reshape(()).item()) > 0 else 0
-                if t.ndim >= 1 and t.shape[-1] == 2 and t.numel() == 2:
-                    return int(t.argmax(dim=-1).reshape(-1)[0].item())
-            if isinstance(val, float | np.floating):
-                fv = float(val)
-                if not math.isfinite(fv):
-                    raise SourceError(
-                        "reference_fn returned non-finite output", code="src.nonfinite"
-                    )
-                return 1 if fv >= 0.5 else 0
-        if isinstance(val, torch.Tensor):
-            return int(val.detach().cpu().reshape(()).item())
-        return int(val)
-
+    tensor_inputs: list[torch.Tensor] | None = None
     if verify_inputs is not None:
         if (
             isinstance(verify_inputs, str | bytes | torch.Tensor)
@@ -2440,7 +2510,7 @@ def recompile_portable(
                 "reference_fn is required when verify_inputs is provided",
                 code="src.invalid",
             )
-        tensor_inputs: list[torch.Tensor] = []
+        tensor_inputs = []
         for x in verify_inputs:
             if isinstance(x, torch.Tensor):
                 tensor_inputs.append(x)
@@ -2449,12 +2519,65 @@ def recompile_portable(
             else:
                 tensor_inputs.append(torch.tensor(x, dtype=torch.int64))
 
+    held_ref: Callable[[Any], Any] | None = None
+    if held_out_inputs is not None:
+        if (
+            isinstance(held_out_inputs, str | bytes | torch.Tensor)
+            or not isinstance(held_out_inputs, Sequence)
+            or len(held_out_inputs) == 0
+        ):
+            raise SourceError("held_out_inputs must be a non-empty sequence", code="src.invalid")
+        held_ref = held_out_reference_fn if held_out_reference_fn is not None else reference_fn
+        if held_ref is None:
+            raise SourceError(
+                "held_out_reference_fn (or reference_fn) is required when held_out_inputs is set",
+                code="src.invalid",
+            )
+
+    eff_thresh: float | None = explicit_thresh
+    if eff_thresh is None and ir.kind == "linear_threshold" and "threshold" in ir.params:
+        eff_thresh = float(ir.params["threshold"])
+
+    raw_verify_outs: list[tuple[str, float | int]] | None = None
+    raw_held_outs: list[tuple[str, float | int]] | None = None
+    if ir.kind == "linear_threshold" and eff_thresh is None:
+        float_vals: list[float] = []
+        with torch.no_grad():
+            if tensor_inputs is not None and reference_fn is not None:
+                raw_verify_outs = [
+                    _extract_ref_scalar(reference_fn(x), ir.kind) for x in tensor_inputs
+                ]
+                float_vals.extend(float(v) for tag, v in raw_verify_outs if tag == "float")
+            if held_out_inputs is not None and held_ref is not None:
+                raw_held_outs = [_extract_ref_scalar(held_ref(x), ir.kind) for x in held_out_inputs]
+                float_vals.extend(float(v) for tag, v in raw_held_outs if tag == "float")
+        eff_thresh = 0.0 if any(v < 0.0 or v > 1.0 for v in float_vals) else 0.5
+
+    ref_cutoff = 0.5 if eff_thresh is None else eff_thresh
+
+    def _coerce_ref_int(val: Any) -> int:
+        tag, scalar = _extract_ref_scalar(val, ir.kind)
+        if tag == "float":
+            return 1 if float(scalar) >= ref_cutoff else 0
+        return int(scalar)
+
+    if tensor_inputs is not None:
+        assert reference_fn is not None
+        cached_verify: dict[int, int] | None = None
+        if raw_verify_outs is not None:
+            cached_verify = {
+                id(x): (1 if float(v) >= ref_cutoff else 0) if tag == "float" else int(v)
+                for x, (tag, v) in zip(tensor_inputs, raw_verify_outs, strict=True)
+            }
+
         def _model_wrap(x: torch.Tensor) -> torch.Tensor:
             return torch.tensor(
                 _eval_compiled_scalar(program, target, ir.kind, x), dtype=torch.int64
             )
 
         def _ref_wrap(x: torch.Tensor) -> torch.Tensor:
+            if cached_verify is not None and id(x) in cached_verify:
+                return torch.tensor(cached_verify[id(x)], dtype=torch.int64)
             return torch.tensor(_coerce_ref_int(reference_fn(x)), dtype=torch.int64)
 
         use_exhaustive = exact_domain is not None
@@ -2496,24 +2619,21 @@ def recompile_portable(
     # Evaluate held-out / longer-composition accuracy
     held_out_acc = 1.0 if exact_on_domain else 0.0
     if held_out_inputs is not None:
-        if (
-            isinstance(held_out_inputs, str | bytes | torch.Tensor)
-            or not isinstance(held_out_inputs, Sequence)
-            or len(held_out_inputs) == 0
-        ):
-            raise SourceError("held_out_inputs must be a non-empty sequence", code="src.invalid")
-        ref = held_out_reference_fn if held_out_reference_fn is not None else reference_fn
-        if ref is None:
-            raise SourceError(
-                "held_out_reference_fn (or reference_fn) is required when held_out_inputs is set",
-                code="src.invalid",
-            )
+        assert held_ref is not None
         hits = 0
-        for x in held_out_inputs:
-            pred = _eval_compiled_scalar(program, target, ir.kind, x)
-            exp = _coerce_ref_int(ref(x))
-            if pred == exp:
-                hits += 1
+        if raw_held_outs is not None:
+            for x, (tag, scalar) in zip(held_out_inputs, raw_held_outs, strict=True):
+                pred = _eval_compiled_scalar(program, target, ir.kind, x)
+                exp = (1 if float(scalar) >= ref_cutoff else 0) if tag == "float" else int(scalar)
+                if pred == exp:
+                    hits += 1
+        else:
+            with torch.no_grad():
+                for x in held_out_inputs:
+                    pred = _eval_compiled_scalar(program, target, ir.kind, x)
+                    exp = _coerce_ref_int(held_ref(x))
+                    if pred == exp:
+                        hits += 1
         held_out_acc = float(hits) / float(len(held_out_inputs))
 
     # Ensure construction_to_json import stays referenced for recipe verification utilities

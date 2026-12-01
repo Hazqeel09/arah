@@ -372,3 +372,74 @@ def test_procedures_from_json_rejects_strings_non_iterables_and_forged_digest() 
     with pytest.raises(SourceError) as exc_tamp:
         RepairProcedure.from_json(tampered)
     assert exc_tamp.value.code == "src.digest_mismatch"
+
+
+def test_procedures_token_boundary_allows_benign_identifiers_and_rejects_raw_tokens() -> None:
+    lib = ProcedureLibrary()
+    run = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=100))
+    pre = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="bias")
+
+    # Benign ARAH identifiers containing 'lora' or 'grad' as substrings MUST pass cleanly
+    allowed_names = (
+        "exploratory_ridge_fit",
+        "degradation_guard",
+        "degradation_rate",
+        "gradual_prune",
+    )
+    benign_sig: dict[str, object] = {
+        "fault_pattern": "bias",
+        "exploratory_ridge_fit": True,
+        "degradation_guard": 0.99,
+        "degradation_rate": 0.02,
+        "gradual_prune": "enabled",
+    }
+    assert lib.match(benign_sig) == ()
+    assert lib.mine_from_run(run, model_family="mlp_v1", diagnostic_signature=benign_sig) == ()
+
+    digest = compute_procedure_digest(pre, allowed_names, ("degradation_guard",))
+    proc = RepairProcedure(
+        procedure_id="proc-benign-tokens",
+        name="exploratory_degradation_guard",
+        precondition=pre,
+        edit_pipeline=allowed_names,
+        preservation_checks=("degradation_guard",),
+        source_families=("mlp_v1",),
+        verified_families=("mlp_v1",),
+        successes=1,
+        failures=0,
+        false_repairs=0,
+        mean_eval_cost_ratio=0.9,
+        procedure_digest=digest,
+    )
+    assert proc.edit_pipeline == allowed_names
+
+    # Token-bounded raw-weight identifiers and compound substrings MUST still fail
+    rejected_tokens = (
+        "lora",
+        "lora_a",
+        "apply_lora_delta",
+        "grad",
+        "grads",
+        "layer_grad",
+        "layer_grads",
+        "apply_gradient",
+        "gradient_step",
+        "weight_norm",
+        "delta_w_proj",
+        "raw_delta_patch",
+        "param_delta_buf",
+        "param_value_map",
+        "tensor_dump",
+        "state_dict_v1",
+        "ndarray_copy",
+        "checkpoint_blob",
+        "safetensor_path",
+    )
+    for bad in rejected_tokens:
+        with pytest.raises(SourceError) as exc_key:
+            lib.match({"fault_pattern": "bias", bad: 1})
+        assert exc_key.value.code == "src.raw_weights_forbidden", bad
+
+        with pytest.raises(SourceError) as exc_step:
+            compute_procedure_digest(pre, (bad,))
+        assert exc_step.value.code == "src.raw_weights_forbidden", bad

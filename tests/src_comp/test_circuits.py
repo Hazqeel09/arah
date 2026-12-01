@@ -639,3 +639,219 @@ def test_symbolic_program_ir_strict_params_schema_validation() -> None:
         with pytest.raises(SourceError) as exc:
             _make_ir("finite_state_transition", bad_fsm)
         assert exc.value.code == "src.invalid"
+
+    # Linear threshold rejects non-finite optional threshold param
+    with pytest.raises(SourceError) as exc_th:
+        _make_ir(
+            "linear_threshold",
+            {"weights": [1.0], "bias": 0.0, "in_features": 1, "threshold": float("nan")},
+        )
+    assert exc_th.value.code == "src.invalid"
+
+
+def test_linear_threshold_signed_logit_and_custom_threshold_round_trip() -> None:
+    from arah.src_comp import circuits as circuits_mod
+    from arah.src_comp.circuits import SymbolicProgramIR
+
+    assert not hasattr(circuits_mod, "_eval_binary_label")
+
+    # 1. Signed-logit donor 2*x - 1 with points producing outputs strictly in (0, 0.5)
+    def _signed_logit_donor(x: torch.Tensor) -> torch.Tensor:
+        return 2.0 * x[0] - 1.0
+
+    # x=0.6 -> 0.2 in (0, 0.5), x=0.7 -> 0.4 in (0, 0.5), plus negative & >1 values
+    train_xs = [
+        -2.0,
+        -1.0,
+        -0.2,
+        0.2,
+        0.35,
+        0.4,
+        0.6,
+        0.65,
+        0.7,
+        0.8,
+        1.2,
+        2.0,
+        3.0,
+    ]
+    train_in = [torch.tensor([v], dtype=torch.float64) for v in train_xs]
+    # Held-out points specifically test the (0, 0.5) signed-logit zone (0.55 -> 0.1, 0.7 -> 0.4)
+    held_in = [torch.tensor([v], dtype=torch.float64) for v in (-1.5, 0.3, 0.55, 0.62, 0.7, 1.8)]
+
+    ir = decompile_to_symbolic_ir(_signed_logit_donor, "linear_threshold", train_in)
+    assert ir.round_trip_exact is True
+    assert ir.params["threshold"] == 0.0
+
+    for target in ("python", "torch_exact_recipe"):
+        res = recompile_portable(
+            ir,
+            target=target,  # type: ignore[arg-type]
+            verify_inputs=train_in,
+            reference_fn=_signed_logit_donor,
+            held_out_inputs=held_in,
+            held_out_reference_fn=_signed_logit_donor,
+        )
+        assert res.exact_on_domain is True
+        assert res.held_out_accuracy == 1.0
+        if target == "python":
+            assert res.callable_program([0.6]) == 1
+            assert res.callable_program([0.7]) == 1
+            assert res.callable_program([0.4]) == 0
+
+    # Fallback when IR omits params['threshold'] and recompile_portable infers 0.0 over all outputs
+    stripped_params = {k: v for k, v in ir.params.items() if k != "threshold"}
+    ir_no_thresh = SymbolicProgramIR(
+        kind=ir.kind,
+        params=stripped_params,
+        expression=ir.expression,
+        input_domain_size=ir.input_domain_size,
+        program_description_bits=ir.program_description_bits,
+        table_bits=ir.table_bits,
+        compression_ratio=ir.compression_ratio,
+        ir_digest=ir.ir_digest,
+        round_trip_exact=ir.round_trip_exact,
+    )
+    res_inferred = recompile_portable(
+        ir_no_thresh,
+        target="python",
+        verify_inputs=train_in,
+        reference_fn=_signed_logit_donor,
+        held_out_inputs=held_in,
+        held_out_reference_fn=_signed_logit_donor,
+    )
+    assert res_inferred.exact_on_domain is True
+    assert res_inferred.held_out_accuracy == 1.0
+
+    # 2. Explicit custom threshold (2*x - 1 >= 0.6 <=> x >= 0.8) through decompile & recompile
+    custom_train_xs = [-1.0, 0.0, 0.4, 0.6, 0.7, 0.9, 1.0, 1.4, 2.0, 2.5]
+    custom_train = [torch.tensor([v], dtype=torch.float64) for v in custom_train_xs]
+    custom_held = [torch.tensor([v], dtype=torch.float64) for v in (0.5, 0.7, 0.95, 1.5)]
+
+    ir_custom = decompile_to_symbolic_ir(
+        _signed_logit_donor, "linear_threshold", custom_train, threshold=0.6
+    )
+    assert ir_custom.round_trip_exact is True
+    assert ir_custom.params["threshold"] == 0.6
+
+    res_custom = recompile_portable(
+        ir_custom,
+        target="python",
+        verify_inputs=custom_train,
+        reference_fn=_signed_logit_donor,
+        held_out_inputs=custom_held,
+        held_out_reference_fn=_signed_logit_donor,
+    )
+    assert res_custom.exact_on_domain is True
+    assert res_custom.held_out_accuracy == 1.0
+    assert res_custom.callable_program([0.7]) == 0
+    assert res_custom.callable_program([0.95]) == 1
+
+    # Explicit threshold override on recompile_portable when IR omits threshold
+    stripped_custom = {k: v for k, v in ir_custom.params.items() if k != "threshold"}
+    ir_custom_no_th = SymbolicProgramIR(
+        kind=ir_custom.kind,
+        params=stripped_custom,
+        expression=ir_custom.expression,
+        input_domain_size=ir_custom.input_domain_size,
+        program_description_bits=ir_custom.program_description_bits,
+        table_bits=ir_custom.table_bits,
+        compression_ratio=ir_custom.compression_ratio,
+        ir_digest=ir_custom.ir_digest,
+        round_trip_exact=ir_custom.round_trip_exact,
+    )
+    res_override = recompile_portable(
+        ir_custom_no_th,
+        target="python",
+        verify_inputs=custom_train,
+        reference_fn=_signed_logit_donor,
+        held_out_inputs=custom_held,
+        held_out_reference_fn=_signed_logit_donor,
+        threshold=0.6,
+    )
+    assert res_override.exact_on_domain is True
+    assert res_override.held_out_accuracy == 1.0
+
+    with pytest.raises(SourceError) as exc_bad_th:
+        recompile_portable(ir_custom, target="python", threshold=float("nan"))
+    assert exc_bad_th.value.code == "src.invalid"
+
+
+def test_finite_state_and_recompile_reject_nan_and_complex_tensors() -> None:
+    seqs = [(), (0,), (1,), (0, 1)]
+
+    # NaN / Inf tensors in finite_state_transition decompilation -> src.nonfinite
+    for bad_fsm_donor in (
+        lambda _s: torch.tensor(float("nan"), dtype=torch.float64),
+        lambda _s: torch.tensor([float("nan"), 1.0], dtype=torch.float64),
+        lambda _s: torch.tensor([0.0, float("inf")], dtype=torch.float64),
+    ):
+        with pytest.raises(SourceError) as exc_nf:
+            decompile_to_symbolic_ir(bad_fsm_donor, "finite_state_transition", seqs, n_symbols=2)
+        assert exc_nf.value.code == "src.nonfinite"
+
+    # Complex tensor in finite_state_transition decompilation -> src.invalid
+    with pytest.raises(SourceError) as exc_cx:
+        decompile_to_symbolic_ir(
+            lambda _s: torch.tensor([1.0 + 2.0j, 0.0 + 0.0j]),
+            "finite_state_transition",
+            seqs,
+            n_symbols=2,
+        )
+    assert exc_cx.value.code == "src.invalid"
+
+    # Build a clean finite_state IR and test _coerce_ref_int rejection in recompile_portable
+    clean_ir = decompile_to_symbolic_ir(
+        lambda s: int(sum(s)) % 2, "finite_state_transition", seqs, n_symbols=2
+    )
+    dom_tensors = [torch.tensor(s, dtype=torch.int64) for s in seqs]
+
+    with pytest.raises(SourceError) as exc_ref_nf:
+        recompile_portable(
+            clean_ir,
+            target="python",
+            verify_inputs=dom_tensors,
+            reference_fn=lambda _x: torch.tensor(float("nan"), dtype=torch.float64),
+        )
+    assert exc_ref_nf.value.code == "src.nonfinite"
+
+    with pytest.raises(SourceError) as exc_ref_cx:
+        recompile_portable(
+            clean_ir,
+            target="python",
+            verify_inputs=dom_tensors,
+            reference_fn=lambda _x: torch.tensor(1.0 + 1.0j),
+        )
+    assert exc_ref_cx.value.code == "src.invalid"
+
+
+def test_se3_to_local_and_to_world_overflow_raises_nonfinite() -> None:
+    circuit = SE3FrameCircuit()
+
+    # Valid frame anchored near -1e308 so build_frame succeeds, but x_world - p0 overflows
+    p0_neg = torch.tensor([-1e308, 0.0, 0.0], dtype=torch.float64)
+    p1_neg = torch.tensor([-1e308 + 1e300, 0.0, 0.0], dtype=torch.float64)
+    p2_neg = torch.tensor([-1e308, 1e300, 0.0], dtype=torch.float64)
+    x_pos = torch.tensor([1e308, 0.0, 0.0], dtype=torch.float64)
+
+    with pytest.raises(SourceError) as exc_loc:
+        circuit.to_local(x_pos, p0_neg, p1_neg, p2_neg)
+    assert exc_loc.value.code == "src.nonfinite"
+
+    with pytest.raises(SourceError) as exc_loc_cloud:
+        circuit.to_local(x_pos.unsqueeze(0), p0_neg, p1_neg, p2_neg)
+    assert exc_loc_cloud.value.code == "src.nonfinite"
+
+    # Valid frame anchored near +1e308 so R^T x_local + p0 overflows
+    p0_pos = torch.tensor([1e308, 0.0, 0.0], dtype=torch.float64)
+    p1_pos = torch.tensor([1.5e308, 0.0, 0.0], dtype=torch.float64)
+    p2_pos = torch.tensor([1e308, 1e307, 0.0], dtype=torch.float64)
+    x_local_big = torch.tensor([1e308, 0.0, 0.0], dtype=torch.float64)
+
+    with pytest.raises(SourceError) as exc_world:
+        circuit.to_world(x_local_big, p0_pos, p1_pos, p2_pos)
+    assert exc_world.value.code == "src.nonfinite"
+
+    with pytest.raises(SourceError) as exc_world_cloud:
+        circuit.to_world(x_local_big.unsqueeze(0), p0_pos, p1_pos, p2_pos)
+    assert exc_world_cloud.value.code == "src.nonfinite"
