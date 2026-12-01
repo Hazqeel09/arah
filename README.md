@@ -12,11 +12,15 @@ PyTorch made *training* a solved engineering problem. Arah aims to do the same f
 be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
-> **Status: early, in active development.** Phase 1 (the core), Phase 2a (edit history), INH 7a
-> (the donor compiler), Phase 3 + CLAIM 1–5 (contracts, honest evaluation, and evidence-gated
-> claims), and Phase 8 / 8b + CAP (located feedback, capacity diagnostics, and the authoring
-> runner) are done; later phases are planned. See [what works today](#what-works-today)
-> and the [roadmap](docs/roadmap.md). APIs will change. Not yet on PyPI.
+> **Status: early, in active development.** Phase 1 (the core), Phase 2a/2b (edit history and
+> rebuildable edit algebra), INH 7a/7b (the donor compiler, out-of-core streaming dissection,
+> surgical transplants, float-exact growth, and standalone merges), Phase 3 + CLAIM 1–5
+> (contracts, honest evaluation, and evidence-gated claims), Phase 8 / 8b + CAP (located
+> feedback, capacity diagnostics, and the authoring runner), BENCH (`arah-bench` and
+> pre-registered scorecards), and TGT (hardware target profiling, roofline bounds, and exact
+> DAG/precision scheduling) are done; later phases are planned. See
+> [what works today](#what-works-today) and the [roadmap](docs/roadmap.md). APIs will change.
+> Not yet on PyPI.
 
 ## Why
 
@@ -403,6 +407,160 @@ assert rec.committed and "Epoch 1 Brief" in brief.to_markdown(max_chars=2000)
 assert run.close_search(reason="target_met").n_committed == 1
 ```
 
+### Streaming dissection, edit algebra, benchmarks & hardware targets
+
+Donors larger than VRAM can be streamed block by block with `resident_bytes() == 0` between blocks,
+dissected statically with zero forward passes, grown with float-exact transforms, and certified
+standalone in an isolated subprocess; edits compile into bit-identical recipes and compose with
+conflict detection; harnesses are evaluated against immutable pre-registered scorecards on
+holdout-isolated tasks; and models are profiled against hardware targets with exact DAG memory
+and mixed-precision scheduling:
+
+```python
+from pathlib import Path
+import safetensors.torch as st
+import torch
+from torch import nn
+
+import arah
+from arah.bench import (
+    GateCriterion,
+    HarnessOutput,
+    make_null_noise_task,
+    make_repairable_linear_task,
+)
+from arah.donor import (
+    StreamBlockSpec,
+    StreamBudget,
+    VirtualCircuitSpec,
+    dissect_static_circuits,
+    insert_identity_block,
+    widen_replicate,
+)
+from arah.edit import AddOp, BehavioralPatch, ScaleOp, apply_edit_op, compile_edit_recipe
+from arah.recipe import literal
+from arah.tensor_id import TensorSpec
+from arah.tgt import DAGNode, StepPrecisionSpec, get_target_preset, roofline_analysis
+
+# 1. Out-of-core streaming, zero-forward dissection, float-exact growth & standalone cert (INH 7b)
+torch.manual_seed(0)
+w_q, w_k = torch.randn(4, 4), torch.randn(4, 4)
+ckpt = Path("mini_donor.safetensors")
+st.save_file({"w_q": w_q, "w_k": w_k}, str(ckpt))
+with arah.donor.open(ckpt, digest=None, budget_bytes=4 * 1024 * 1024) as u:
+    pin = u.pin()
+rtx = get_target_preset("rtx_5060_8gb_16gb_ram")
+with arah.donor.open(ckpt, digest=pin, budget_bytes=4 * 1024 * 1024) as donor:
+    s_res = arah.stream_layers(
+        donor,
+        (StreamBlockSpec(0, ("w_q",), lambda x, ld: x @ ld["w_q"].T),),
+        torch.randn(3, 4),
+        budget=StreamBudget(rtx.host_ram_bytes, rtx.vram_bytes, cache_dir=Path("act_cache")),
+    )
+    stat = dissect_static_circuits(
+        donor, circuits=(VirtualCircuitSpec("qk", "qk", "w_q", "w_k", transpose_left=True),)
+    )
+    assert (
+        donor.resident_bytes() == 0
+        and stat.forward_passes_used == 0
+        and s_res.output.shape == (3, 4)
+    )
+
+grown = widen_replicate(torch.tensor([[1.0, -0.5], [0.5, 2.0]]), "in", split_factor=2)
+ident = insert_identity_block(dim=4)
+cert = arah.certify_standalone_subprocess("print('standalone')", blocked_packages=("transformers",))
+assert grown.float_exact and ident.value_exact and cert.passed
+
+# 2. Rebuildable typed edit algebra & behavioral patch composition (CORE 2b)
+w0 = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float64)
+ops = (AddOp("w", delta=0.5), ScaleOp("w", factor=2.0))
+recipe = compile_edit_recipe(literal(w0.tolist()), TensorSpec((2, 2), torch.float64), ops)
+assert torch.equal(recipe.materialize(), apply_edit_op(apply_edit_op(w0, ops[0]), ops[1]))
+
+m = nn.Sequential(nn.Linear(2, 2, bias=False))
+with torch.no_grad():
+    m[0].weight.copy_(torch.eye(2))
+p_add = BehavioralPatch(
+    "add",
+    (AddOp("0.weight", delta=((1.0, 0.0), (0.0, 0.0))),),
+    target_contract_fn=lambda mod: float(mod[0].weight[0, 0]) >= 2.0,
+    preserve_contract_fn=lambda mod: float(mod[0].weight[1, 1]) >= 1.0,
+)
+p_scale = BehavioralPatch(
+    "scale",
+    (ScaleOp("0.weight", factor=2.0),),
+    target_contract_fn=lambda mod: (
+        float(mod[0].weight[0, 0]) >= 2.0 and abs(float(mod[0].weight[0, 0]) % 2.0) < 1e-6
+    ),
+    preserve_contract_fn=lambda mod: float(mod[0].weight[1, 1]) >= 1.0,
+)
+assert arah.compose_patches(m, (p_scale, p_add)).status == "resolved_by_reorder"
+
+# 3. Pre-registered scorecard & holdout-isolated benchmark suite (BENCH)
+scorecard = arah.PreRegisteredScorecard(
+    "readme-demo",
+    (
+        GateCriterion(
+            "g_null",
+            "No false commits on null tasks",
+            "null_false_commit_rate",
+            0.0,
+            "<=",
+            "fresh_sealed",
+        ),
+    ),
+)
+
+
+def demo_harness(task):
+    assert task.holdout_inputs is None  # HoldoutGuard keeps holdout isolated from the harness
+    model = task.build_model()
+    if task.category == "null_noise":
+        return HarnessOutput(
+            task.task_id, edited_model=model, committed=False, diagnosis="no_commit"
+        )
+    fit = arah.ridge_fit(task.practice_inputs, task.practice_targets, lambdas=1e-4)
+    with torch.no_grad():
+        for _, p in model.named_parameters():
+            if p.shape == fit.weights.T.shape:
+                p.copy_(fit.weights.T.to(p.dtype))
+                break
+    return HarnessOutput(task.task_id, edited_model=model, committed=True, proposed_edits=1)
+
+
+bench_rep = arah.run_benchmark_suite(
+    (make_null_noise_task(seed=0), make_repairable_linear_task(seed=0)),
+    demo_harness,
+    scorecard=scorecard,
+)
+assert bench_rep.scorecard_report is not None and bench_rep.scorecard_report.all_passed
+
+# 4. Target profiling, roofline, exact DAG memory & step-aware precision scheduling (TGT)
+prof = arah.profile_model_on_target(m, torch.randn(2, 2), target=rtx, n_warmup=1, n_runs=2)
+roof = roofline_analysis(flops_w=1e9, bytes_q=1e9, target=rtx, dtype="bf16")
+sched = arah.minimum_live_buffer_schedule(
+    (
+        DAGNode("a", ("x",), 100_000_000),
+        DAGNode("b", ("x",), 100_000_000),
+        DAGNode("a2", ("a",), 1_000_000),
+        DAGNode("join", ("a2", "b"), 2_000_000),
+    ),
+    seed_inputs={"x": 4_000_000},
+    keep_outputs=("join",),
+    target=rtx,
+)
+prec = arah.plan_step_aware_precision(
+    StepPrecisionSpec((1.1, 1.2, 1.5), (1.0, 1.0, 1.0), stage1_err=1e-5, max_allowed_drift=0.05),
+    target=rtx,
+)
+assert (
+    prof.fits_in_vram
+    and roof.bottleneck == "memory_bound"
+    and sched.exact_optimal
+    and prec.feasible
+)
+```
+
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
 - **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
 - **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
@@ -421,6 +579,9 @@ assert run.close_search(reason="target_met").n_committed == 1
 - **Donor compiler (INH 7a).** Open safetensors, sharded checkpoints, torch zip archives and TorchScript archives lazily with `arah.donor.open` (never executing pickle code), pin by SHA-256, inspect descriptively with shuffled baselines (`arah.donor.inspect`), stream-convert to safetensors (`arah.donor.convert`), search per-tensor compression formats on a measured Pareto frontier with oracle and random controls (`arah.compress`), certify exact dyadic weight errors and parameter partitions (`certify`), build verified low-memory runtimes (`build_runtime`, `verify_runtime_effective`), meter forward passes and dataset exposure (`arah.with_budget`), trace reach (`arah.trace_reach`), certify training-free runs by measurement (`arah.certify_training_free`), and commit compiled artifacts into `.arah/` (`commit_compiled`).
 - **Evaluation & evidence-gated claims (EVAL + CLAIM 1–5).** Verify exact/numeric contracts behind independent, falsifiable oracle gates (`arah.check_contract`, `arah.eval.run_oracle_gate`, `arah.verify_contract_claim`); isolate practice/gate/calibration/holdout tiers with cluster-aware splits, LOFO/LOGO, and store-backed decision-only `arah.HoldoutGuard`; detect covariate shift, Kish-ESS conformal barriers, surrogate paradoxes, Goodhart bounds, and linear-smoother null $R^2$ floors (`arah.eval`); gate edits against matched random, inference-only, and mechanical controls with GRAPA/empirical-Bernstein e-processes and online e-GAI/e-LOND/e-closure controllers; refuse confounded multi-factor or self-judging comparisons (`arah.compare_arms`); bind claims to artifact/config digests and reach traces (`arah.claim`), certify exact dyadic weight gaps and $2\delta$ margins (`TwoLayerClaim`), apply e-BH family certification, track maturity with executable `AssumptionSpec` revalidation (`arah.CapabilityRegistry`), and render WSP-12-audited reports without hand-typed numbers (`arah.ReportGuard`).
 - **Located feedback, capacity diagnostics & authoring runner (FB, CAP, RUN).** Locate causal faults without gradients via `arah.locate_causal_regions`, 2×2 location × construction decomposition (`arah.fb.decompose_location_construction`), counterfactual `arah.preview_edit`, and 1-ULP stability spectra (`arah.ulp_stability_spectrum`); compute closed-form updates with Woodbury/PRESS LOO ridge (`arah.ridge_fit`), AlphaEdit null-space projection (`arah.null_space_fit`), and bit-identical dyadic-rational solves (`arah.exact_rational_ridge_fit`), plus Walsh–Hadamard epistasis, Kiefer–Wolfowitz D-optimal probes, correlated hit-portfolio bounds, and e-BH finding selection (`arah.fb`); diagnose capacity strictly scoped to the tested probe class (`arah.diagnose_capacity`), analyze controlled capacity-vs-data scaling, and plan competing-hypothesis experiments by Shannon mutual information and Smith cascade order (`arah.cap`); orchestrate epoch-like authoring with `arah.AuthoringRun`, `arah.RunLimits`, exploratory multi-edit branches, Hedge edit-family priors, deterministic bounded epoch briefs (`arah.run.build_epoch_brief`), and `O(log N)` e-value-gated behavioral `git-bisect` (`arah.bisect_regression`, `arah.run.bisect_store_commits`).
+- **Out-of-core dissection, transplants, growth & merging (INH 7b).** Stream donor layers and sparse MoE blocks through strict RAM/VRAM staging budgets (`arah.stream_layers`, `arah.stream_moe_block`) with zero resident weight retention between blocks; dissect virtual QK/OV circuits, Schur spectral bounds, MoE router geometry, and Cheeger modularity with zero forward passes (`arah.donor.dissect_static_circuits`); ground and compare cross-family donor representations with Bayes-conflict routing (`arah.ground_donors`, `arah.compare_donors`); select units under grounded `Rationale` and matched controls (`arah.donor.select_donor_units`), verify local-equivalence transplants and surgical pruning ladders (`arah.donor.transplant`), grow networks with float-exact `widen_replicate`, `insert_identity_block`, and `permute_units` (`arah.donor.growth`), merge parents under Krogh–Vedelsby ambiguity checks (`arah.donor.merge`), and certify zero-donor standalone execution in an isolated `sys.meta_path` subprocess (`arah.certify_standalone_subprocess`).
+- **Rebuildable edit algebra & benchmark harness (CORE 2b, BENCH).** Represent typed edits (`AddOp`, `ScaleOp`, `Rank1UpdateOp`, `ProjectOutOp`, `PruneMaskOp`, `WriteKeyOp`) that compile to bit-identical `Recipe`s (`arah.edit.compile_edit_recipe`) and compose multi-patch updates with automatic dependency-respecting reordering and conflict diagnosis (`arah.compose_patches`); evaluate authoring harnesses across built-in and external WSP tasks under single-use `HoldoutGuard` isolation and immutable `arah.PreRegisteredScorecard`s (`arah.run_benchmark_suite`).
+- **Hardware target profiling, roofline & scheduling (TGT).** Profile models against named local/edge/datacenter presets (`arah.profile_model_on_target`), bound acceleration and compute/memory/PCIe regimes (`arah.tgt.amdahl_speedup_bound`, `arah.tgt.roofline_analysis`, `arah.tgt.successive_halving_budget`), compute exact minimum live-buffer DAG execution orders (`arah.minimum_live_buffer_schedule`), and certify step-aware mixed-precision switch schedules (`arah.plan_step_aware_precision`).
 
 ## What arah does not claim
 
@@ -432,12 +593,10 @@ assert run.close_search(reason="target_met").n_committed == 1
 
 Remaining phases are planned, not yet built:
 
-- Phase 2b edit-shape constructions and value-relative overlays;
-- inheriting, selecting, transplanting, growing, and out-of-core dissecting donor parts (INH 7b);
-- target-aware profiling and typed architecture search (TGT, ARCH);
+- typed architecture search over inherited weights (ARCH);
 - theorem links to Lean and provenance interop (CLAIM 6–7);
 - cross-model trajectory alignment and null-space weight imprinting (XFER);
-- compiled recipe sources and MCP agent harness (SRC, BENCH).
+- compiled recipe sources and MCP agent harness (SRC).
 
 The full plan, with the research behind each item, is in [`docs/roadmap.md`](docs/roadmap.md).
 
