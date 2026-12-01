@@ -394,8 +394,8 @@ class Tracker(_GradCounts):
         return i + 1 != len(seen)
 
     def _covers(self, mod_ids: set[int], param_ids: set[int]) -> nn.Module | None:
-        """Return this tracker's root module if its model overlaps ``mod_ids`` or its
-        hooked parameters overlap ``param_ids``, else None."""
+        """Return this tracker's root module if its model overlaps ``mod_ids`` or any of its
+        parameters (hooked, seen, or frozen) overlap ``param_ids``, else None."""
         root = self.model()
         if root is None:
             return None
@@ -406,6 +406,10 @@ class Tracker(_GradCounts):
         with self._sync_lock:
             if any(pid in self._params for pid in param_ids):
                 return root
+            if any((p := ref()) is not None and id(p) in param_ids for ref, _ in self._seen):
+                return root
+        if any(id(p) in param_ids for p in root.parameters()):
+            return root
         return None
 
     def _detach_for_swap(self) -> None:
