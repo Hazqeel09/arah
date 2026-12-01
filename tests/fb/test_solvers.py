@@ -355,3 +355,166 @@ def test_solvers_strict_validation_errors() -> None:
         exact_rational_ridge_fit(x_ok, y_ok, target_dtype=torch.int64)
     with pytest.raises(FeedbackError):
         exact_rational_ridge_fit([[1.0, float("nan")], [0.0, 1.0]], [1.0, 1.0])
+
+
+def test_ridge_fit_extreme_scales_1e200_and_1e_200() -> None:
+    rng = np.random.default_rng(2026)
+    x_base = rng.normal(size=(16, 4))
+    w_base = np.array([1.5, -2.0, 0.5, 0.75], dtype=np.float64)
+    y_base = x_base @ w_base + 0.3 + 0.05 * rng.normal(size=(16,))
+
+    for scale in (1e200, 1e-200):
+        x_scaled = x_base * scale
+        for auto_loo in (True, False):
+            for fit_intercept in (False, True):
+                res = ridge_fit(
+                    x_scaled,
+                    y_base,
+                    auto_loo=auto_loo,
+                    fit_intercept=fit_intercept,
+                )
+                assert torch.isfinite(res.weights).all()
+                assert math.isfinite(res.train_mse)
+                assert math.isfinite(res.best_lambda)
+                assert res.loo_mse is not None
+                assert math.isfinite(res.loo_mse)
+                assert all(math.isfinite(v) for v in res.candidate_lambdas)
+                if fit_intercept:
+                    assert res.intercept is not None
+                    assert torch.isfinite(res.intercept).all()
+                    preds = x_scaled @ res.weights.numpy() + float(res.intercept.item())
+                else:
+                    preds = x_scaled @ res.weights.numpy()
+                assert float(np.mean((preds - y_base) ** 2)) < 0.25
+                assert canonical_dumps(res.to_json())
+
+    # Dual regime (n < d) at 1e200 and 1e-200 with auto_loo=True & False
+    x_dual_base = rng.normal(size=(6, 12))
+    y_dual_base = rng.normal(size=(6,))
+    for scale in (1e200, 1e-200):
+        for auto_loo in (True, False):
+            res_d = ridge_fit(x_dual_base * scale, y_dual_base, auto_loo=auto_loo)
+            assert res_d.solver_branch == "dual_woodbury"
+            assert torch.isfinite(res_d.weights).all()
+            assert math.isfinite(res_d.train_mse)
+            assert res_d.loo_mse is not None
+            assert math.isfinite(res_d.loo_mse)
+
+    # Zero-scale X (all zeros and constant X with fit_intercept=True)
+    res_zero = ridge_fit(np.zeros((6, 3)), y_dual_base, auto_loo=True, fit_intercept=True)
+    assert torch.all(res_zero.weights == 0.0)
+    assert res_zero.intercept is not None
+    assert float(res_zero.intercept.item()) == pytest.approx(float(np.mean(y_dual_base)))
+
+    # Genuine weight overflow raises fb.overflow cleanly (never NaN/Inf)
+    with pytest.raises(FeedbackError) as exc_ovf:
+        ridge_fit(
+            np.eye(4, dtype=np.float64) * 1e-200,
+            np.ones(4, dtype=np.float64) * 1e200,
+            lambdas=[0.0],
+            auto_loo=False,
+        )
+    assert exc_ovf.value.code == "fb.overflow"
+
+
+def test_ridge_fit_intercept_centering_null_mode_when_n_leq_d() -> None:
+    rng = np.random.default_rng(77)
+    # Counterexample: X shape (5, 10) with lam=1e-40 and fit_intercept=True
+    x = rng.normal(size=(5, 10))
+    y = rng.normal(size=(5,))
+    res = ridge_fit(x, y, lambdas=[1e-40], auto_loo=False, fit_intercept=True)
+    assert res.effective_dof <= 5.0
+    assert res.null_r2_floor <= 1.0
+    assert res.hat_diag_max <= 1.0
+    assert torch.isfinite(res.weights).all()
+    assert res.intercept is not None
+    assert torch.isfinite(res.intercept).all()
+
+    # Square n == d rank-deficient matrix with tiny lam and fit_intercept=True
+    x_sq = rng.normal(size=(6, 2)) @ rng.normal(size=(2, 6))
+    y_sq = rng.normal(size=(6,))
+    res_sq = ridge_fit(x_sq, y_sq, lambdas=[1e-40], auto_loo=False, fit_intercept=True)
+    assert res_sq.effective_dof <= 6.0
+    assert res_sq.null_r2_floor <= 1.0
+
+    # Single sample n == 1 with fit_intercept=True
+    res_one = ridge_fit(
+        [[1.0, 2.0, 3.0]], [4.0], lambdas=[1e-40], auto_loo=False, fit_intercept=True
+    )
+    assert res_one.effective_dof <= 1.0
+    assert res_one.null_r2_floor <= 1.0
+
+
+def test_null_space_fit_extreme_scale_auto_loo_nan_guard_and_zero_col_preserve() -> None:
+    rng = np.random.default_rng(314)
+
+    # 1. Extreme scale 1e200 inputs on both exact-null and full-rank Tikhonov branches
+    k_e_200 = rng.normal(size=(6, 2)) * 1e200
+    r_t_1 = rng.normal(size=(3, 2))
+    k_p_null_200 = rng.normal(size=(6, 2)) * 1e200
+    k_p_full_200 = rng.normal(size=(6, 10)) * 1e200
+
+    res_null_200 = null_space_fit(k_e_200, r_t_1, k_p_null_200, lam=1.0, eps=1e-8)
+    assert torch.isfinite(res_null_200.delta_w).all()
+    assert math.isfinite(res_null_200.edit_residual_fro)
+    assert math.isfinite(res_null_200.preserve_drift_fro)
+    assert res_null_200.preserve_drift_fro < 1e-10
+    assert res_null_200.edit_relative_residual < 1e-6
+    assert canonical_dumps(res_null_200.to_json())
+
+    res_tik_200 = null_space_fit(k_e_200, r_t_1, k_p_full_200, lam=1.0, eps=1e-8)
+    assert res_tik_200.used_exact_null_projection is False
+    assert torch.isfinite(res_tik_200.delta_w).all()
+    assert math.isfinite(res_tik_200.edit_residual_fro)
+    assert math.isfinite(res_tik_200.preserve_drift_fro)
+    assert canonical_dumps(res_tik_200.to_json())
+
+    # 2. lam=1e307 with auto_loo=True skips overflowing cand_l candidates cleanly
+    k_e_std = rng.normal(size=(5, 3))
+    r_t_std = rng.normal(size=(2, 3))
+    k_p_std = rng.normal(size=(5, 8))
+    res_huge_lam = null_space_fit(k_e_std, r_t_std, k_p_std, lam=1e307, auto_loo=True)
+    assert torch.isfinite(res_huge_lam.delta_w).all()
+    assert math.isfinite(res_huge_lam.lam)
+    assert math.isfinite(res_huge_lam.preserve_drift_fro)
+
+    # 3. Genuine overflow raises fb.overflow and NEVER returns NaN or bypasses max_null_drift
+    with pytest.raises(FeedbackError) as exc_ovf:
+        null_space_fit(
+            np.eye(3, dtype=np.float64) * 1e-100,
+            np.eye(3, dtype=np.float64) * 1e250,
+            np.eye(3, dtype=np.float64) * 1e-100,
+            lam=1.0,
+            eps=1e-300,
+            exact_null=False,
+            max_null_drift=1e-6,
+        )
+    assert exc_ovf.value.code == "fb.overflow"
+
+    # Large representable drift still triggers fb.null_drift_exceeded cleanly
+    with pytest.raises(FeedbackError) as exc_drift_big:
+        null_space_fit(
+            np.eye(3, dtype=np.float64) * 1e-200,
+            np.eye(3, dtype=np.float64) * 1e200,
+            np.eye(3, dtype=np.float64) * 1e-200,
+            lam=1.0,
+            eps=1e-300,
+            exact_null=False,
+            max_null_drift=1e-6,
+        )
+    assert exc_drift_big.value.code == "fb.null_drift_exceeded"
+
+    # 4. 0-column K_preserve of shape (d_in, 0) supported cleanly as unconstrained
+    k_p_empty_np = np.empty((5, 0), dtype=np.float64)
+    k_p_empty_pt = torch.empty((5, 0), dtype=torch.float64)
+    for k_p_empty in (k_p_empty_np, k_p_empty_pt):
+        for exact_flag in (None, True, False):
+            res_uncon = null_space_fit(
+                k_e_std, r_t_std, k_p_empty, lam=1.0, eps=1e-10, exact_null=exact_flag
+            )
+            assert res_uncon.null_projection_rank == 5
+            assert res_uncon.n_preserve_keys == 0
+            assert res_uncon.preserve_drift_fro == 0.0
+            assert res_uncon.preserve_drift_max == 0.0
+            assert res_uncon.edit_relative_residual < 1e-6
+            assert canonical_dumps(res_uncon.to_json())

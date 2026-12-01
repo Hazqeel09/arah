@@ -493,3 +493,308 @@ print("OK", len(fb.__all__))
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
     assert "OK " in proc.stdout
+
+
+def test_locate_causal_regions_float16_near_finfo_max() -> None:
+    # HIGH #8: float16 weights at +-65504.0 must not crash with uncaught EvalError
+    class _HalfMaxNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(
+                torch.tensor([[65504.0, -65504.0], [65504.0, 65504.0]], dtype=torch.float16)
+            )
+
+        def forward(self) -> torch.Tensor:
+            return (self.w.to(torch.float64) * 1e-4).sum()
+
+    net = _HalfMaxNet()
+    before = _raw_state_bytes(net)
+    rep = locate_causal_regions(net, lambda m: m() ** 2, mode="zero", seed=0)
+    assert len(rep.findings) == 1
+    assert math.isfinite(rep.findings[0].causal_delta)
+    assert math.isfinite(rep.findings[0].editability_delta)
+    assert _raw_state_bytes(net) == before
+
+
+def test_buffer_restoration_between_every_probe_on_stateful_models() -> None:
+    # MEDIUM #9: Stateful buffer mutation (running_bias & BatchNorm train mode) must NOT
+    # contaminate untouched parameters or zero-delta previews/decompositions.
+    class _StatefulNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active = nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float32))
+            self.untouched = nn.Parameter(torch.tensor([3.0, -1.0], dtype=torch.float32))
+            self.bn = nn.BatchNorm1d(2)
+            self.register_buffer("running_bias", torch.tensor([0.5, -0.5], dtype=torch.float32))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.running_bias.add_(1.0)
+            return self.bn(x * self.active) + self.running_bias
+
+    net = _StatefulNet()
+    net.train()
+    before = _raw_state_bytes(net)
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0], [2.0, -1.0]], dtype=torch.float32)
+
+    # 1. locate_causal_regions: untouched parameter must have exact 0.0 deltas
+    loc_rep = locate_causal_regions(net, lambda m: (m(x) ** 2).mean(), mode="zero", seed=0)
+    by_name = {f.param_name: f for f in loc_rep.findings}
+    assert by_name["untouched"].causal_delta == 0.0
+    assert by_name["untouched"].editability_delta == 0.0
+    assert by_name["untouched"].max_output_drift_1ulp == 0.0
+    assert _raw_state_bytes(net) == before
+
+    # 2. preview_edit: zero delta must produce exact 0.0 gain and preservation_delta
+    prev = preview_edit(
+        net,
+        lambda m: float(m(x).sum().item()),
+        "active",
+        torch.zeros_like(net.active),
+        preserve_fn=lambda m: float((m(x) ** 2).mean().item()),
+    )
+    assert prev.predicted_gain == 0.0
+    assert prev.preservation_delta == 0.0
+    assert _raw_state_bytes(net) == before
+
+    # 3. decompose_location_construction: zero delta yields exact 0.0 gains
+    dec = decompose_location_construction(
+        net,
+        lambda m: float(m(x).sum().item()),
+        chosen_param="active",
+        construction_delta=torch.zeros_like(net.active),
+        candidate_params=["active", "untouched"],
+        seed=0,
+        n_random_locations=1,
+    )
+    assert dec.gain_chosen_construction == 0.0
+    assert dec.gain_random_location_construction == 0.0
+    assert dec.gain_chosen_random_noise == 0.0
+    assert _raw_state_bytes(net) == before
+
+    # 4. ulp_stability_spectrum: untouched parameter must have exact 0.0 drift
+    spec = ulp_stability_spectrum(net, lambda m: m(x), params=["untouched"], n_probes=4)
+    assert spec.entries[0].max_abs_output_drift == 0.0
+    assert spec.entries[0].prediction_flip_rate == 0.0
+    assert _raw_state_bytes(net) == before
+
+
+def test_tied_parameter_alias_resolution_and_reach_status() -> None:
+    # MEDIUM #10: tied aliases resolve explicitly, check all aliases in reach_report,
+    # and are excluded from random_locations in decompose_location_construction.
+    class _TiedNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float32))
+            self.b = self.a  # tied alias
+            self.c = nn.Parameter(torch.tensor([0.5, -0.5], dtype=torch.float32))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return (x * self.b).sum() + 0.1 * (x * self.c).sum()
+
+    net = _TiedNet()
+    before = _raw_state_bytes(net)
+    x = torch.tensor([2.0, 3.0], dtype=torch.float32)
+
+    # trace_reach records canonical first name "a" as reached
+    reach = trace_reach(net, lambda: net(x), max_ablations=10, deterministic=True)
+    assert "a" in reach.reached
+
+    # Explicit tied alias "b" resolves in locate_causal_regions & gets "reached" via alias "a"
+    rep_alias = locate_causal_regions(
+        net, lambda m: m(x) ** 2, params=["b"], reach_report=reach, mode="zero"
+    )
+    assert len(rep_alias.findings) == 1
+    assert rep_alias.findings[0].param_name == "b"
+    assert rep_alias.findings[0].reached_status == "reached"
+    assert rep_alias.findings[0].causal_delta != 0.0
+    assert _raw_state_bytes(net) == before
+
+    # Default params=None deduplicates tied parameters by id(p)
+    rep_all = locate_causal_regions(net, lambda m: m(x) ** 2, reach_report=reach, mode="zero")
+    assert [f.param_name for f in rep_all.findings] == ["a", "c"]
+
+    # preview_edit and ulp_stability_spectrum resolve explicit tied alias "b"
+    prev = preview_edit(net, lambda m: float(m(x).item()), "b", torch.tensor([1.0, 0.0]))
+    assert prev.predicted_gain == pytest.approx(2.0)
+    spec = ulp_stability_spectrum(net, lambda m: m(x).unsqueeze(0), params=["b"], n_probes=2)
+    assert spec.entries[0].param_name == "b"
+    assert spec.entries[0].max_abs_output_drift > 0.0
+    assert _raw_state_bytes(net) == before
+
+    # decompose_location_construction excludes tied alias "b" when chosen_param="a"
+    dec = decompose_location_construction(
+        net,
+        lambda m: float(m(x).item()),
+        chosen_param="a",
+        construction_delta=torch.tensor([1.0, 0.0]),
+        candidate_params=["a", "b", "c"],
+        n_random_locations=4,
+    )
+    assert dec.random_locations_tested == ("c",)
+    assert _raw_state_bytes(net) == before
+
+    # If only tied alias is passed as candidate alongside chosen_param, raise fb.invalid
+    with pytest.raises(FeedbackError) as exc_tied:
+        decompose_location_construction(
+            net,
+            lambda m: float(m(x).item()),
+            chosen_param="a",
+            construction_delta=torch.tensor([1.0, 0.0]),
+            candidate_params=["a", "b"],
+        )
+    assert exc_tied.value.code == "fb.invalid"
+
+
+def test_external_forward_meter_prespent_budget_accounting() -> None:
+    # MEDIUM #11: meter with count == 3 and limit == 5 allows at most 2 additional evaluations
+    model = _MultiBlockNet(n_blocks=4)
+    before = _raw_state_bytes(model)
+    x = torch.ones(2, 4, dtype=torch.float32)
+
+    with with_budget(model, forward=5) as meter:
+        for _ in range(3):
+            _ = model(x)
+        assert meter.count == 3
+
+        calls = 0
+
+        def direct_weight_loss(m: nn.Module) -> float:
+            nonlocal calls
+            calls += 1
+            return float(sum(p.sum().item() for p in m.parameters()))
+
+        rep = locate_causal_regions(model, direct_weight_loss, budget=meter, mode="zero")
+        assert calls <= 2
+        assert rep.forward_passes_used <= 2
+        assert len(rep.skipped_budget) >= 3
+    assert _raw_state_bytes(model) == before
+
+    # Already exhausted meter raises fb.budget before baseline
+    with with_budget(model, forward=2) as meter2:
+        _ = model(x)
+        _ = model(x)
+        assert meter2.count == 2
+        with pytest.raises(FeedbackError) as exc_b:
+            locate_causal_regions(model, lambda m: 0.0, budget=meter2)
+        assert exc_b.value.code == "fb.budget"
+
+
+def test_empty_tensors_overflow_guards_and_mean_downscaling() -> None:
+    # MEDIUM #12: empty tensors, finiteness/overflow guards, and mode="mean" downscaling
+    class _EmptyParamNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.empty_p = nn.Parameter(torch.empty((0,), dtype=torch.float32))
+            self.other_p = nn.Parameter(torch.empty((0,), dtype=torch.float32))
+
+    empty_net = _EmptyParamNet()
+    with pytest.raises(FeedbackError) as exc_e1:
+        preview_edit(empty_net, lambda m: 0.0, "empty_p", torch.empty((0,), dtype=torch.float32))
+    assert exc_e1.value.code == "fb.invalid"
+    with pytest.raises(FeedbackError) as exc_e2:
+        decompose_location_construction(
+            empty_net,
+            lambda m: 0.0,
+            chosen_param="empty_p",
+            construction_delta=torch.empty((0,), dtype=torch.float32),
+            candidate_params=["empty_p", "other_p"],
+        )
+    assert exc_e2.value.code == "fb.invalid"
+
+    # decompose_location_construction: non-finite chosen_tensor & selected_locs + post-add overflow
+    class _PairHalfNet(nn.Module):
+        def __init__(self, v0: float, v1: float) -> None:
+            super().__init__()
+            self.p0 = nn.Parameter(torch.full((2,), v0, dtype=torch.float16))
+            self.p1 = nn.Parameter(torch.full((2,), v1, dtype=torch.float16))
+
+    nan_chosen = _PairHalfNet(float("nan"), 1.0)
+    with pytest.raises(FeedbackError) as exc_nc:
+        decompose_location_construction(
+            nan_chosen,
+            lambda m: 0.0,
+            chosen_param="p0",
+            construction_delta=torch.ones(2, dtype=torch.float16),
+            candidate_params=["p0", "p1"],
+        )
+    assert exc_nc.value.code == "fb.nonfinite"
+
+    nan_sibling = _PairHalfNet(1.0, float("nan"))
+    with pytest.raises(FeedbackError) as exc_ns:
+        decompose_location_construction(
+            nan_sibling,
+            lambda m: 0.0,
+            chosen_param="p0",
+            construction_delta=torch.ones(2, dtype=torch.float16),
+            candidate_params=["p0", "p1"],
+        )
+    assert exc_ns.value.code == "fb.nonfinite"
+
+    ovf_net = _PairHalfNet(65000.0, 1.0)
+    ovf_before = _raw_state_bytes(ovf_net)
+    with pytest.raises(FeedbackError) as exc_ovf_add:
+        decompose_location_construction(
+            ovf_net,
+            lambda m: 0.0,
+            chosen_param="p0",
+            construction_delta=torch.full((2,), 2000.0, dtype=torch.float16),
+            candidate_params=["p0", "p1"],
+        )
+    assert exc_ovf_add.value.code == "fb.overflow"
+    assert _raw_state_bytes(ovf_net) == ovf_before
+
+    # Overflowing diffs/ratios in locate_causal_regions, preview_edit, and ulp_stability_spectrum
+    simple = nn.Linear(2, 2, bias=False).to(torch.float64)
+    with torch.no_grad():
+        simple.weight.fill_(1.0)
+    simple_before = _raw_state_bytes(simple)
+
+    with pytest.raises(FeedbackError) as exc_loc_ovf:
+        locate_causal_regions(
+            simple,
+            lambda m: -1e308 if float(m.weight[0, 0].item()) == 1.0 else 1e308,
+            mode="zero",
+        )
+    assert exc_loc_ovf.value.code == "fb.overflow"
+    assert _raw_state_bytes(simple) == simple_before
+
+    with pytest.raises(FeedbackError) as exc_prev_ovf:
+        preview_edit(
+            simple,
+            lambda m: -1e308 if float(m.weight[0, 0].item()) == 1.0 else 1e308,
+            "weight",
+            torch.ones(2, 2, dtype=torch.float64),
+        )
+    assert exc_prev_ovf.value.code == "fb.overflow"
+    assert _raw_state_bytes(simple) == simple_before
+
+    # ulp_stability_spectrum amplification_factor overflow (rel_drift=1e300 / eps_f64 -> inf)
+    with pytest.raises(FeedbackError) as exc_ulp_ovf:
+        ulp_stability_spectrum(
+            simple,
+            lambda m: (
+                torch.tensor([1.0, 0.0], dtype=torch.float64)
+                if float(m.weight[0, 0].item()) == 1.0
+                else torch.tensor([1e300, 0.0], dtype=torch.float64)
+            ),
+            n_probes=2,
+        )
+    assert exc_ulp_ovf.value.code == "fb.overflow"
+    assert _raw_state_bytes(simple) == simple_before
+
+    # mode="mean" on float64 parameter at 1e308 downscales without overflowing to inf
+    class _MaxF64Net(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.full((4,), 1e308, dtype=torch.float64))
+
+    max_f64 = _MaxF64Net()
+    max_before = _raw_state_bytes(max_f64)
+    rep_mean = locate_causal_regions(
+        max_f64,
+        lambda m: float((m.w / 1e308).mean().item()),
+        mode="mean",
+        seed=0,
+    )
+    assert rep_mean.findings[0].causal_delta == pytest.approx(0.0, abs=1e-12)
+    assert _raw_state_bytes(max_f64) == max_before

@@ -4,6 +4,7 @@ design, correlated portfolio bounds, and multi-finding e-BH selection (src/arah/
 from __future__ import annotations
 
 import math
+import time
 
 import numpy as np
 import pytest
@@ -268,3 +269,110 @@ def test_epistasis_module_strict_validation_errors() -> None:
         select_significant_findings({"a": 10.0}, alpha=1.0)
     with pytest.raises(FeedbackError):
         select_significant_findings({"a": 10.0}, alpha=0.0)
+
+
+def test_correlated_portfolio_bounds_o1_uniform_overflow_and_psd() -> None:
+    # 1. O(1) uniform branch (k != m): total_budget_k=50000 finishes in < 10 ms (no k x k alloc)
+    t0 = time.perf_counter()
+    res_big = correlated_portfolio_bounds([0.1, 0.2], 0.3, total_budget_k=50000)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.05  # generously bounded for CI jitter; O(1) runs in < 1 ms
+    assert res_big.total_budget_k == 50000
+    assert 0.0 <= res_big.chung_erdos_lower <= res_big.dawson_sankoff_lower + 1e-12
+    assert res_big.dawson_sankoff_lower <= res_big.hunter_worsley_upper + 1e-12
+    assert (
+        0.0
+        <= res_big.exchangeable_lower
+        <= res_big.exchangeable_upper
+        <= res_big.independent_ceiling
+    )
+    assert canonical_dumps(res_big.to_json())
+
+    # Verify O(1) uniform branch matches exact k == m branch on uniform arms
+    res_exact = correlated_portfolio_bounds([0.2] * 6, 0.35, total_budget_k=6)
+    res_unif = correlated_portfolio_bounds([0.2, 0.2], 0.35, total_budget_k=6)
+    assert res_unif.chung_erdos_lower == pytest.approx(res_exact.chung_erdos_lower, rel=1e-12)
+    assert res_unif.dawson_sankoff_lower == pytest.approx(res_exact.dawson_sankoff_lower, rel=1e-12)
+    assert res_unif.hunter_worsley_upper == pytest.approx(res_exact.hunter_worsley_upper, rel=1e-12)
+    assert res_unif.exchangeable_lower == pytest.approx(res_exact.exchangeable_lower, rel=1e-12)
+    assert res_unif.exchangeable_upper == pytest.approx(res_exact.exchangeable_upper, rel=1e-12)
+
+    # 2. Huge representable k = 10**100 works cleanly without pow overflow/hang
+    res_huge = correlated_portfolio_bounds([0.1, 0.2], 0.25, total_budget_k=10**100)
+    assert math.isfinite(res_huge.k_eff)
+    assert 0.0 <= res_huge.exchangeable_lower <= res_huge.exchangeable_upper <= 1.0
+    assert 0.0 <= res_huge.chung_erdos_lower <= res_huge.dawson_sankoff_lower <= 1.0
+
+    # 3. k = 10**400 overflows float64 -> clean FeedbackError("fb.overflow")
+    with pytest.raises(FeedbackError) as exc_ovf:
+        correlated_portfolio_bounds([0.2, 0.3], 0.1, total_budget_k=10**400)
+    assert exc_ovf.value.code == "fb.overflow"
+
+    # 4. Non-PSD pairwise_corr matrix raises FeedbackError("fb.invalid")
+    non_psd = np.array(
+        [[1.0, 0.9, 0.9], [0.9, 1.0, 0.0], [0.9, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    with pytest.raises(FeedbackError) as exc_psd:
+        correlated_portfolio_bounds([0.2, 0.2, 0.2], non_psd, total_budget_k=3)
+    assert exc_psd.value.code == "fb.invalid"
+
+
+def test_walsh_hadamard_epistasis_extreme_scales_and_scale_invariant_tolerance() -> None:
+    # 1. 1e308 constant landscape: butterfly scaling avoids overflow -> exact (1e308, 0, 0, 0)
+    rep_max = walsh_hadamard_epistasis([1e308, 1e308, 1e308, 1e308], ["a", "b"])
+    assert rep_max.walsh_coefficients == (1e308, 0.0, 0.0, 0.0)
+    assert rep_max.total_variance == 0.0
+    assert rep_max.epistatic_fraction == 0.0
+    assert rep_max.wt_extrapolation_error == 0.0
+    assert canonical_dumps(rep_max.to_json())
+
+    # 2. Genuine variance overflow on [0, 1e200, 1e200, 3e200] -> clean fb.overflow, never NaN
+    with pytest.raises(FeedbackError) as exc_ovf:
+        walsh_hadamard_epistasis([0.0, 1e200, 1e200, 3e200], ["a", "b"])
+    assert exc_ovf.value.code == "fb.overflow"
+
+    # 3. Scale-invariant tolerance detects sign & reciprocal sign epistasis at 1e-13 scale
+    rep_tiny = walsh_hadamard_epistasis([0.0, -1e-13, -1e-13, 2e-13], ["a", "b"])
+    assert rep_tiny.has_sign_epistasis is True
+    assert set(rep_tiny.sign_epistatic_edits) == {"a", "b"}
+    assert ("a", "b") in rep_tiny.reciprocal_sign_epistasis_pairs
+    assert set(rep_tiny.strict_local_maxima_masks) == {0, 3}
+    assert rep_tiny.recommend_exploratory_branch is True
+
+
+def test_select_active_probes_d_optimal_extreme_scales_and_tiny_reg() -> None:
+    # 1. Tiny reg = 1e-320 with full-rank design (k == d): no I/reg overflow -> exact D-optimal
+    basis = np.eye(4, dtype=np.float64)
+    dups = 0.5 * basis
+    feats = np.vstack([dups, basis])
+    plan_tiny = select_active_probes_d_optimal(feats, k=4, reg=1e-320)
+    assert plan_tiny.selected_indices == (4, 5, 6, 7)
+    assert plan_tiny.min_eigenvalue == pytest.approx(1.0, rel=1e-12)
+    assert plan_tiny.kw_max_leverage_ratio == pytest.approx(1.0, abs=1e-9)
+    assert math.isfinite(plan_tiny.log_det)
+    assert math.isfinite(plan_tiny.mutual_info_gain)
+    assert canonical_dumps(plan_tiny.to_json())
+
+    # 2. reg = 1e-320 with k < d (unselected orthogonal direction): clean fb.overflow, never NaN
+    with pytest.raises(FeedbackError) as exc_reg_ovf:
+        select_active_probes_d_optimal(basis, k=2, reg=1e-320)
+    assert exc_reg_ovf.value.code == "fb.overflow"
+
+    # 3. 1e200 features: true min_eigenvalue = 1e400 overflows float64 -> clean fb.overflow
+    with pytest.raises(FeedbackError) as exc_feat_ovf:
+        select_active_probes_d_optimal(feats * 1e200, k=4, reg=1e-6)
+    assert exc_feat_ovf.value.code == "fb.overflow"
+
+    # 4. 1e100 features (representable eigenvalues 1e200): succeeds cleanly in scaled coordinates
+    plan_100 = select_active_probes_d_optimal(feats * 1e100, k=4, reg=1e-6)
+    assert plan_100.selected_indices == (4, 5, 6, 7)
+    assert plan_100.min_eigenvalue == pytest.approx(1e200, rel=1e-9)
+    assert plan_100.kw_max_leverage_ratio == pytest.approx(1.0, abs=1e-9)
+    assert canonical_dumps(plan_100.to_json())
+
+    # 5. All-zero features handled cleanly
+    plan_zero = select_active_probes_d_optimal(np.zeros((5, 3), dtype=np.float64), k=2, reg=1e-320)
+    assert plan_zero.selected_indices == (0, 1)
+    assert plan_zero.mutual_info_gain == 0.0
+    assert plan_zero.kw_max_leverage_ratio == 0.0

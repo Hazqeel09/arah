@@ -58,6 +58,13 @@ DriverClass = Literal[
 
 _MAX_SEED = (1 << 63) - 1
 _ABLATION_MODES: frozenset[str] = frozenset({"zero", "negate", "mean", "noise"})
+_MEAN_DOWNSCALE_THRESHOLD = math.ldexp(1.0, 512)
+_REACH_PRIORITY: dict[ReachedStatus, int] = {
+    "reached": 3,
+    "read_without_effect": 2,
+    "never_read": 1,
+    "unknown": 0,
+}
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -179,13 +186,33 @@ def _call_model_fn(fn: Callable[..., Any], model: nn.Module) -> Any:
     return fn()
 
 
+def _all_named_parameters(
+    model: nn.Module,
+) -> tuple[dict[str, nn.Parameter], dict[int, list[str]]]:
+    """Return every parameter name (including tied aliases) and alias lists keyed by ``id(p)``."""
+    all_named: dict[str, nn.Parameter] = {}
+    aliases_by_id: dict[int, list[str]] = {}
+    for name, p in model.named_parameters(remove_duplicate=False):
+        all_named[name] = p
+        aliases_by_id.setdefault(id(p), []).append(name)
+    return all_named, aliases_by_id
+
+
 def _resolve_params(
     model: nn.Module,
     params: Sequence[str] | None,
 ) -> list[tuple[str, nn.Parameter]]:
-    named = dict(model.named_parameters())
+    all_named, _ = _all_named_parameters(model)
     if params is None:
-        out = [(name, p) for name, p in named.items() if p.is_floating_point() and p.numel() > 0]
+        seen_ids: set[int] = set()
+        out: list[tuple[str, nn.Parameter]] = []
+        for name, p in all_named.items():
+            pid = id(p)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            if p.is_floating_point() and p.numel() > 0:
+                out.append((name, p))
         if not out:
             raise FeedbackError(
                 "model has no non-empty floating-point parameters to probe",
@@ -213,13 +240,13 @@ def _resolve_params(
                 code="fb.invalid",
                 path=item,
             )
-        if item not in named:
+        if item not in all_named:
             raise FeedbackError(
                 f"parameter {item!r} not found in model",
                 code="fb.not_found",
                 path=item,
             )
-        p = named[item]
+        p = all_named[item]
         if not p.is_floating_point():
             raise FeedbackError(
                 f"parameter {item!r} must have a real floating-point dtype, got {p.dtype}",
@@ -248,7 +275,7 @@ def _check_finite_float_tensor(tensor: object, name: str) -> torch.Tensor:
             f"{name} must have a real floating-point dtype, got {tensor.dtype}",
             code="fb.invalid",
         )
-    if tensor.ndim == 0 and tensor.numel() == 0:
+    if tensor.numel() == 0:
         raise FeedbackError(f"{name} must be non-empty", code="fb.invalid")
     if not bool(torch.isfinite(tensor.detach()).all().item()):
         raise FeedbackError(
@@ -258,10 +285,37 @@ def _check_finite_float_tensor(tensor: object, name: str) -> torch.Tensor:
     return tensor.detach()
 
 
+class _ModelSnapshot:
+    """Bit-identical snapshot of every unique parameter and buffer in a module."""
+
+    def __init__(
+        self,
+        param_snaps: list[tuple[torch.Tensor, torch.Tensor]],
+        buffer_snaps: list[tuple[torch.Tensor, torch.Tensor]],
+        by_id: dict[int, torch.Tensor],
+    ) -> None:
+        self._param_snaps = param_snaps
+        self._buffer_snaps = buffer_snaps
+        self.by_id = by_id
+
+    def restore_buffers(self) -> None:
+        with torch.no_grad():
+            for buf, snap in self._buffer_snaps:
+                buf.detach().copy_(snap.to(device=buf.device, dtype=buf.dtype))
+
+    def restore_all(self) -> None:
+        with torch.no_grad():
+            for param, snap in self._param_snaps:
+                param.detach().copy_(snap.to(device=param.device, dtype=param.dtype))
+            for buf, snap in self._buffer_snaps:
+                buf.detach().copy_(snap.to(device=buf.device, dtype=buf.dtype))
+
+
 @contextmanager
-def _snapshot_model_state(model: nn.Module) -> Iterator[dict[int, torch.Tensor]]:
+def _snapshot_model_state(model: nn.Module) -> Iterator[_ModelSnapshot]:
     """Snapshot every unique parameter and buffer byte-identically and restore in ``finally``."""
-    snapshots: list[tuple[torch.Tensor, torch.Tensor]] = []
+    param_snaps: list[tuple[torch.Tensor, torch.Tensor]] = []
+    buffer_snaps: list[tuple[torch.Tensor, torch.Tensor]] = []
     seen: set[int] = set()
     by_id: dict[int, torch.Tensor] = {}
 
@@ -270,27 +324,45 @@ def _snapshot_model_state(model: nn.Module) -> Iterator[dict[int, torch.Tensor]]
         if tid not in seen:
             seen.add(tid)
             snap = p.detach().cpu().clone()
-            snapshots.append((p, snap))
+            param_snaps.append((p, snap))
             by_id[tid] = snap
     for _, b in model.named_buffers(remove_duplicate=False):
         tid = id(b)
         if tid not in seen:
             seen.add(tid)
             snap = b.detach().cpu().clone()
-            snapshots.append((b, snap))
+            buffer_snaps.append((b, snap))
             by_id[tid] = snap
 
+    state = _ModelSnapshot(param_snaps, buffer_snaps, by_id)
     try:
-        yield by_id
+        yield state
     finally:
-        with torch.no_grad():
-            for tensor, snap in snapshots:
-                tensor.detach().copy_(snap.to(device=tensor.device, dtype=tensor.dtype))
+        state.restore_all()
 
 
 def _restore_param(param: nn.Parameter, snap_cpu: torch.Tensor) -> None:
     with torch.no_grad():
         param.detach().copy_(snap_cpu.to(device=param.device, dtype=param.dtype))
+
+
+def _safe_apply_delta(
+    param: nn.Parameter,
+    snap_cpu: torch.Tensor,
+    delta_t: torch.Tensor,
+    param_name: str,
+) -> None:
+    """Apply ``snap + delta`` in ``param.dtype`` and raise ``fb.overflow`` on non-finite result."""
+    w_new = snap_cpu.to(device=param.device, dtype=param.dtype) + delta_t.to(
+        device=param.device, dtype=param.dtype
+    )
+    if not bool(torch.isfinite(w_new).all().item()):
+        raise FeedbackError(
+            f"applying delta to {param_name!r} overflowed dtype {param.dtype}",
+            code="fb.overflow",
+            path=param_name,
+        )
+    param.detach().copy_(w_new)
 
 
 def _step_one_ulp(w: torch.Tensor, positive_mask: torch.Tensor) -> torch.Tensor:
@@ -307,6 +379,13 @@ def _step_one_ulp(w: torch.Tensor, positive_mask: torch.Tensor) -> torch.Tensor:
 
 
 def _exact_mean(values: Sequence[float]) -> float:
+    max_abs = max(abs(x) for x in values)
+    if max_abs == 0.0:
+        return 0.0
+    if max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+        _, exp = math.frexp(max_abs)
+        scale = math.ldexp(1.0, max(0, exp - 512))
+        return _canonical_zero((math.fsum(x / scale for x in values) / float(len(values))) * scale)
     return _canonical_zero(math.fsum(values) / float(len(values)))
 
 
@@ -367,16 +446,22 @@ class LocationReport:
         }
 
 
-def _reach_status_for(name: str, reach_report: ReachReport | None) -> ReachedStatus:
+def _reach_status_for(aliases: Sequence[str], reach_report: ReachReport | None) -> ReachedStatus:
     if reach_report is None:
         return "unknown"
-    if name in reach_report.never_read:
-        return "never_read"
-    if name in reach_report.read_without_effect:
-        return "read_without_effect"
-    if name in reach_report.reached:
-        return "reached"
-    return "unknown"
+    best: ReachedStatus = "unknown"
+    for alias in aliases:
+        if alias in reach_report.reached:
+            status: ReachedStatus = "reached"
+        elif alias in reach_report.read_without_effect:
+            status = "read_without_effect"
+        elif alias in reach_report.never_read:
+            status = "never_read"
+        else:
+            status = "unknown"
+        if _REACH_PRIORITY[status] > _REACH_PRIORITY[best]:
+            best = status
+    return best
 
 
 def _apply_ablation(param: nn.Parameter, mode: AblationMode, seed: int) -> None:
@@ -386,13 +471,26 @@ def _apply_ablation(param: nn.Parameter, mode: AblationMode, seed: int) -> None:
         elif mode == "negate":
             param.detach().neg_()
         elif mode == "mean":
-            mean_val = param.detach().to(torch.float64).mean().to(dtype=param.dtype)
+            t_f64 = param.detach().to(device="cpu", dtype=torch.float64)
+            max_abs = float(t_f64.abs().max().item())
+            if max_abs == 0.0:
+                mean_f64 = 0.0
+            elif max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+                _, exp = math.frexp(max_abs)
+                scale = math.ldexp(1.0, max(0, exp - 512))
+                mean_f64 = float((t_f64 / scale).mean().item()) * scale
+            else:
+                mean_f64 = float(t_f64.mean().item())
+            mean_val = torch.tensor(mean_f64, dtype=torch.float64).to(dtype=param.dtype)
+            if not bool(torch.isfinite(mean_val).item()):
+                raise FeedbackError("mean ablation overflowed parameter dtype", code="fb.overflow")
             param.detach().fill_(float(mean_val.item()))
         elif mode == "noise":
             try:
                 overlay = matched_random_overlay(param.detach(), seed=seed, preserve_norm=True)
             except EvalError as exc:
-                raise FeedbackError(str(exc), code="fb.invalid") from exc
+                code = "fb.overflow" if "overflow" in str(exc).lower() else "fb.invalid"
+                raise FeedbackError(str(exc), code=code) from exc
             param.detach().copy_(overlay)
 
 
@@ -434,6 +532,7 @@ def locate_causal_regions(
         else:
             budget_int = _check_pos_int(budget, "budget")
 
+    _, aliases_by_id = _all_named_parameters(mod)
     targets = _resolve_params(mod, params)
     for name, p in targets:
         if not bool(torch.isfinite(p.detach()).all().item()):
@@ -451,7 +550,8 @@ def locate_causal_regions(
         else:
             yield external_meter
 
-    with _snapshot_model_state(mod) as snaps, _budget_ctx() as meter, torch.no_grad():
+    with _snapshot_model_state(mod) as snap_state, _budget_ctx() as meter, torch.no_grad():
+        snaps = snap_state.by_id
         start_meter_count = 0 if meter is None else meter.count
         eval_calls = 0
 
@@ -462,7 +562,7 @@ def locate_causal_regions(
         def _remaining_passes() -> int | None:
             if meter is None:
                 return None
-            return max(0, min(meter.limit - meter.count, meter.limit - _used_passes()))
+            return max(0, meter.limit - (start_meter_count + _used_passes()))
 
         def _eval_loss() -> float:
             nonlocal eval_calls
@@ -470,7 +570,11 @@ def locate_causal_regions(
             if rem is not None and rem <= 0:
                 raise ForwardBudgetError("forward budget exhausted during locate_causal_regions")
             eval_calls += 1
-            return _check_finite_scalar(_call_model_fn(fn, mod), "loss_fn")
+            snap_state.restore_buffers()
+            try:
+                return _check_finite_scalar(_call_model_fn(fn, mod), "loss_fn")
+            finally:
+                snap_state.restore_buffers()
 
         try:
             base_loss = _eval_loss()
@@ -485,7 +589,8 @@ def locate_causal_regions(
         skipped_budget: list[str] = []
 
         for idx, (name, p) in enumerate(targets):
-            status = _reach_status_for(name, reach_report)
+            aliases = aliases_by_id.get(id(p), [name])
+            status = _reach_status_for(aliases, reach_report)
             region_desc = f"shape={tuple(p.shape)},dtype={p.dtype}"
             if status == "never_read":
                 skipped_never_read.append(name)
@@ -516,27 +621,38 @@ def locate_causal_regions(
                 ablated_loss = _eval_loss()
             except ForwardBudgetError:
                 _restore_param(p, snap_cpu)
+                snap_state.restore_buffers()
                 skipped_budget.append(name)
                 continue
             finally:
                 _restore_param(p, snap_cpu)
+                snap_state.restore_buffers()
 
             causal_delta = _canonical_zero(ablated_loss - base_loss)
+            if not math.isfinite(causal_delta):
+                raise FeedbackError(
+                    f"causal_delta for {name!r} overflowed float64",
+                    code="fb.overflow",
+                    path=name,
+                )
 
             # 2. Local editability probes (scale +-10% and small matched directional step)
             best_probe_loss = base_loss
-            w_norm = float(torch.linalg.vector_norm(snap_cpu.to(torch.float64)).item())
+            snap_f64 = snap_cpu.to(torch.float64)
+            max_abs_w = float(snap_f64.abs().max().item())
             edit_candidates: list[torch.Tensor] = []
-            if w_norm > 0.0:
-                edit_candidates.append((snap_cpu.to(torch.float64) * 0.9).to(dtype=p.dtype))
-                edit_candidates.append((snap_cpu.to(torch.float64) * 1.1).to(dtype=p.dtype))
+            if max_abs_w > 0.0:
+                edit_candidates.append((snap_f64 * 0.9).to(dtype=p.dtype))
+                edit_candidates.append((snap_f64 * 1.1).to(dtype=p.dtype))
                 dir_seed = _derive_seed(s, f"editdir:{idx}:{name}")
-                overlay = matched_random_overlay(snap_cpu, seed=dir_seed, preserve_norm=True).to(
-                    torch.float64
-                )
-                step = 0.05 * overlay
-                edit_candidates.append((snap_cpu.to(torch.float64) + step).to(dtype=p.dtype))
-                edit_candidates.append((snap_cpu.to(torch.float64) - step).to(dtype=p.dtype))
+                try:
+                    overlay = matched_random_overlay(snap_f64, seed=dir_seed, preserve_norm=True)
+                except EvalError:
+                    overlay = None
+                if overlay is not None:
+                    step = 0.05 * overlay
+                    edit_candidates.append((snap_f64 + step).to(dtype=p.dtype))
+                    edit_candidates.append((snap_f64 - step).to(dtype=p.dtype))
             else:
                 gen = torch.Generator(device="cpu")
                 gen.manual_seed(_derive_seed(s, f"editzero:{idx}:{name}"))
@@ -560,10 +676,18 @@ def locate_causal_regions(
                     break
                 finally:
                     _restore_param(p, snap_cpu)
+                    snap_state.restore_buffers()
                 if probe_loss < best_probe_loss:
                     best_probe_loss = probe_loss
 
-            editability_delta = _canonical_zero(max(0.0, base_loss - best_probe_loss))
+            edit_diff = base_loss - best_probe_loss
+            if not math.isfinite(edit_diff):
+                raise FeedbackError(
+                    f"editability_delta for {name!r} overflowed float64",
+                    code="fb.overflow",
+                    path=name,
+                )
+            editability_delta = _canonical_zero(max(0.0, edit_diff))
 
             # 3. 1-ULP sensitivity probe (if budget permits)
             max_drift_1ulp = 0.0
@@ -582,8 +706,15 @@ def locate_causal_regions(
                     break
                 finally:
                     _restore_param(p, snap_cpu)
+                    snap_state.restore_buffers()
                 ulp_trials += 1
                 drift = _canonical_zero(abs(ulp_loss - base_loss))
+                if not math.isfinite(drift):
+                    raise FeedbackError(
+                        f"1-ULP output drift for {name!r} overflowed float64",
+                        code="fb.overflow",
+                        path=name,
+                    )
                 if drift > max_drift_1ulp:
                     max_drift_1ulp = drift
                 if drift > 0.0:
@@ -737,18 +868,30 @@ def decompose_location_construction(
     n_rand = _check_pos_int(n_random_locations, "n_random_locations")
     delta = _check_finite_float_tensor(construction_delta, "construction_delta")
 
-    named = dict(mod.named_parameters())
-    if chosen_param not in named:
+    all_named, _ = _all_named_parameters(mod)
+    if chosen_param not in all_named:
         raise FeedbackError(
             f"chosen_param {chosen_param!r} not found in model",
             code="fb.not_found",
             path=chosen_param,
         )
-    chosen_tensor = named[chosen_param]
+    chosen_tensor = all_named[chosen_param]
     if not chosen_tensor.is_floating_point():
         raise FeedbackError(
             f"chosen_param {chosen_param!r} must be floating-point, got {chosen_tensor.dtype}",
             code="fb.invalid",
+            path=chosen_param,
+        )
+    if chosen_tensor.numel() == 0:
+        raise FeedbackError(
+            f"chosen_param {chosen_param!r} is empty (numel == 0)",
+            code="fb.invalid",
+            path=chosen_param,
+        )
+    if not bool(torch.isfinite(chosen_tensor.detach()).all().item()):
+        raise FeedbackError(
+            f"chosen_param {chosen_param!r} contains non-finite values",
+            code="fb.nonfinite",
             path=chosen_param,
         )
     if tuple(delta.shape) != tuple(chosen_tensor.shape):
@@ -760,10 +903,11 @@ def decompose_location_construction(
         )
 
     resolved_cands = _resolve_params(mod, candidate_params)
+    chosen_id = id(chosen_tensor)
     eligible = [
         (name, p)
         for name, p in resolved_cands
-        if name != chosen_param and tuple(p.shape) == tuple(chosen_tensor.shape)
+        if id(p) != chosen_id and tuple(p.shape) == tuple(chosen_tensor.shape)
     ]
     if not eligible:
         raise FeedbackError(
@@ -779,60 +923,79 @@ def decompose_location_construction(
     gen.manual_seed(_derive_seed(s, f"randloc:{chosen_param}"))
     perm = torch.randperm(len(eligible), generator=gen).tolist()
     selected_locs = [eligible[i] for i in perm[: min(n_rand, len(eligible))]]
+    for loc_name, loc_param in selected_locs:
+        if not bool(torch.isfinite(loc_param.detach()).all().item()):
+            raise FeedbackError(
+                f"candidate parameter {loc_name!r} contains non-finite values",
+                code="fb.nonfinite",
+                path=loc_name,
+            )
 
     def _gain(score: float, base: float) -> float:
-        return _canonical_zero((score - base) if higher_is_better else (base - score))
+        g = _canonical_zero((score - base) if higher_is_better else (base - score))
+        if not math.isfinite(g):
+            raise FeedbackError(
+                "decompose_location_construction gain overflowed float64",
+                code="fb.overflow",
+                path=chosen_param,
+            )
+        return g
 
-    with _snapshot_model_state(mod) as snaps, torch.no_grad():
+    with _snapshot_model_state(mod) as snap_state, torch.no_grad():
+        snaps = snap_state.by_id
+
+        def _eval_once() -> float:
+            snap_state.restore_buffers()
+            try:
+                return _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+            finally:
+                snap_state.restore_buffers()
+
         # Cell 4: Baseline
-        baseline_score = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+        baseline_score = _eval_once()
 
         # Cell 1: chosen_location + construction
         chosen_snap = snaps[id(chosen_tensor)]
-        chosen_tensor.detach().copy_(
-            (chosen_snap.to(device=chosen_tensor.device, dtype=chosen_tensor.dtype))
-            + delta.to(device=chosen_tensor.device, dtype=chosen_tensor.dtype)
-        )
+        _safe_apply_delta(chosen_tensor, chosen_snap, delta, chosen_param)
         try:
-            chosen_const_score = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+            chosen_const_score = _eval_once()
         finally:
             _restore_param(chosen_tensor, chosen_snap)
+            snap_state.restore_buffers()
 
         # Cell 2: random_location + same_construction
         rand_loc_scores: list[float] = []
         rand_loc_names: list[str] = []
         for loc_name, loc_param in selected_locs:
             loc_snap = snaps[id(loc_param)]
-            loc_param.detach().copy_(
-                loc_snap.to(device=loc_param.device, dtype=loc_param.dtype)
-                + delta.to(device=loc_param.device, dtype=loc_param.dtype)
-            )
+            _safe_apply_delta(loc_param, loc_snap, delta, loc_name)
             try:
-                sc = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+                sc = _eval_once()
             finally:
                 _restore_param(loc_param, loc_snap)
+                snap_state.restore_buffers()
             rand_loc_scores.append(sc)
             rand_loc_names.append(loc_name)
 
         # Cell 3: chosen_location + matched_random_noise
         noise_scores: list[float] = []
+        delta_f64 = delta.to(torch.float64)
         for trial in range(n_rand):
             try:
                 noise_delta = matched_random_overlay(
-                    delta,
+                    delta_f64,
                     seed=_derive_seed(s, f"noise:{chosen_param}:{trial}"),
                     preserve_norm=True,
                 )
             except EvalError as exc:
-                raise FeedbackError(str(exc), code="fb.invalid") from exc
-            chosen_tensor.detach().copy_(
-                chosen_snap.to(device=chosen_tensor.device, dtype=chosen_tensor.dtype)
-                + noise_delta.to(device=chosen_tensor.device, dtype=chosen_tensor.dtype)
-            )
+                code = "fb.overflow" if "overflow" in str(exc).lower() else "fb.invalid"
+                raise FeedbackError(str(exc), code=code, path=chosen_param) from exc
+            _safe_apply_delta(chosen_tensor, chosen_snap, noise_delta, chosen_param)
             try:
-                sc = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+                sc = _eval_once()
             finally:
                 _restore_param(chosen_tensor, chosen_snap)
+                snap_state.restore_buffers()
             noise_scores.append(sc)
 
     rand_loc_mean = _exact_mean(rand_loc_scores)
@@ -845,6 +1008,12 @@ def decompose_location_construction(
     loc_eff = _canonical_zero(0.5 * ((g_both - g_const_only) + g_loc_only))
     const_eff = _canonical_zero(0.5 * ((g_both - g_loc_only) + g_const_only))
     inter_eff = _canonical_zero((g_both - g_const_only) - g_loc_only)
+    if not (math.isfinite(loc_eff) and math.isfinite(const_eff) and math.isfinite(inter_eff)):
+        raise FeedbackError(
+            "decompose_location_construction factorial effects overflowed float64",
+            code="fb.overflow",
+            path=chosen_param,
+        )
     driver = _classify_driver(g_both, g_const_only, g_loc_only, loc_eff, const_eff)
 
     return LocationConstructionReport(
@@ -919,17 +1088,23 @@ def preview_edit(
         )
     d_tensor = _check_finite_float_tensor(delta, "delta")
 
-    named = dict(mod.named_parameters())
-    if param_name not in named:
+    all_named, _ = _all_named_parameters(mod)
+    if param_name not in all_named:
         raise FeedbackError(
             f"parameter {param_name!r} not found in model",
             code="fb.not_found",
             path=param_name,
         )
-    param = named[param_name]
+    param = all_named[param_name]
     if not param.is_floating_point():
         raise FeedbackError(
             f"parameter {param_name!r} must be floating-point, got {param.dtype}",
+            code="fb.invalid",
+            path=param_name,
+        )
+    if param.numel() == 0:
+        raise FeedbackError(
+            f"parameter {param_name!r} is empty (numel == 0)",
             code="fb.invalid",
             path=param_name,
         )
@@ -947,17 +1122,26 @@ def preview_edit(
             path=param_name,
         )
 
-    with _snapshot_model_state(mod) as snaps, torch.no_grad():
-        w_before_cpu = snaps[id(param)]
+    with _snapshot_model_state(mod) as snap_state, torch.no_grad():
+        w_before_cpu = snap_state.by_id[id(param)]
         try:
             sub_ulp = check_sub_ulp_stagnation(w_before_cpu, d_tensor.cpu())
         except ClaimError as exc:
             raise FeedbackError(str(exc), code="fb.invalid", path=param_name) from exc
 
-        base_metric = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+        snap_state.restore_buffers()
+        try:
+            base_metric = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+        finally:
+            snap_state.restore_buffers()
+
         base_pres: float | None = None
         if p_fn is not None:
-            base_pres = _check_finite_scalar(_call_model_fn(p_fn, mod), "preserve_fn")
+            snap_state.restore_buffers()
+            try:
+                base_pres = _check_finite_scalar(_call_model_fn(p_fn, mod), "preserve_fn")
+            finally:
+                snap_state.restore_buffers()
 
         w_after = param.detach() + d_tensor.to(device=param.device, dtype=param.dtype)
         if not bool(torch.isfinite(w_after).all().item()):
@@ -973,19 +1157,42 @@ def preview_edit(
             raise FeedbackError(str(exc), code="fb.invalid", path=param_name) from exc
 
         param.detach().copy_(w_after)
-        edited_metric = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+        snap_state.restore_buffers()
+        try:
+            edited_metric = _check_finite_scalar(_call_model_fn(fn, mod), "eval_fn")
+        finally:
+            snap_state.restore_buffers()
+
+        predicted_gain = _canonical_zero(edited_metric - base_metric)
+        if not math.isfinite(predicted_gain):
+            raise FeedbackError(
+                f"predicted_gain for {param_name!r} overflowed float64",
+                code="fb.overflow",
+                path=param_name,
+            )
+
         edited_pres: float | None = None
         pres_delta: float | None = None
         if p_fn is not None:
             assert base_pres is not None
-            edited_pres = _check_finite_scalar(_call_model_fn(p_fn, mod), "preserve_fn")
+            snap_state.restore_buffers()
+            try:
+                edited_pres = _check_finite_scalar(_call_model_fn(p_fn, mod), "preserve_fn")
+            finally:
+                snap_state.restore_buffers()
             pres_delta = _canonical_zero(edited_pres - base_pres)
+            if not math.isfinite(pres_delta):
+                raise FeedbackError(
+                    f"preservation_delta for {param_name!r} overflowed float64",
+                    code="fb.overflow",
+                    path=param_name,
+                )
 
     return EditPreview(
         param_name=param_name,
         baseline_metric=base_metric,
         edited_metric=edited_metric,
-        predicted_gain=_canonical_zero(edited_metric - base_metric),
+        predicted_gain=predicted_gain,
         baseline_preserve=base_pres,
         edited_preserve=edited_pres,
         preservation_delta=pres_delta,
@@ -1125,9 +1332,14 @@ def ulp_stability_spectrum(
                 path=name,
             )
 
-    with _snapshot_model_state(mod) as snaps, torch.no_grad():
-        base_raw = _call_model_fn(fn, mod)
-        base_tensor = _extract_primary_tensor(base_raw, "forward_fn")
+    with _snapshot_model_state(mod) as snap_state, torch.no_grad():
+        snaps = snap_state.by_id
+        snap_state.restore_buffers()
+        try:
+            base_raw = _call_model_fn(fn, mod)
+            base_tensor = _extract_primary_tensor(base_raw, "forward_fn")
+        finally:
+            snap_state.restore_buffers()
         base_max_abs = float(base_tensor.abs().max().item())
 
         entries: list[ULPSpectrumEntry] = []
@@ -1158,11 +1370,13 @@ def ulp_stability_spectrum(
 
                 perturbed = _step_one_ulp(snap_cpu, pos_mask)
                 p.detach().copy_(perturbed.to(device=p.device, dtype=p.dtype))
+                snap_state.restore_buffers()
                 try:
                     pert_raw = _call_model_fn(fn, mod)
                     pert_tensor = _extract_primary_tensor(pert_raw, "forward_fn")
                 finally:
                     _restore_param(p, snap_cpu)
+                    snap_state.restore_buffers()
 
                 if tuple(pert_tensor.shape) != tuple(base_tensor.shape):
                     raise FeedbackError(
@@ -1172,6 +1386,12 @@ def ulp_stability_spectrum(
                         path=name,
                     )
                 drift = _canonical_zero(float((pert_tensor - base_tensor).abs().max().item()))
+                if not math.isfinite(drift):
+                    raise FeedbackError(
+                        f"1-ULP output drift for {name!r} overflowed float64",
+                        code="fb.overflow",
+                        path=name,
+                    )
                 if drift > max_abs_drift:
                     max_abs_drift = drift
 
@@ -1183,7 +1403,19 @@ def ulp_stability_spectrum(
             rel_drift = _canonical_zero(
                 max_abs_drift / base_max_abs if base_max_abs > 0.0 else max_abs_drift
             )
+            if not math.isfinite(rel_drift):
+                raise FeedbackError(
+                    f"1-ULP relative output drift for {name!r} overflowed float64",
+                    code="fb.overflow",
+                    path=name,
+                )
             amp = _canonical_zero(rel_drift / dtype_eps if dtype_eps > 0.0 else 0.0)
+            if not math.isfinite(amp):
+                raise FeedbackError(
+                    f"1-ULP amplification_factor for {name!r} overflowed float64",
+                    code="fb.overflow",
+                    path=name,
+                )
             mean_flip = _exact_mean(flip_rates)
 
             reasons: list[str] = []

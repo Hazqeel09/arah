@@ -37,6 +37,22 @@ __all__ = [
 ]
 
 _MAX_EPISTASIS_EDITS = 10
+_F64_EPS = 2.220446049250313e-16
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+
+
+def _safe_unit_pow(base: float, exp_int: int) -> float:
+    """Compute ``base ** exp_int`` for ``base in [0, 1]`` and ``exp_int >= 0`` safely via log."""
+    if exp_int == 0:
+        return 1.0
+    if base <= 0.0:
+        return 0.0
+    if base >= 1.0:
+        return 1.0
+    log_val = float(exp_int) * math.log(base)
+    if log_val < -745.0:
+        return 0.0
+    return math.exp(log_val)
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -249,7 +265,8 @@ def walsh_hadamard_epistasis(
     f_vals = [_canonical_zero(float(v)) for v in out_arr.tolist()]
 
     # Fast Walsh-Hadamard Transform O(m 2^m) matching Epistasis.lean:
-    # spin(false)=+1, spin(true)=-1 -> walsh(S, x) = (-1)^{popcount(S & x)}
+    # spin(false)=+1, spin(true)=-1 -> walsh(S, x) = (-1)^{popcount(S & x)}.
+    # Divide by 2 at each butterfly stage so 1e308 inputs never overflow intermediate sums.
     buf = list(f_vals)
     for bit in range(m):
         step = 1 << bit
@@ -258,47 +275,92 @@ def walsh_hadamard_epistasis(
             for offset in range(step):
                 u = buf[base + offset]
                 v = buf[base + offset + step]
-                buf[base + offset] = u + v
-                buf[base + offset + step] = u - v
+                buf[base + offset] = 0.5 * u + 0.5 * v
+                buf[base + offset + step] = 0.5 * u - 0.5 * v
 
     inv_n = 1.0 / float(expected_len)
-    coeffs = [_canonical_zero(v * inv_n) for v in buf]
+    coeffs = [_canonical_zero(v) for v in buf]
 
-    order_energies: dict[int, float] = {k: 0.0 for k in range(1, m + 1)}
-    order_terms: dict[int, list[float]] = {k: [] for k in range(1, m + 1)}
-    dirichlet_terms: list[float] = []
-    for mask in range(1, expected_len):
-        order = mask.bit_count()
-        sq = coeffs[mask] * coeffs[mask]
-        order_terms[order].append(sq)
-        dirichlet_terms.append(float(order) * sq)
+    nonconst_max = max((abs(coeffs[mask]) for mask in range(1, expected_len)), default=0.0)
+    if nonconst_max == 0.0:
+        total_var = 0.0
+        add_var = 0.0
+        epi_var = 0.0
+        epi_frac = 0.0
+        shares = {k: 0.0 for k in range(1, m + 1)}
+        dirichlet_e = 0.0
+    else:
+        order_terms_s: dict[int, list[float]] = {k: [] for k in range(1, m + 1)}
+        dirichlet_terms_s: list[float] = []
+        for mask in range(1, expected_len):
+            order = mask.bit_count()
+            c_s = coeffs[mask] / nonconst_max
+            sq_s = c_s * c_s
+            order_terms_s[order].append(sq_s)
+            dirichlet_terms_s.append(float(order) * sq_s)
 
-    for order in range(1, m + 1):
-        order_energies[order] = _canonical_zero(math.fsum(order_terms[order]))
+        order_energies_s = {k: math.fsum(order_terms_s[k]) for k in range(1, m + 1)}
+        total_var_s = math.fsum(order_energies_s.values())
+        add_var_s = order_energies_s[1]
+        epi_var_s = math.fsum(order_energies_s[k] for k in range(2, m + 1))
+        dirichlet_s = math.fsum(dirichlet_terms_s)
 
-    total_var = _canonical_zero(math.fsum(order_energies.values()))
-    add_var = order_energies[1]
-    epi_var = _canonical_zero(math.fsum(order_energies[k] for k in range(2, m + 1)))
-    epi_frac = _canonical_zero(epi_var / total_var if total_var > 0.0 else 0.0)
-    shares = {
-        k: _canonical_zero(order_energies[k] / total_var if total_var > 0.0 else 0.0)
-        for k in range(1, m + 1)
-    }
-    dirichlet_e = _canonical_zero(math.fsum(dirichlet_terms))
+        epi_frac = _canonical_zero(epi_var_s / total_var_s if total_var_s > 0.0 else 0.0)
+        shares = {
+            k: _canonical_zero(order_energies_s[k] / total_var_s if total_var_s > 0.0 else 0.0)
+            for k in range(1, m + 1)
+        }
+
+        total_var = _canonical_zero((nonconst_max * total_var_s) * nonconst_max)
+        add_var = _canonical_zero((nonconst_max * add_var_s) * nonconst_max)
+        epi_var = _canonical_zero((nonconst_max * epi_var_s) * nonconst_max)
+        dirichlet_e = _canonical_zero((nonconst_max * dirichlet_s) * nonconst_max)
+        if not (
+            math.isfinite(total_var)
+            and math.isfinite(add_var)
+            and math.isfinite(epi_var)
+            and math.isfinite(dirichlet_e)
+        ):
+            raise FeedbackError(
+                "epistasis variance or Dirichlet energy overflowed float64",
+                code="fb.overflow",
+            )
 
     # Exact wild-type single-mutant additive extrapolation L^2 error (Epistasis.lean Thm 18.2)
     base_val = f_vals[0]
     singles = [f_vals[1 << i] - base_val for i in range(m)]
-    wt_err_terms: list[float] = []
+    wt_diffs: list[float] = []
     for mask in range(expected_len):
         g_wt = base_val + math.fsum(singles[i] for i in range(m) if (mask >> i) & 1)
         diff = f_vals[mask] - g_wt
-        wt_err_terms.append(diff * diff)
-    wt_extrap_err = _canonical_zero(math.fsum(wt_err_terms) * inv_n)
+        if not math.isfinite(diff):
+            raise FeedbackError(
+                "wild-type extrapolation error overflowed float64",
+                code="fb.overflow",
+            )
+        wt_diffs.append(diff)
+    max_wt_diff = max(abs(d) for d in wt_diffs)
+    if max_wt_diff == 0.0:
+        wt_extrap_err = 0.0
+    else:
+        wt_s = math.fsum((d / max_wt_diff) ** 2 for d in wt_diffs) * inv_n
+        wt_extrap_err = _canonical_zero((max_wt_diff * wt_s) * max_wt_diff)
+        if not math.isfinite(wt_extrap_err):
+            raise FeedbackError(
+                "wild-type extrapolation error overflowed float64",
+                code="fb.overflow",
+            )
 
-    # Exact sign epistasis and reciprocal sign epistasis detection (Epistasis.lean Thm 18.5)
-    scale = max(1.0, max(abs(v) for v in f_vals))
-    tol = 1e-12 * scale
+    # Exact sign epistasis and reciprocal sign epistasis detection (Epistasis.lean Thm 18.5).
+    # Operate in unit-rescaled coordinates so tolerance is scale-invariant and subtraction
+    # never overflows on +-1e308 landscapes.
+    max_abs_f = max(abs(v) for v in f_vals)
+    if max_abs_f > 0.0:
+        f_s = [v / max_abs_f for v in f_vals]
+        tol_s = 1e-12
+    else:
+        f_s = list(f_vals)
+        tol_s = 0.0
 
     sign_epi_edits: list[str] = []
     for i in range(m):
@@ -307,10 +369,10 @@ def walsh_hadamard_epistasis(
         has_neg = False
         for x in range(expected_len):
             if (x & bit_i) == 0:
-                delta = f_vals[x | bit_i] - f_vals[x]
-                if delta > tol:
+                delta = f_s[x | bit_i] - f_s[x]
+                if delta > tol_s:
                     has_pos = True
-                elif delta < -tol:
+                elif delta < -tol_s:
                     has_neg = True
         if has_pos and has_neg:
             sign_epi_edits.append(names_list[i])
@@ -323,15 +385,21 @@ def walsh_hadamard_epistasis(
             found_rse = False
             for x in range(expected_len):
                 if (x & (bi | bj)) == 0:
-                    f00 = f_vals[x]
-                    f10 = f_vals[x | bi]
-                    f01 = f_vals[x | bj]
-                    f11 = f_vals[x | bi | bj]
+                    f00 = f_s[x]
+                    f10 = f_s[x | bi]
+                    f01 = f_s[x | bj]
+                    f11 = f_s[x | bi | bj]
                     # Valley or peak between (00, 11) and (10, 01)
                     if (
-                        f00 > f10 + tol and f00 > f01 + tol and f11 > f10 + tol and f11 > f01 + tol
+                        f00 > f10 + tol_s
+                        and f00 > f01 + tol_s
+                        and f11 > f10 + tol_s
+                        and f11 > f01 + tol_s
                     ) or (
-                        f10 > f00 + tol and f10 > f11 + tol and f01 > f00 + tol and f01 > f11 + tol
+                        f10 > f00 + tol_s
+                        and f10 > f11 + tol_s
+                        and f01 > f00 + tol_s
+                        and f01 > f11 + tol_s
                     ):
                         found_rse = True
                         break
@@ -340,7 +408,7 @@ def walsh_hadamard_epistasis(
 
     strict_maxima: list[int] = []
     for x in range(expected_len):
-        if all(f_vals[x] > f_vals[x ^ (1 << i)] + tol for i in range(m)):
+        if all(f_s[x] > f_s[x ^ (1 << i)] + tol_s for i in range(m)):
             strict_maxima.append(x)
 
     # Best subset: maximize outcome, tie-break by smallest edit count then smallest mask
@@ -348,8 +416,8 @@ def walsh_hadamard_epistasis(
     best_subset = tuple(names_list[i] for i in range(m) if (best_mask >> i) & 1)
     best_outcome = f_vals[best_mask]
 
-    any_best_step_dips = (best_outcome > base_val + tol) and any(
-        f_vals[1 << i] < base_val - tol for i in range(m) if (best_mask >> i) & 1
+    any_best_step_dips = (f_s[best_mask] > f_s[0] + tol_s) and any(
+        f_s[1 << i] < f_s[0] - tol_s for i in range(m) if (best_mask >> i) & 1
     )
     recommend_branch = bool(sign_epi_edits) or any_best_step_dips
 
@@ -438,72 +506,248 @@ def select_active_probes_d_optimal(
         raise FeedbackError(f"reg must be strictly > 0, got {reg_f!r}", code="fb.invalid")
     max_iters = _check_int(max_exchange_iters, "max_exchange_iters", min_value=0)
 
-    # Stage 1: Exact Sherman-Morrison greedy initialization
-    m_inv = np.eye(d, dtype=np.float64) / reg_f
+    x_scale = float(np.max(np.abs(x)))
+    log_reg = math.log(reg_f)
+    if x_scale == 0.0:
+        selected_sorted = tuple(range(k_int))
+        log_det = _canonical_zero(float(d) * log_reg)
+        if not math.isfinite(log_det):
+            raise FeedbackError(
+                "D-optimal active probe log_det overflowed float64",
+                code="fb.overflow",
+            )
+        return ActiveProbePlan(
+            selected_indices=selected_sorted,
+            k=k_int,
+            n_candidates=n,
+            feature_dim=d,
+            reg=reg_f,
+            log_det=log_det,
+            min_eigenvalue=reg_f,
+            mutual_info_gain=0.0,
+            kw_max_leverage_ratio=0.0,
+            exchange_swaps=0,
+        )
+
+    x_s = x / x_scale
+    log_x = math.log(x_scale)
+    log_reg_s = log_reg - 2.0 * log_x
+    reg_s = (
+        math.inf
+        if log_reg_s > _LOG_MAX_F64
+        else (0.0 if log_reg_s < -745.0 else math.exp(log_reg_s))
+    )
+
     selected_mask = np.zeros(n, dtype=bool)
     selected: list[int] = []
-
-    for _ in range(k_int):
-        # Leverage s_i = x_i^T M^{-1} x_i for all candidates
-        xm = x @ m_inv
-        lev = np.einsum("ij,ij->i", xm, x)
-        lev[selected_mask] = -math.inf
-        best_i = int(np.argmax(lev))
-        selected.append(best_i)
-        selected_mask[best_i] = True
-        xi = x[best_i]
-        v = m_inv @ xi
-        s_val = float(np.dot(xi, v))
-        m_inv = m_inv - np.outer(v, v) / (1.0 + s_val)
-
-    # Stage 2: Exact Fedorov 1-swap exchange refinement using rank-2 determinant identity
-    # det(M - x_i x_i^T + x_j x_j^T) / det(M) = (1 + v_jj)(1 - v_ii) + v_ij^2
     swaps = 0
-    if k_int < n and max_iters > 0:
-        for _ in range(max_iters):
-            x_sel = x[selected]
-            m_mat = x_sel.T @ x_sel + reg_f * np.eye(d, dtype=np.float64)
-            m_inv = np.linalg.inv(m_mat)
 
-            unsel = np.flatnonzero(~selected_mask)
-            x_unsel = x[unsel]
-            # v_ii = diag(X_sel M^{-1} X_sel^T)
-            sel_m = x_sel @ m_inv
-            v_ii = np.einsum("ij,ij->i", sel_m, x_sel)
-            # v_jj = diag(X_unsel M^{-1} X_unsel^T)
-            unsel_m = x_unsel @ m_inv
-            v_jj = np.einsum("ij,ij->i", unsel_m, x_unsel)
-            # v_ij = X_sel M^{-1} X_unsel^T, shape (k, n - k)
-            v_ij = sel_m @ x_unsel.T
+    if not math.isfinite(reg_s):
+        # reg dominates x^2 completely: pick top-k candidates by squared norm
+        row_norms = np.einsum("ij,ij->i", x_s, x_s)
+        for _ in range(k_int):
+            scores = row_norms.copy()
+            scores[selected_mask] = -math.inf
+            best_i = int(np.argmax(scores))
+            selected.append(best_i)
+            selected_mask[best_i] = True
+    else:
+        # Stage 1: Exact greedy initialization in scaled coordinates without dividing by tiny reg
+        row_norms = np.einsum("ij,ij->i", x_s, x_s)
+        for step_idx in range(k_int):
+            if step_idx == 0:
+                scores = row_norms.copy()
+                scores[selected_mask] = -math.inf
+                best_i = int(np.argmax(scores))
+            else:
+                x_sel = x_s[selected]
+                _, sv, vt = np.linalg.svd(x_sel, full_matrices=False)
+                sv_max = float(sv[0]) if sv.size > 0 else 0.0
+                tol = max(len(selected), d) * _F64_EPS * sv_max if sv_max > 0.0 else 0.0
+                active = sv > tol
+                vt_act = vt[active]
+                sv_act = sv[active]
+                if sv_act.size > 0:
+                    proj = x_s @ vt_act.T
+                    denom = sv_act * sv_act + reg_s
+                    l_par = np.sum((proj * proj) / denom[None, :], axis=1)
+                    resid = x_s - proj @ vt_act
+                    q_perp = np.einsum("ij,ij->i", resid, resid)
+                else:
+                    l_par = np.zeros(n, dtype=np.float64)
+                    q_perp = row_norms
 
-            factors = (1.0 - v_ii)[:, None] * (1.0 + v_jj)[None, :] + v_ij * v_ij
-            flat_best = int(np.argmax(factors))
-            row_s, col_u = divmod(flat_best, unsel.size)
-            best_factor = float(factors[row_s, col_u])
-            if best_factor <= 1.0 + 1e-12:
-                break
-            old_idx = selected[row_s]
-            new_idx = int(unsel[col_u])
-            selected_mask[old_idx] = False
-            selected_mask[new_idx] = True
-            selected[row_s] = new_idx
-            swaps += 1
+                if reg_s >= 1e-14:
+                    lev = l_par + q_perp / reg_s
+                    lev[selected_mask] = -math.inf
+                    best_i = int(np.argmax(lev))
+                else:
+                    q_unsel = np.where(selected_mask, -1.0, q_perp)
+                    if float(np.max(q_unsel)) > 1e-24:
+                        best_i = int(np.argmax(q_unsel))
+                    else:
+                        lev = l_par.copy()
+                        lev[selected_mask] = -math.inf
+                        best_i = int(np.argmax(lev))
+
+            selected.append(best_i)
+            selected_mask[best_i] = True
+
+        # Stage 2: Exact Fedorov 1-swap exchange refinement via Cholesky / solve in scaled space
+        # det(M - x_i x_i^T + x_j x_j^T) / det(M) = (1 + v_jj)(1 - v_ii) + v_ij^2
+        if k_int < n and max_iters > 0:
+            eye_d = np.eye(d, dtype=np.float64)
+            for _ in range(max_iters):
+                x_sel = x_s[selected]
+                unsel = np.flatnonzero(~selected_mask)
+                x_unsel = x_s[unsel]
+                m_s = x_sel.T @ x_sel + reg_s * eye_d
+                m_s = 0.5 * (m_s + m_s.T)
+
+                try:
+                    l_chol = np.linalg.cholesky(m_s)
+                    z_sel = np.linalg.solve(l_chol, x_sel.T)
+                    z_unsel = np.linalg.solve(l_chol, x_unsel.T)
+                    v_ii = np.einsum("ij,ij->j", z_sel, z_sel)
+                    v_jj = np.einsum("ij,ij->j", z_unsel, z_unsel)
+                    v_ij = z_sel.T @ z_unsel
+                except np.linalg.LinAlgError:
+                    _, sv, vt = np.linalg.svd(x_sel, full_matrices=False)
+                    sv_max = float(sv[0]) if sv.size > 0 else 0.0
+                    tol = max(k_int, d) * _F64_EPS * sv_max if sv_max > 0.0 else 0.0
+                    active = sv > tol
+                    vt_act = vt[active]
+                    sv_act = sv[active]
+                    if sv_act.size > 0:
+                        proj_u = x_unsel @ vt_act.T
+                        resid_u = x_unsel - proj_u @ vt_act
+                        q_u = np.einsum("ij,ij->i", resid_u, resid_u)
+                    else:
+                        q_u = np.einsum("ij,ij->i", x_unsel, x_unsel)
+                    if float(np.max(q_u)) > 1e-24 and (
+                        reg_s == 0.0 or not math.isfinite(1.0 / reg_s)
+                    ):
+                        raise FeedbackError(
+                            "D-optimal exchange overflowed float64 dynamic range",
+                            code="fb.overflow",
+                        ) from None
+                    if sv_act.size == 0:
+                        break
+                    inv_sqrt = 1.0 / np.sqrt(sv_act * sv_act + reg_s)
+                    z_sel = ((x_sel @ vt_act.T) * inv_sqrt[None, :]).T
+                    z_unsel = ((x_unsel @ vt_act.T) * inv_sqrt[None, :]).T
+                    v_ii = np.einsum("ij,ij->j", z_sel, z_sel)
+                    v_jj = np.einsum("ij,ij->j", z_unsel, z_unsel)
+                    v_ij = z_sel.T @ z_unsel
+
+                if not (
+                    bool(np.all(np.isfinite(v_ii)))
+                    and bool(np.all(np.isfinite(v_jj)))
+                    and bool(np.all(np.isfinite(v_ij)))
+                ):
+                    raise FeedbackError(
+                        "D-optimal exchange leverage overflowed float64",
+                        code="fb.overflow",
+                    )
+                with np.errstate(over="ignore", invalid="ignore"):
+                    factors = (1.0 - v_ii)[:, None] * (1.0 + v_jj)[None, :] + v_ij * v_ij
+                if not bool(np.all(np.isfinite(factors))):
+                    raise FeedbackError(
+                        "D-optimal exchange factors overflowed float64",
+                        code="fb.overflow",
+                    )
+                flat_best = int(np.argmax(factors))
+                row_s, col_u = divmod(flat_best, unsel.size)
+                best_factor = float(factors[row_s, col_u])
+                if best_factor <= 1.0 + 1e-12:
+                    break
+                old_idx = selected[row_s]
+                new_idx = int(unsel[col_u])
+                selected_mask[old_idx] = False
+                selected_mask[new_idx] = True
+                selected[row_s] = new_idx
+                swaps += 1
 
     selected_sorted = tuple(sorted(selected))
-    x_final = x[list(selected_sorted)]
-    m_final = x_final.T @ x_final + reg_f * np.eye(d, dtype=np.float64)
-    m_final = 0.5 * (m_final + m_final.T)
-    eigvals = np.linalg.eigvalsh(m_final)
-    min_eig = _canonical_zero(float(eigvals[0]))
-    log_det = _canonical_zero(math.fsum(math.log(max(float(ev), 1e-300)) for ev in eigvals))
-    mi_gain = _canonical_zero(0.5 * (log_det - float(d) * math.log(reg_f)))
+    x_s_final = x_s[list(selected_sorted)]
+    _, sv_f, vt_f = np.linalg.svd(x_s_final, full_matrices=False)
+    sv_pad = np.zeros(d, dtype=np.float64)
+    sv_pad[: sv_f.size] = sv_f
+
+    log_evs: list[float] = []
+    for j in range(d):
+        sj = float(sv_pad[j])
+        log_a = 2.0 * (log_x + math.log(sj)) if sj > 0.0 else -math.inf
+        log_evs.append(float(np.logaddexp(log_a, log_reg)))
+
+    min_log_ev = min(log_evs)
+    min_eig = (
+        math.inf
+        if min_log_ev > _LOG_MAX_F64
+        else (0.0 if min_log_ev < -745.0 else _canonical_zero(math.exp(min_log_ev)))
+    )
+    log_det = _canonical_zero(math.fsum(log_evs))
+    mi_gain = _canonical_zero(0.5 * math.fsum(ev - log_reg for ev in log_evs))
 
     # Kiefer-Wolfowitz max leverage ratio for normalized design M_norm = M / k:
     # max_x (x^T M_norm^{-1} x) / d = max_x (k * x^T M^{-1} x) / d
-    m_inv_final = np.linalg.inv(m_final)
-    all_lev = np.einsum("ij,ij->i", x @ m_inv_final, x)
+    sv_f_max = float(sv_f[0]) if sv_f.size > 0 else 0.0
+    tol_f = max(k_int, d) * _F64_EPS * sv_f_max if sv_f_max > 0.0 else 0.0
+    act_f = sv_f > tol_f
+    vt_act_f = vt_f[act_f]
+    if vt_act_f.shape[0] > 0:
+        proj_all = x_s @ vt_act_f.T
+        act_indices = np.flatnonzero(act_f).tolist()
+        par_weights = np.array(
+            [
+                0.0
+                if (2.0 * log_x - log_evs[idx_j]) < -745.0
+                else (
+                    math.inf
+                    if (2.0 * log_x - log_evs[idx_j]) > _LOG_MAX_F64
+                    else math.exp(2.0 * log_x - log_evs[idx_j])
+                )
+                for idx_j in act_indices
+            ],
+            dtype=np.float64,
+        )
+        par_lev = np.sum((proj_all * proj_all) * par_weights[None, :], axis=1)
+        resid_all = x_s - proj_all @ vt_act_f
+        q_perp_all = np.einsum("ij,ij->i", resid_all, resid_all)
+    else:
+        par_lev = np.zeros(n, dtype=np.float64)
+        q_perp_all = np.einsum("ij,ij->i", x_s, x_s)
+
+    if float(np.max(q_perp_all)) > 1e-24:
+        log_orth_w = 2.0 * log_x - log_reg
+        if log_orth_w > _LOG_MAX_F64:
+            raise FeedbackError(
+                "Kiefer-Wolfowitz leverage overflowed float64",
+                code="fb.overflow",
+            )
+        orth_w = 0.0 if log_orth_w < -745.0 else math.exp(log_orth_w)
+        all_lev = par_lev + q_perp_all * orth_w
+    else:
+        all_lev = par_lev
+
+    if not bool(np.all(np.isfinite(all_lev))):
+        raise FeedbackError(
+            "Kiefer-Wolfowitz leverage overflowed float64",
+            code="fb.overflow",
+        )
     max_lev_norm = float(k_int) * float(np.max(all_lev))
     kw_ratio = _canonical_zero(max_lev_norm / float(d))
+
+    if not (
+        math.isfinite(min_eig)
+        and math.isfinite(log_det)
+        and math.isfinite(mi_gain)
+        and math.isfinite(kw_ratio)
+    ):
+        raise FeedbackError(
+            "D-optimal active probe metrics overflowed float64",
+            code="fb.overflow",
+        )
 
     return ActiveProbePlan(
         selected_indices=selected_sorted,
@@ -604,6 +848,19 @@ def correlated_portfolio_bounds(
         )
     m = int(p_arr.size)
     k = _check_int(total_budget_k, "total_budget_k", min_value=1)
+    try:
+        k_f = float(k)
+    except OverflowError as exc:
+        raise FeedbackError(
+            f"total_budget_k overflows float64, got {k!r}",
+            code="fb.overflow",
+        ) from exc
+    if not math.isfinite(k_f):
+        raise FeedbackError(
+            f"total_budget_k overflows float64, got {k!r}",
+            code="fb.overflow",
+        )
+    km1_f = float(k - 1)
 
     if isinstance(pairwise_corr, bool | np.bool_):
         raise FeedbackError("pairwise_corr must not be bool", code="fb.invalid")
@@ -633,6 +890,14 @@ def correlated_portfolio_bounds(
                 "pairwise_corr entries must lie in [0, 1] for positive-correlation envelopes",
                 code="fb.invalid",
             )
+        sym_corr = 0.5 * (corr_mat + corr_mat.T)
+        min_corr_eig = float(np.linalg.eigvalsh(sym_corr)[0])
+        if min_corr_eig < -1e-9:
+            raise FeedbackError(
+                f"pairwise_corr matrix must be positive semidefinite "
+                f"(min eigenvalue = {min_corr_eig:.6g})",
+                code="fb.invalid",
+            )
         if m == 1:
             rho_bar = 0.0
         else:
@@ -641,7 +906,7 @@ def correlated_portfolio_bounds(
 
     p_list = [float(v) for v in p_arr.tolist()]
     p_bar = _canonical_zero(math.fsum(p_list) / float(m))
-    k_eff = _canonical_zero(float(k) / (1.0 + float(k - 1) * rho_bar))
+    k_eff = _canonical_zero(1.0 / (1.0 / k_f + (km1_f / k_f) * rho_bar))
 
     # Independent hit probability ceiling
     if k == m:
@@ -657,7 +922,7 @@ def correlated_portfolio_bounds(
             indep_ceiling = 0.0
         else:
             indep_ceiling = _canonical_zero(
-                min(1.0, max(0.0, -math.expm1(float(k) * math.log1p(-p_bar))))
+                min(1.0, max(0.0, -math.expm1(k_f * math.log1p(-p_bar))))
             )
 
     # Sharp two-sided exchangeable moment envelopes (PortfolioBounds.lean Thm 3a & 3b)
@@ -668,55 +933,75 @@ def correlated_portfolio_bounds(
     else:
         # Upper: 1 - (1 - p) * (1 - p * (1 - rho))^(k - 1)
         x1 = 1.0 - p_bar * (1.0 - rho_bar)
-        exch_hi = _canonical_zero(min(1.0, max(0.0, 1.0 - (1.0 - p_bar) * (x1 ** (k - 1)))))
+        exch_hi = _canonical_zero(
+            min(1.0, max(0.0, 1.0 - (1.0 - p_bar) * _safe_unit_pow(x1, k - 1)))
+        )
         # Lower: (p / (p + rho * (1 - p))) * (1 - ((1 - p) * (1 - rho))^k)
         denom = p_bar + rho_bar * (1.0 - p_bar)
         x0 = (1.0 - p_bar) * (1.0 - rho_bar)
-        exch_lo = _canonical_zero(min(exch_hi, max(0.0, (p_bar / denom) * (1.0 - (x0**k)))))
+        exch_lo = _canonical_zero(
+            min(exch_hi, max(0.0, (p_bar / denom) * (1.0 - _safe_unit_pow(x0, k))))
+        )
 
     # Pairwise-correlation bounds (Dawson-Sankoff, Chung-Erdos, Hunter-Worsley).
-    # Build pairwise joint hit matrix p_{ij} for the portfolio of size k (using exact arms when
-    # k == m, or uniform (p_bar, rho_bar) arms of size k otherwise).
     if k == m:
-        p_vec = p_arr
-        c_mat = corr_mat
-    else:
-        p_vec = np.full(k, p_bar, dtype=np.float64)
-        c_mat = np.full((k, k), rho_bar, dtype=np.float64)
-        np.fill_diagonal(c_mat, 1.0)
+        s1 = math.fsum(p_list)
+        joint = np.zeros((k, k), dtype=np.float64)
+        two_s2_terms: list[float] = []
+        for i in range(k):
+            pi = p_list[i]
+            sd_i = math.sqrt(max(0.0, pi * (1.0 - pi)))
+            for j in range(i + 1, k):
+                pj = p_list[j]
+                sd_j = math.sqrt(max(0.0, pj * (1.0 - pj)))
+                p_ij = pi * pj + float(corr_mat[i, j]) * sd_i * sd_j
+                p_ij = min(min(pi, pj), max(max(0.0, pi + pj - 1.0), p_ij))
+                joint[i, j] = p_ij
+                joint[j, i] = p_ij
+                two_s2_terms.append(2.0 * p_ij)
+        two_s2 = math.fsum(two_s2_terms)
 
-    s1 = math.fsum(p_vec.tolist())
-    joint = np.zeros((k, k), dtype=np.float64)
-    two_s2_terms: list[float] = []
-    for i in range(k):
-        pi = float(p_vec[i])
-        sd_i = math.sqrt(max(0.0, pi * (1.0 - pi)))
-        for j in range(i + 1, k):
-            pj = float(p_vec[j])
-            sd_j = math.sqrt(max(0.0, pj * (1.0 - pj)))
-            p_ij = pi * pj + float(c_mat[i, j]) * sd_i * sd_j
-            p_ij = min(min(pi, pj), max(max(0.0, pi + pj - 1.0), p_ij))
-            joint[i, j] = p_ij
-            joint[j, i] = p_ij
-            two_s2_terms.append(2.0 * p_ij)
-    two_s2 = math.fsum(two_s2_terms)
-
-    if s1 <= 0.0:
-        chung_erdos = 0.0
-        dawson_sankoff = 0.0
-        hunter_worsley = 0.0
+        if s1 <= 0.0:
+            chung_erdos = 0.0
+            dawson_sankoff = 0.0
+            hunter_worsley = 0.0
+        else:
+            chung_erdos = _canonical_zero(min(1.0, max(0.0, (s1 * s1) / (s1 + two_s2))))
+            # Optimal integer m* >= 1 for Dawson-Sankoff: floor(two_s2 / s1) + 1
+            m_star = max(1, math.floor(two_s2 / s1) + 1)
+            ds_best = 0.0
+            for m_cand in (max(1, m_star - 1), m_star, m_star + 1):
+                val = (2.0 / float(m_cand + 1)) * s1 - (1.0 / float(m_cand * (m_cand + 1))) * two_s2
+                if val > ds_best:
+                    ds_best = val
+            dawson_sankoff = _canonical_zero(min(1.0, max(0.0, ds_best)))
+            mst_w = _max_spanning_tree_weight(joint)
+            hunter_worsley = _canonical_zero(min(1.0, max(0.0, s1 - mst_w)))
     else:
-        chung_erdos = _canonical_zero(min(1.0, max(0.0, (s1 * s1) / (s1 + two_s2))))
-        # Optimal integer m* >= 1 for Dawson-Sankoff: floor(two_s2 / s1) + 1
-        m_star = max(1, math.floor(two_s2 / s1) + 1)
-        ds_best = 0.0
-        for m_cand in (max(1, m_star - 1), m_star, m_star + 1):
-            val = (2.0 / float(m_cand + 1)) * s1 - (1.0 / float(m_cand * (m_cand + 1))) * two_s2
-            if val > ds_best:
-                ds_best = val
-        dawson_sankoff = _canonical_zero(min(1.0, max(0.0, ds_best)))
-        mst_w = _max_spanning_tree_weight(joint)
-        hunter_worsley = _canonical_zero(min(1.0, max(0.0, s1 - mst_w)))
+        # O(1) time & O(1) memory closed form for uniform (p_bar, rho_bar) arms of size k
+        if p_bar <= 0.0:
+            chung_erdos = 0.0
+            dawson_sankoff = 0.0
+            hunter_worsley = 0.0
+        else:
+            p_12 = p_bar * p_bar + rho_bar * p_bar * (1.0 - p_bar)
+            p_12 = min(p_bar, max(max(0.0, 2.0 * p_bar - 1.0), p_12))
+            # Chung-Erdos: (k*p)^2 / (k*p + k*(k-1)*p_12) = p^2 / (p/k + ((k-1)/k)*p_12)
+            ce_denom = (p_bar / k_f) + (km1_f / k_f) * p_12
+            chung_erdos = _canonical_zero(min(1.0, max(0.0, (p_bar * p_bar) / ce_denom)))
+            # Dawson-Sankoff: ratio = two_s2 / s1 = (k - 1) * (p_12 / p_bar)
+            ratio = km1_f * (p_12 / p_bar)
+            m_star = max(1, math.floor(ratio) + 1)
+            ds_best = 0.0
+            for m_cand in (max(1, m_star - 1), m_star, m_star + 1):
+                mc_f = float(m_cand)
+                val = (k_f / (mc_f + 1.0)) * (2.0 * p_bar - (km1_f / mc_f) * p_12)
+                if val > ds_best:
+                    ds_best = val
+            dawson_sankoff = _canonical_zero(min(1.0, max(0.0, ds_best)))
+            # Hunter-Worsley: s1 - (k - 1) * p_12 = p_bar + (k - 1) * (p_bar - p_12)
+            hw_raw = p_bar + km1_f * max(0.0, p_bar - p_12)
+            hunter_worsley = _canonical_zero(min(1.0, max(0.0, hw_raw)))
 
     corr_discount = _canonical_zero(max(0.0, indep_ceiling - exch_hi))
 

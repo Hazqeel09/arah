@@ -10,6 +10,7 @@ frozen dataclasses with canonical JSON ``to_json()``, and are off-POSIX safe (ze
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -39,6 +40,70 @@ _SUPPORTED_TARGET_DTYPES: frozenset[torch.dtype] = frozenset(
     {torch.float64, torch.float32, torch.float16, torch.bfloat16}
 )
 _MAX_EXACT_HAT_N = 2048
+_F64_EPS = 2.220446049250313e-16
+_MEAN_DOWNSCALE_THRESHOLD = math.ldexp(1.0, 512)
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+
+
+def _safe_col_mean(arr: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Column-wise mean with downscaling when max(|arr|) > 2**512 to avoid sum overflow."""
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs == 0.0:
+        return np.zeros((1, arr.shape[1]), dtype=np.float64)
+    if max_abs > _MEAN_DOWNSCALE_THRESHOLD:
+        _, exp = math.frexp(max_abs)
+        scale = math.ldexp(1.0, max(0, exp - 512))
+        return np.mean(arr / scale, axis=0, keepdims=True) * scale
+    return np.mean(arr, axis=0, keepdims=True)
+
+
+def _safe_fro_norm(arr: NDArray[np.float64]) -> float:
+    """Frobenius norm without intermediate squaring overflow or underflow."""
+    if arr.size == 0:
+        return 0.0
+    max_abs = float(np.max(np.abs(arr)))
+    if not math.isfinite(max_abs):
+        return math.inf
+    if max_abs == 0.0:
+        return 0.0
+    scaled = arr / max_abs
+    norm_scaled = math.sqrt(math.fsum((scaled * scaled).ravel().tolist()))
+    return _canonical_zero(max_abs * norm_scaled)
+
+
+def _safe_mean_sq(arr: NDArray[np.float64]) -> float:
+    """Mean of squared entries without false overflow during summation before division."""
+    if arr.size == 0:
+        return 0.0
+    max_abs = float(np.max(np.abs(arr)))
+    if not math.isfinite(max_abs):
+        return math.inf
+    if max_abs == 0.0:
+        return 0.0
+    scaled = arr / max_abs
+    mean_sq_scaled = math.fsum((scaled * scaled).ravel().tolist()) / float(arr.size)
+    return _canonical_zero((max_abs * mean_sq_scaled) * max_abs)
+
+
+def _safe_matmul(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Matrix multiply ``a @ b`` avoiding spurious overflow/underflow on extreme scales."""
+    if a.size == 0 or b.size == 0:
+        return np.zeros((a.shape[0], b.shape[1]), dtype=np.float64)
+    a_s = float(np.max(np.abs(a)))
+    b_s = float(np.max(np.abs(b)))
+    if not (math.isfinite(a_s) and math.isfinite(b_s)):
+        return np.full((a.shape[0], b.shape[1]), math.inf, dtype=np.float64)
+    if a_s == 0.0 or b_s == 0.0:
+        return np.zeros((a.shape[0], b.shape[1]), dtype=np.float64)
+    if 1e-100 <= a_s <= 1e100 and 1e-100 <= b_s <= 1e100:
+        return a @ b
+    prod_s = (a / a_s) @ (b / b_s)
+    log_scale = math.log(a_s) + math.log(b_s)
+    if log_scale > _LOG_MAX_F64:
+        return np.where(prod_s > 0.0, math.inf, np.where(prod_s < 0.0, -math.inf, 0.0))
+    if log_scale < -745.0:
+        return np.zeros_like(prod_s)
+    return prod_s * math.exp(log_scale)
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -119,7 +184,7 @@ def _contains_bool(obj: object) -> bool:
     return False
 
 
-def _to_f64_array(values: object, name: str) -> NDArray[np.float64]:
+def _to_f64_array(values: object, name: str, *, allow_empty: bool = False) -> NDArray[np.float64]:
     if isinstance(values, str | bytes):
         raise FeedbackError(
             f"{name} must be a numeric tensor/array/sequence, got {type(values).__name__}",
@@ -159,9 +224,9 @@ def _to_f64_array(values: object, name: str) -> NDArray[np.float64]:
                 f"{name} overflows or cannot convert to float64: {exc}",
                 code="fb.overflow",
             ) from exc
-    if arr.size == 0:
+    if arr.size == 0 and not allow_empty:
         raise FeedbackError(f"{name} must be non-empty", code="fb.invalid")
-    if not bool(np.all(np.isfinite(arr))):
+    if arr.size > 0 and not bool(np.all(np.isfinite(arr))):
         raise FeedbackError(
             f"{name} contains non-finite values (NaN or Inf)",
             code="fb.nonfinite",
@@ -169,11 +234,15 @@ def _to_f64_array(values: object, name: str) -> NDArray[np.float64]:
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
-def _as_2d_matrix(values: object, name: str) -> NDArray[np.float64]:
-    arr = _to_f64_array(values, name)
-    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
+def _as_2d_matrix(
+    values: object, name: str, *, allow_zero_cols: bool = False
+) -> NDArray[np.float64]:
+    arr = _to_f64_array(values, name, allow_empty=allow_zero_cols)
+    min_cols = 0 if allow_zero_cols else 1
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < min_cols:
         raise FeedbackError(
-            f"{name} must be a non-empty 2-D matrix, got shape {arr.shape}",
+            f"{name} must be a 2-D matrix with >= 1 row and >= {min_cols} col(s), "
+            f"got shape {arr.shape}",
             code="fb.invalid",
         )
     return arr
@@ -264,25 +333,169 @@ class RidgeFitResult:
         }
 
 
+def _ridge_filter_vector(
+    s_scaled: NDArray[np.float64],
+    s_scaled_max: float,
+    x_scale: float,
+    n: int,
+    d: int,
+    *,
+    lam_orig: float | None,
+    lam_scaled: float | None,
+) -> NDArray[np.float64]:
+    """Compute Tikhonov filter factors ``s^2 / (s^2 + lam)`` stably in scaled/log space."""
+    r = s_scaled.size
+    if r == 0 or x_scale == 0.0 or s_scaled_max == 0.0:
+        return np.zeros(r, dtype=np.float64)
+
+    if lam_scaled is not None:
+        if lam_scaled == 0.0:
+            tol = max(n, d) * _F64_EPS * s_scaled_max
+            return np.where(s_scaled > tol, 1.0, 0.0)
+        s2_s = s_scaled * s_scaled
+        return np.where(s_scaled > 0.0, s2_s / (s2_s + lam_scaled), 0.0)
+
+    assert lam_orig is not None
+    if lam_orig == 0.0:
+        tol = max(n, d) * _F64_EPS * s_scaled_max
+        return np.where(s_scaled > tol, 1.0, 0.0)
+
+    log_x = math.log(x_scale)
+    log_lam = math.log(lam_orig)
+    filt = np.zeros(r, dtype=np.float64)
+    for j in range(r):
+        sj = float(s_scaled[j])
+        if sj <= 0.0:
+            continue
+        diff = log_lam - 2.0 * (log_x + math.log(sj))
+        if diff > 709.0:
+            filt[j] = 0.0
+        elif diff < -709.0:
+            filt[j] = 1.0
+        else:
+            filt[j] = 1.0 / (1.0 + math.exp(diff))
+    return filt
+
+
+def _ridge_weight_factors(
+    s_scaled: NDArray[np.float64],
+    s_scaled_max: float,
+    x_scale: float,
+    y_scale: float,
+    n: int,
+    d: int,
+    *,
+    lam_orig: float | None,
+    lam_scaled: float | None,
+) -> NDArray[np.float64]:
+    """Compute ``(s / (s^2 + lam)) * y_scale`` stably in log/scaled space."""
+    r = s_scaled.size
+    if r == 0 or x_scale == 0.0 or s_scaled_max == 0.0 or y_scale == 0.0:
+        return np.zeros(r, dtype=np.float64)
+
+    log_x = math.log(x_scale)
+    log_y = math.log(y_scale)
+    factors = np.zeros(r, dtype=np.float64)
+
+    if lam_scaled is not None:
+        if lam_scaled == 0.0:
+            tol = max(n, d) * _F64_EPS * s_scaled_max
+            for j in range(r):
+                sj = float(s_scaled[j])
+                if sj <= tol:
+                    continue
+                log_f = log_y - log_x - math.log(sj)
+                if log_f > _LOG_MAX_F64:
+                    factors[j] = math.inf
+                elif log_f < -745.0:
+                    factors[j] = 0.0
+                else:
+                    factors[j] = math.exp(log_f)
+            return factors
+
+        for j in range(r):
+            sj = float(s_scaled[j])
+            if sj <= 0.0:
+                continue
+            inv_s_scaled = sj / (sj * sj + lam_scaled)
+            if inv_s_scaled <= 0.0:
+                continue
+            log_f = math.log(inv_s_scaled) - log_x + log_y
+            if log_f > _LOG_MAX_F64:
+                factors[j] = math.inf
+            elif log_f < -745.0:
+                factors[j] = 0.0
+            else:
+                factors[j] = math.exp(log_f)
+        return factors
+
+    assert lam_orig is not None
+    if lam_orig == 0.0:
+        tol = max(n, d) * _F64_EPS * s_scaled_max
+        for j in range(r):
+            sj = float(s_scaled[j])
+            if sj <= tol:
+                continue
+            log_f = log_y - log_x - math.log(sj)
+            if log_f > _LOG_MAX_F64:
+                factors[j] = math.inf
+            elif log_f < -745.0:
+                factors[j] = 0.0
+            else:
+                factors[j] = math.exp(log_f)
+        return factors
+
+    log_lam = math.log(lam_orig)
+    for j in range(r):
+        sj = float(s_scaled[j])
+        if sj <= 0.0:
+            continue
+        log_s = log_x + math.log(sj)
+        diff = log_lam - 2.0 * log_s
+        if diff <= 0.0:
+            log_inv_s = -log_s - (0.0 if diff < -745.0 else math.log1p(math.exp(diff)))
+        else:
+            log_inv_s = log_s - log_lam - (0.0 if diff > 745.0 else math.log1p(math.exp(-diff)))
+        log_f = log_inv_s + log_y
+        if log_f > _LOG_MAX_F64:
+            factors[j] = math.inf
+        elif log_f < -745.0:
+            factors[j] = 0.0
+        else:
+            factors[j] = math.exp(log_f)
+    return factors
+
+
 def _evaluate_ridge_candidate(
     u: NDArray[np.float64],
-    s: NDArray[np.float64],
-    s2: NDArray[np.float64],
-    uty: NDArray[np.float64],
+    s_scaled: NDArray[np.float64],
+    s_scaled_max: float,
+    x_scale: float,
+    y_scale: float,
+    uty_scaled: NDArray[np.float64],
     y_orig: NDArray[np.float64],
     y_mean: NDArray[np.float64] | None,
-    lam: float,
+    *,
+    lam_orig: float | None,
+    lam_scaled: float | None,
     fit_intercept: bool,
-    s_max: float,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float | None, float]:
+    n_features: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float | None, float, bool]:
     n = y_orig.shape[0]
-    if lam == 0.0:
-        tol = max(n, s.size) * 2.220446049250313e-16 * s_max if s_max > 0.0 else 0.0
-        filt = np.where(s > tol, 1.0, 0.0)
-    else:
-        filt = s2 / (s2 + lam)
+    filt = _ridge_filter_vector(
+        s_scaled,
+        s_scaled_max,
+        x_scale,
+        n,
+        n_features,
+        lam_orig=lam_orig,
+        lam_scaled=lam_scaled,
+    )
 
-    y_hat_w = u @ (filt[:, None] * uty)
+    if y_scale == 0.0:
+        y_hat_w = np.zeros_like(y_orig)
+    else:
+        y_hat_w = (u @ (filt[:, None] * uty_scaled)) * y_scale
     hat_diag_w = (u * u) @ filt
     if fit_intercept:
         assert y_mean is not None
@@ -296,11 +509,10 @@ def _evaluate_ridge_candidate(
     hat_diag_max = _canonical_zero(float(np.max(hat_diag)))
 
     raw_res = y_orig - y_hat
-    train_mse = _canonical_zero(
-        math.fsum((raw_res * raw_res).ravel().tolist()) / float(raw_res.size)
-    )
+    train_mse = _safe_mean_sq(raw_res)
 
     loo_mse: float | None = None
+    loo_overflow = False
     if hat_diag_max < 1.0 - 1e-12:
         col_loos: list[float] = []
         singular = False
@@ -310,11 +522,37 @@ def _evaluate_ridge_candidate(
             except EvalError:
                 singular = True
                 break
+            if not math.isfinite(loo_res.loo_mse):
+                loo_overflow = True
+                break
             col_loos.append(loo_res.loo_mse)
-        if not singular:
-            loo_mse = _canonical_zero(math.fsum(col_loos) / float(len(col_loos)))
+        if not singular and not loo_overflow:
+            max_cl = max(abs(v) for v in col_loos)
+            if max_cl > _MEAN_DOWNSCALE_THRESHOLD:
+                _, exp = math.frexp(max_cl)
+                sc = math.ldexp(1.0, max(0, exp - 512))
+                loo_mse = _canonical_zero(
+                    (math.fsum(v / sc for v in col_loos) / float(len(col_loos))) * sc
+                )
+            else:
+                loo_mse = _canonical_zero(math.fsum(col_loos) / float(len(col_loos)))
+            if not math.isfinite(loo_mse):
+                loo_mse = None
+                loo_overflow = True
 
-    return filt, hat_diag, train_mse, loo_mse, hat_diag_max
+    return filt, hat_diag, train_mse, loo_mse, hat_diag_max, loo_overflow
+
+
+def _report_orig_lambda(lam_scaled: float, x_scale: float) -> float:
+    """Convert scaled lambda to a finite float64 original-space value for reporting."""
+    if lam_scaled == 0.0 or x_scale == 0.0:
+        return 0.0
+    log_orig = math.log(lam_scaled) + 2.0 * math.log(x_scale)
+    if log_orig > _LOG_MAX_F64:
+        return sys.float_info.max
+    if log_orig < -745.0:
+        return 0.0
+    return _canonical_zero(math.exp(log_orig))
 
 
 def ridge_fit(
@@ -342,48 +580,107 @@ def ridge_fit(
 
     with torch.no_grad():
         if fit_intercept:
-            x_mean = np.mean(x_arr, axis=0, keepdims=True)
-            y_mean = np.mean(y_arr, axis=0, keepdims=True)
+            x_mean = _safe_col_mean(x_arr)
+            y_mean = _safe_col_mean(y_arr)
             x_work = x_arr - x_mean
             y_work = y_arr - y_mean
+            if not (bool(np.all(np.isfinite(x_work))) and bool(np.all(np.isfinite(y_work)))):
+                raise FeedbackError(
+                    "centering X or Y overflowed float64",
+                    code="fb.overflow",
+                )
         else:
             x_mean = None
             y_mean = None
             x_work = x_arr
             y_work = y_arr
 
-        u, s, vt = np.linalg.svd(x_work, full_matrices=False)
-        s2 = s * s
-        s_max = float(s[0]) if s.size > 0 else 0.0
-        uty = u.T @ y_work
+        r_dim = min(n, d)
+        x_scale = float(np.max(np.abs(x_work)))
+        if x_scale == 0.0:
+            u = np.zeros((n, r_dim), dtype=np.float64)
+            s_scaled = np.zeros(r_dim, dtype=np.float64)
+            vt = np.zeros((r_dim, d), dtype=np.float64)
+        else:
+            x_scaled = x_work / x_scale
+            u, s_scaled, vt = np.linalg.svd(x_scaled, full_matrices=False)
+            s_scaled = s_scaled.copy()
 
+            # Centered X satisfies 1^T X = 0, so exact rank <= min(n - 1, d).
+            # Zero the centering null mode explicitly so eff_dof <= n and null_r2 <= 1.0.
+            if fit_intercept and s_scaled.size > 0:
+                s_raw_max = float(s_scaled[0])
+                if s_scaled.size == n:
+                    s_scaled[n - 1] = 0.0
+                if s_raw_max > 0.0:
+                    null_tol = max(n, d) * _F64_EPS * s_raw_max
+                    ones_unit = np.full(n, 1.0 / math.sqrt(float(n)), dtype=np.float64)
+                    align = np.abs(u.T @ ones_unit)
+                    centering_null = (s_scaled <= null_tol) & (align > 1e-8)
+                    if bool(np.any(centering_null)):
+                        s_scaled[centering_null] = 0.0
+
+        s_scaled_max = float(np.max(s_scaled)) if s_scaled.size > 0 else 0.0
+        y_scale = float(np.max(np.abs(y_work)))
+        if y_scale == 0.0:
+            uty_scaled = np.zeros((r_dim, k), dtype=np.float64)
+        else:
+            uty_scaled = u.T @ (y_work / y_scale)
+
+        use_scaled_grid = False
+        eval_lams_scaled: list[float] | None = None
         if lambdas is None:
-            if s_max == 0.0:
-                cand_lams = [1.0]
-            elif auto_loo:
-                s2_max = s_max * s_max
-                cand_lams = [
-                    _canonical_zero(float(v))
-                    for v in np.geomspace(1e-6 * s2_max, 1e2 * s2_max, num=25).tolist()
-                ]
+            if x_scale == 0.0 or s_scaled_max == 0.0:
+                eval_lams = [1.0]
             else:
-                cand_lams = [_canonical_zero(max(1e-12, 1e-4 * s_max * s_max))]
+                use_scaled_grid = True
+                s2_scaled_max = s_scaled_max * s_scaled_max
+                if auto_loo:
+                    eval_lams_scaled = [
+                        _canonical_zero(float(v))
+                        for v in np.geomspace(
+                            1e-6 * s2_scaled_max, 1e2 * s2_scaled_max, num=25
+                        ).tolist()
+                    ]
+                else:
+                    eval_lams_scaled = [_canonical_zero(1e-4 * s2_scaled_max)]
+                eval_lams = [_report_orig_lambda(ls, x_scale) for ls in eval_lams_scaled]
         else:
             cand_lams = _check_lambda_grid(lambdas)
+            eval_lams = cand_lams if auto_loo else [cand_lams[0]]
 
-        eval_lams = cand_lams if auto_loo else [cand_lams[0]]
         cand_loos: list[float | None] = []
         best_idx: int | None = None
         best_loo_val = math.inf
         best_pack: (
-            tuple[NDArray[np.float64], NDArray[np.float64], float, float | None, float] | None
+            tuple[NDArray[np.float64], NDArray[np.float64], float, float | None, float, bool] | None
         ) = None
+        any_loo_overflow = False
 
-        for idx, lam in enumerate(eval_lams):
+        for idx, lam_rep in enumerate(eval_lams):
+            lam_sc = (
+                eval_lams_scaled[idx]
+                if (use_scaled_grid and eval_lams_scaled is not None)
+                else None
+            )
+            lam_or = None if use_scaled_grid else lam_rep
             pack = _evaluate_ridge_candidate(
-                u, s, s2, uty, y_arr, y_mean, lam, fit_intercept, s_max
+                u,
+                s_scaled,
+                s_scaled_max,
+                x_scale,
+                y_scale,
+                uty_scaled,
+                y_arr,
+                y_mean,
+                lam_orig=lam_or,
+                lam_scaled=lam_sc,
+                fit_intercept=fit_intercept,
+                n_features=d,
             )
             loo_val = pack[3]
+            if pack[5]:
+                any_loo_overflow = True
             cand_loos.append(loo_val)
             if auto_loo:
                 if loo_val is not None and loo_val < best_loo_val:
@@ -395,6 +692,11 @@ def ridge_fit(
                 best_pack = pack
 
         if best_idx is None or best_pack is None:
+            if any_loo_overflow:
+                raise FeedbackError(
+                    "LOO MSE overflowed float64 for all candidate lambdas",
+                    code="fb.overflow",
+                )
             raise FeedbackError(
                 "all candidate lambdas produced singular LOO leverage (H_ii >= 1.0)",
                 code="fb.singular",
@@ -402,29 +704,70 @@ def ridge_fit(
             )
 
         best_lam = eval_lams[best_idx]
-        filt_star, _, train_mse, loo_mse, hat_diag_max = best_pack
+        best_lam_sc = (
+            eval_lams_scaled[best_idx]
+            if (use_scaled_grid and eval_lams_scaled is not None)
+            else None
+        )
+        best_lam_or = None if use_scaled_grid else best_lam
+        filt_star, _, train_mse, loo_mse, hat_diag_max, loo_ovf = best_pack
 
-        # Compute closed-form weights W = V diag(s / (s^2 + lam)) U^T Y
-        if best_lam == 0.0:
-            tol = max(n, s.size) * 2.220446049250313e-16 * s_max if s_max > 0.0 else 0.0
-            inv_s = np.where(s > tol, 1.0 / np.where(s > tol, s, 1.0), 0.0)
-        else:
-            inv_s = s / (s2 + best_lam)
+        if (
+            not math.isfinite(train_mse)
+            or loo_ovf
+            or (loo_mse is not None and not math.isfinite(loo_mse))
+        ):
+            raise FeedbackError(
+                "ridge_fit MSE overflowed float64",
+                code="fb.overflow",
+            )
 
-        w_np = vt.T @ (inv_s[:, None] * uty)
+        # Compute closed-form weights W = V diag(s / (s^2 + lam)) U^T Y stably
+        w_factors = _ridge_weight_factors(
+            s_scaled,
+            s_scaled_max,
+            x_scale,
+            y_scale,
+            n,
+            d,
+            lam_orig=best_lam_or,
+            lam_scaled=best_lam_sc,
+        )
+        # Guard against overflow in active modes where uty_scaled is nonzero
+        scaled_coeff = np.zeros_like(uty_scaled)
+        for j in range(r_dim):
+            fj = float(w_factors[j])
+            if fj == 0.0:
+                continue
+            if not math.isfinite(fj):
+                if bool(np.any(uty_scaled[j] != 0.0)):
+                    raise FeedbackError(
+                        "ridge_fit weights overflowed float64",
+                        code="fb.overflow",
+                    )
+                continue
+            scaled_coeff[j] = fj * uty_scaled[j]
+
+        w_np = _safe_matmul(vt.T, scaled_coeff)
+        if not bool(np.all(np.isfinite(w_np))):
+            raise FeedbackError("ridge_fit weights overflowed float64", code="fb.overflow")
         w_np = np.where(w_np == 0.0, 0.0, w_np)
 
         intercept_tensor: torch.Tensor | None = None
         if fit_intercept:
             assert x_mean is not None
             assert y_mean is not None
-            b_np = (y_mean - x_mean @ w_np).reshape(k)
+            b_np = (y_mean - _safe_matmul(x_mean, w_np)).reshape(k)
+            if not bool(np.all(np.isfinite(b_np))):
+                raise FeedbackError("ridge_fit intercept overflowed float64", code="fb.overflow")
             b_np = np.where(b_np == 0.0, 0.0, b_np)
             intercept_tensor = torch.from_numpy(b_np.reshape(()) if y_was_1d else b_np.copy()).to(
                 torch.float64
             )
 
-        eff_dof = _canonical_zero(math.fsum(filt_star.tolist()) + (1.0 if fit_intercept else 0.0))
+        eff_dof = _canonical_zero(
+            min(float(n), math.fsum(filt_star.tolist()) + (1.0 if fit_intercept else 0.0))
+        )
 
         # Reuse arah.eval.shift.linear_smoother_null_r2 directly for moderate n; exact spectral
         # identity tr(H^T H)/n for very large n to keep memory bounded.
@@ -432,10 +775,10 @@ def ridge_fit(
             h_mat = (u * filt_star[None, :]) @ u.T
             if fit_intercept:
                 h_mat = h_mat + (1.0 / float(n))
-            null_r2 = _canonical_zero(linear_smoother_null_r2(h_mat))
+            null_r2 = _canonical_zero(min(1.0, linear_smoother_null_r2(h_mat)))
         else:
             f_sq = math.fsum((filt_star * filt_star).tolist()) + (1.0 if fit_intercept else 0.0)
-            null_r2 = _canonical_zero(f_sq / float(n))
+            null_r2 = _canonical_zero(min(1.0, f_sq / float(n)))
 
         w_out = w_np.reshape(d) if y_was_1d else w_np
         weights_tensor = torch.from_numpy(w_out.copy()).to(torch.float64)
@@ -498,22 +841,91 @@ class NullSpaceFitResult:
         }
 
 
-def _solve_tikhonov_delta_w(
+def _solve_tikhonov_svd(
     k_edit: NDArray[np.float64],
     r_target: NDArray[np.float64],
     k_preserve: NDArray[np.float64],
     lam: float,
     eps: float,
-) -> NDArray[np.float64]:
-    d_in = k_edit.shape[0]
-    gram = k_edit @ k_edit.T + lam * (k_preserve @ k_preserve.T) + eps * np.eye(d_in)
-    # Solve gram @ X = (r_target @ k_edit.T).T using symmetric positive definite solver
-    rhs_t = k_edit @ r_target.T
-    try:
-        sol_t = np.linalg.solve(gram, rhs_t)
-    except np.linalg.LinAlgError:
-        sol_t, *_ = np.linalg.lstsq(gram, rhs_t, rcond=None)
-    return sol_t.T
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Solve Tikhonov normal system via scaled stacked SVD without forming overflowing Gram
+    matrices; returns ``(delta_w, h_diag)`` where ``h_diag = diag(K_edit^T G^{-1} K_edit)``."""
+    d_in, m_edit = int(k_edit.shape[0]), int(k_edit.shape[1])
+    d_out = int(r_target.shape[0])
+    m_pres = int(k_preserve.shape[1])
+
+    s_e = float(np.max(np.abs(k_edit))) if k_edit.size > 0 else 0.0
+    s_p = float(np.max(np.abs(k_preserve))) if m_pres > 0 else 0.0
+
+    log_s_e = math.log(s_e) if s_e > 0.0 else -math.inf
+    log_s_p = (0.5 * math.log(lam) + math.log(s_p)) if (lam > 0.0 and s_p > 0.0) else -math.inf
+    log_s_eps = 0.5 * math.log(eps)
+    log_a_scale = max(log_s_e, log_s_p, log_s_eps)
+
+    blocks: list[NDArray[np.float64]] = []
+    if s_e > 0.0:
+        log_ke_ratio = log_s_e - log_a_scale
+        k_e_unit = k_edit.T / s_e
+        if log_ke_ratio >= -745.0:
+            blocks.append(k_e_unit * math.exp(log_ke_ratio))
+    else:
+        log_ke_ratio = -math.inf
+        k_e_unit = np.zeros((m_edit, d_in), dtype=np.float64)
+
+    if lam > 0.0 and s_p > 0.0:
+        log_kp_ratio = log_s_p - log_a_scale
+        if log_kp_ratio >= -745.0:
+            blocks.append((k_preserve.T / s_p) * math.exp(log_kp_ratio))
+
+    log_eps_ratio = log_s_eps - log_a_scale
+    if log_eps_ratio >= -745.0:
+        blocks.append(math.exp(log_eps_ratio) * np.eye(d_in, dtype=np.float64))
+    else:
+        blocks.append(np.zeros((d_in, d_in), dtype=np.float64))
+
+    a_scaled = np.vstack(blocks)
+    _, s_a, vt_a = np.linalg.svd(a_scaled, full_matrices=False)
+    s_a_max = float(s_a[0]) if s_a.size > 0 else 0.0
+    tol_a = max(a_scaled.shape) * _F64_EPS * s_a_max if s_a_max > 0.0 else 0.0
+    active = s_a > tol_a
+    inv_sa = np.where(active, 1.0 / np.where(active, s_a, 1.0), 0.0)
+
+    if s_e == 0.0:
+        return np.zeros((d_out, d_in), dtype=np.float64), np.zeros(m_edit, dtype=np.float64)
+
+    u_ae_unit = (k_e_unit @ vt_a.T) * inv_sa[None, :]
+    if 2.0 * log_ke_ratio < -745.0:
+        h_diag = np.zeros(m_edit, dtype=np.float64)
+    else:
+        h_diag = np.clip(
+            np.sum(u_ae_unit * u_ae_unit, axis=1) * math.exp(2.0 * log_ke_ratio),
+            0.0,
+            1.0,
+        )
+
+    r_scale = float(np.max(np.abs(r_target)))
+    if r_scale == 0.0:
+        return np.zeros((d_out, d_in), dtype=np.float64), h_diag
+
+    r_unit = r_target / r_scale
+    proj = u_ae_unit.T @ r_unit.T  # shape (d_in, d_out)
+    log_r = math.log(r_scale)
+    scaled_proj = np.zeros_like(proj)
+    for j in range(d_in):
+        if not bool(active[j]):
+            continue
+        log_f = log_r + log_s_e - 2.0 * log_a_scale - math.log(float(s_a[j]))
+        if log_f > _LOG_MAX_F64:
+            scaled_proj[j] = np.where(
+                proj[j] > 0.0, math.inf, np.where(proj[j] < 0.0, -math.inf, 0.0)
+            )
+        elif log_f < -745.0:
+            scaled_proj[j] = 0.0
+        else:
+            scaled_proj[j] = math.exp(log_f) * proj[j]
+
+    sol_t = _safe_matmul(vt_a.T, scaled_proj)
+    return sol_t.T, h_diag
 
 
 def null_space_fit(
@@ -538,7 +950,7 @@ def null_space_fit(
     """
     k_e = _as_2d_matrix(K_edit, "K_edit")
     r_t = _as_2d_matrix(R_target, "R_target")
-    k_p = _as_2d_matrix(K_preserve, "K_preserve")
+    k_p = _as_2d_matrix(K_preserve, "K_preserve", allow_zero_cols=True)
 
     d_in, m_edit = int(k_e.shape[0]), int(k_e.shape[1])
     d_out, m_edit_r = int(r_t.shape[0]), int(r_t.shape[1])
@@ -565,20 +977,46 @@ def null_space_fit(
     )
 
     with torch.no_grad():
-        # Compute full left singular vectors of K_preserve to identify exact null space
-        u_p, s_p, _ = np.linalg.svd(k_p, full_matrices=True)
-        s_p_max = float(s_p[0]) if s_p.size > 0 else 0.0
-        tol_p = max(d_in, m_pres) * 2.220446049250313e-16 * s_p_max if s_p_max > 0.0 else 0.0
-        rank_p = int(np.sum(s_p > tol_p))
-        null_rank = d_in - rank_p
+        # Compute full left singular vectors of scaled K_preserve to identify exact null space
+        if m_pres == 0:
+            rank_p = 0
+            null_rank = d_in
+            u_null = np.eye(d_in, dtype=np.float64)
+        else:
+            kp_scale = float(np.max(np.abs(k_p)))
+            if kp_scale == 0.0:
+                rank_p = 0
+                null_rank = d_in
+                u_null = np.eye(d_in, dtype=np.float64)
+            else:
+                u_p, s_p, _ = np.linalg.svd(k_p / kp_scale, full_matrices=True)
+                s_p_max = float(s_p[0]) if s_p.size > 0 else 0.0
+                tol_p = max(d_in, m_pres) * _F64_EPS * s_p_max if s_p_max > 0.0 else 0.0
+                rank_p = int(np.sum(s_p > tol_p))
+                null_rank = d_in - rank_p
+                u_null = u_p[:, rank_p:]  # shape (d_in, null_rank)
 
-        u_null = u_p[:, rank_p:]  # shape (d_in, null_rank)
-        k_tilde = u_null.T @ k_e if null_rank > 0 else np.empty((0, m_edit), dtype=np.float64)
-        k_e_norm = float(np.linalg.norm(k_e, ord="fro"))
-        k_tilde_norm = float(np.linalg.norm(k_tilde, ord="fro")) if null_rank > 0 else 0.0
+        k_e_scale = float(np.max(np.abs(k_e)))
+        if null_rank > 0:
+            if k_e_scale > 0.0:
+                k_e_unit = k_e / k_e_scale
+                k_tilde_unit = u_null.T @ k_e_unit
+                k_tilde = k_tilde_unit * k_e_scale
+                k_e_norm_s = _safe_fro_norm(k_e_unit)
+                k_tilde_norm_s = _safe_fro_norm(k_tilde_unit)
+            else:
+                k_tilde = np.zeros((null_rank, m_edit), dtype=np.float64)
+                k_e_norm_s = 0.0
+                k_tilde_norm_s = 0.0
+        else:
+            k_tilde = np.empty((0, m_edit), dtype=np.float64)
+            k_e_norm_s = _safe_fro_norm(k_e / k_e_scale) if k_e_scale > 0.0 else 0.0
+            k_tilde_norm_s = 0.0
 
         can_exact_null = (
-            null_rank > 0 and lam_f > 0.0 and (k_e_norm == 0.0 or k_tilde_norm > 1e-12 * k_e_norm)
+            null_rank > 0
+            and (m_pres == 0 or lam_f > 0.0)
+            and (k_e_norm_s == 0.0 or k_tilde_norm_s > 1e-12 * k_e_norm_s)
         )
         if exact_null is True:
             if null_rank == 0:
@@ -606,7 +1044,9 @@ def null_space_fit(
                     rf = ridge_fit(k_tilde.T, r_t.T, auto_loo=True, fit_intercept=False)
                     a_mat = rf.weights.numpy().T
                     chosen_eps = rf.best_lambda
-                except FeedbackError:
+                except FeedbackError as exc:
+                    if exc.code == "fb.overflow":
+                        raise
                     rf = ridge_fit(
                         k_tilde.T, r_t.T, lambdas=[eps_f], auto_loo=False, fit_intercept=False
                     )
@@ -616,28 +1056,29 @@ def null_space_fit(
                     k_tilde.T, r_t.T, lambdas=[eps_f], auto_loo=False, fit_intercept=False
                 )
                 a_mat = rf.weights.numpy().T
-            delta_w_np = a_mat @ u_null.T
+            delta_w_np = _safe_matmul(a_mat, u_null.T)
         else:
             if auto_loo and m_edit >= 2:
-                base_lams = (
+                raw_lams = (
                     [lam_f * factor for factor in (1e-2, 1e-1, 1.0, 1e1, 1e2)]
                     if lam_f > 0.0
                     else [0.0, 1e-4, 1e-2, 1.0]
                 )
+                base_lams = [c for c in raw_lams if math.isfinite(c)]
                 best_loo = math.inf
                 best_dw: NDArray[np.float64] | None = None
                 best_l = lam_f
                 for cand_l in base_lams:
-                    dw_cand = _solve_tikhonov_delta_w(k_e, r_t, k_p, cand_l, eps_f)
-                    gram = k_e @ k_e.T + cand_l * (k_p @ k_p.T) + eps_f * np.eye(d_in)
-                    try:
-                        h_edit = k_e.T @ np.linalg.solve(gram, k_e)
-                    except np.linalg.LinAlgError:
+                    if not math.isfinite(cand_l):
                         continue
-                    h_diag = np.diag(h_edit)
+                    dw_cand, h_diag = _solve_tikhonov_svd(k_e, r_t, k_p, cand_l, eps_f)
+                    if not bool(np.all(np.isfinite(dw_cand))):
+                        continue
                     if float(np.max(h_diag)) >= 1.0 - 1e-12:
                         continue
-                    y_hat_e = dw_cand @ k_e
+                    y_hat_e = _safe_matmul(dw_cand, k_e)
+                    if not bool(np.all(np.isfinite(y_hat_e))):
+                        continue
                     col_loos: list[float] = []
                     ok = True
                     for r_idx in range(d_out):
@@ -646,10 +1087,13 @@ def null_space_fit(
                         except EvalError:
                             ok = False
                             break
+                        if not math.isfinite(lr.loo_mse):
+                            ok = False
+                            break
                         col_loos.append(lr.loo_mse)
                     if ok:
                         mean_loo = math.fsum(col_loos) / float(len(col_loos))
-                        if mean_loo < best_loo:
+                        if math.isfinite(mean_loo) and mean_loo < best_loo:
                             best_loo = mean_loo
                             best_dw = dw_cand
                             best_l = cand_l
@@ -657,21 +1101,59 @@ def null_space_fit(
                     delta_w_np = best_dw
                     chosen_lam = best_l
                 else:
-                    delta_w_np = _solve_tikhonov_delta_w(k_e, r_t, k_p, lam_f, eps_f)
+                    delta_w_np, _ = _solve_tikhonov_svd(k_e, r_t, k_p, lam_f, eps_f)
             else:
-                delta_w_np = _solve_tikhonov_delta_w(k_e, r_t, k_p, lam_f, eps_f)
+                delta_w_np, _ = _solve_tikhonov_svd(k_e, r_t, k_p, lam_f, eps_f)
 
+        if not bool(np.all(np.isfinite(delta_w_np))):
+            raise FeedbackError(
+                "null_space_fit delta_w overflowed float64",
+                code="fb.overflow",
+            )
         delta_w_np = np.where(delta_w_np == 0.0, 0.0, delta_w_np)
-        edit_res = delta_w_np @ k_e - r_t
-        edit_res_fro = _canonical_zero(float(np.linalg.norm(edit_res, ord="fro")))
-        r_norm = float(np.linalg.norm(r_t, ord="fro"))
+
+        edit_pred = _safe_matmul(delta_w_np, k_e)
+        edit_res = edit_pred - r_t
+        if not bool(np.all(np.isfinite(edit_res))):
+            raise FeedbackError(
+                "null_space_fit edit residual overflowed float64",
+                code="fb.overflow",
+            )
+        edit_res_fro = _safe_fro_norm(edit_res)
+        r_norm = _safe_fro_norm(r_t)
+        if not (math.isfinite(edit_res_fro) and math.isfinite(r_norm)):
+            raise FeedbackError(
+                "null_space_fit edit residual norm overflowed float64",
+                code="fb.overflow",
+            )
         edit_rel_res = _canonical_zero(edit_res_fro / r_norm if r_norm > 0.0 else edit_res_fro)
+        if not math.isfinite(edit_rel_res):
+            raise FeedbackError(
+                "null_space_fit relative residual overflowed float64",
+                code="fb.overflow",
+            )
 
-        pres_drift = delta_w_np @ k_p
-        pres_drift_fro = _canonical_zero(float(np.linalg.norm(pres_drift, ord="fro")))
-        pres_drift_max = _canonical_zero(float(np.max(np.abs(pres_drift))))
+        if m_pres == 0:
+            pres_drift_fro = 0.0
+            pres_drift_max = 0.0
+        else:
+            pres_drift = _safe_matmul(delta_w_np, k_p)
+            if not bool(np.all(np.isfinite(pres_drift))):
+                raise FeedbackError(
+                    "null_space_fit preservation drift overflowed float64",
+                    code="fb.overflow",
+                )
+            pres_drift_fro = _safe_fro_norm(pres_drift)
+            pres_drift_max = _canonical_zero(float(np.max(np.abs(pres_drift))))
+            if not (math.isfinite(pres_drift_fro) and math.isfinite(pres_drift_max)):
+                raise FeedbackError(
+                    "null_space_fit preservation drift overflowed float64",
+                    code="fb.overflow",
+                )
 
-        if max_drift is not None and pres_drift_fro > max_drift:
+        if max_drift is not None and (
+            not math.isfinite(pres_drift_fro) or pres_drift_fro > max_drift
+        ):
             raise FeedbackError(
                 f"null-space preservation drift {pres_drift_fro:.6g} exceeds "
                 f"max_null_drift={max_drift:.6g}",
