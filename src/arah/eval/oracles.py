@@ -21,6 +21,7 @@ This module implements:
 from __future__ import annotations
 
 import collections
+import contextvars
 import ctypes
 import functools
 import inspect
@@ -376,6 +377,11 @@ def evidence_from_json(data: Mapping[str, Any]) -> CheckedEvidence:
 # --------------------------------------------------------------------------- Oracle Gate Results
 
 
+_ORACLE_GATE_TOKEN = object()
+_ALLOW_SEALED_ORACLE_GATE: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_eval_allow_sealed_oracle_gate", default=None
+)
+
 _IND_KEYS = frozenset(
     {"independent", "leaked_params", "runtime_leaks", "closure_leaks", "limitations"}
 )
@@ -404,6 +410,7 @@ class IndependenceResult:
     runtime_leaks: tuple[str, ...]
     closure_leaks: tuple[str, ...]
     limitations: tuple[str, ...] = _INDEPENDENCE_LIMITATIONS
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_bool(self.independent, "IndependenceResult.independent")
@@ -419,6 +426,45 @@ class IndependenceResult:
                 "IndependenceResult cannot be independent=True while reporting leaks",
                 code="eval.invalid",
             )
+        if _ALLOW_SEALED_ORACLE_GATE.get() is _ORACLE_GATE_TOKEN:
+            object.__setattr__(self, "_verified_token", _ORACLE_GATE_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_verified_token"] = None
+        return state
+
+    @classmethod
+    def _from_verified(
+        cls,
+        *,
+        independent: bool,
+        leaked_params: tuple[str, ...],
+        runtime_leaks: tuple[str, ...],
+        closure_leaks: tuple[str, ...],
+        limitations: tuple[str, ...] = _INDEPENDENCE_LIMITATIONS,
+        token: object,
+    ) -> IndependenceResult:
+        """Build a verifier-sealed independence result (reserved for oracle gate verifiers)."""
+        if token is not _ORACLE_GATE_TOKEN:
+            raise EvalError(
+                "_from_verified requires the oracle gate verifier token; "
+                "results are not self-sealable",
+                code="eval.invalid",
+            )
+        reset = _ALLOW_SEALED_ORACLE_GATE.set(_ORACLE_GATE_TOKEN)
+        try:
+            return cls(
+                independent=independent,
+                leaked_params=leaked_params,
+                runtime_leaks=runtime_leaks,
+                closure_leaks=closure_leaks,
+                limitations=limitations,
+            )
+        finally:
+            _ALLOW_SEALED_ORACLE_GATE.reset(reset)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -457,6 +503,7 @@ class FalsifiabilityResult:
     n_detected: int
     mutation_outcomes: tuple[tuple[str, str], ...]
     seed: int
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_bool(self.falsifiable, "FalsifiabilityResult.falsifiable")
@@ -499,10 +546,40 @@ class FalsifiabilityResult:
                 not isinstance(pair, tuple)
                 or len(pair) != 2
                 or type(pair[0]) is not str
+                or not pair[0].strip()
                 or pair[1] not in ("detected", "missed", "no_op")
             ):
                 raise EvalError(
                     f"invalid mutation outcome entry {pair!r}",
+                    code="eval.invalid",
+                )
+        expected_tested = sum(1 for _m, s in self.mutation_outcomes if s != "no_op")
+        expected_detected = sum(1 for _m, s in self.mutation_outcomes if s == "detected")
+        if self.n_mutations_tested != expected_tested:
+            raise EvalError(
+                f"FalsifiabilityResult.n_mutations_tested ({self.n_mutations_tested}) "
+                f"does not match non-no_op mutation_outcomes count ({expected_tested})",
+                code="eval.invalid",
+            )
+        if self.n_detected != expected_detected:
+            raise EvalError(
+                f"FalsifiabilityResult.n_detected ({self.n_detected}) "
+                f"does not match detected mutation_outcomes count ({expected_detected})",
+                code="eval.invalid",
+            )
+        if self.n_mutations_tested == 0:
+            if dr != 0.0:
+                raise EvalError(
+                    "FalsifiabilityResult detection_rate must be 0.0 when "
+                    f"n_mutations_tested == 0, got {dr}",
+                    code="eval.invalid",
+                )
+        else:
+            expected_dr = self.n_detected / self.n_mutations_tested
+            if abs(dr - expected_dr) > 1e-15:
+                raise EvalError(
+                    f"FalsifiabilityResult detection_rate ({dr}) does not match "
+                    f"n_detected / n_mutations_tested ({expected_dr})",
                     code="eval.invalid",
                 )
         if self.falsifiable:
@@ -522,18 +599,63 @@ class FalsifiabilityResult:
                     code="eval.invalid",
                 )
             expected_dr = self.n_detected / self.n_mutations_tested
-            if not math.isclose(dr, expected_dr):
+            if (
+                expected_dr < mdr
+                or dr < mdr
+                or (mdr == 1.0 and self.n_detected != self.n_mutations_tested)
+            ):
                 raise EvalError(
-                    f"FalsifiabilityResult detection_rate ({dr}) does not match "
-                    f"n_detected / n_mutations_tested ({expected_dr})",
+                    f"FalsifiabilityResult cannot be falsifiable=True when detection_rate "
+                    f"({expected_dr}) < min_detection_rate ({mdr})",
                     code="eval.invalid",
                 )
-            if dr < mdr:
-                raise EvalError(
-                    f"FalsifiabilityResult cannot be falsifiable=True when detection_rate ({dr}) "
-                    f"< min_detection_rate ({mdr})",
-                    code="eval.invalid",
-                )
+        if _ALLOW_SEALED_ORACLE_GATE.get() is _ORACLE_GATE_TOKEN:
+            object.__setattr__(self, "_verified_token", _ORACLE_GATE_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_verified_token"] = None
+        return state
+
+    @classmethod
+    def _from_verified(
+        cls,
+        *,
+        falsifiable: bool,
+        baseline_passed: bool,
+        deterministic: bool,
+        detection_rate: float,
+        min_detection_rate: float,
+        n_mutations_tested: int,
+        n_detected: int,
+        mutation_outcomes: tuple[tuple[str, str], ...],
+        seed: int,
+        token: object,
+    ) -> FalsifiabilityResult:
+        """Build a verifier-sealed falsifiability result (reserved for oracle gate verifiers)."""
+        if token is not _ORACLE_GATE_TOKEN:
+            raise EvalError(
+                "_from_verified requires the oracle gate verifier token; "
+                "results are not self-sealable",
+                code="eval.invalid",
+            )
+        reset = _ALLOW_SEALED_ORACLE_GATE.set(_ORACLE_GATE_TOKEN)
+        try:
+            return cls(
+                falsifiable=falsifiable,
+                baseline_passed=baseline_passed,
+                deterministic=deterministic,
+                detection_rate=detection_rate,
+                min_detection_rate=min_detection_rate,
+                n_mutations_tested=n_mutations_tested,
+                n_detected=n_detected,
+                mutation_outcomes=mutation_outcomes,
+                seed=seed,
+            )
+        finally:
+            _ALLOW_SEALED_ORACLE_GATE.reset(reset)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -578,6 +700,7 @@ class OracleGateReceipt:
 
     independence: IndependenceResult
     falsifiability: FalsifiabilityResult
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.independence, IndependenceResult):
@@ -590,6 +713,56 @@ class OracleGateReceipt:
                 "OracleGateReceipt.falsifiability must be a FalsifiabilityResult",
                 code="eval.invalid",
             )
+        if (
+            _ALLOW_SEALED_ORACLE_GATE.get() is _ORACLE_GATE_TOKEN
+            and self.independence._verified_token is _ORACLE_GATE_TOKEN
+            and self.falsifiability._verified_token is _ORACLE_GATE_TOKEN
+        ):
+            object.__setattr__(self, "_verified_token", _ORACLE_GATE_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_verified_token"] = None
+        return state
+
+    @classmethod
+    def _from_verified(
+        cls,
+        *,
+        independence: IndependenceResult,
+        falsifiability: FalsifiabilityResult,
+        token: object,
+    ) -> OracleGateReceipt:
+        """Build a verifier-sealed gate receipt (reserved for oracle gate verifiers)."""
+        if token is not _ORACLE_GATE_TOKEN:
+            raise EvalError(
+                "_from_verified requires the oracle gate verifier token; "
+                "receipts are not self-sealable",
+                code="eval.invalid",
+            )
+        if (
+            not isinstance(independence, IndependenceResult)
+            or independence._verified_token is not _ORACLE_GATE_TOKEN
+        ):
+            raise EvalError(
+                "OracleGateReceipt._from_verified requires a sealed IndependenceResult",
+                code="eval.unverified",
+            )
+        if (
+            not isinstance(falsifiability, FalsifiabilityResult)
+            or falsifiability._verified_token is not _ORACLE_GATE_TOKEN
+        ):
+            raise EvalError(
+                "OracleGateReceipt._from_verified requires a sealed FalsifiabilityResult",
+                code="eval.unverified",
+            )
+        reset = _ALLOW_SEALED_ORACLE_GATE.set(_ORACLE_GATE_TOKEN)
+        try:
+            return cls(independence=independence, falsifiability=falsifiability)
+        finally:
+            _ALLOW_SEALED_ORACLE_GATE.reset(reset)
 
     @property
     def passed(self) -> bool:
@@ -808,6 +981,87 @@ class _OracleFunctionMode(TorchFunctionMode):
         return func(*args, **kwargs)
 
 
+_CLASS_META_KEYS = frozenset(
+    {
+        "__dict__",
+        "__weakref__",
+        "__doc__",
+        "__module__",
+        "__qualname__",
+        "__slots__",
+    }
+)
+
+
+def _is_internal_module(mod: object) -> bool:
+    if not isinstance(mod, str) or not mod:
+        return False
+    return (
+        mod == "builtins"
+        or mod == "torch"
+        or mod.startswith("torch.")
+        or mod == "numpy"
+        or mod.startswith("numpy.")
+    )
+
+
+def _is_internal_class(cls: type[Any]) -> bool:
+    if cls is object or cls is type or cls is nn.Module:
+        return True
+    return _is_internal_module(getattr(cls, "__module__", None))
+
+
+def _snapshot_model_tensors(
+    raw_model: nn.Module,
+    *,
+    allow_meta: bool,
+) -> tuple[
+    list[tuple[str, torch.Tensor, torch.Tensor, str]],
+    list[tuple[str, torch.Tensor, torch.Tensor, str]],
+]:
+    """Snapshot every unique registered parameter and buffer tensor of ``raw_model``."""
+    all_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
+    param_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
+    for g in _groups(raw_model):
+        t = g.first.tensor
+        copy = _cpu_copy(t)
+        if copy is None:
+            if allow_meta:
+                continue
+            kind_lbl = "parameter" if isinstance(t, nn.Parameter) else "buffer"
+            raise OracleError(
+                f"{kind_lbl} {g.names[0]!r} is on the meta device and cannot be snapshotted",
+                code="eval.invalid",
+                path=g.names[0],
+            )
+        entry = (g.names[0], t, copy, tensor_digest(t.detach()))
+        all_snapshots.append(entry)
+        if isinstance(t, nn.Parameter):
+            param_snapshots.append(entry)
+    return all_snapshots, param_snapshots
+
+
+def _restore_snapshots(
+    all_snapshots: Sequence[tuple[str, torch.Tensor, torch.Tensor, str]],
+) -> None:
+    with torch.no_grad():
+        for _name, tensor, copy, _orig_d in reversed(all_snapshots):
+            _write_values(tensor, copy)
+
+
+def _verify_snapshots_restored(
+    all_snapshots: Sequence[tuple[str, torch.Tensor, torch.Tensor, str]],
+    gate_label: str,
+) -> None:
+    for name, tensor, _copy, orig_d in all_snapshots:
+        if tensor_digest(tensor.detach()) != orig_d:
+            raise OracleError(
+                f"failed to restore model tensor {name!r} bit-identically after {gate_label}",
+                code="eval.oracle",
+                path=name,
+            )
+
+
 def _inspect_callable_closure(
     oracle: Callable[..., Any],
     model: nn.Module,
@@ -921,8 +1175,29 @@ def _inspect_callable_closure(
 
         if isinstance(
             obj,
-            type | types.ModuleType | types.CodeType | types.FrameType | types.TracebackType,
+            types.ModuleType | types.CodeType | types.FrameType | types.TracebackType,
         ):
+            continue
+
+        if isinstance(obj, type):
+            if not _is_internal_class(obj):
+                for cls in obj.__mro__:
+                    if _is_internal_class(cls):
+                        continue
+                    for attr_name, attr_val in cls.__dict__.items():
+                        if attr_name in _CLASS_META_KEYS:
+                            continue
+                        queue.append((attr_val, next_depth))
+            continue
+
+        if isinstance(obj, staticmethod | classmethod):
+            queue.append((obj.__func__, next_depth))
+            continue
+
+        if isinstance(obj, property):
+            for prop_fn in (obj.fget, obj.fset, obj.fdel):
+                if prop_fn is not None:
+                    queue.append((prop_fn, next_depth))
             continue
 
         if isinstance(obj, functools.partial):
@@ -970,23 +1245,37 @@ def _inspect_callable_closure(
                 queue.append((v, next_depth))
 
         if not inspect.isroutine(obj) and type(obj).__module__ != "builtins":
-            for cls in type(obj).__mro__:
+            obj_type = type(obj)
+            if callable(obj) and not _is_internal_class(obj_type):
+                call_attr = getattr(obj_type, "__call__", None)  # noqa: B004
+                if (
+                    call_attr is not None
+                    and callable(call_attr)
+                    and not _is_internal_module(getattr(call_attr, "__module__", None))
+                ):
+                    queue.append((call_attr, next_depth))
+            for cls in obj_type.__mro__:
                 raw_slots = cls.__dict__.get("__slots__")
-                if raw_slots is None:
+                if raw_slots is not None:
+                    slot_names = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+                    for sname in slot_names:
+                        if not isinstance(sname, str) or sname in ("__dict__", "__weakref__"):
+                            continue
+                        if sname.startswith("__") and not sname.endswith("__"):
+                            mangled = f"_{cls.__name__.lstrip('_')}{sname}"
+                        else:
+                            mangled = sname
+                        try:
+                            sval = object.__getattribute__(obj, mangled)
+                        except AttributeError:
+                            continue
+                        queue.append((sval, next_depth))
+                if _is_internal_class(cls):
                     continue
-                slot_names = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
-                for sname in slot_names:
-                    if not isinstance(sname, str) or sname in ("__dict__", "__weakref__"):
+                for attr_name, attr_val in cls.__dict__.items():
+                    if attr_name in _CLASS_META_KEYS:
                         continue
-                    if sname.startswith("__") and not sname.endswith("__"):
-                        mangled = f"_{cls.__name__.lstrip('_')}{sname}"
-                    else:
-                        mangled = sname
-                    try:
-                        sval = object.__getattribute__(obj, mangled)
-                    except AttributeError:
-                        continue
-                    queue.append((sval, next_depth))
+                    queue.append((attr_val, next_depth))
 
     return leaked_params, closure_leaks
 
@@ -1001,7 +1290,9 @@ def check_oracle_independence(
     """Detect whether ``oracle(inputs, output)`` reads any byte/pointer/reference of ``model``.
 
     Uses a scoped ``TorchDispatchMode`` + ``TorchFunctionMode`` (never leaving global hooks
-    behind) plus bounded closure/object-graph inspection. Raises
+    behind) plus bounded closure/object-graph inspection. Snapshots every registered parameter
+    and buffer before running and restores all of them bit-identically in ``finally`` (even if
+    ``model`` mutates buffers such as ``BatchNorm`` running stats or raises). Raises
     :class:`~arah.errors.OracleError` (code ``"eval.oracle_leak"``) when ``strict=True`` and
     any leak is detected; otherwise returns :class:`IndependenceResult`.
     """
@@ -1020,33 +1311,39 @@ def check_oracle_independence(
 
     raw_model = _unwrap(model)
     watch = _build_oracle_watch(raw_model)
+    all_snapshots, _ = _snapshot_model_tensors(raw_model, allow_meta=True)
 
     # 1. Static closure & callable-state inspection
     closure_params, closure_leaks = _inspect_callable_closure(oracle, raw_model, watch)
 
-    # 2. Compute outputs outside the tracer and clone them into fresh storage so legitimate
-    # reading of output never aliases model parameters or buffers
-    pairs: list[tuple[Any, Any]] = []
-    with torch.no_grad():
-        for x in items:
-            y = raw_model(x)
-            pairs.append((x, _clone_detached(y)))
+    try:
+        # 2. Compute outputs outside the tracer and clone them into fresh storage so legitimate
+        # reading of output never aliases model parameters or buffers
+        pairs: list[tuple[Any, Any]] = []
+        with torch.no_grad():
+            for x in items:
+                y = raw_model(x)
+                pairs.append((x, _clone_detached(y)))
 
-    # 3. Run oracle under strictly scoped dispatch + function modes
-    with torch.no_grad(), _OracleFunctionMode(watch), _OracleDispatchMode(watch):
-        for x, y_clean in pairs:
-            oracle(x, y_clean)
+        # 3. Run oracle under strictly scoped dispatch + function modes
+        with torch.no_grad(), _OracleFunctionMode(watch), _OracleDispatchMode(watch):
+            for x, y_clean in pairs:
+                oracle(x, y_clean)
+    finally:
+        _restore_snapshots(all_snapshots)
+        _verify_snapshots_restored(all_snapshots, "independence check")
 
     all_leaked = tuple(sorted(watch.leaked_params | closure_params))
     runtime_leaks = tuple(watch.runtime_leaks)
     closure_tuple = tuple(closure_leaks)
     independent = len(all_leaked) == 0 and len(runtime_leaks) == 0 and len(closure_tuple) == 0
 
-    result = IndependenceResult(
+    result = IndependenceResult._from_verified(
         independent=independent,
         leaked_params=all_leaked,
         runtime_leaks=runtime_leaks,
         closure_leaks=closure_tuple,
+        token=_ORACLE_GATE_TOKEN,
     )
     if not independent and strict:
         raise OracleError(
@@ -1200,37 +1497,7 @@ def check_oracle_falsifiability(
     raw_model = _unwrap(model)
 
     # Snapshot every unique registered parameter and buffer tensor
-    all_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
-    param_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
-    for g in _groups(raw_model):
-        t = g.first.tensor
-        copy = _cpu_copy(t)
-        if copy is None:
-            kind_lbl = "parameter" if isinstance(t, nn.Parameter) else "buffer"
-            raise OracleError(
-                f"{kind_lbl} {g.names[0]!r} is on the meta device and cannot be snapshotted",
-                code="eval.invalid",
-                path=g.names[0],
-            )
-        entry = (g.names[0], t, copy, tensor_digest(t.detach()))
-        all_snapshots.append(entry)
-        if isinstance(t, nn.Parameter):
-            param_snapshots.append(entry)
-
-    def restore_all() -> None:
-        with torch.no_grad():
-            for _name, tensor, copy, _orig_d in reversed(all_snapshots):
-                _write_values(tensor, copy)
-
-    def verify_restored() -> None:
-        for name, tensor, _copy, orig_d in all_snapshots:
-            if tensor_digest(tensor.detach()) != orig_d:
-                raise OracleError(
-                    f"failed to restore model tensor {name!r} bit-identically "
-                    "after falsifiability check",
-                    code="eval.oracle",
-                    path=name,
-                )
+    all_snapshots, param_snapshots = _snapshot_model_tensors(raw_model, allow_meta=False)
 
     outcomes: list[tuple[str, str]] = []
     n_effective = 0
@@ -1241,7 +1508,7 @@ def check_oracle_falsifiability(
         base1 = _eval_oracle(raw_model, oracle, items)
         base2 = _eval_oracle(raw_model, oracle, items)
         if base1 != base2:
-            res_nd = FalsifiabilityResult(
+            res_nd = FalsifiabilityResult._from_verified(
                 falsifiable=False,
                 baseline_passed=base1,
                 deterministic=False,
@@ -1251,6 +1518,7 @@ def check_oracle_falsifiability(
                 n_detected=0,
                 mutation_outcomes=(),
                 seed=seed,
+                token=_ORACLE_GATE_TOKEN,
             )
             if strict:
                 raise OracleError(
@@ -1261,7 +1529,7 @@ def check_oracle_falsifiability(
             return res_nd
 
         if not base1:
-            res_bf = FalsifiabilityResult(
+            res_bf = FalsifiabilityResult._from_verified(
                 falsifiable=False,
                 baseline_passed=False,
                 deterministic=True,
@@ -1271,6 +1539,7 @@ def check_oracle_falsifiability(
                 n_detected=0,
                 mutation_outcomes=(),
                 seed=seed,
+                token=_ORACLE_GATE_TOKEN,
             )
             if strict:
                 raise OracleError(
@@ -1285,7 +1554,7 @@ def check_oracle_falsifiability(
             return res_bf
 
         # Restore any buffers/weights touched during baseline before applying mutations
-        restore_all()
+        _restore_snapshots(all_snapshots)
 
         for mut_idx, mut_name in enumerate(mut_list):
             try:
@@ -1309,15 +1578,17 @@ def check_oracle_falsifiability(
                 else:
                     outcomes.append((mut_name, "missed"))
             finally:
-                restore_all()
+                _restore_snapshots(all_snapshots)
     finally:
-        restore_all()
-        verify_restored()
+        _restore_snapshots(all_snapshots)
+        _verify_snapshots_restored(all_snapshots, "falsifiability check")
 
     detection_rate = (n_detected / n_effective) if n_effective > 0 else 0.0
-    falsifiable = n_effective > 0 and detection_rate >= mdr
+    falsifiable = (
+        n_effective > 0 and detection_rate >= mdr and (mdr < 1.0 or n_detected == n_effective)
+    )
 
-    result = FalsifiabilityResult(
+    result = FalsifiabilityResult._from_verified(
         falsifiable=falsifiable,
         baseline_passed=True,
         deterministic=True,
@@ -1327,6 +1598,7 @@ def check_oracle_falsifiability(
         n_detected=n_detected,
         mutation_outcomes=tuple(outcomes),
         seed=seed,
+        token=_ORACLE_GATE_TOKEN,
     )
     if not falsifiable and strict:
         raise OracleError(
@@ -1362,7 +1634,11 @@ def run_oracle_gate(
         min_detection_rate=min_detection_rate,
         strict=strict,
     )
-    return OracleGateReceipt(independence=ind, falsifiability=fals)
+    return OracleGateReceipt._from_verified(
+        independence=ind,
+        falsifiability=fals,
+        token=_ORACLE_GATE_TOKEN,
+    )
 
 
 # ------------------------------------------------------------------ Verifier-Sealed Claim Promotion
@@ -1445,6 +1721,16 @@ def verify_contract_claim(
 
     if oracle_gate is not None:
         if isinstance(oracle_gate, OracleGateReceipt):
+            if (
+                oracle_gate._verified_token is not _ORACLE_GATE_TOKEN
+                or oracle_gate.independence._verified_token is not _ORACLE_GATE_TOKEN
+                or oracle_gate.falsifiability._verified_token is not _ORACLE_GATE_TOKEN
+            ):
+                raise EvalError(
+                    "cannot promote claim with unverified or deserialized OracleGateReceipt; "
+                    "re-run run_oracle_gate",
+                    code="eval.unverified",
+                )
             if not oracle_gate.independence.independent:
                 raise OracleError(
                     "cannot promote claim: oracle failed independence gate",
@@ -1456,12 +1742,24 @@ def verify_contract_claim(
                     code="eval.oracle_unfalsifiable",
                 )
         elif isinstance(oracle_gate, IndependenceResult):
+            if oracle_gate._verified_token is not _ORACLE_GATE_TOKEN:
+                raise EvalError(
+                    "cannot promote claim with unverified or deserialized IndependenceResult; "
+                    "re-run check_oracle_independence",
+                    code="eval.unverified",
+                )
             if not oracle_gate.independent:
                 raise OracleError(
                     "cannot promote claim: oracle failed independence gate",
                     code="eval.oracle_leak",
                 )
         elif isinstance(oracle_gate, FalsifiabilityResult):
+            if oracle_gate._verified_token is not _ORACLE_GATE_TOKEN:
+                raise EvalError(
+                    "cannot promote claim with unverified or deserialized FalsifiabilityResult; "
+                    "re-run check_oracle_falsifiability",
+                    code="eval.unverified",
+                )
             if not oracle_gate.falsifiable:
                 raise OracleError(
                     "cannot promote claim: oracle failed falsifiability gate",
@@ -1535,6 +1833,15 @@ def verify_contract_claim(
                 f"verdict.n_checked ({verdict.n_checked})",
                 code="eval.invalid",
             )
+
+    if isinstance(evidence, BoundVerifiedEvidence) and not (
+        verdict.max_abs_err <= evidence.sound_bound
+    ):
+        raise EvalError(
+            f"observed verdict.max_abs_err ({verdict.max_abs_err}) "
+            f"exceeds BoundVerifiedEvidence.sound_bound ({evidence.sound_bound})",
+            code="eval.bound_exceeded",
+        )
 
     bound_out: float | None
     if ex is Exactness.approximate:

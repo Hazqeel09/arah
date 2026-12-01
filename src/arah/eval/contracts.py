@@ -1277,8 +1277,8 @@ def _exact_int_errors_and_check(
     rtol: float,
 ) -> tuple[float, float, bool]:
     """Compute exact integer/bool errors without float64 precision loss."""
-    a_np = actual.detach().cpu().numpy()
-    e_np = expected.detach().cpu().numpy()
+    a_np = actual.detach().cpu().numpy().reshape(-1)
+    e_np = expected.detach().cpu().numpy().reshape(-1)
     if a_np.size == 0:
         return 0.0, 0.0, True
 
@@ -1540,8 +1540,8 @@ def _tensor_diff_norm_f64(a: torch.Tensor, b: torch.Tensor, norm: NormKind) -> f
             a.detach().cpu().to(torch.float64) - b.detach().cpu().to(torch.float64), norm
         )
     # Exact integer differences without float64 precision loss or uint64 underflow
-    a_np = a.detach().cpu().numpy()
-    b_np = b.detach().cpu().numpy()
+    a_np = a.detach().cpu().numpy().reshape(-1)
+    b_np = b.detach().cpu().numpy().reshape(-1)
     a_u64 = a_np.dtype == np.uint64
     b_u64 = b_np.dtype == np.uint64
     a_signed = np.issubdtype(a_np.dtype, np.signedinteger)
@@ -1549,7 +1549,7 @@ def _tensor_diff_norm_f64(a: torch.Tensor, b: torch.Tensor, norm: NormKind) -> f
     if (a_u64 and b_signed) or (b_u64 and a_signed):
         diffs = [
             float(abs(int(av) - int(bv)))
-            for av, bv in zip(a_np.reshape(-1).tolist(), b_np.reshape(-1).tolist(), strict=True)
+            for av, bv in zip(a_np.tolist(), b_np.tolist(), strict=True)
         ]
         return _tensor_norm_f64(torch.tensor(diffs, dtype=torch.float64), norm)
     if a_u64 or b_u64:
@@ -1561,7 +1561,7 @@ def _tensor_diff_norm_f64(a: torch.Tensor, b: torch.Tensor, norm: NormKind) -> f
         bi = b_np.astype(np.int64, copy=False)
         with np.errstate(over="ignore"):
             diff_u64 = np.maximum(ai, bi).view(np.uint64) - np.minimum(ai, bi).view(np.uint64)
-    return _tensor_norm_f64(torch.from_numpy(diff_u64.astype(np.float64)), norm)
+    return _tensor_norm_f64(torch.from_numpy(np.asarray(diff_u64, dtype=np.float64)), norm)
 
 
 def _combine_err(current: float, new: float) -> float:

@@ -961,3 +961,56 @@ def test_negative_inf_passed_nonfinite_neg_zero_counterexample_and_hw_json_harde
     with pytest.raises(EvalError) as exc:
         HardwareEnv.from_json(bad_hw)
     assert exc.value.code == "eval.invalid"
+
+
+# ---------------------------------------------------------------- Fix Round 2 regression tests
+
+
+@pytest.mark.parametrize("out_dtype", [torch.int64, torch.uint64, torch.int32, torch.uint8])
+def test_stability_and_identity_0d_scalar_integer_outputs(out_dtype: torch.dtype) -> None:
+    x = torch.tensor([0.0, 0.0], dtype=torch.float32)
+
+    # Constant 0-D scalar integer model passes StabilityContract with 0 error
+    def const_scalar(_inp: torch.Tensor) -> torch.Tensor:
+        return torch.tensor(7, dtype=out_dtype)
+
+    v_pass = check_contract(
+        const_scalar,
+        StabilityContract("const_0d_int", eps=1e-2, lipschitz_bound=1.0, norm="l2", n_perturb=4),
+        [x],
+    )
+    assert v_pass.passed
+    assert v_pass.max_abs_err == 0.0
+    assert v_pass.max_rel_err == 0.0
+
+    # Step-function 0-D scalar integer model fails StabilityContract cleanly (never TypeError!)
+    def step_scalar(inp: torch.Tensor) -> torch.Tensor:
+        val = 10 if float(inp.sum().item()) >= 0.0 else 5
+        return torch.tensor(val, dtype=out_dtype)
+
+    v_fail = check_contract(
+        step_scalar,
+        StabilityContract("step_0d_int", eps=1e-2, lipschitz_bound=1.0, norm="l2", n_perturb=8),
+        [x],
+    )
+    assert not v_fail.passed
+    assert v_fail.counterexample is not None
+    assert v_fail.counterexample.reason == "lipschitz_exceeded"
+    assert v_fail.max_abs_err > 0.0
+
+    # IdentityContract on 0-D scalar integer tensors (both equal and differing by 1)
+    v_id_eq = check_contract(
+        lambda _inp: torch.tensor(42, dtype=out_dtype),
+        IdentityContract("id_0d_eq", reference=lambda _inp: torch.tensor(42, dtype=out_dtype)),
+        [x],
+    )
+    assert v_id_eq.passed
+    assert v_id_eq.max_abs_err == 0.0
+
+    v_id_diff = check_contract(
+        lambda _inp: torch.tensor(43, dtype=out_dtype),
+        IdentityContract("id_0d_diff", reference=lambda _inp: torch.tensor(42, dtype=out_dtype)),
+        [x],
+    )
+    assert not v_id_diff.passed
+    assert v_id_diff.max_abs_err == 1.0

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import dataclasses
 import functools
+import pickle
 import sys
 import warnings
 from typing import NamedTuple
@@ -28,6 +30,7 @@ from arah.eval.contracts import (
     check_contract,
 )
 from arah.eval.oracles import (
+    _ORACLE_GATE_TOKEN,
     BoundVerifiedEvidence,
     ExhaustiveEvidence,
     FalsifiabilityResult,
@@ -1222,3 +1225,481 @@ def test_clone_detached_preserves_namedtuple_subclasses() -> None:
 
     fals = check_oracle_falsifiability(model, nt_oracle, x, strict=True)
     assert fals.falsifiable is True
+
+
+# ---------------------------------------------------------------- Fix Round 2 regression tests
+
+
+def test_oracle_gate_sealing_and_falsifiability_reconciliation() -> None:
+    layer, w_ref, b_ref = _make_linear()
+    inputs = [torch.randn(3, 4), torch.randn(3, 4)]
+
+    verdict = check_contract(
+        layer,
+        IdentityContract(
+            "linear_ref",
+            reference=lambda x: x @ w_ref.T + b_ref,
+            atol=1e-5,
+            rtol=1e-5,
+        ),
+        inputs,
+    )
+    assert verdict.passed
+
+    def good_oracle(inp: torch.Tensor, out: torch.Tensor) -> bool:
+        return bool(torch.allclose(out, inp @ w_ref.T + b_ref, atol=1e-5, rtol=1e-5))
+
+    live_receipt = run_oracle_gate(layer, good_oracle, inputs, seed=7, strict=True)
+    live_ind = check_oracle_independence(layer, good_oracle, inputs, strict=True)
+    live_fals = check_oracle_falsifiability(layer, good_oracle, inputs, seed=7, strict=True)
+
+    # Live sealed receipts and individual gate results are accepted by verify_contract_claim
+    for gate in (live_receipt, live_ind, live_fals):
+        claim = verify_contract_claim(
+            "sealed gate ok",
+            Exactness.approximate,
+            verdict,
+            oracle_gate=gate,
+            error_bound=1e-5,
+            require_oracle_gate=True,
+        )
+        assert claim.status is Status.checked
+
+    # Direct construction of gate results / receipts -> unsealed!
+    raw_ind = IndependenceResult(
+        independent=True,
+        leaked_params=(),
+        runtime_leaks=(),
+        closure_leaks=(),
+    )
+    raw_fals = FalsifiabilityResult(
+        falsifiable=True,
+        baseline_passed=True,
+        deterministic=True,
+        detection_rate=1.0,
+        min_detection_rate=1.0,
+        n_mutations_tested=1,
+        n_detected=1,
+        mutation_outcomes=(("zero", "detected"),),
+        seed=0,
+    )
+    raw_receipt = OracleGateReceipt(independence=live_ind, falsifiability=live_fals)
+
+    # Deserialized from JSON -> equal by value, but unsealed!
+    deser_ind = IndependenceResult.from_json(canonical_loads(canonical_dumps(live_ind.to_json())))
+    deser_fals = FalsifiabilityResult.from_json(
+        canonical_loads(canonical_dumps(live_fals.to_json()))
+    )
+    deser_receipt = OracleGateReceipt.from_json(
+        canonical_loads(canonical_dumps(live_receipt.to_json()))
+    )
+    assert deser_ind == live_ind
+    assert deser_fals == live_fals
+    assert deser_receipt == live_receipt
+
+    # dataclasses.replace, pickle, deepcopy all strip the seal!
+    replaced_ind = dataclasses.replace(live_ind, limitations=("tampered",))
+    replaced_fals = dataclasses.replace(live_fals, seed=99)
+    replaced_receipt = dataclasses.replace(live_receipt, independence=live_ind)
+
+    pickled_ind = pickle.loads(pickle.dumps(live_ind))
+    pickled_fals = pickle.loads(pickle.dumps(live_fals))
+    pickled_receipt = pickle.loads(pickle.dumps(live_receipt))
+
+    deep_ind = copy.deepcopy(live_ind)
+    deep_fals = copy.deepcopy(live_fals)
+    deep_receipt = copy.deepcopy(live_receipt)
+
+    unsealed_gates = [
+        ("raw_ind", raw_ind),
+        ("raw_fals", raw_fals),
+        ("raw_receipt", raw_receipt),
+        ("deser_ind", deser_ind),
+        ("deser_fals", deser_fals),
+        ("deser_receipt", deser_receipt),
+        ("replaced_ind", replaced_ind),
+        ("replaced_fals", replaced_fals),
+        ("replaced_receipt", replaced_receipt),
+        ("pickled_ind", pickled_ind),
+        ("pickled_fals", pickled_fals),
+        ("pickled_receipt", pickled_receipt),
+        ("deep_ind", deep_ind),
+        ("deep_fals", deep_fals),
+        ("deep_receipt", deep_receipt),
+    ]
+    for label, unsealed in unsealed_gates:
+        with pytest.raises(EvalError) as exc:
+            verify_contract_claim(
+                f"unsealed {label}",
+                Exactness.approximate,
+                verdict,
+                oracle_gate=unsealed,
+                error_bound=1e-5,
+            )
+        assert exc.value.code == "eval.unverified", f"expected eval.unverified for {label}"
+
+    # _from_verified refuses bad tokens and unsealed children
+    with pytest.raises(EvalError) as exc:
+        IndependenceResult._from_verified(
+            independent=True,
+            leaked_params=(),
+            runtime_leaks=(),
+            closure_leaks=(),
+            token=object(),
+        )
+    assert exc.value.code == "eval.invalid"
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult._from_verified(
+            falsifiable=True,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=1.0,
+            min_detection_rate=1.0,
+            n_mutations_tested=1,
+            n_detected=1,
+            mutation_outcomes=(("zero", "detected"),),
+            seed=0,
+            token=object(),
+        )
+    assert exc.value.code == "eval.invalid"
+    with pytest.raises(EvalError) as exc:
+        OracleGateReceipt._from_verified(
+            independence=live_ind, falsifiability=live_fals, token=object()
+        )
+    assert exc.value.code == "eval.invalid"
+    with pytest.raises(EvalError) as exc:
+        OracleGateReceipt._from_verified(
+            independence=raw_ind, falsifiability=live_fals, token=_ORACLE_GATE_TOKEN
+        )
+    assert exc.value.code == "eval.unverified"
+    with pytest.raises(EvalError) as exc:
+        OracleGateReceipt._from_verified(
+            independence=live_ind, falsifiability=raw_fals, token=_ORACLE_GATE_TOKEN
+        )
+    assert exc.value.code == "eval.unverified"
+
+    # FalsifiabilityResult.__post_init__ reconciliation & strict rate checks:
+    # 1. Empty / whitespace mutation names refused
+    for bad_name in ("", "   "):
+        with pytest.raises(EvalError) as exc:
+            FalsifiabilityResult(
+                falsifiable=True,
+                baseline_passed=True,
+                deterministic=True,
+                detection_rate=1.0,
+                min_detection_rate=1.0,
+                n_mutations_tested=1,
+                n_detected=1,
+                mutation_outcomes=((bad_name, "detected"),),
+                seed=0,
+            )
+        assert exc.value.code == "eval.invalid"
+
+    # 2. Contradictory n_mutations_tested (including 10**9 - 1 out of 10**9 with empty outcomes!)
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult(
+            falsifiable=True,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=1.0,
+            min_detection_rate=1.0,
+            n_mutations_tested=10**9,
+            n_detected=10**9 - 1,
+            mutation_outcomes=(),
+            seed=0,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # 3. Counting no_op as tested refused
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult(
+            falsifiable=True,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=0.5,
+            min_detection_rate=0.5,
+            n_mutations_tested=2,
+            n_detected=1,
+            mutation_outcomes=(("zero", "detected"), ("permute", "no_op")),
+            seed=0,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # 4. Contradictory n_detected vs mutation_outcomes refused
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult(
+            falsifiable=True,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=1.0,
+            min_detection_rate=1.0,
+            n_mutations_tested=1,
+            n_detected=1,
+            mutation_outcomes=(("zero", "missed"),),
+            seed=0,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # 5. Non-zero detection_rate when n_mutations_tested == 0 refused
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult(
+            falsifiable=False,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=0.5,
+            min_detection_rate=1.0,
+            n_mutations_tested=0,
+            n_detected=0,
+            mutation_outcomes=(("permute", "no_op"),),
+            seed=0,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # 6. Tight detection_rate check rejects 1e-9 rounding forgery (not loose math.isclose)
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult(
+            falsifiable=True,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=0.5 + 1e-10,
+            min_detection_rate=0.5,
+            n_mutations_tested=2,
+            n_detected=1,
+            mutation_outcomes=(("zero", "detected"), ("negate", "missed")),
+            seed=0,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # 7. Exact expected_dr < min_detection_rate rejected even with tiny 1e-12 gap
+    with pytest.raises(EvalError) as exc:
+        FalsifiabilityResult(
+            falsifiable=True,
+            baseline_passed=True,
+            deterministic=True,
+            detection_rate=0.5,
+            min_detection_rate=0.5 + 1e-12,
+            n_mutations_tested=2,
+            n_detected=1,
+            mutation_outcomes=(("zero", "detected"), ("negate", "missed")),
+            seed=0,
+        )
+    assert exc.value.code == "eval.invalid"
+
+    # 8. Valid consistent FalsifiabilityResult with no_op constructs cleanly
+    valid_with_noop = FalsifiabilityResult(
+        falsifiable=True,
+        baseline_passed=True,
+        deterministic=True,
+        detection_rate=1.0,
+        min_detection_rate=1.0,
+        n_mutations_tested=1,
+        n_detected=1,
+        mutation_outcomes=(("permute", "no_op"), ("noise", "detected")),
+        seed=0,
+    )
+    assert (
+        FalsifiabilityResult.from_json(canonical_loads(canonical_dumps(valid_with_noop.to_json())))
+        == valid_with_noop
+    )
+
+
+def test_independence_catches_callable_class_closures_class_attrs_defaults_and_globals() -> None:
+    layer, w_ref, b_ref = _make_linear()
+    x = torch.randn(3, 4)
+
+    # 1. Closure-capturing SneakyCallable.__call__ (never reads weight at runtime!)
+    def make_sneaky_callable(w: torch.Tensor) -> object:
+        class SneakyCallable:
+            def __call__(self, _inp: torch.Tensor, out: torch.Tensor) -> bool:
+                _ = w
+                return bool(out.numel() > 0)
+
+        return SneakyCallable()
+
+    sneaky_oracle = make_sneaky_callable(layer.weight)
+
+    # 2. Class attribute ClassAttrCallable.secret = layer.weight (and inherited MRO class attr)
+    class ClassAttrCallable:
+        secret = layer.weight
+
+        def __call__(self, _inp: torch.Tensor, out: torch.Tensor) -> bool:
+            return bool(out.numel() > 0)
+
+    class InheritedAttrCallable(ClassAttrCallable):
+        def __call__(self, _inp: torch.Tensor, out: torch.Tensor) -> bool:
+            return bool(out.numel() > 0)
+
+    # 3. Default argument & kwdefault on DefaultArgCallable.__call__
+    class DefaultArgCallable:
+        def __call__(
+            self, _inp: torch.Tensor, out: torch.Tensor, _w: torch.Tensor = layer.weight
+        ) -> bool:
+            return bool(out.numel() > 0)
+
+    class KwDefaultArgCallable:
+        def __call__(
+            self, _inp: torch.Tensor, out: torch.Tensor, *, _w: torch.Tensor = layer.weight
+        ) -> bool:
+            return bool(out.numel() > 0)
+
+    # 4. Module global referenced inside MyOracle.__call__
+    _MODULE_GLOBAL_LEAK_HOLDER["callable_w"] = layer.weight
+
+    class MyOracle:
+        def __call__(self, _inp: torch.Tensor, out: torch.Tensor) -> bool:
+            _ = _MODULE_GLOBAL_LEAK_HOLDER
+            return bool(out.numel() > 0)
+
+    # Clean callable class with independent cloned reference weights -> MUST pass!
+    class CleanCallableOracle:
+        ref_tag = "clean"
+
+        def __init__(self, w: torch.Tensor, b: torch.Tensor) -> None:
+            self.w = w
+            self.b = b
+
+        def __call__(self, inp: torch.Tensor, out: torch.Tensor) -> bool:
+            return bool(torch.allclose(out, inp @ self.w.T + self.b, atol=1e-5, rtol=1e-5))
+
+    try:
+        clean_res = check_oracle_independence(
+            layer, CleanCallableOracle(w_ref, b_ref), x, strict=True
+        )
+        assert clean_res.independent is True
+
+        leaky_cases: list[tuple[str, object]] = [
+            ("sneaky_closure", sneaky_oracle),
+            ("class_attr", ClassAttrCallable()),
+            ("inherited_class_attr", InheritedAttrCallable()),
+            ("default_arg", DefaultArgCallable()),
+            ("kwdefault_arg", KwDefaultArgCallable()),
+            ("module_global_in_call", MyOracle()),
+        ]
+        for label, bad_oracle in leaky_cases:
+            res = check_oracle_independence(layer, bad_oracle, x, strict=False)  # type: ignore[arg-type]
+            assert res.independent is False, f"missed callable class leak: {label}"
+            assert "weight" in res.leaked_params, f"weight not reported for {label}: {res}"
+            assert len(res.closure_leaks) >= 1, f"expected static closure leak for {label}: {res}"
+
+            with pytest.raises(OracleError) as exc:
+                check_oracle_independence(layer, bad_oracle, x, strict=True)  # type: ignore[arg-type]
+            assert exc.value.code == "eval.oracle_leak"
+    finally:
+        _MODULE_GLOBAL_LEAK_HOLDER.clear()
+
+
+def test_verify_contract_claim_rejects_sound_bound_below_observed_max_abs_err() -> None:
+    env = HardwareEnv.capture("cpu", dtype=torch.float32)
+    hex64 = "c" * 64
+    bv_verdict = ContractVerdict._from_verified(
+        contract_name="crown_bound",
+        passed=True,
+        evidence_kind=EvidenceKind.bound_verified,
+        n_checked=4,
+        max_abs_err=0.05,
+        max_rel_err=0.1,
+        tolerance=(0.1, 0.0),
+        counterexample=None,
+        hardware_env=env,
+        inputs_digest=hex64,
+        token=_VERDICT_TOKEN,
+    )
+
+    contradictory_ev = BoundVerifiedEvidence(
+        tool="crown",
+        tool_version="1.0",
+        hardware_env=env,
+        norm="linf",
+        input_domain="[-1, 1]^4",
+        sound_bound=0.01,  # strictly smaller than verdict.max_abs_err (0.05)!
+        receipt_digest=hex64,
+    )
+
+    # Approximate: even though error_bound (0.1) >= both, sound_bound < max_abs_err MUST fail!
+    with pytest.raises(EvalError) as exc:
+        verify_contract_claim(
+            "contradictory sound bound approx",
+            Exactness.approximate,
+            bv_verdict,
+            error_bound=0.1,
+            evidence=contradictory_ev,
+        )
+    assert exc.value.code == "eval.bound_exceeded"
+
+    # Empirical: sound_bound < max_abs_err MUST also fail!
+    with pytest.raises(EvalError) as exc:
+        verify_contract_claim(
+            "contradictory sound bound empirical",
+            Exactness.empirical,
+            bv_verdict,
+            evidence=contradictory_ev,
+        )
+    assert exc.value.code == "eval.bound_exceeded"
+
+    # Consistent sound_bound >= verdict.max_abs_err and <= error_bound succeeds!
+    consistent_ev = BoundVerifiedEvidence(
+        tool="crown",
+        tool_version="1.0",
+        hardware_env=env,
+        norm="linf",
+        input_domain="[-1, 1]^4",
+        sound_bound=0.05,
+        receipt_digest=hex64,
+    )
+    claim = verify_contract_claim(
+        "consistent sound bound",
+        Exactness.approximate,
+        bv_verdict,
+        error_bound=0.1,
+        evidence=consistent_ev,
+    )
+    assert claim.status is Status.checked
+
+
+def test_independence_and_oracle_gate_restore_batchnorm_buffers_bit_identically() -> None:
+    torch.manual_seed(7)
+    bn = nn.BatchNorm1d(4)
+    bn.train()
+    with torch.no_grad():
+        bn.weight.copy_(torch.tensor([1.5, -0.5, 2.0, 0.75]))
+        bn.bias.copy_(torch.tensor([0.1, -0.2, 0.3, -0.4]))
+    w_ref = bn.weight.detach().clone()
+    b_ref = bn.bias.detach().clone()
+    eps = bn.eps
+
+    before = _snapshot_digests(bn)
+    x = torch.randn(8, 4)
+
+    def bn_train_oracle(inp: torch.Tensor, out: torch.Tensor) -> bool:
+        mean = inp.mean(dim=0)
+        var = inp.var(dim=0, unbiased=False)
+        expected = (inp - mean) / torch.sqrt(var + eps) * w_ref + b_ref
+        return bool(torch.allclose(out, expected, atol=1e-5, rtol=1e-5))
+
+    # 1. check_oracle_independence restores every param and buffer bit-identically
+    ind = check_oracle_independence(bn, bn_train_oracle, x, strict=True)
+    assert ind.independent is True
+    assert _snapshot_digests(bn) == before
+    assert int(bn.num_batches_tracked.item()) == 0
+
+    # 2. run_oracle_gate leaves every parameter and buffer bit-identical
+    gate = run_oracle_gate(bn, bn_train_oracle, x, seed=0, strict=True)
+    assert gate.passed is True
+    assert _snapshot_digests(bn) == before
+    assert int(bn.num_batches_tracked.item()) == 0
+
+    # 3. Exception inside oracle during check_oracle_independence still restores buffers
+    def crashing_oracle(_inp: torch.Tensor, _out: torch.Tensor) -> bool:
+        raise RuntimeError("boom in independence oracle")
+
+    with pytest.raises(RuntimeError, match="boom in independence oracle"):
+        check_oracle_independence(bn, crashing_oracle, x, strict=True)
+    assert _snapshot_digests(bn) == before
+    assert int(bn.num_batches_tracked.item()) == 0
+
+    # 4. Strict leak failure still restores buffers bit-identically
+    with pytest.raises(OracleError) as exc:
+        check_oracle_independence(bn, lambda _inp, _out: bn.weight.numel() > 0, x, strict=True)
+    assert exc.value.code == "eval.oracle_leak"
+    assert _snapshot_digests(bn) == before
+    assert int(bn.num_batches_tracked.item()) == 0
