@@ -534,6 +534,7 @@ def test_registry_from_json_rejects_non_list_and_duplicate_assumptions() -> None
                 "history": [],
                 "decayed_from": None,
                 "assumptions": [],
+                "active_history_start": 0,
             }
         )
     assert e3.value.code == "claim.invalid"
@@ -550,6 +551,183 @@ def test_registry_from_json_rejects_non_list_and_duplicate_assumptions() -> None
                 "history": [],
                 "decayed_from": None,
                 "assumptions": [a_json, a_json],
+                "active_history_start": 0,
             }
         )
     assert e4.value.code == "claim.invalid"
+
+
+def test_same_config_decay_and_repromote_roundtrip_reverify() -> None:
+    art_2 = "9" * 64
+    ctrl_2 = "8" * 64
+
+    # Flow 1: dev_validated(CFG_1, ART_1) -> decay_on_change(ART_1) -> dev_validated(CFG_1, art_2)
+    reg1 = CapabilityRegistry()
+    reg1.register("cap1", CFG_1)
+    reg1.promote(
+        PromotionRecord(
+            capability="cap1",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    dec1 = reg1.decay_on_change("cap1", invalidated_digests=(ART_1,))
+    assert dec1.state is CapabilityState.implemented_unvalidated
+    assert dec1.active_history_start == 1
+    rep1 = reg1.promote(
+        PromotionRecord(
+            capability="cap1",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(art_2,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    assert rep1.active_history_start == 1
+    assert len(rep1.history) == 2
+    loaded1 = CapabilityRegistry.from_json(canonical_loads(canonical_dumps(reg1.to_json())))
+    assert loaded1.reverify() is True
+    assert loaded1.get("cap1").state is CapabilityState.dev_validated
+    assert loaded1.get("cap1").active_history_start == 1
+
+    # Flow 2: dev_validated(CFG_1) -> attach_assumption(new_spec) -> dev_validated(CFG_1)
+    reg2 = CapabilityRegistry()
+    reg2.register("cap2", CFG_1)
+    reg2.promote(
+        PromotionRecord(
+            capability="cap2",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    dec2 = reg2.attach_assumption("cap2", AssumptionSpec("new_spec", "activation_digest", ACT_DIG))
+    assert dec2.state is CapabilityState.implemented_unvalidated
+    assert dec2.active_history_start == 1
+    reg2.promote(
+        PromotionRecord(
+            capability="cap2",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(art_2,),
+            control_receipt_digests=(ctrl_2,),
+        )
+    )
+    loaded2 = CapabilityRegistry.from_json(canonical_loads(canonical_dumps(reg2.to_json())))
+    assert loaded2.reverify() is True
+    assert loaded2.get("cap2").state is CapabilityState.dev_validated
+
+    # Flow 3: independently_validated(CFG_1, FREEZE_1) -> decay_on_change(FREEZE_1) -> dev_validated
+    reg3 = CapabilityRegistry()
+    reg3.register("cap3", CFG_1)
+    reg3.promote(
+        PromotionRecord(
+            capability="cap3",
+            target_state=CapabilityState.independently_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+            benchmark_freeze_digest=FREEZE_1,
+        )
+    )
+    dec3 = reg3.decay_on_change("cap3", invalidated_digests=(FREEZE_1,))
+    assert dec3.state is CapabilityState.implemented_unvalidated
+    assert dec3.benchmark_freeze_digest is None
+    assert dec3.benchmark_name is None
+    assert dec3.active_history_start == 1
+    reg3.promote(
+        PromotionRecord(
+            capability="cap3",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+        )
+    )
+    loaded3 = CapabilityRegistry.from_json(canonical_loads(canonical_dumps(reg3.to_json())))
+    assert loaded3.reverify() is True
+    assert loaded3.get("cap3").state is CapabilityState.dev_validated
+    assert loaded3.get("cap3").benchmark_freeze_digest is None
+
+    # Flow 4: attach_assumption decay on superior clears benchmark_name & benchmark_freeze_digest
+    reg4 = CapabilityRegistry()
+    reg4.register("cap4", CFG_1)
+    reg4.promote(
+        PromotionRecord(
+            capability="cap4",
+            target_state=CapabilityState.superior,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+            benchmark_freeze_digest=FREEZE_1,
+            benchmark_name="bench-v1",
+            e_value=50.0,
+        )
+    )
+    dec4 = reg4.attach_assumption("cap4", AssumptionSpec("dom", "input_domain_digest", DOM_DIG))
+    assert dec4.state is CapabilityState.implemented_unvalidated
+    assert dec4.decayed_from is CapabilityState.superior
+    assert dec4.benchmark_name is None
+    assert dec4.benchmark_freeze_digest is None
+    assert dec4.active_history_start == 1
+    reg4.promote(
+        PromotionRecord(
+            capability="cap4",
+            target_state=CapabilityState.dev_validated,
+            config_digest=CFG_1,
+            artifact_digests=(art_2,),
+            control_receipt_digests=(ctrl_2,),
+        )
+    )
+    loaded4 = CapabilityRegistry.from_json(canonical_loads(canonical_dumps(reg4.to_json())))
+    assert loaded4.reverify() is True
+    assert loaded4.get("cap4").benchmark_name is None
+    assert loaded4.get("cap4").benchmark_freeze_digest is None
+
+    # Tampered active_history_start cases must be rejected
+    base_json = canonical_loads(canonical_dumps(reg1.to_json()))
+
+    # a) active_history_start == len(history) -> empty active run on validated entry
+    t_empty = canonical_loads(canonical_dumps(base_json))
+    t_empty["entries"]["cap1"]["active_history_start"] = 2
+    with pytest.raises(ClaimError) as e_empty:
+        CapabilityRegistry.from_json(t_empty).reverify()
+    assert e_empty.value.code == "claim.registry_unverified"
+
+    # b) active_history_start rewound to 0 -> non-advancing (dev_validated -> dev_validated)
+    t_rewind = canonical_loads(canonical_dumps(base_json))
+    t_rewind["entries"]["cap1"]["active_history_start"] = 0
+    with pytest.raises(ClaimError) as e_rewind:
+        CapabilityRegistry.from_json(t_rewind).reverify()
+    assert e_rewind.value.code == "claim.registry_unverified"
+
+    # c) out-of-range or bool active_history_start rejected on from_json
+    for bad_start in (-1, 3, True):
+        t_oob = canonical_loads(canonical_dumps(base_json))
+        t_oob["entries"]["cap1"]["active_history_start"] = bad_start
+        with pytest.raises(ClaimError) as e_oob:
+            CapabilityRegistry.from_json(t_oob)
+        assert e_oob.value.code == "claim.invalid"
+
+
+def test_registry_float_validators_huge_int_overflow() -> None:
+    # LOW-2: huge Python int (10**400) raises ClaimError(code="claim.overflow"), not OverflowError
+    with pytest.raises(ClaimError) as e1:
+        PromotionRecord(
+            capability="cap_ov",
+            target_state=CapabilityState.competitive,
+            config_digest=CFG_1,
+            artifact_digests=(ART_1,),
+            control_receipt_digests=(CTRL_1,),
+            benchmark_freeze_digest=FREEZE_1,
+            benchmark_name="bench-v1",
+            e_value=10**400,  # type: ignore[arg-type]
+        )
+    assert e1.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e2:
+        CapabilityRegistry(min_e_value=10**400)  # type: ignore[arg-type]
+    assert e2.value.code == "claim.overflow"

@@ -207,6 +207,15 @@ def test_report_guard_missing_record_or_field_refused() -> None:
         "Passed 9/10 tasks on eval.",
         "Accuracy: 95 on dev split.",
         "Error \u2264 5 and score \u2265 90 with speedup \u2248 3.",
+        # MEDIUM-2: whitespace before %, SI-prefixed FLOPS/Hz, Unicode μs/µs
+        "Accuracy reached 95 % on probes.",
+        "Accuracy reached 95\u2009% on probes.",
+        "Clock rate was 3.5GHz during run.",
+        "Throughput reached 42.5TFLOPS on GPU.",
+        "Sustained compute was 120GFLOPS on host.",
+        "Sampling rate was 500MHz in profiler.",
+        "Kernel latency was 15\u03bcs on average.",
+        "Kernel latency was 15\u00b5s on average.",
     ],
 )
 def test_report_guard_refuses_unlinked_hand_typed_numbers(bad_text: str) -> None:
@@ -232,18 +241,35 @@ def test_report_guard_allows_benign_identifiers_like_wsp12_fp16_c7_c8() -> None:
 
 
 def test_report_guard_refuses_overstatement_on_exposure_status_and_capability() -> None:
-    # 1. Writing "held-out" (and whitespace/underscore/Unicode-hyphen variants) on "fresh-to-author"
+    # 1. Writing "held-out" / "holdout" (and separator variants) on "fresh-to-author" and "dev"
     rec_fresh = _checked_record("fresh1", {"score": 0.9}, exposure_label="fresh-to-author")
+    rec_dev_exp = _checked_record("dev1", {"score": 0.9}, exposure_label="dev")
     for prose in (
         "Held-out result: {{record:fresh1.score}}",
         "Held_out result: {{record:fresh1.score}}",
         "Held\u2013out result: {{record:fresh1.score}}",
         "Held\u2014out result: {{record:fresh1.score}}",
         "Heldout result: {{record:fresh1.score}}",
+        "Holdout result: {{record:fresh1.score}}",
+        "Hold-out result: {{record:fresh1.score}}",
+        "Hold out result: {{record:fresh1.score}}",
+        "Hold_out result: {{record:fresh1.score}}",
+        "Hold\u2013out result: {{record:fresh1.score}}",
     ):
         with pytest.raises(ClaimError) as exc1:
             ReportGuard([rec_fresh]).render(prose)
         assert exc1.value.code == "claim.report_overstated"
+
+    for prose in (
+        "Holdout result: {{record:dev1.score}}",
+        "Hold-out result: {{record:dev1.score}}",
+        "Hold out result: {{record:dev1.score}}",
+        "Hold_out result: {{record:dev1.score}}",
+        "Hold\u2013out result: {{record:dev1.score}}",
+    ):
+        with pytest.raises(ClaimError) as exc1_dev:
+            ReportGuard([rec_dev_exp]).render(prose)
+        assert exc1_dev.value.code == "claim.report_overstated"
 
     # 2. Writing "sealed holdout" (and variants) when record is only "held-out"
     rec_ho = _checked_record("ho1", {"score": 0.9}, exposure_label="held-out")
@@ -466,6 +492,8 @@ def test_wsp12_checklist_recursive_and_require_wsp12_gate() -> None:
         {"inner": [None, "   ", float("nan")]},
         b"nonempty-bytes",
         bytearray(b"nonempty-bytes"),
+        memoryview(b"   "),
+        memoryview(b"nonempty-view"),
     ):
         bad_meta = dict(full)
         bad_meta["mechanical_baseline"] = empty_val

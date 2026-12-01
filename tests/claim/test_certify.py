@@ -144,3 +144,27 @@ def test_family_certification_result_freezes_claims_on_direct_construction() -> 
     assert "c2" not in res.claims
     with pytest.raises(TypeError):
         res.claims["c2"] = empirical("Injected")  # type: ignore[index]
+
+
+def test_certify_huge_int_raises_claim_overflow() -> None:
+    # LOW-2: 10**400 in float validators raises ClaimError(code="claim.overflow")
+    with pytest.raises(ClaimError) as e1:
+        FamilyCertItem("big_e", "Huge e-value", e_value=10**400)  # type: ignore[arg-type]
+    assert e1.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e2:
+        FamilyCertItem(
+            "big_eb",
+            "Huge error bound",
+            e_value=30.0,
+            exactness=Exactness.approximate,
+            error_bound=10**400,  # type: ignore[arg-type]
+        )
+    assert e2.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e3:
+        certify_claim_family(
+            [FamilyCertItem("ok", "Valid", e_value=25.0)],
+            alpha=10**400,  # type: ignore[arg-type]
+        )
+    assert e3.value.code == "claim.overflow"

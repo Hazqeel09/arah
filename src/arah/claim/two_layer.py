@@ -127,7 +127,12 @@ def _req_nonneg_finite(value: object, what: str) -> float:
             f"{what} must be a finite real >= 0 (not bool), got {value!r}",
             code="claim.invalid",
         )
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        raise ClaimError(
+            f"{what} overflows float64, got {value!r}", code="claim.overflow"
+        ) from None
     if not math.isfinite(v) or v < 0.0:
         raise ClaimError(f"{what} must be finite and >= 0, got {value!r}", code="claim.invalid")
     return v + 0.0
@@ -146,7 +151,12 @@ def _req_finite(value: object, what: str) -> float:
             f"{what} must be a finite real number (not bool), got {value!r}",
             code="claim.invalid",
         )
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        raise ClaimError(
+            f"{what} overflows float64, got {value!r}", code="claim.overflow"
+        ) from None
     if not math.isfinite(v):
         raise ClaimError(f"{what} must be finite, got {value!r}", code="claim.invalid")
     return v + 0.0

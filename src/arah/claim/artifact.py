@@ -671,9 +671,16 @@ def verify_artifact_claim(
         )
 
     effective_receipts = _resolve_control_receipts(artifact_payload, control_receipts)
+    has_recorded_receipts = "control_receipt_digests" in binding_ev
     recorded_receipts = binding_ev.get("control_receipt_digests")
 
-    if artifact_claim.claim.status is Status.checked and (
+    if artifact_claim.claim.status is Status.checked and not has_recorded_receipts:
+        raise ClaimError(
+            "checked ArtifactClaim is missing control_receipt_digests in binding evidence",
+            code="claim.control_mismatch",
+        )
+
+    if has_recorded_receipts and (
         not artifact_claim.required_controls
         or not isinstance(recorded_receipts, Mapping)
         or set(recorded_receipts) != set(artifact_claim.required_controls)
@@ -682,12 +689,12 @@ def verify_artifact_claim(
         )
     ):
         raise ClaimError(
-            "checked ArtifactClaim is missing valid control_receipt_digests in binding evidence",
+            "ArtifactClaim has invalid control_receipt_digests in binding evidence",
             code="claim.control_mismatch",
         )
 
     if effective_receipts is not None and (
-        artifact_claim.claim.status is Status.checked or recorded_receipts is not None
+        artifact_claim.claim.status is Status.checked or has_recorded_receipts
     ):
         ok, receipt_digests = _verify_control_receipts(
             artifact_claim.required_controls,

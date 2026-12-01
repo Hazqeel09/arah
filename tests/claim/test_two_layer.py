@@ -511,3 +511,35 @@ def test_verify_weight_gap_maps_compress_overflow_to_claim_overflow(
     with pytest.raises(ClaimError) as exc_ov:
         verify_weight_gap(torch.zeros(2), torch.zeros(2))
     assert exc_ov.value.code == "claim.overflow"
+
+
+def test_two_layer_float_validators_huge_int_overflow() -> None:
+    # LOW-2: huge Python int (10**400) raises ClaimError(code="claim.overflow"), not OverflowError
+    with pytest.raises(ClaimError) as e1:
+        certify_topk_margin([2.0, 1.0], delta_inf=10**400)  # type: ignore[arg-type]
+    assert e1.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e2:
+        higham_gamma(1, 10**400)  # type: ignore[arg-type]
+    assert e2.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e3:
+        hybrid_precision_drift(10**400, [], [], 0.0)  # type: ignore[arg-type]
+    assert e3.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e4:
+        double_rounding_bound(10**400, 1.0)  # type: ignore[arg-type]
+    assert e4.value.code == "claim.overflow"
+
+    with pytest.raises(ClaimError) as e5:
+        MarginCertificate(
+            k=1,
+            delta_inf=0.5,
+            required_margin=1.0,
+            min_margin=2.0,
+            headroom=10**400,  # type: ignore[arg-type]
+            stable=True,
+            n_rows=1,
+            uncertified_indices=(),
+        )
+    assert e5.value.code == "claim.overflow"

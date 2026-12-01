@@ -641,3 +641,37 @@ def test_claim_package_dir_returns_public_all_only() -> None:
     assert dir(claim_pkg) == sorted(claim_pkg.__all__)
     assert "_LAZY_EXPORTS" not in dir(claim_pkg)
     assert "importlib" not in dir(claim_pkg)
+
+
+def test_verify_loaded_claim_validates_control_receipt_digests_structure_without_receipts() -> None:
+    # MEDIUM-3: tampered control_receipt_digests caught even when claim.status is demoted
+    # to heuristic on from_json() and control_receipts=None.
+    payload = _sample_artifact()
+    ac = bind_artifact_claim(
+        "c_tamper_rcpt",
+        "Bound capture",
+        payload,
+        "metrics.capture_fraction",
+        config_digest=CFG_A,
+        required_controls=("matched_random",),
+        controls_present=("matched_random",),
+        control_receipts=_passing_receipts(),
+    )
+    assert ac.claim.status is Status.checked
+
+    for bad_digests in (
+        "not-a-mapping",
+        None,
+        {},
+        {"wrong_control": RECEIPT_OK},
+        {"matched_random": "not-hex64"},
+        {"matched_random": "A" * 64},
+        {"matched_random": RECEIPT_OK, "extra": RECEIPT_ALT},
+    ):
+        raw = canonical_loads(canonical_dumps(ac.to_json()))
+        raw["claim"]["evidence"][0]["control_receipt_digests"] = bad_digests
+        loaded = ArtifactClaim.from_json(raw)
+        assert loaded.claim.status is Status.heuristic
+        with pytest.raises(ClaimError) as exc_info:
+            verify_artifact_claim(loaded, payload, control_receipts=None)
+        assert exc_info.value.code == "claim.control_mismatch"

@@ -45,7 +45,12 @@ def _check_nonneg_finite(value: object, what: str) -> float:
             f"{what} must be a finite real number >= 0 (not bool), got {value!r}",
             code="claim.invalid",
         )
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        raise ClaimError(
+            f"{what} overflows float64, got {value!r}", code="claim.overflow"
+        ) from None
     if not math.isfinite(out) or out < 0.0:
         raise ClaimError(f"{what} must be finite and >= 0, got {value!r}", code="claim.invalid")
     return out + 0.0
@@ -57,7 +62,12 @@ def _check_open_unit(value: object, what: str) -> float:
             f"{what} must be a finite real number in (0, 1) (not bool), got {value!r}",
             code="claim.invalid",
         )
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError:
+        raise ClaimError(
+            f"{what} overflows float64, got {value!r}", code="claim.overflow"
+        ) from None
     if not math.isfinite(out) or not (0.0 < out < 1.0):
         raise ClaimError(f"{what} must lie strictly in (0, 1), got {value!r}", code="claim.invalid")
     return out + 0.0
@@ -102,18 +112,26 @@ class FamilyCertItem:
                 ) from None
 
         if ex is Exactness.approximate:
-            if (
-                isinstance(self.error_bound, bool)
-                or not isinstance(self.error_bound, numbers.Real)
-                or not math.isfinite(float(self.error_bound))
-                or float(self.error_bound) <= 0.0
-            ):
+            if isinstance(self.error_bound, bool) or not isinstance(self.error_bound, numbers.Real):
                 raise ClaimError(
                     f"FamilyCertItem with exactness='approximate' needs error_bound > 0, "
                     f"got {self.error_bound!r}",
                     code="claim.invalid",
                 )
-            bound: float | None = float(self.error_bound)
+            try:
+                eb_val = float(self.error_bound)
+            except OverflowError:
+                raise ClaimError(
+                    f"FamilyCertItem.error_bound overflows float64, got {self.error_bound!r}",
+                    code="claim.overflow",
+                ) from None
+            if not math.isfinite(eb_val) or eb_val <= 0.0:
+                raise ClaimError(
+                    f"FamilyCertItem with exactness='approximate' needs error_bound > 0, "
+                    f"got {self.error_bound!r}",
+                    code="claim.invalid",
+                )
+            bound: float | None = eb_val + 0.0
         else:
             if self.error_bound is not None:
                 raise ClaimError(

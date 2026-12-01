@@ -58,11 +58,12 @@ _UNLINKED_NUMBER_RE = re.compile(
     r"(?:"
     # floats (standard, leading-dot .942, trailing-dot 95., optional exponent)
     r"(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+\.\d*|\.\d+)(?:[eE][+\-\u2212]?\d+)?(?![A-Za-z0-9_])"
-    # percentages: 94.2%, 95%, .5%, 95.%
-    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)%"
-    # numeric values with common units/multipliers: 0.42s, 3.2GiB, 0.05dB, 12.3pp, 5.2x
+    # percentages: 94.2%, 95%, .5%, 95.%, 95 %, 95\u2009%
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)\s*%"
+    # numeric values with common units/multipliers: 0.42s, 3.2GiB, 0.05dB, 12.3pp, 5.2x,
+    # 3.5GHz, 42.5TFLOPS, 15μs/µs
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
-    r"\s*(?:s|sec|ms|us|ns|gb|gib|mb|mib|kb|kib|tb|flops|db|pp|pct|percent|bps|hz|x|\u00d7)"
+    r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)"
     r"(?![A-Za-z0-9_])"
     # scientific notation on integers: 1e-4, 2e-5 (with ASCII or Unicode minus)
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+[eE][+\-\u2212]?\d+(?![A-Za-z0-9_])"
@@ -76,7 +77,7 @@ _UNLINKED_NUMBER_RE = re.compile(
 
 _KW_FORMAL_RE = re.compile(r"\b(?:formal(?:ly)?|prov(?:ed|en|es))\b", re.IGNORECASE)
 _KW_VERIFIED_RE = re.compile(r"\bverified\b", re.IGNORECASE)
-_KW_HELD_OUT_RE = re.compile(r"\bheld[\s_\-\u2010-\u2015]*out\b", re.IGNORECASE)
+_KW_HELD_OUT_RE = re.compile(r"\b(?:held|hold)[\s_\-\u2010-\u2015]*out\b", re.IGNORECASE)
 _KW_SEALED_HOLDOUT_RE = re.compile(
     r"\bsealed[\s_\-\u2010-\u2015]*(?:hold|held)[\s_\-\u2010-\u2015]*out\b",
     re.IGNORECASE,
@@ -448,7 +449,7 @@ def _disclosure_present(value: Any) -> bool:
         return value is True
     if isinstance(value, str):
         return bool(value.strip())
-    if isinstance(value, bytes | bytearray):
+    if isinstance(value, bytes | bytearray | memoryview):
         return False
     if isinstance(value, float):
         return math.isfinite(value)

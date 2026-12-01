@@ -93,6 +93,7 @@ _ENTRY_KEYS = frozenset(
         "history",
         "decayed_from",
         "assumptions",
+        "active_history_start",
     }
 )
 _REGISTRY_KEYS = frozenset({"min_e_value", "entries"})
@@ -147,7 +148,12 @@ def _req_optional_e_value(value: object, what: str) -> float | None:
             f"{what} must be a finite real >= 0 or None, got {value!r}",
             code="claim.invalid",
         )
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        raise ClaimError(
+            f"{what} overflows float64, got {value!r}", code="claim.overflow"
+        ) from None
     if not math.isfinite(v) or v < 0.0:
         raise ClaimError(f"{what} must be finite and >= 0, got {value!r}", code="claim.invalid")
     return v + 0.0
@@ -290,6 +296,7 @@ class CapabilityEntry:
     history: tuple[PromotionRecord, ...] = ()
     decayed_from: CapabilityState | None = None
     assumptions: tuple[AssumptionSpec, ...] = ()
+    active_history_start: int = 0
     loaded_unverified: bool = False
 
     def __post_init__(self) -> None:
@@ -328,6 +335,17 @@ class CapabilityEntry:
                     code="claim.invalid",
                 )
             seen_names.add(a.name)
+        if (
+            isinstance(self.active_history_start, bool)
+            or type(self.active_history_start) is not int
+            or self.active_history_start < 0
+            or self.active_history_start > len(self.history)
+        ):
+            raise ClaimError(
+                f"CapabilityEntry.active_history_start must be an int in "
+                f"[0, {len(self.history)}], got {self.active_history_start!r}",
+                code="claim.invalid",
+            )
         if type(self.loaded_unverified) is not bool:
             raise ClaimError("CapabilityEntry.loaded_unverified must be bool", code="claim.invalid")
         object.__setattr__(self, "state", st)
@@ -345,6 +363,7 @@ class CapabilityEntry:
             "history": [r.to_json() for r in self.history],
             "decayed_from": None if self.decayed_from is None else self.decayed_from.value,
             "assumptions": [a.to_json() for a in self.assumptions],
+            "active_history_start": self.active_history_start,
         }
 
     @classmethod
@@ -384,6 +403,7 @@ class CapabilityEntry:
             history=tuple(PromotionRecord.from_json(r) for r in raw_hist),
             decayed_from=decayed,
             assumptions=tuple(AssumptionSpec.from_json(a) for a in raw_assump),
+            active_history_start=data["active_history_start"],
             loaded_unverified=loaded_unverified
             and state.rank >= CapabilityState.dev_validated.rank,
         )
@@ -477,7 +497,13 @@ def _req_min_e_value(value: object) -> float:
             f"min_e_value must be a finite number > 1, got {value!r}",
             code="claim.invalid",
         )
-    mv = float(value)
+    try:
+        mv = float(value)
+    except OverflowError:
+        raise ClaimError(
+            f"min_e_value overflows float64, got {value!r}",
+            code="claim.overflow",
+        ) from None
     if not math.isfinite(mv) or mv <= 1.0:
         raise ClaimError(
             f"min_e_value must be finite and > 1.0, got {value!r}",
@@ -606,19 +632,26 @@ class CapabilityRegistry:
         if changed and entry.state.rank >= CapabilityState.dev_validated.rank:
             new_state = CapabilityState.implemented_unvalidated
             decayed_from: CapabilityState | None = entry.state
+            bench_name: str | None = None
+            bench_freeze: str | None = None
+            active_start = len(entry.history)
         else:
             new_state = entry.state
             decayed_from = entry.decayed_from
+            bench_name = entry.benchmark_name
+            bench_freeze = entry.benchmark_freeze_digest
+            active_start = entry.active_history_start
         new_entry = CapabilityEntry(
             capability=entry.capability,
             state=new_state,
             config_digest=entry.config_digest,
             evidence_digests=entry.evidence_digests,
-            benchmark_name=entry.benchmark_name,
-            benchmark_freeze_digest=entry.benchmark_freeze_digest,
+            benchmark_name=bench_name,
+            benchmark_freeze_digest=bench_freeze,
             history=entry.history,
             decayed_from=decayed_from,
             assumptions=updated_specs,
+            active_history_start=active_start,
             loaded_unverified=False,
         )
         self._entries[entry.capability] = new_entry
@@ -681,6 +714,7 @@ class CapabilityRegistry:
             history=(*entry.history, record),
             decayed_from=None,
             assumptions=entry.assumptions,
+            active_history_start=entry.active_history_start,
             loaded_unverified=False,
         )
         self._entries[entry.capability] = new_entry
@@ -714,19 +748,21 @@ class CapabilityRegistry:
             return entry
 
         remaining_ev = tuple(d for d in entry.evidence_digests if d not in inv)
-        bench_freeze = (
-            None
-            if (config_changed or entry.benchmark_freeze_digest in inv)
-            else entry.benchmark_freeze_digest
-        )
-        bench_name = None if bench_freeze is None else entry.benchmark_name
 
         if entry.state.rank >= CapabilityState.dev_validated.rank:
             new_state = CapabilityState.implemented_unvalidated
             decayed_from: CapabilityState | None = entry.state
+            bench_freeze: str | None = None
+            bench_name: str | None = None
         else:
             new_state = entry.state
             decayed_from = entry.decayed_from
+            bench_freeze = (
+                None
+                if (config_changed or entry.benchmark_freeze_digest in inv)
+                else entry.benchmark_freeze_digest
+            )
+            bench_name = None if bench_freeze is None else entry.benchmark_name
 
         updated = CapabilityEntry(
             capability=entry.capability,
@@ -738,6 +774,7 @@ class CapabilityRegistry:
             history=entry.history,
             decayed_from=decayed_from,
             assumptions=entry.assumptions,
+            active_history_start=len(entry.history),
             loaded_unverified=False,
         )
         self._entries[entry.capability] = updated
@@ -860,36 +897,33 @@ class CapabilityRegistry:
                         f"({entry.decayed_from.value!r})",
                         code="claim.registry_unverified",
                     )
-                if not entry.history:
+                current_run = entry.history[entry.active_history_start :]
+                if not current_run:
                     raise ClaimError(
-                        f"capability {cap!r} claims state {entry.state.value!r} with empty history",
+                        f"capability {cap!r} claims state {entry.state.value!r} with empty "
+                        "active promotion run",
                         code="claim.registry_unverified",
                     )
-                last = entry.history[-1]
+                last = current_run[-1]
                 if last.capability != cap or last.target_state != entry.state:
                     raise ClaimError(
                         f"capability {cap!r} state {entry.state.value!r} does not match "
                         f"latest history target {last.target_state.value!r}",
                         code="claim.registry_unverified",
                     )
-                if last.config_digest != entry.config_digest:
-                    raise ClaimError(
-                        f"capability {cap!r} config_digest does not match latest promotion record",
-                        code="claim.config_mismatch",
-                    )
+                for rec in current_run:
+                    if rec.config_digest != entry.config_digest:
+                        raise ClaimError(
+                            f"capability {cap!r} config_digest does not match active promotion "
+                            "record",
+                            code="claim.config_mismatch",
+                        )
                 _check_promotion_gate(last, min_e_value=self._min_e_value)
 
-                # Trailing promotion run under entry.config_digest must strictly advance
-                current_run: list[PromotionRecord] = []
-                for rec in reversed(entry.history):
-                    if rec.config_digest != entry.config_digest:
-                        break
-                    current_run.append(rec)
-                current_run.reverse()
                 for prev_rec, cur_rec in itertools.pairwise(current_run):
                     if cur_rec.target_state.rank <= prev_rec.target_state.rank:
                         raise ClaimError(
-                            f"capability {cap!r} promotion history under current config_digest "
+                            f"capability {cap!r} promotion history under active run "
                             f"does not strictly advance ({prev_rec.target_state.value!r} -> "
                             f"{cur_rec.target_state.value!r})",
                             code="claim.registry_unverified",
@@ -897,11 +931,16 @@ class CapabilityRegistry:
 
                 expected_bench_name: str | None = None
                 expected_bench_freeze: str | None = None
+                run_cited: set[str] = set()
                 for rec in current_run:
                     if rec.benchmark_name is not None:
                         expected_bench_name = rec.benchmark_name
                     if rec.benchmark_freeze_digest is not None:
                         expected_bench_freeze = rec.benchmark_freeze_digest
+                    run_cited.update(rec.artifact_digests)
+                    run_cited.update(rec.control_receipt_digests)
+                    if rec.benchmark_freeze_digest is not None:
+                        run_cited.add(rec.benchmark_freeze_digest)
                 if entry.benchmark_name != expected_bench_name:
                     raise ClaimError(
                         f"capability {cap!r} benchmark_name {entry.benchmark_name!r} does not "
@@ -916,24 +955,30 @@ class CapabilityRegistry:
                         code="claim.registry_unverified",
                     )
 
-                last_cited = set(last.artifact_digests) | set(last.control_receipt_digests)
-                if last.benchmark_freeze_digest is not None:
-                    last_cited.add(last.benchmark_freeze_digest)
                 entry_ev_set = set(entry.evidence_digests)
-                missing_from_entry = last_cited - entry_ev_set
+                missing_from_entry = run_cited - entry_ev_set
                 if missing_from_entry:
                     raise ClaimError(
-                        f"capability {cap!r} evidence_digests missing latest promotion digests "
+                        f"capability {cap!r} evidence_digests missing active promotion digests "
                         f"{sorted(missing_from_entry)}",
                         code="claim.registry_unverified",
                     )
                 if allowed_digests is not None:
-                    unverified = (last_cited | entry_ev_set) - allowed_digests
+                    unverified = (run_cited | entry_ev_set) - allowed_digests
                     if unverified:
                         raise ClaimError(
                             f"capability {cap!r} cites unverified digests {sorted(unverified)}",
                             code="claim.registry_unverified",
                         )
+            elif entry.decayed_from is not None and entry.active_history_start != len(
+                entry.history
+            ):
+                raise ClaimError(
+                    f"decayed capability {cap!r} active_history_start "
+                    f"({entry.active_history_start}) must equal len(history) "
+                    f"({len(entry.history)})",
+                    code="claim.registry_unverified",
+                )
 
             verified_entries[cap] = CapabilityEntry(
                 capability=entry.capability,
@@ -945,6 +990,7 @@ class CapabilityRegistry:
                 history=entry.history,
                 decayed_from=entry.decayed_from,
                 assumptions=entry.assumptions,
+                active_history_start=entry.active_history_start,
                 loaded_unverified=False,
             )
 
