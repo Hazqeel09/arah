@@ -519,7 +519,14 @@ class ProtocolComplianceCertificate:
     @property
     def is_sealed(self) -> bool:
         """Whether this certificate was genuinely minted by the verifier in this process."""
-        return self._seal is _PROTOCOL_SEAL_TOKEN
+        if self._seal is not _PROTOCOL_SEAL_TOKEN:
+            return False
+        if self.passed and self.violations:
+            return False
+        try:
+            return self.certificate_digest == self._compute_digest()
+        except Exception:
+            return False
 
     def _compute_digest(self, *, passed_override: bool | None = None) -> str:
         passed_val = self.passed if passed_override is None else passed_override
@@ -664,6 +671,12 @@ def compile_and_verify_protocol(
         seen_step_ids.add(step.step_id)
         steps.append(step)
 
+    if not steps:
+        raise ClaimError(
+            "protocol transcript must contain at least one step",
+            code="claim.protocol_invalid",
+        )
+
     violations: list[ProtocolViolation] = []
 
     def _add_violation(
@@ -681,25 +694,32 @@ def compile_and_verify_protocol(
     holdout_tainted_channels: set[InfoChannel] = {InfoChannel.holdout}
     human_leak_tainted_channels: set[InfoChannel] = set()
     calibration_tainted_channels: set[InfoChannel] = {InfoChannel.calibration}
+    channel_calibration_items: dict[InfoChannel, set[str]] = {ch: set() for ch in InfoChannel}
+    channel_calibration_panels: dict[InfoChannel, set[str]] = {ch: set() for ch in InfoChannel}
+    channel_calibration_untracked: set[InfoChannel] = set()
 
     holdout_items: set[str] = set()
     non_holdout_items: set[str] = set()
     practice_items: set[str] = set()
     gate_items: set[str] = set()
+    calibration_items: set[str] = set()
+    non_calib_proposal_items: set[str] = set()
     fresh_eval_items: set[str] = set()
     fresh_decision_consumed_items: set[str] = set()
-    last_emitted_decision_panel: str | None = None
-    last_emitted_decision_items: set[str] = set()
+    pending_decision_batches: list[tuple[str | None, set[str]]] = []
 
     holdout_queried: bool = False
     holdout_query_count: int = 0
+    freeze_locked_after_sensitive_read: bool = False
+    freeze_lock_channel: InfoChannel | None = None
 
     gate_decision_count: int = 0
-    pending_unconsumed_decision: bool = False
+    pending_unconsumed_decisions: int = 0
 
     calibration_fed_proposal: bool = False
     tainted_calibration_items: set[str] = set()
     tainted_calibration_panels: set[str] = set()
+    tainted_calibration_untracked: bool = False
 
     for step in steps:
         read_set = set(step.reads)
@@ -712,17 +732,60 @@ def compile_and_verify_protocol(
         reads_human_tainted = bool(read_set & human_leak_tainted_channels)
         reads_calib_tainted = bool(read_set & calibration_tainted_channels)
 
+        incoming_calib_items: set[str] = set()
+        incoming_calib_panels: set[str] = set()
+        incoming_calib_untracked = False
+        for rch in read_set:
+            if rch in calibration_tainted_channels:
+                incoming_calib_items |= channel_calibration_items[rch]
+                incoming_calib_panels |= channel_calibration_panels[rch]
+                if rch in channel_calibration_untracked:
+                    incoming_calib_untracked = True
+        if InfoChannel.calibration in read_set:
+            incoming_calib_items |= item_set
+            if step.panel_id is not None:
+                incoming_calib_panels.add(step.panel_id)
+            if not item_set:
+                incoming_calib_untracked = True
+
         # --- Rule 4 (post-holdout proposals): ANY proposal after a holdout query ---
         is_proposal_step = step.influences_future_proposal or (
             step.actor is ActorRole.author and not step.artifact_frozen
         )
+        post_holdout_violated = False
         if holdout_queried and is_proposal_step:
+            post_holdout_violated = True
             _add_violation(
                 step.step_id,
                 "protocol.holdout_contamination",
                 f"proposal step {step.step_id!r} occurred after holdout was already queried",
                 InfoChannel.holdout,
             )
+
+        # --- Freeze monotonicity: after any freeze-gated gate_raw/holdout read at
+        # artifact_frozen=True, no subsequent step may unfreeze or influence proposals ---
+        if freeze_locked_after_sensitive_read and (
+            step.influences_future_proposal or not step.artifact_frozen
+        ):
+            if freeze_lock_channel is InfoChannel.holdout:
+                if not post_holdout_violated:
+                    _add_violation(
+                        step.step_id,
+                        "protocol.holdout_contamination",
+                        f"step {step.step_id!r} violated freeze monotonicity after frozen "
+                        "holdout read",
+                        InfoChannel.holdout,
+                    )
+            else:
+                _add_violation(
+                    step.step_id,
+                    "protocol.raw_gate_leak",
+                    f"step {step.step_id!r} violated freeze monotonicity "
+                    f"(artifact_frozen={step.artifact_frozen}, "
+                    f"influences_future_proposal={step.influences_future_proposal}) "
+                    "after frozen gate_raw read",
+                    InfoChannel.gate_raw,
+                )
 
         # --- Rule 4 (holdout access): pre-freeze, over-budget, or proposal-influencing ---
         if InfoChannel.holdout in read_set:
@@ -751,43 +814,40 @@ def compile_and_verify_protocol(
                     InfoChannel.holdout,
                 )
 
-        # --- Rule 1: Raw gate score leak to author/dashboard/operator before freeze ---
+        # --- Rule 1: Raw gate score leak to author/dashboard/operator ---
         if (
             reads_gate_raw_tainted
             and step.actor in (ActorRole.author, ActorRole.dashboard, ActorRole.operator)
-            and not step.artifact_frozen
             and step.influences_future_proposal
         ):
             _add_violation(
                 step.step_id,
                 "protocol.raw_gate_leak",
-                f"raw gate scores flowed to {step.actor.value!r} before artifact freeze "
-                "and influenced future proposals",
+                f"raw gate scores flowed to {step.actor.value!r} and influenced future proposals",
                 InfoChannel.gate_raw,
             )
 
-        # --- Rule 3: Pre-freeze dashboard/operator visualization leaking into proposals ---
-        if step.actor in (ActorRole.dashboard, ActorRole.operator) and not step.artifact_frozen:
-            if (
-                reads_gate_raw_tainted or reads_holdout_tainted
-            ) and step.influences_future_proposal:
+        # --- Rule 3: Dashboard/operator visualization leaking into proposals ---
+        if step.actor in (ActorRole.dashboard, ActorRole.operator) and (
+            reads_gate_raw_tainted or reads_holdout_tainted
+        ):
+            if step.influences_future_proposal:
                 leak_ch = InfoChannel.holdout if reads_holdout_tainted else InfoChannel.gate_raw
                 _add_violation(
                     step.step_id,
                     "protocol.human_feedback_leak",
-                    f"pre-freeze {step.actor.value!r} read {leak_ch.value!r} and fed back "
+                    f"{step.actor.value!r} read {leak_ch.value!r} and fed back "
                     "into future proposals",
                     leak_ch,
                 )
-            elif reads_gate_raw_tainted or reads_holdout_tainted:
-                # Propagate human-feedback taint into any channel written by dashboard/operator.
-                human_leak_tainted_channels |= write_set
+            # Propagate human-feedback taint into any channel written by dashboard/operator.
+            human_leak_tainted_channels |= write_set
 
-        if reads_human_tainted and not step.artifact_frozen and step.influences_future_proposal:
+        if reads_human_tainted and step.influences_future_proposal:
             _add_violation(
                 step.step_id,
                 "protocol.human_feedback_leak",
-                f"step {step.step_id!r} consumed pre-freeze dashboard/operator-tainted channel "
+                f"step {step.step_id!r} consumed dashboard/operator-tainted channel "
                 "for future proposals",
                 next(iter(read_set & human_leak_tainted_channels)),
             )
@@ -806,6 +866,7 @@ def compile_and_verify_protocol(
             )
             touches_practice = InfoChannel.practice in all_channels
             touches_gate = bool(all_channels & {InfoChannel.gate_raw, InfoChannel.gate_decision})
+            touches_calibration = InfoChannel.calibration in all_channels
 
             # 2a. Holdout vs non-holdout overlap (same or across steps, regardless of panel_id).
             holdout_overlap: set[str] = set()
@@ -843,6 +904,45 @@ def compile_and_verify_protocol(
                     else InfoChannel.practice,
                 )
 
+            # 2b-ii. Practice/proposal vs calibration overlap (rebundling into calibration).
+            practice_calib_overlap: set[str] = set()
+            if touches_practice and touches_calibration:
+                practice_calib_overlap |= item_set
+            if touches_practice:
+                practice_calib_overlap |= item_set & calibration_items
+            if touches_calibration:
+                practice_calib_overlap |= item_set & practice_items
+            if practice_calib_overlap:
+                _add_violation(
+                    step.step_id,
+                    "protocol.item_reuse_or_rebundle",
+                    f"item_digests overlap between practice and calibration channels "
+                    f"(count={len(practice_calib_overlap)})",
+                    InfoChannel.calibration if touches_calibration else InfoChannel.practice,
+                )
+            elif touches_calibration and (item_set & non_calib_proposal_items):
+                overlap_count = len(item_set & non_calib_proposal_items)
+                _add_violation(
+                    step.step_id,
+                    "protocol.item_reuse_or_rebundle",
+                    f"calibration step {step.step_id!r} reused {overlap_count} item_digest(s) "
+                    "already used in authoring proposals",
+                    InfoChannel.calibration,
+                )
+            elif (
+                step.influences_future_proposal
+                and not touches_calibration
+                and (item_set & calibration_items)
+            ):
+                overlap_count = len(item_set & calibration_items)
+                _add_violation(
+                    step.step_id,
+                    "protocol.item_reuse_or_rebundle",
+                    f"proposal step {step.step_id!r} reused {overlap_count} calibration "
+                    "item_digest(s)",
+                    InfoChannel.calibration,
+                )
+
             # 2c. Fresh-batches protocol: cannot query the same eval/gate item_digests twice.
             if spec.protocol_kind is ProtocolKind.fresh_batches:
                 is_eval_batch_step = (
@@ -864,22 +964,21 @@ def compile_and_verify_protocol(
                         )
                     fresh_eval_items |= item_set
                     if InfoChannel.gate_decision in write_set:
-                        last_emitted_decision_panel = step.panel_id
-                        last_emitted_decision_items = set(item_set)
+                        pending_decision_batches.append((step.panel_id, set(item_set)))
                 elif InfoChannel.gate_decision in read_set:
-                    # Consuming the immediately emitted decision for the same batch once is valid;
+                    # Consuming an emitted decision for the same batch once is valid;
                     # re-querying previously consumed items or querying directly twice is reuse.
-                    matches_pending = (
-                        pending_unconsumed_decision
-                        and item_set <= last_emitted_decision_items
-                        and (
-                            last_emitted_decision_panel is None
-                            or step.panel_id == last_emitted_decision_panel
-                        )
-                    )
-                    if not matches_pending and (
-                        item_set & (fresh_eval_items | fresh_decision_consumed_items)
-                    ):
+                    matched_batch_idx: int | None = None
+                    if pending_unconsumed_decisions > 0:
+                        for b_idx, (b_panel, b_items) in enumerate(pending_decision_batches):
+                            if item_set <= b_items and (
+                                b_panel is None or step.panel_id == b_panel
+                            ):
+                                matched_batch_idx = b_idx
+                                break
+                    if matched_batch_idx is not None:
+                        pending_decision_batches.pop(matched_batch_idx)
+                    elif item_set & (fresh_eval_items | fresh_decision_consumed_items):
                         _add_violation(
                             step.step_id,
                             "protocol.item_reuse_or_rebundle",
@@ -896,6 +995,10 @@ def compile_and_verify_protocol(
                 practice_items |= item_set
             if touches_gate:
                 gate_items |= item_set
+            if touches_calibration:
+                calibration_items |= item_set
+            if step.influences_future_proposal and not touches_calibration:
+                non_calib_proposal_items |= item_set
 
         # --- Rule 5: Calibration reuse after feeding into authoring proposals ---
         if calibration_fed_proposal:
@@ -909,6 +1012,7 @@ def compile_and_verify_protocol(
                 # is distinct; otherwise calibration reuse occurred.
                 is_provably_fresh_calib = (
                     reuses_calib_channel
+                    and not tainted_calibration_untracked
                     and not reuses_tainted_items
                     and not reuses_tainted_panel
                     and bool(item_set)
@@ -926,19 +1030,22 @@ def compile_and_verify_protocol(
 
         if reads_calib_tainted and step.influences_future_proposal:
             calibration_fed_proposal = True
-            tainted_calibration_items |= item_set
+            tainted_calibration_items |= item_set | incoming_calib_items
+            tainted_calibration_panels |= incoming_calib_panels
             if step.panel_id is not None:
                 tainted_calibration_panels.add(step.panel_id)
+            if incoming_calib_untracked:
+                tainted_calibration_untracked = True
 
         # --- Rule 6: Decision-only reuse budget & continuous-score channel violations ---
         decision_written = InfoChannel.gate_decision in write_set
         decision_read = InfoChannel.gate_decision in read_set
         if decision_written:
             gate_decision_count += 1
-            pending_unconsumed_decision = True
+            pending_unconsumed_decisions += 1
         elif decision_read:
-            if pending_unconsumed_decision:
-                pending_unconsumed_decision = False
+            if pending_unconsumed_decisions > 0:
+                pending_unconsumed_decisions -= 1
             else:
                 gate_decision_count += 1
 
@@ -964,7 +1071,7 @@ def compile_and_verify_protocol(
             if (
                 reads_gate_raw_tainted
                 and step.actor is not ActorRole.evaluator
-                and not step.artifact_frozen
+                and (not step.artifact_frozen or step.influences_future_proposal)
             ):
                 _add_violation(
                     step.step_id,
@@ -994,10 +1101,24 @@ def compile_and_verify_protocol(
                     gate_raw_tainted_channels.add(wch)
         if reads_holdout_tainted:
             holdout_tainted_channels |= write_set
+        if reads_human_tainted:
+            human_leak_tainted_channels |= write_set
         if reads_calib_tainted:
             for wch in write_set:
                 if wch is not InfoChannel.gate_decision:
                     calibration_tainted_channels.add(wch)
+                    channel_calibration_items[wch] |= incoming_calib_items | item_set
+                    channel_calibration_panels[wch] |= incoming_calib_panels
+                    if step.panel_id is not None:
+                        channel_calibration_panels[wch].add(step.panel_id)
+                    if incoming_calib_untracked:
+                        channel_calibration_untracked.add(wch)
+        if step.artifact_frozen and (reads_holdout_tainted or reads_gate_raw_tainted):
+            freeze_locked_after_sensitive_read = True
+            if reads_holdout_tainted:
+                freeze_lock_channel = InfoChannel.holdout
+            elif freeze_lock_channel is None:
+                freeze_lock_channel = InfoChannel.gate_raw
 
     transcript_digest = canonical_digest([s.to_json() for s in steps])
     passed = len(violations) == 0

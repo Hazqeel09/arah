@@ -90,24 +90,31 @@ _RECEIPT_KEYS = frozenset(
 #   'Foo.bar' depends on axioms: [propext, Classical.choice, Quot.sound]
 #   'Foo.bar' does not depend on any axioms
 _AXIOMS_DEPENDS_RE = re.compile(
-    r"^\s*'([^']+)'\s+depends\s+on\s+axioms:\s*\[([^\]]*)\]\s*$",
+    r"^[ \t]*'(\S+)'[ \t]+depends[ \t]+on[ \t]+axioms:[ \t]*\[([^\]]*)\][ \t]*$",
     re.MULTILINE,
 )
 _AXIOMS_NONE_RE = re.compile(
-    r"^\s*'([^']+)'\s+does\s+not\s+depend\s+on\s+any\s+axioms\s*$",
+    r"^[ \t]*'(\S+)'[ \t]+does[ \t]+not[ \t]+depend[ \t]+on[ \t]+any[ \t]+axioms[ \t]*$",
     re.MULTILINE,
 )
+
+# Lean 4 identifier patterns (Unicode letters, subscripts/superscripts, primes, !/?).
+_LEAN_IDENT_START = r"[^\W\d]"
+_LEAN_IDENT_REST = r"[\w'\u00b2\u00b3\u00b9\u1d62-\u1d6a\u2070-\u209f!?]"
+_LEAN_ATOMIC_IDENT = rf"(?:{_LEAN_IDENT_START}{_LEAN_IDENT_REST}*)"
+_LEAN_QUAL_IDENT = rf"{_LEAN_ATOMIC_IDENT}(?:\.{_LEAN_ATOMIC_IDENT})*"
+_LEAN_IDENT_REST_CHAR_RE = re.compile(_LEAN_IDENT_REST)
 
 # Lean 4 declaration header matching (after comment & string stripping).
 _DECL_HEADER_RE = re.compile(
     r"^[ \t]*(?:@\[[^\]]*\][ \t]*)*"
     r"(?:(?:private|protected|noncomputable|unsafe|partial|scoped|local)[ \t]+)*"
-    r"(theorem|lemma|def)[ \t]+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|[:(\[{]|$)",
+    rf"(theorem|lemma|def)[ \t]+({_LEAN_QUAL_IDENT})(?=\s|[:(\[{{]|\.\{{|$)",
     re.MULTILINE,
 )
-_NAMESPACE_RE = re.compile(r"^[ \t]*namespace[ \t]+([A-Za-z_][A-Za-z0-9_'.]*)\b")
-_END_RE = re.compile(r"^[ \t]*end(?:[ \t]+([A-Za-z_][A-Za-z0-9_'.]*))?\b")
-_SECTION_RE = re.compile(r"^[ \t]*section(?:[ \t]+([A-Za-z_][A-Za-z0-9_'.]*))?\b")
+_NAMESPACE_RE = re.compile(rf"^[ \t]*namespace[ \t]+({_LEAN_QUAL_IDENT})(?=\s|$)")
+_END_RE = re.compile(rf"^[ \t]*end(?:[ \t]+({_LEAN_QUAL_IDENT}))?(?=\s|$)")
+_SECTION_RE = re.compile(rf"^[ \t]*section(?:[ \t]+({_LEAN_QUAL_IDENT}))?(?=\s|$)")
 
 
 class TheoremLinkStatus(enum.StrEnum):
@@ -241,11 +248,37 @@ def _req_bounded_file_bytes(
     return data
 
 
-def _strip_lean_comments_and_strings(source: str) -> str:
-    """Replace Lean 4 comments (``--``, nested ``/- -/``) and string literals with spaces.
+def _match_lean_char_literal(source: str, i: int) -> int:
+    """Return length of a Lean 4 character literal starting at ``source[i] == \"'\"``, else 0."""
+    n = len(source)
+    if i + 1 < n and source[i + 1] == "\\":
+        if (
+            i + 5 < n
+            and source[i + 2] == "x"
+            and source[i + 5] == "'"
+            and all(c in "0123456789abcdefABCDEF" for c in source[i + 3 : i + 5])
+        ):
+            return 6
+        if (
+            i + 7 < n
+            and source[i + 2] == "u"
+            and source[i + 7] == "'"
+            and all(c in "0123456789abcdefABCDEF" for c in source[i + 3 : i + 7])
+        ):
+            return 8
+        if i + 3 < n and source[i + 2] not in ("\n", "\r") and source[i + 3] == "'":
+            return 4
+        return 0
+    if i + 2 < n and source[i + 1] not in ("\\", "'", "\n", "\r") and source[i + 2] == "'":
+        return 3
+    return 0
 
-    Preserves line boundaries so line-oriented namespace and declaration scans remain aligned
-    with the original source.
+
+def _strip_lean_comments_and_strings(source: str) -> str:
+    """Replace Lean 4 comments (``--``, nested ``/- -/``), strings, and char literals with spaces.
+
+    Preserves line boundaries and exact character offsets so line-oriented namespace and
+    declaration scans remain aligned with the original source.
     """
     out: list[str] = []
     n = len(source)
@@ -262,6 +295,8 @@ def _strip_lean_comments_and_strings(source: str) -> str:
             if ch == "\n":
                 in_line_comment = False
                 out.append("\n")
+            elif ch == "\r":
+                out.append("\r")
             else:
                 out.append(" ")
             i += 1
@@ -276,8 +311,8 @@ def _strip_lean_comments_and_strings(source: str) -> str:
                 block_depth -= 1
                 out.append("  ")
                 i += 2
-            elif ch == "\n":
-                out.append("\n")
+            elif ch in ("\n", "\r"):
+                out.append(ch)
                 i += 1
             else:
                 out.append(" ")
@@ -286,14 +321,15 @@ def _strip_lean_comments_and_strings(source: str) -> str:
 
         if in_string:
             if ch == "\\" and i + 1 < n:
-                out.append("  ")
+                out.append(" ")
+                out.append(nxt if nxt in ("\n", "\r") else " ")
                 i += 2
             elif ch == '"':
                 in_string = False
                 out.append(" ")
                 i += 1
-            elif ch == "\n":
-                out.append("\n")
+            elif ch in ("\n", "\r"):
+                out.append(ch)
                 i += 1
             else:
                 out.append(" ")
@@ -312,6 +348,14 @@ def _strip_lean_comments_and_strings(source: str) -> str:
             in_string = True
             out.append(" ")
             i += 1
+        elif ch == "'" and (i == 0 or _LEAN_IDENT_REST_CHAR_RE.fullmatch(source[i - 1]) is None):
+            clen = _match_lean_char_literal(source, i)
+            if clen > 0:
+                out.append(" " * clen)
+                i += clen
+            else:
+                out.append(ch)
+                i += 1
         else:
             out.append(ch)
             i += 1
@@ -319,12 +363,13 @@ def _strip_lean_comments_and_strings(source: str) -> str:
     return "".join(out)
 
 
-def _find_lean_declaration_statement(source: str, declaration_name: str) -> str | None:
+def _find_lean_declaration_statement(source: str, declaration_name: str) -> tuple[str, str] | None:
     """Locate an exact ``theorem`` / ``lemma`` / ``def`` matching ``declaration_name``.
 
     Supports both directly qualified declarations (``theorem Foo.bar``) and declarations
-    nested inside ``namespace Foo ... end Foo`` blocks. Returns the statement text (from
-    header through the signature before ``:=`` / ``where``) or ``None`` if absent.
+    nested inside ``namespace Foo ... end Foo`` blocks. Returns ``(resolved_fqn, stmt_text)``
+    where ``resolved_fqn`` is the exact fully-qualified Lean declaration name, or ``None``
+    if absent. Raises :class:`ClaimError` if an unqualified local name is ambiguous.
     """
     cleaned = _strip_lean_comments_and_strings(source)
     lines = cleaned.splitlines(keepends=True)
@@ -337,7 +382,8 @@ def _find_lean_declaration_statement(source: str, declaration_name: str) -> str 
 
     # Track namespace/section scope stack: entries are ("ns", [parts]) or ("sec", name|None).
     scope_stack: list[tuple[str, list[str]]] = []
-    matched_line_idx: int | None = None
+    exact_matches: list[tuple[int, str]] = []
+    local_matches: list[tuple[int, str]] = []
 
     for idx, line in enumerate(lines):
         ns_m = _NAMESPACE_RE.match(line)
@@ -374,13 +420,28 @@ def _find_lean_declaration_statement(source: str, declaration_name: str) -> str 
         decl_m = _DECL_HEADER_RE.match(line)
         if decl_m is not None:
             local_name = decl_m.group(2)
-            ns_parts = [p for kind, parts in scope_stack if kind == "ns" for p in parts]
-            qualified = ".".join([*ns_parts, local_name]) if ns_parts else local_name
-            if local_name == declaration_name or qualified == declaration_name:
-                matched_line_idx = idx
-                break
+            if local_name.startswith("_root_."):
+                qualified = local_name[len("_root_.") :]
+            else:
+                ns_parts = [p for kind, parts in scope_stack if kind == "ns" for p in parts]
+                qualified = ".".join([*ns_parts, local_name]) if ns_parts else local_name
+            if qualified == declaration_name:
+                exact_matches.append((idx, qualified))
+            elif local_name == declaration_name:
+                local_matches.append((idx, qualified))
 
-    if matched_line_idx is None:
+    if exact_matches:
+        matched_line_idx, resolved_fqn = exact_matches[0]
+    elif len(local_matches) == 1:
+        matched_line_idx, resolved_fqn = local_matches[0]
+    elif len(local_matches) > 1:
+        candidates = [fqn for _, fqn in local_matches]
+        raise ClaimError(
+            f"unqualified declaration {declaration_name!r} is ambiguous (matches {candidates!r}); "
+            "specify the fully-qualified name",
+            code="claim.theorem_unresolved",
+        )
+    else:
         return None
 
     # Extract statement slice from matched header up to `:=` or next top-level declaration.
@@ -403,18 +464,11 @@ def _find_lean_declaration_statement(source: str, declaration_name: str) -> str 
     stmt = tail_orig[:end_pos].strip()
     if not stmt:
         stmt = orig_lines[matched_line_idx].strip()
-    return stmt
+    return resolved_fqn, stmt
 
 
-def _decl_name_matches(printed_name: str, expected_name: str) -> bool:
-    if printed_name == expected_name:
-        return True
-    # Allow Lean to print a namespace-qualified name ending in `.expected_name`
-    return printed_name.endswith("." + expected_name)
-
-
-def _parse_print_axioms(axioms_output: str, expected_decl: str) -> tuple[str, ...]:
-    """Strictly parse Lean 4 ``#print axioms <decl>`` output for ``expected_decl``."""
+def _parse_print_axioms(axioms_output: str, expected_fqn: str) -> tuple[str, ...]:
+    """Strictly parse Lean 4 ``#print axioms <decl>`` output for exact ``expected_fqn``."""
     _req_str(axioms_output, "axioms_output")
     found_matches: list[tuple[str, tuple[str, ...]]] = []
 
@@ -443,11 +497,11 @@ def _parse_print_axioms(axioms_output: str, expected_decl: str) -> tuple[str, ..
             code="claim.theorem_audit_failed",
         )
 
-    matching = [axioms for decl, axioms in found_matches if _decl_name_matches(decl, expected_decl)]
+    matching = [axioms for decl, axioms in found_matches if decl == expected_fqn]
     if not matching:
         seen = [decl for decl, _ in found_matches]
         raise ClaimError(
-            f"#print axioms output did not match declaration {expected_decl!r} (found {seen!r})",
+            f"#print axioms output did not match declaration {expected_fqn!r} (found {seen!r})",
             code="claim.theorem_unresolved",
         )
     if len(matching) > 1:
@@ -608,7 +662,12 @@ class TheoremAuditReceipt:
     @property
     def is_sealed(self) -> bool:
         """Whether this receipt was genuinely minted by a theorem verifier in this process."""
-        return self._seal is _THEOREM_SEAL_TOKEN
+        if self._seal is not _THEOREM_SEAL_TOKEN:
+            return False
+        try:
+            return self.receipt_digest == self._compute_digest()
+        except Exception:
+            return False
 
     def _compute_digest(self, *, status_override: TheoremLinkStatus | None = None) -> str:
         st = self.status if status_override is None else status_override
@@ -792,12 +851,13 @@ def _register_lean_source(
             code="claim.invalid",
         ) from None
 
-    stmt = _find_lean_declaration_statement(source_text, decl)
-    if stmt is None:
+    found = _find_lean_declaration_statement(source_text, decl)
+    if found is None:
         raise ClaimError(
             f"declaration {decl!r} was not found in {os.fspath(file_path)!r}",
             code="claim.theorem_unresolved",
         )
+    resolved_fqn, stmt = found
 
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     statement_hash = hashlib.sha256(stmt.encode("utf-8")).hexdigest()
@@ -828,7 +888,7 @@ def _register_lean_source(
         source_kind=source_kind,
         repo_root_id=root_id,
         file_path=os.fspath(file_path),
-        declaration_name=decl,
+        declaration_name=resolved_fqn,
         statement_hash=statement_hash,
         toolchain_hash=toolchain_hash,
         manifest_hash=manifest_hash,
@@ -1137,6 +1197,23 @@ def promote_formal_claim(
             f"receipt must be TheoremAuditReceipt, got {type(receipt).__name__}",
             code="claim.theorem_unsealed",
         )
+    if receipt._seal is not _THEOREM_SEAL_TOKEN:
+        raise ClaimError(
+            "cannot promote an unsealed or deserialized TheoremAuditReceipt to Status.formal",
+            code="claim.theorem_unsealed",
+        )
+    try:
+        computed_digest = receipt._compute_digest()
+    except Exception:
+        raise ClaimError(
+            "TheoremAuditReceipt payload is corrupted (tampered receipt)",
+            code="claim.theorem_tampered",
+        ) from None
+    if receipt.receipt_digest != computed_digest:
+        raise ClaimError(
+            "TheoremAuditReceipt receipt_digest mismatch (tampered receipt)",
+            code="claim.theorem_tampered",
+        )
     if not receipt.is_sealed:
         raise ClaimError(
             "cannot promote an unsealed or deserialized TheoremAuditReceipt to Status.formal",
@@ -1160,11 +1237,6 @@ def promote_formal_claim(
         raise ClaimError(
             f"theorem receipt for {receipt.theorem_ref.declaration_name!r} has unsound axioms",
             code="claim.theorem_unsound_axioms",
-        )
-    if receipt.receipt_digest != receipt._compute_digest():
-        raise ClaimError(
-            "TheoremAuditReceipt receipt_digest mismatch (tampered receipt)",
-            code="claim.theorem_tampered",
         )
 
     evidence_entry: dict[str, Any] = {

@@ -561,6 +561,12 @@ def test_violation_7_guarantee_mismatch_and_invalid_inputs() -> None:
         )
     assert exc_dup.value.code == "claim.protocol_invalid"
 
+    # Empty transcript rejected
+    with pytest.raises(ClaimError) as exc_empty:
+        compile_and_verify_protocol(spec, [])
+    assert exc_empty.value.code == "claim.protocol_invalid"
+    assert "at least one step" in str(exc_empty.value)
+
     # Lone UTF-16 surrogate rejected
     with pytest.raises(ClaimError) as exc_surr:
         ProtocolStep("s1", ActorRole.author, "bad\ud800action")
@@ -610,6 +616,324 @@ def test_certificate_sealing_and_json_roundtrip() -> None:
     assert ProtocolSpec.from_json(spec.to_json()) == spec
     viol = ProtocolViolation("s1", "protocol.raw_gate_leak", "msg", InfoChannel.gate_raw)
     assert ProtocolViolation.from_json(viol.to_json()) == viol
+
+    # 6. Post-sealing object.__setattr__ mutation invalidates is_sealed
+    object.__setattr__(cert, "guarantee_summary", "mutated summary")
+    assert cert.is_sealed is False
+
+    failed_cert = compile_and_verify_protocol(
+        spec,
+        [
+            ProtocolStep(
+                step_id="bad_step",
+                actor=ActorRole.author,
+                action="read_raw",
+                reads=(InfoChannel.gate_raw,),
+                influences_future_proposal=True,
+            )
+        ],
+    )
+    assert failed_cert.is_sealed is True
+    assert failed_cert.passed is False
+    object.__setattr__(failed_cert, "passed", True)
+    assert failed_cert.is_sealed is False
+    object.__setattr__(failed_cert, "spec", "corrupted")
+    assert failed_cert.is_sealed is False
+
+
+def test_artifact_frozen_cannot_bypass_proposal_rules_and_enforces_monotonicity() -> None:
+    # 1. artifact_frozen=True + influences_future_proposal=True on gate_raw violates Rules 1, 3, 6
+    reuse_spec = ProtocolSpec(
+        protocol_kind=ProtocolKind.decision_only_reuse,
+        guarantee_type=GuaranteeType.bounded_risk,
+        null_hypothesis="risk_delta <= margin",
+        error_budget_alpha=0.05,
+        dependence_assumption="decision_only_martingale",
+        max_gate_decisions=2,
+    )
+    cert_author = compile_and_verify_protocol(
+        reuse_spec,
+        [
+            ProtocolStep(
+                step_id="frozen_author_leak",
+                actor=ActorRole.author,
+                action="inspect_gate_raw_while_claiming_frozen",
+                reads=(InfoChannel.gate_raw,),
+                artifact_frozen=True,
+                influences_future_proposal=True,
+            )
+        ],
+    )
+    assert cert_author.passed is False
+    codes = {v.code for v in cert_author.violations}
+    assert "protocol.raw_gate_leak" in codes
+    assert "protocol.decision_budget_or_channel_violation" in codes
+
+    cert_dash = compile_and_verify_protocol(
+        _valid_fresh_batches_spec(),
+        [
+            ProtocolStep(
+                step_id="frozen_dash_leak",
+                actor=ActorRole.dashboard,
+                action="dashboard_while_claiming_frozen",
+                reads=(InfoChannel.gate_raw,),
+                artifact_frozen=True,
+                influences_future_proposal=True,
+            )
+        ],
+    )
+    assert cert_dash.passed is False
+    dash_codes = {v.code for v in cert_dash.violations}
+    assert "protocol.raw_gate_leak" in dash_codes
+    assert "protocol.human_feedback_leak" in dash_codes
+
+    # 2. Freeze monotonicity: unfreezing or proposing after a frozen gate_raw read is rejected
+    cert_unfreeze = compile_and_verify_protocol(
+        reuse_spec,
+        [
+            ProtocolStep(
+                step_id="post_freeze_audit",
+                actor=ActorRole.author,
+                action="audit_raw_scores_frozen",
+                reads=(InfoChannel.gate_raw,),
+                artifact_frozen=True,
+                influences_future_proposal=False,
+            ),
+            ProtocolStep(
+                step_id="unfreeze_and_propose",
+                actor=ActorRole.author,
+                action="resume_editing",
+                reads=(InfoChannel.practice,),
+                artifact_frozen=False,
+                influences_future_proposal=True,
+            ),
+        ],
+    )
+    assert cert_unfreeze.passed is False
+    assert any(v.code == "protocol.raw_gate_leak" for v in cert_unfreeze.violations)
+
+    # 3. Freeze monotonicity after frozen holdout read (even if evaluator unfreezes)
+    cert_holdout_unfreeze = compile_and_verify_protocol(
+        _valid_fresh_batches_spec(),
+        [
+            ProtocolStep(
+                step_id="h_frozen",
+                actor=ActorRole.evaluator,
+                action="eval_holdout",
+                reads=(InfoChannel.holdout,),
+                artifact_frozen=True,
+                influences_future_proposal=False,
+            ),
+            ProtocolStep(
+                step_id="unfreeze_eval",
+                actor=ActorRole.evaluator,
+                action="unfreeze_state",
+                reads=(InfoChannel.practice,),
+                artifact_frozen=False,
+                influences_future_proposal=False,
+            ),
+        ],
+    )
+    assert cert_holdout_unfreeze.passed is False
+    assert any(v.code == "protocol.holdout_contamination" for v in cert_holdout_unfreeze.violations)
+
+
+def test_two_hop_calibration_taint_and_practice_calibration_rebundling() -> None:
+    spec = _valid_fresh_batches_spec()
+
+    # 1. 2-hop calibration reuse bypass (calibration -> gate_raw -> proposal -> calibration)
+    cert_two_hop = compile_and_verify_protocol(
+        spec,
+        [
+            ProtocolStep(
+                step_id="cal_copy",
+                actor=ActorRole.evaluator,
+                action="export_calib_summary",
+                reads=(InfoChannel.calibration,),
+                writes=(InfoChannel.gate_raw,),
+                panel_id="cal_panel_1",
+                item_digests=("cal_a", "cal_b"),
+                influences_future_proposal=False,
+            ),
+            ProtocolStep(
+                step_id="author_propose_from_hop",
+                actor=ActorRole.author,
+                action="tune_from_summary",
+                reads=(InfoChannel.gate_raw,),
+                panel_id="summary_panel",
+                item_digests=("sum_1",),
+                influences_future_proposal=True,
+            ),
+            ProtocolStep(
+                step_id="cal_reuse",
+                actor=ActorRole.evaluator,
+                action="conformal_recalibrate",
+                reads=(InfoChannel.calibration,),
+                panel_id="cal_panel_1",
+                item_digests=("cal_a", "cal_b"),
+            ),
+        ],
+    )
+    assert cert_two_hop.passed is False
+    assert any(v.code == "protocol.calibration_reuse" for v in cert_two_hop.violations)
+
+    # Also catches renamed panel with overlapping item after 2-hop calibration taint via practice
+    cert_two_hop_practice = compile_and_verify_protocol(
+        spec,
+        [
+            ProtocolStep(
+                step_id="cal_to_prac",
+                actor=ActorRole.evaluator,
+                action="copy_cal_to_practice",
+                reads=(InfoChannel.calibration,),
+                writes=(InfoChannel.practice,),
+                panel_id="cal_orig",
+                item_digests=("cal_x", "cal_y"),
+            ),
+            ProtocolStep(
+                step_id="author_reads_prac",
+                actor=ActorRole.author,
+                action="author_tune",
+                reads=(InfoChannel.practice,),
+                panel_id="prac_panel",
+                item_digests=("prac_1",),
+                influences_future_proposal=True,
+            ),
+            ProtocolStep(
+                step_id="cal_reuse_renamed",
+                actor=ActorRole.evaluator,
+                action="recalibrate_renamed",
+                reads=(InfoChannel.calibration,),
+                panel_id="cal_renamed_v2",
+                item_digests=("cal_x", "cal_z"),
+            ),
+        ],
+    )
+    assert cert_two_hop_practice.passed is False
+    assert any(v.code == "protocol.calibration_reuse" for v in cert_two_hop_practice.violations)
+
+    # 2. practice -> calibration item rebundling bypass ("shared" item moved to calibration)
+    cert_rebundle = compile_and_verify_protocol(
+        spec,
+        [
+            ProtocolStep(
+                step_id="prac_step",
+                actor=ActorRole.author,
+                action="author_practice",
+                reads=(InfoChannel.practice,),
+                panel_id="prac_v1",
+                item_digests=("shared", "p_only"),
+                influences_future_proposal=True,
+            ),
+            ProtocolStep(
+                step_id="cal_step",
+                actor=ActorRole.evaluator,
+                action="calibrate_on_rebundled",
+                reads=(InfoChannel.calibration,),
+                panel_id="cal_v1",
+                item_digests=("shared", "c_only"),
+            ),
+        ],
+    )
+    assert cert_rebundle.passed is False
+    assert any(v.code == "protocol.item_reuse_or_rebundle" for v in cert_rebundle.violations)
+
+
+def test_multihop_human_feedback_leak_and_batched_gate_decision_counter() -> None:
+    # 1. 3-hop dashboard -> calibration -> practice -> author human feedback leak
+    cert_3hop = compile_and_verify_protocol(
+        _valid_fresh_batches_spec(),
+        [
+            ProtocolStep(
+                step_id="h1_dash",
+                actor=ActorRole.dashboard,
+                action="dashboard_writes_calib",
+                reads=(InfoChannel.gate_raw,),
+                writes=(InfoChannel.calibration,),
+                influences_future_proposal=False,
+            ),
+            ProtocolStep(
+                step_id="h2_hop",
+                actor=ActorRole.evaluator,
+                action="relay_calib_to_practice",
+                reads=(InfoChannel.calibration,),
+                writes=(InfoChannel.practice,),
+                influences_future_proposal=False,
+            ),
+            ProtocolStep(
+                step_id="h3_author",
+                actor=ActorRole.author,
+                action="propose_from_practice",
+                reads=(InfoChannel.practice,),
+                influences_future_proposal=True,
+            ),
+        ],
+    )
+    assert cert_3hop.passed is False
+    assert any(v.code == "protocol.human_feedback_leak" for v in cert_3hop.violations)
+
+    # 2. Two batched gate decisions (e1, e2 then a1, a2) count as 2 (not 3!)
+    reuse_spec = ProtocolSpec(
+        protocol_kind=ProtocolKind.decision_only_reuse,
+        guarantee_type=GuaranteeType.bounded_risk,
+        null_hypothesis="risk_delta <= margin",
+        error_budget_alpha=0.05,
+        dependence_assumption="decision_only_martingale",
+        max_gate_decisions=2,
+    )
+    batched_steps = [
+        ProtocolStep(
+            step_id="e1",
+            actor=ActorRole.evaluator,
+            action="emit_decision_1",
+            reads=(InfoChannel.gate_raw,),
+            writes=(InfoChannel.gate_decision,),
+        ),
+        ProtocolStep(
+            step_id="e2",
+            actor=ActorRole.evaluator,
+            action="emit_decision_2",
+            reads=(InfoChannel.gate_raw,),
+            writes=(InfoChannel.gate_decision,),
+        ),
+        ProtocolStep(
+            step_id="a1",
+            actor=ActorRole.author,
+            action="consume_decision_1",
+            reads=(InfoChannel.gate_decision,),
+            influences_future_proposal=True,
+        ),
+        ProtocolStep(
+            step_id="a2",
+            actor=ActorRole.author,
+            action="consume_decision_2",
+            reads=(InfoChannel.gate_decision,),
+            influences_future_proposal=True,
+        ),
+    ]
+    cert_batch_ok = compile_and_verify_protocol(reuse_spec, batched_steps)
+    assert cert_batch_ok.passed is True
+    assert cert_batch_ok.violations == ()
+
+    # A 3rd unbacked read exceeds max_gate_decisions=2
+    cert_batch_over = compile_and_verify_protocol(
+        reuse_spec,
+        [
+            *batched_steps,
+            ProtocolStep(
+                step_id="a3",
+                actor=ActorRole.author,
+                action="extra_decision_read",
+                reads=(InfoChannel.gate_decision,),
+                influences_future_proposal=True,
+            ),
+        ],
+    )
+    assert cert_batch_over.passed is False
+    assert any(
+        v.code == "protocol.decision_budget_or_channel_violation"
+        for v in cert_batch_over.violations
+    )
 
 
 def test_thresholdout_budgeted_valid_and_practice_leak_violation() -> None:

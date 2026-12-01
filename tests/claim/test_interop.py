@@ -171,6 +171,33 @@ def test_dsse_pae_wrap_and_verify_roundtrip_and_tamper_rejection() -> None:
         verify_dsse_envelope(env, lambda _pae, _sig: 1)  # type: ignore[arg-type,return-value]
     assert exc_truthy.value.code == "claim.dsse_verification_failed"
 
+    # Single-signature verify_fn raising ValueError / RuntimeError -> dsse_verification_failed
+    for exc_cls in (ValueError, RuntimeError):
+
+        def _raising_verify(_pae: bytes, _sig: bytes, _cls: type[Exception] = exc_cls) -> bool:
+            raise _cls("cryptographic backend error")
+
+        with pytest.raises(ClaimError) as exc_raise:
+            verify_dsse_envelope(env, _raising_verify)
+        assert exc_raise.value.code == "claim.dsse_verification_failed"
+
+    # Multi-signature envelope where sig 0 raises and sig 1 verifies cleanly
+    multi_env = {
+        "payload": env["payload"],
+        "payloadType": env["payloadType"],
+        "signatures": [
+            {"keyid": "bad-key", "sig": base64.b64encode(b"bad-sig-bytes").decode("ascii")},
+            env["signatures"][0],
+        ],
+    }
+
+    def _multi_verify(pae_bytes: bytes, sig_bytes: bytes) -> bool:
+        if sig_bytes == b"bad-sig-bytes":
+            raise ValueError("malformed signature length")
+        return verify_fn(pae_bytes, sig_bytes)
+
+    assert verify_dsse_envelope(multi_env, _multi_verify) == stmt
+
 
 def test_export_cyclonedx_ml_bom_no_fabricated_licenses_and_deterministic() -> None:
     reg = CapabilityRegistry()
@@ -242,6 +269,16 @@ def test_export_cyclonedx_ml_bom_no_fabricated_licenses_and_deterministic() -> N
         )
     assert exc_lic.value.code == "claim.interop_license_forbidden"
 
+    # Non-string capability_states keys raise ClaimError("claim.invalid") instead of TypeError
+    with pytest.raises(ClaimError) as exc_cap_key:
+        export_cyclonedx_ml_bom(
+            "arah-router-v1",
+            "1.0.0",
+            SUBJ_SHA,
+            capability_states={1: "dev_validated", "a": "dev_validated"},  # type: ignore[dict-item]
+        )
+    assert exc_cap_key.value.code == "claim.invalid"
+
 
 def test_export_hf_model_card_strictly_guarded_by_report_guard() -> None:
     checked_claim = certify_claim_family(
@@ -302,14 +339,40 @@ def test_export_hf_model_card_strictly_guarded_by_report_guard() -> None:
         )
     assert exc_wsp.value.code == "claim.report_wsp12"
 
-    # YAML frontmatter injection via newline in model_name or tag rejected
-    with pytest.raises(ClaimError) as exc_inj:
-        export_hf_model_card(
-            "demo\ninjected: true",
-            guard,
-            "Dev accuracy: {{record:dev_eval.accuracy}}",
-        )
-    assert exc_inj.value.code == "claim.invalid"
+    # YAML frontmatter injection via newline or Unicode line breaks / C1 controls rejected
+    for bad_scalar in (
+        "demo\ninjected: true",
+        'foo"\u2028---\u2028license: apache-2.0',
+        'foo"\u2029---\u2029license: apache-2.0',
+        "foo\u0085license: mit",
+        "foo\x80bar",
+    ):
+        with pytest.raises(ClaimError) as exc_inj:
+            export_hf_model_card(
+                bad_scalar,
+                guard,
+                "Dev accuracy: {{record:dev_eval.accuracy}}",
+            )
+        assert exc_inj.value.code == "claim.invalid"
+
+        with pytest.raises(ClaimError) as exc_tag_inj:
+            export_hf_model_card(
+                "arah-demo-model",
+                guard,
+                "Dev accuracy: {{record:dev_eval.accuracy}}",
+                tags=(bad_scalar,),
+            )
+        assert exc_tag_inj.value.code == "claim.invalid"
+
+    # Non-ASCII printable model names are emitted as ASCII-escaped YAML scalars
+    unicode_card = export_hf_model_card(
+        "arah-\u03b1-model",
+        guard,
+        "Dev accuracy: {{record:dev_eval.accuracy}}",
+    )
+    frontmatter = unicode_card.split("---\n", 2)[1]
+    assert frontmatter.isascii()
+    assert r'model_name: "arah-\u03b1-model"' in frontmatter
 
 
 def test_export_claim_graph_links_all_entities_and_is_order_independent(tmp_path: Path) -> None:
@@ -385,6 +448,17 @@ def test_export_claim_graph_links_all_entities_and_is_order_independent(tmp_path
         "depends_on_assumption",
     }
     json.dumps(graph1, allow_nan=False)
+
+    # Unhashable / non-string claim_ids elements raise ClaimError("claim.invalid") cleanly
+    for kwargs in (
+        {"artifacts": [{"name": "a", "claim_ids": [{"nested": 1}]}]},
+        {"controls": [{"name": "c", "claim_ids": [{"nested": 1}]}]},
+        {"theorems": [{"declaration_name": "t", "claim_ids": [{"nested": 1}]}]},
+        {"assumptions": [{"name": "as", "claim_ids": [{"nested": 1}]}]},
+    ):
+        with pytest.raises(ClaimError) as exc_cid:
+            export_claim_graph([art_claim], **kwargs)  # type: ignore[arg-type]
+        assert exc_cid.value.code == "claim.invalid"
 
 
 def test_interop_strict_json_guards_cycles_huge_ints_and_off_posix() -> None:

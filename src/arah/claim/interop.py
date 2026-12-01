@@ -58,7 +58,7 @@ CYCLONEDX_SPEC_VERSION: str = "1.7"
 ARAH_CLAIM_GRAPH_SCHEMA: str = "arah-claim-graph-v1"
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _DSSE_ENVELOPE_KEYS = frozenset({"payload", "payloadType", "signatures"})
 _DSSE_SIG_KEYS = frozenset({"keyid", "sig"})
 _FORBIDDEN_LICENSE_KEYS = frozenset({"license", "licenses", "spdx", "spdx_id", "license_id"})
@@ -432,7 +432,10 @@ def verify_dsse_envelope(
                 f"DSSE signatures[{idx}].sig decoded to empty bytes",
                 code="claim.dsse_invalid",
             )
-        ok = verify_fn(pae, sig_bytes)
+        try:
+            ok = verify_fn(pae, sig_bytes)
+        except Exception:
+            ok = False
         if ok is True:
             verified_any = True
 
@@ -554,13 +557,16 @@ def export_cyclonedx_ml_bom(
                 cap_entry = capability_states.entries[cap_name]
                 cap_pairs.append((cap_name, cap_entry.state.value))
         elif isinstance(capability_states, Mapping):
-            for cap_name in sorted(capability_states):
-                cn = _req_str(cap_name, "capability_states key")
+            validated_caps: list[tuple[str, str]] = []
+            for raw_name, raw_val in capability_states.items():
+                cn = _req_str(raw_name, "capability_states key")
                 cv = _coerce_cap_state_value(
-                    capability_states[cap_name],
+                    raw_val,
                     f"capability_states[{cn!r}]",
                 )
-                cap_pairs.append((cn, cv))
+                validated_caps.append((cn, cv))
+            validated_caps.sort(key=lambda pair: pair[0])
+            cap_pairs.extend(validated_caps)
         else:
             raise ClaimError(
                 f"capability_states must be a mapping, CapabilityRegistry, or None, "
@@ -613,7 +619,7 @@ def _req_yaml_scalar_str(value: object, what: str) -> str:
     s = _req_str(value, what)
     if _CONTROL_CHAR_RE.search(s) is not None:
         raise ClaimError(
-            f"{what} must not contain ASCII control characters or newlines",
+            f"{what} must not contain control characters or line breaks",
             code="claim.invalid",
         )
     return s
@@ -655,15 +661,15 @@ def export_hf_model_card(
 
     frontmatter_lines: list[str] = [
         "---",
-        f"model_name: {json.dumps(m_name, ensure_ascii=False)}",
+        f"model_name: {json.dumps(m_name, ensure_ascii=True)}",
         "tags:",
-        *(f"  - {json.dumps(t, ensure_ascii=False)}" for t in clean_tags),
-        f"arah_report_digest: {json.dumps(rendered.report_digest, ensure_ascii=False)}",
+        *(f"  - {json.dumps(t, ensure_ascii=True)}" for t in clean_tags),
+        f"arah_report_digest: {json.dumps(rendered.report_digest, ensure_ascii=True)}",
     ]
     if rendered.cited_record_ids:
         frontmatter_lines.append("arah_cited_records:")
         for rid in rendered.cited_record_ids:
-            frontmatter_lines.append(f"  - {json.dumps(rid, ensure_ascii=False)}")
+            frontmatter_lines.append(f"  - {json.dumps(rid, ensure_ascii=True)}")
     if rendered.wsp12 is not None:
         frontmatter_lines.append(
             f"arah_wsp12_passed: {'true' if rendered.wsp12.passed else 'false'}"
@@ -675,6 +681,21 @@ def export_hf_model_card(
 
 
 # --------------------------------------------------------------------------- Claim Graph (v1)
+
+
+def _extract_claim_ids(mapping: Mapping[str, Any], what: str) -> set[str]:
+    raw = mapping.get("claim_ids")
+    if raw is None:
+        return set()
+    if not isinstance(raw, list):
+        raise ClaimError(
+            f"{what}.claim_ids must be a list of non-empty strings",
+            code="claim.invalid",
+        )
+    out: set[str] = set()
+    for i, item in enumerate(raw):
+        out.add(_req_str(item, f"{what}.claim_ids[{i}]"))
+    return out
 
 
 def _node_entry(node_type: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -829,11 +850,7 @@ def export_claim_graph(
         for k in ("digest", "artifact_digest", "sha256"):
             if isinstance(clean_art.get(k), str):
                 art_keys.add(clean_art[k])
-        explicit_cids = (
-            set(clean_art.get("claim_ids", ()))
-            if isinstance(clean_art.get("claim_ids"), list)
-            else set()
-        )
+        explicit_cids = _extract_claim_ids(clean_art, f"artifacts[{idx}]")
         for cl_node_id, cid, cl_art_digs, _, _, _ in claim_records:
             if (cl_art_digs & art_keys) or (cid is not None and cid in explicit_cids):
                 edge_set.add((cl_node_id, "supported_by_artifact", node["id"]))
@@ -852,11 +869,7 @@ def export_claim_graph(
         for k in ("name", "control_id", "receipt_digest", "digest"):
             if isinstance(clean_ctrl.get(k), str):
                 ctrl_match_keys.add(clean_ctrl[k])
-        explicit_cids = (
-            set(clean_ctrl.get("claim_ids", ()))
-            if isinstance(clean_ctrl.get("claim_ids"), list)
-            else set()
-        )
+        explicit_cids = _extract_claim_ids(clean_ctrl, f"controls[{idx}]")
         for cl_node_id, cid, _, cl_ctrl_keys, _, _ in claim_records:
             if (cl_ctrl_keys & ctrl_match_keys) or (cid is not None and cid in explicit_cids):
                 edge_set.add((cl_node_id, "verified_by_control", node["id"]))
@@ -885,11 +898,7 @@ def export_claim_graph(
                 thm_match_keys.add(nested_ref["declaration_name"])
             if isinstance(nested_ref.get("file_sha256"), str):
                 thm_match_keys.add(nested_ref["file_sha256"])
-        explicit_cids = (
-            set(clean_thm.get("claim_ids", ()))
-            if isinstance(clean_thm.get("claim_ids"), list)
-            else set()
-        )
+        explicit_cids = _extract_claim_ids(clean_thm, f"theorems[{idx}]")
         for cl_node_id, cid, _, _, cl_thm_keys, _ in claim_records:
             if (cl_thm_keys & thm_match_keys) or (cid is not None and cid in explicit_cids):
                 edge_set.add((cl_node_id, "proved_by_theorem", node["id"]))
@@ -919,11 +928,7 @@ def export_claim_graph(
             if isinstance(clean_assump.get("evidence_digests"), list)
             else set()
         )
-        explicit_cids = (
-            set(clean_assump.get("claim_ids", ()))
-            if isinstance(clean_assump.get("claim_ids"), list)
-            else set()
-        )
+        explicit_cids = _extract_claim_ids(clean_assump, f"assumptions[{idx}]")
         for cl_node_id, cid, cl_art_digs, _, _, cl_assump_keys in claim_records:
             if (
                 (cl_assump_keys & assump_match_keys)

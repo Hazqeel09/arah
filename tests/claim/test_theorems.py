@@ -77,9 +77,9 @@ def test_lean_check_registered_real_declarations_and_hashes(tmp_path: Path) -> N
     assert ref.manifest_hash == hashlib.sha256(manifest.read_bytes()).hexdigest()
     assert len(ref.statement_hash) == 64
 
-    # Lemma and def also resolve, including unqualified local name
+    # Lemma and def also resolve, including unqualified local name (resolved to canonical FQN)
     ref_lemma = LeanTheoremAdapter.check_registered(lean_file, "helper_lemma")
-    assert ref_lemma.declaration_name == "helper_lemma"
+    assert ref_lemma.declaration_name == "Formal.Stats.helper_lemma"
     ref_def = LeanTheoremAdapter.check_registered(lean_file, "Formal.Stats.spectral_ceiling")
     assert ref_def.declaration_name == "Formal.Stats.spectral_ceiling"
 
@@ -374,11 +374,122 @@ def test_receipt_sealing_forbids_direct_construction_replace_and_from_json_promo
     with pytest.raises(ClaimError):
         promote_formal_claim("Lone surrogate \ud800", Exactness.exact, receipt)
 
-    # 6. Post-sealing digest tampering via object.__setattr__ is caught by promote_formal_claim
+    # 6. Post-sealing digest tampering via object.__setattr__ is caught by is_sealed and promote
     object.__setattr__(receipt, "kernel_command", "mutated command")
+    assert receipt.is_sealed is False
     with pytest.raises(ClaimError) as exc_mutated:
         promote_formal_claim("Tampered receipt", Exactness.exact, receipt)
     assert exc_mutated.value.code == "claim.theorem_tampered"
+
+    # Corrupting a field type also fails closed in is_sealed without raising
+    object.__setattr__(receipt, "theorem_ref", "corrupted")
+    assert receipt.is_sealed is False
+
+
+def test_exact_fqn_matching_blocks_namespace_spoofing(tmp_path: Path) -> None:
+    lean_file = tmp_path / "SpoofTest.lean"
+    lean_file.write_text(
+        """theorem real_claim : True := sorry
+
+namespace Formal.Stats
+theorem helper_lemma : True := trivial
+end Formal.Stats
+
+namespace EvilOtherNamespace
+theorem real_claim : True := trivial
+end EvilOtherNamespace
+""",
+        encoding="utf-8",
+    )
+
+    # Top-level real_claim resolves with exact FQN 'real_claim' (no namespace prefix).
+    ref_top = LeanTheoremAdapter.check_registered(lean_file, "real_claim")
+    assert ref_top.declaration_name == "real_claim"
+
+    # Spoofing top-level sorry theorem with EvilOtherNamespace.real_claim MUST be rejected.
+    with pytest.raises(ClaimError) as exc_spoof:
+        LeanTheoremAdapter.verify_audit_output(
+            ref_top,
+            build_exit_code=0,
+            axioms_output="'EvilOtherNamespace.real_claim' does not depend on any axioms",
+            current_file_sha256=ref_top.file_sha256,
+        )
+    assert exc_spoof.value.code == "claim.theorem_unresolved"
+
+    # Unqualified local helper_lemma resolves to exact FQN 'Formal.Stats.helper_lemma'.
+    ref_ns = LeanTheoremAdapter.check_registered(lean_file, "helper_lemma")
+    assert ref_ns.declaration_name == "Formal.Stats.helper_lemma"
+
+    # Exact FQN output verifies cleanly.
+    receipt = LeanTheoremAdapter.verify_audit_output(
+        ref_ns,
+        build_exit_code=0,
+        axioms_output="'Formal.Stats.helper_lemma' does not depend on any axioms",
+        current_file_sha256=ref_ns.file_sha256,
+    )
+    assert receipt.is_sealed is True
+    assert receipt.status is TheoremLinkStatus.audited
+
+    # Different namespace suffix spoof is rejected.
+    for spoofed in (
+        "'Evil.helper_lemma' does not depend on any axioms",
+        "'Outer.Formal.Stats.helper_lemma' does not depend on any axioms",
+        "'helper_lemma' does not depend on any axioms",
+    ):
+        with pytest.raises(ClaimError) as exc_ns_spoof:
+            LeanTheoremAdapter.verify_audit_output(
+                ref_ns,
+                build_exit_code=0,
+                axioms_output=spoofed,
+                current_file_sha256=ref_ns.file_sha256,
+            )
+        assert exc_ns_spoof.value.code == "claim.theorem_unresolved"
+
+    # Ambiguous unqualified local declaration across two namespaces is rejected.
+    ambig_file = tmp_path / "Ambig.lean"
+    ambig_file.write_text(
+        """namespace A
+theorem dup_thm : True := trivial
+end A
+namespace B
+theorem dup_thm : True := trivial
+end B
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ClaimError) as exc_ambig:
+        LeanTheoremAdapter.check_registered(ambig_file, "dup_thm")
+    assert exc_ambig.value.code == "claim.theorem_unresolved"
+
+
+def test_lean_parser_unicode_universe_poly_char_literals_and_escaped_newlines(
+    tmp_path: Path,
+) -> None:
+    lean_file = tmp_path / "UnicodeAndChars.lean"
+    lean_file.write_text(
+        "def quoteChar : Char := '\"'\n"
+        "def escQuoteChar : Char := '\\''\n"
+        'def multilineStr : String := "line1\\\n'
+        'line2"\n'
+        "\n"
+        "theorem \u03b1_bound (x : Nat) : x = x := rfl\n"
+        "theorem norm\u2082_bound (x : Nat) : x = x := rfl\n"
+        "theorem bound' (x : Nat) : x = x := rfl\n"
+        "theorem poly_id.{u} (\u03b1 : Type u) (a : \u03b1) : a = a := rfl\n",
+        encoding="utf-8",
+    )
+
+    for decl_name in ("\u03b1_bound", "norm\u2082_bound", "bound'", "poly_id"):
+        ref = LeanTheoremAdapter.check_registered(lean_file, decl_name)
+        assert ref.declaration_name == decl_name
+        receipt = LeanTheoremAdapter.verify_audit_output(
+            ref,
+            build_exit_code=0,
+            axioms_output=f"'{decl_name}' does not depend on any axioms",
+            current_file_sha256=ref.file_sha256,
+        )
+        assert receipt.is_sealed is True
+        assert receipt.status is TheoremLinkStatus.audited
 
 
 def test_torchlean_rejects_unsound_axioms_and_detects_staleness(tmp_path: Path) -> None:
