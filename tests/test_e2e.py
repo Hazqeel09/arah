@@ -156,6 +156,7 @@ def test_public_api_surface() -> None:
             "AuditReport",
             "AuthoringRun",
             "Basis",
+            "BenchError",
             "BufferDecl",
             "CapabilityRegistry",
             "Claim",
@@ -168,12 +169,14 @@ def test_public_api_surface() -> None:
             "Manifest",
             "Module",
             "Overlay",
+            "PreRegisteredScorecard",
             "Recipe",
             "Region",
             "ReportGuard",
             "RunLimits",
             "Status",
             "Store",
+            "TargetError",
             "Transaction",
             "VerifyReport",
             "WeightDecl",
@@ -183,15 +186,19 @@ def test_public_api_surface() -> None:
             "approximate",
             "audit",
             "author",
+            "bench",
             "bisect_regression",
             "buffer",
             "cap",
             "cast",
+            "certify_standalone_subprocess",
             "certify_training_free",
             "check_contract",
             "checkout",
             "claim",
             "compare_arms",
+            "compare_donors",
+            "compose_patches",
             "compress",
             "diagnose_capacity",
             "digest",
@@ -205,18 +212,26 @@ def test_public_api_surface() -> None:
             "exact",
             "exact_rational_ridge_fit",
             "fb",
+            "ground_donors",
             "load",
             "locate_causal_regions",
+            "minimum_live_buffer_schedule",
             "null_space_fit",
+            "plan_step_aware_precision",
             "preview_edit",
+            "profile_model_on_target",
             "recipe",
             "records",
             "revert",
             "ridge_fit",
             "run",
+            "run_benchmark_suite",
             "save",
             "speculative",
+            "stream_layers",
+            "stream_moe_block",
             "switch",
+            "tgt",
             "trace_reach",
             "track",
             "ulp_stability_spectrum",
@@ -251,12 +266,20 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "or m == 'arah.fb' or m.startswith('arah.fb.') "
         "or m == 'arah.cap' or m.startswith('arah.cap.') "
         "or m == 'arah.run' or m.startswith('arah.run.') "
+        "or m == 'arah.bench' or m.startswith('arah.bench.') "
+        "or m == 'arah.tgt' or m.startswith('arah.tgt.') "
         "or m in ('arah.donor.handle', 'arah.donor.convert', 'arah.donor.inspect', "
+        "'arah.donor.stream', 'arah.donor.dissect', 'arah.donor.select', "
+        "'arah.donor.transplant', 'arah.donor.growth', 'arah.donor.merge', "
         "'arah.compress.artifact', 'arah.compress.certificate', 'arah.compress.plan', "
         "'arah.compress.runtime', 'arah.compress.pareto', "
         "'arah.meter', 'arah.reach', 'arah.training_free')]\n"
         "assert not bad, bad\n"
         "for name in ('Store', 'edit', 'donor', 'compress', 'eval', 'claim', 'fb', 'cap', 'run', "
+        "'bench', 'tgt', 'BenchError', 'TargetError', 'stream_layers', 'stream_moe_block', "
+        "'ground_donors', 'compare_donors', 'certify_standalone_subprocess', "
+        "'profile_model_on_target', 'minimum_live_buffer_schedule', 'plan_step_aware_precision', "
+        "'compose_patches', 'PreRegisteredScorecard', 'run_benchmark_suite', "
         "'check_contract', 'verify_contract_claim', 'HoldoutGuard', 'compare_arms', "
         "'CapabilityRegistry', 'ReportGuard', 'with_budget', 'trace_reach', "
         "'certify_training_free', 'ridge_fit', 'null_space_fit', 'exact_rational_ridge_fit', "
