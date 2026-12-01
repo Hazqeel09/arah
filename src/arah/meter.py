@@ -146,6 +146,14 @@ def _is_store(target: object) -> TypeGuard[Store]:
     return isinstance(store_cls, type) and isinstance(target, store_cls)
 
 
+def _check_store_reflog_fields(author: object, message: object) -> tuple[str, str]:
+    """Validate store reflog ``author`` and ``message`` up front without eagerly importing
+    ``arah.store`` (only called when the target is already a :class:`~arah.Store`)."""
+    from arah.store.repo import AUTHOR_MAX, MESSAGE_MAX, _field
+
+    return _field(author, "author", AUTHOR_MAX), _field(message, "message", MESSAGE_MAX)
+
+
 # --- forward budgets ---------------------------------------------------------------------
 
 
@@ -1742,6 +1750,18 @@ class ExposureLedger:
         or after a load's anchor blocks ``held-out`` (see :meth:`label`) unless the load's
         ``latest=`` head lies after the repair.
         """
+        if _is_store(path):
+            raise RoleError(
+                "ExposureLedger.repair only applies to file-backed JSONL ledgers; "
+                "store-backed exposure logs are atomic and verified by store.fsck()",
+                code="role.repair",
+                hint="run store.fsck() to verify a store-backed exposure log",
+            )
+        if not isinstance(path, str | os.PathLike) or not isinstance(os.fspath(path), str):
+            raise RoleError(
+                f"ExposureLedger.repair expects a text file path, got {type(path).__name__}",
+                code="role.invalid",
+            )
         p = _real(path)
         with _flock(p):
             try:
@@ -1904,8 +1924,9 @@ class ExposureLedger:
 
     def _adopt(self, merged: ExposureLedger) -> None:
         """Take over ``merged``'s history (the store's log plus this ledger's rebased events).
-        Provenance, canonicalizer and anchors stay this ledger's own; file bases are dropped
-        (the event order changed, so a file this ledger synced no longer matches it)."""
+        Provenance, canonicalizer and anchors stay this ledger's own; file and store bases
+        are dropped (the event order changed, so any other file or store this ledger synced
+        no longer matches it)."""
         self._panels = merged._panels
         self._registered_at = merged._registered_at
         self._first_query = merged._first_query
@@ -1922,6 +1943,7 @@ class ExposureLedger:
         self._anchor_events = None if self._anchor is None else self._head_index(self._anchor)
         self._latest_events = None if self._latest is None else self._head_index(self._latest)
         self._bases.clear()
+        self._store_bases.clear()
 
     def _save_store(self, store: Store, *, author: str, message: str) -> str:
         """Append this ledger's unsaved events to ``store`` as one ``arah-exposure-v1``
@@ -1930,6 +1952,7 @@ class ExposureLedger:
         on it (:meth:`_rebase`) and try again, at most :data:`_MAX_STORE_CAS_RETRIES` times."""
         from arah.store.objects import ExposureObject
 
+        author, message = _check_store_reflog_fields(author, message)
         key = store._key
         base = self._store_bases.get(key)
         seen, synced = (None, 0) if base is None else base
@@ -1946,6 +1969,16 @@ class ExposureLedger:
             if current == seen and (base is not None or current is None):
                 parent, batch = seen, events
             else:
+                if base is None and (
+                    self._provenance != "session" or self._bases or self._store_bases
+                ):
+                    raise StoreConflictError(
+                        "this ledger already synced with another store or file and cannot be "
+                        "merged into a non-empty store it has no sync base for; saving could "
+                        "duplicate events, so nothing was saved",
+                        path="refs/arah/exposure",
+                        hint="load a fresh ledger from this store and record new events there",
+                    )
                 merged = type(self)._load_store(
                     store, canonicalize=self._canonicalize, digest=None, latest=None
                 )
@@ -1966,7 +1999,7 @@ class ExposureLedger:
                 batch = [_decode_event(json.loads(enc)) for enc in merged._encs[merged_n:]]
                 if not batch and parent is not None:
                     self._adopt(merged)  # the other writer already recorded all of it
-                    self._store_bases = {key: (parent, len(self._encs))}
+                    self._store_bases[key] = (parent, len(self._encs))
                     return self._head
             obj = ExposureObject(parent=parent, entries=batch, canonicalize=self._spec())
             oid = store.put_exposure(obj)
@@ -1976,7 +2009,7 @@ class ExposureLedger:
                 continue
             if merged is not None:
                 self._adopt(merged)
-            self._store_bases = {key: (oid, len(self._encs))}
+            self._store_bases[key] = (oid, len(self._encs))
             return self._head
         raise StoreConflictError(
             f"refs/arah/exposure kept moving under {_MAX_STORE_CAS_RETRIES} retries; nothing "
@@ -2039,6 +2072,7 @@ class ExposureLedger:
         :meth:`load` it, yield the ledger, and save it when the block exits normally
         (nothing is saved on an exception)."""
         if _is_store(path):
+            author, message = _check_store_reflog_fields(author, message)
             with path.locked():
                 led = cls._load_store(path, canonicalize=canonicalize, digest=digest, latest=latest)
                 yield led

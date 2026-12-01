@@ -1477,12 +1477,16 @@ class Store:
         self._clear_leftovers(_LOGS, segs, _orphan_reflog)
 
     def _clear_leftovers(
-        self, base: tuple[str, ...], segs: list[str], removable: Callable[[int, str], bool]
+        self,
+        base: tuple[str, ...],
+        segs: list[str],
+        removable: Callable[[int, str], bool],
+        *,
+        target: str = "new branch",
     ) -> None:
-        """Remove crash leftovers on the path of branch ``segs`` under ``base``: a
-        ``removable`` file at a prefix or at the name, and the subtree at the name when it
-        holds only ``removable`` files and directories. Anything else raises
-        ``store.layout``."""
+        """Remove crash leftovers on the path of ``segs`` under ``base``: a ``removable``
+        file at a prefix or at the name, and the subtree at the name when it holds only
+        ``removable`` files and directories. Anything else raises ``store.layout``."""
         with self._at(base, create=False) as fds:
             if fds is None:
                 raise _corrupt(f"{STORE_DIR}/{'/'.join(base)} is missing")
@@ -1500,7 +1504,7 @@ class Store:
                         return
                     if stat.S_ISDIR(mode):
                         if i == len(segs) - 1:
-                            _remove_tree(dfd, seg, where, removable)
+                            _remove_tree(dfd, seg, where, removable, target=target)
                             return
                         sub = _open_dir(dfd, seg, where, create=False)
                         if sub is None:
@@ -1510,7 +1514,7 @@ class Store:
                         continue
                     if stat.S_ISLNK(mode):
                         raise _corrupt(f"{where} is a symlink; arah never follows one")
-                    raise _layout(f"{where} is in the way of the new branch", where)
+                    raise _layout(f"{where} is in the way of the {target}", where)
             finally:
                 for fd in opened:
                     os.close(fd)
@@ -1942,7 +1946,12 @@ class Store:
                 )
             if current is None:
                 # a reflog a crash left without its ref (never anything else) is removed
-                self._clear_leftovers(_LOGS[:-1], list(_EXPOSURE_SEGS), _orphan_reflog)
+                self._clear_leftovers(
+                    _LOGS[:-1],
+                    list(_EXPOSURE_SEGS),
+                    _orphan_reflog,
+                    target="exposure reflog",
+                )
             self._move_ref(
                 (_EXPOSURE_LOG_PARTS, _EXPOSURE_REF_NAME),
                 (_EXPOSURE_REF_PARTS, _EXPOSURE_REF_NAME),
@@ -2238,7 +2247,14 @@ def _prune(fds: list[int], parts: Sequence[str], keep: int) -> None:
         _fsync_dir(fds[i])
 
 
-def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[int, str], bool]) -> None:
+def _remove_tree(
+    dfd: int,
+    name: str,
+    where: str,
+    removable: Callable[[int, str], bool],
+    *,
+    target: str = "new branch",
+) -> None:
     """Remove directory ``name`` in ``dfd`` with its subdirectories and ``removable`` files;
     any other entry raises ``store.layout`` (a symlink: corruption)."""
     sub = _open_dir(dfd, name, where, create=False)
@@ -2255,11 +2271,11 @@ def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[int, str]
             if is_link:
                 raise _corrupt(f"{w} is a symlink; arah never follows one")
             if is_dir:
-                _remove_tree(sub, ename, w, removable)
+                _remove_tree(sub, ename, w, removable, target=target)
             elif is_file and removable(sub, ename):
                 _unlink(ename, sub)
             else:
-                raise _layout(f"{w} is in the way of the new branch", w)
+                raise _layout(f"{w} is in the way of the {target}", w)
         _fsync_dir(sub)
     finally:
         os.close(sub)

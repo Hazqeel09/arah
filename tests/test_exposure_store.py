@@ -1077,3 +1077,211 @@ def test_update_exposure_ref_checks_canonicalizer_and_clears_orphan_reflog(
         assert ei.value.code == "store.invalid"
         assert store.exposure_head() == root_oid
         assert fsck(store).ok
+
+
+def _json_object_files(store: Store) -> list[Path]:
+    root = store.root / "objects" / "json"
+    if not root.exists():
+        return []
+    return [p for p in root.rglob("*") if p.is_file()]
+
+
+def test_store_multi_store_save_preserves_bases_and_counts(tmp_path: Path) -> None:
+    """Alternating save(s1)/save(s2) preserves sync bases, exact counts, and label validity."""
+    ids = _items("a", "b")
+    sel = DatasetRef.of("sel", "selection", ids)
+    ev_ids = _items("e1")
+    ev = DatasetRef.of("ev", "evaluation", ev_ids)
+
+    # PoC 1: repeated alternating saves across two stores never duplicate queries or objects
+    with _new_store(tmp_path, "s1") as s1, _new_store(tmp_path, "s2") as s2:
+        led = ExposureLedger()
+        led.register(sel, ids)
+        led.query(sel, "q1", 2)
+
+        h1 = led.save(s1)
+        h2 = led.save(s2)
+        h3 = led.save(s1)
+        h4 = led.save(s2)
+        assert h1 == h2 == h3 == h4 == led.head
+        assert led.counts(sel) == {"q1": 1}
+        assert ExposureLedger.load(s1).counts(sel) == {"q1": 1}
+        assert ExposureLedger.load(s2).counts(sel) == {"q1": 1}
+        assert len(_json_object_files(s1)) == 1
+        assert len(_json_object_files(s2)) == 1
+        assert len(s1.exposure_reflog()) == 1
+        assert len(s2.exposure_reflog()) == 1
+
+        # A subsequent delta appends cleanly to both stores without duplicating q1
+        led.query(sel, "q2", 2)
+        led.save(s1)
+        led.save(s2)
+        led.save(s1)
+        assert ExposureLedger.load(s1).counts(sel) == {"q1": 1, "q2": 1}
+        assert ExposureLedger.load(s2).counts(sel) == {"q1": 1, "q2": 1}
+        assert len(_json_object_files(s1)) == 2
+        assert len(_json_object_files(s2)) == 2
+        assert fsck(s1).ok
+        assert fsck(s2).ok
+
+    # PoC 2: label followed by unsealed query alternating across two stores has no false exposure
+    with _new_store(tmp_path, "s3") as s3, _new_store(tmp_path, "s4") as s4:
+        led2 = ExposureLedger()
+        led2.register(ev, ev_ids)
+        led2.label(ev)
+        led2.query(ev, "post_q", 1, unseal="audit")
+
+        led2.save(s3)
+        led2.save(s4)
+        led2.save(s3)
+
+        for store in (s3, s4):
+            loaded = ExposureLedger.load(store)
+            assert loaded.counts(ev) == {"post_q": 1}
+            labs = loaded.labels(ev)
+            assert len(labs) == 1
+            assert labs[0].retracted is True
+            assert labs[0].retracted_by == ("post_q",)
+            assert len(_json_object_files(store)) == 1
+            assert fsck(store).ok
+
+
+def test_store_divergent_rebase_refuses_duplicate_save_to_other_store(tmp_path: Path) -> None:
+    """After rebasing onto a diverged store, saving back to a previously synced store (or any
+    unrelated non-empty store) is refused instead of duplicating already-persisted events."""
+    ids = _items("a")
+    sel = DatasetRef.of("sel", "selection", ids)
+
+    with (
+        _new_store(tmp_path, "s1") as s1,
+        _new_store(tmp_path, "s2") as s2,
+        _new_store(tmp_path, "s3") as s3,
+    ):
+        led = ExposureLedger()
+        led.register(sel, ids)
+        led.query(sel, "d1", 1)
+        led.save(s1)
+        led.save(s2)
+
+        # Concurrent writer diverges s2
+        w2 = ExposureLedger.load(s2)
+        w2.query(sel, "concurrent_s2", 1)
+        w2.save(s2)
+
+        # led rebases onto s2; _adopt drops s1's sync base
+        led.query(sel, "d2", 1)
+        led.save(s2)
+        assert ExposureLedger.load(s2).counts(sel) == {"concurrent_s2": 1, "d1": 1, "d2": 1}
+
+        # Saving led back to s1 must refuse rather than replaying d1 a second time
+        s1_tip_before = s1.exposure_head()
+        with pytest.raises(StoreConflictError, match="already synced"):
+            led.save(s1)
+        assert s1.exposure_head() == s1_tip_before
+        assert ExposureLedger.load(s1).counts(sel) == {"d1": 1}
+        assert fsck(s1).ok
+
+        # Saving a ledger already synced with s2 into an unrelated non-empty s3 also refuses
+        other = ExposureLedger()
+        other.register(sel, ids)
+        other.query(sel, "s3_only", 1)
+        other.save(s3)
+        s3_tip_before = s3.exposure_head()
+        with pytest.raises(StoreConflictError, match="already synced"):
+            led.save(s3)
+        assert s3.exposure_head() == s3_tip_before
+        assert ExposureLedger.load(s3).counts(sel) == {"s3_only": 1}
+        assert fsck(s3).ok
+
+
+def test_store_save_and_locked_validate_author_message_upfront(tmp_path: Path) -> None:
+    """Invalid author/message fails before writing any object or running the locked() body."""
+    ids = _items("a")
+    sel = DatasetRef.of("sel", "selection", ids)
+
+    with _new_store(tmp_path) as store:
+        led = ExposureLedger()
+        led.register(sel, ids)
+        led.query(sel, "q1", 1)
+
+        for kwargs in (
+            {"author": ""},
+            {"message": ""},
+            {"author": "a" * 2000},
+            {"message": "m" * 5000},
+        ):
+            with pytest.raises(StoreError) as ei:
+                led.save(store, **kwargs)
+            assert ei.value.code == "store.invalid"
+            assert _json_object_files(store) == []
+            assert store.exposure_head() is None
+
+        ran = False
+        with (
+            pytest.raises(StoreError) as ei_locked_author,
+            ExposureLedger.locked(store, author="") as _,
+        ):
+            ran = True
+        assert ei_locked_author.value.code == "store.invalid"
+        assert ran is False
+        assert _json_object_files(store) == []
+
+        with (
+            pytest.raises(StoreError) as ei_locked_msg,
+            ExposureLedger.locked(store, message="") as _,
+        ):
+            ran = True
+        assert ei_locked_msg.value.code == "store.invalid"
+        assert ran is False
+        assert _json_object_files(store) == []
+
+        # Valid save persists 1 object; subsequent no-op save still validates author/message
+        led.save(store)
+        assert len(_json_object_files(store)) == 1
+        with pytest.raises(StoreError) as ei_noop:
+            led.save(store, author="")
+        assert ei_noop.value.code == "store.invalid"
+        assert len(_json_object_files(store)) == 1
+        assert fsck(store).ok
+
+
+def test_repair_rejects_store_and_non_path_inputs(tmp_path: Path) -> None:
+    """ExposureLedger.repair refuses Store (role.repair) and non-path inputs (role.invalid)."""
+
+    class _BytesPath:
+        def __fspath__(self) -> bytes:
+            return b"ledger.jsonl"
+
+    with _new_store(tmp_path) as store:
+        with pytest.raises(RoleError, match="fsck") as ei_store:
+            ExposureLedger.repair(store)  # type: ignore[arg-type]
+        assert ei_store.value.code == "role.repair"
+
+    for bad in (123, b"ledger.jsonl", _BytesPath()):
+        with pytest.raises(RoleError) as ei_bad:
+            ExposureLedger.repair(bad)  # type: ignore[arg-type]
+        assert ei_bad.value.code == "role.invalid"
+
+
+def test_update_exposure_ref_layout_error_names_exposure_reflog(tmp_path: Path) -> None:
+    """A stray file blocking logs/refs/arah reports 'exposure reflog', never 'new branch'."""
+    with _new_store(tmp_path, "prefix_clash") as s1:
+        root_oid = s1.put_exposure(ExposureObject(parent=None, entries=[]))
+        clash = s1.root / "logs" / "refs" / "arah"
+        clash.write_text("not a reflog\n", encoding="utf-8")
+        with pytest.raises(StoreError) as ei1:
+            s1.update_exposure_ref(None, root_oid)
+        assert ei1.value.code == "store.layout"
+        assert "is in the way of the exposure reflog" in str(ei1.value)
+        assert "new branch" not in str(ei1.value)
+
+    with _new_store(tmp_path, "tree_clash") as s2:
+        root_oid = s2.put_exposure(ExposureObject(parent=None, entries=[]))
+        sub = s2.root / "logs" / "refs" / "arah" / "exposure"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "notes.txt").write_text("not a reflog\n", encoding="utf-8")
+        with pytest.raises(StoreError) as ei2:
+            s2.update_exposure_ref(None, root_oid)
+        assert ei2.value.code == "store.layout"
+        assert "is in the way of the exposure reflog" in str(ei2.value)
+        assert "new branch" not in str(ei2.value)
