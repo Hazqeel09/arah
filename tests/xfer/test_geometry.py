@@ -1,0 +1,344 @@
+"""Tests for arah.xfer.geometry and off-POSIX lazy exports of arah.xfer."""
+
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+import arah.xfer as xfer
+from arah._canonical import canonical_dumps
+from arah.errors import XferError
+from arah.xfer.geometry import GeometricCleanlinessReport, audit_geometric_cleanliness
+
+
+def test_xfer_off_posix_lazy_import_and_exports() -> None:
+    """Importing arah.xfer with fcntl blocked must not eagerly load store or xfer submodules."""
+    src_path = str(Path(__file__).resolve().parents[2] / "src")
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {src_path!r})\n"
+        "sys.modules['fcntl'] = None\n"
+        "import arah.xfer as xfer\n"
+        "forbidden = [\n"
+        "    'arah.store', 'arah.store.repo',\n"
+        "    'arah.xfer.geometry', 'arah.xfer.procrustes',\n"
+        "    'arah.xfer.imprint', 'arah.xfer.rotate',\n"
+        "]\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert not loaded, f'eagerly loaded forbidden modules: {loaded}'\n"
+        "assert xfer.__dir__() == list(xfer.__all__)\n"
+        "assert set(dir(xfer)) == set(xfer.__all__)\n"
+        "assert hasattr(xfer, 'audit_geometric_cleanliness')\n"
+        "assert 'arah.xfer.geometry' in sys.modules\n"
+        "assert 'arah.store' not in sys.modules\n"
+        "assert sys.modules.get('fcntl') is None\n"
+        "print('OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+    assert proc.stdout.strip() == "OK"
+
+
+def test_xfer_ast_no_eager_store_fcntl_or_torch_in_pure_modules() -> None:
+    """Verify AST-level off-POSIX and zero-torch hygiene across arah.xfer."""
+    import ast
+
+    xfer_dir = Path(__file__).resolve().parents[2] / "src" / "arah" / "xfer"
+    pure_numpy_files = ("__init__.py", "geometry.py", "procrustes.py", "rotate.py")
+    for filename in pure_numpy_files:
+        tree = ast.parse((xfer_dir / filename).read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name not in ("fcntl", "torch", "arah.store"), (
+                        f"{filename} eagerly imports {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                forbidden = mod in ("fcntl", "torch", "arah.store") or mod.startswith(
+                    ("torch.", "arah.store.")
+                )
+                assert not forbidden, f"{filename} eagerly imports from {mod}"
+
+    # imprint.py must also never import fcntl or arah.store
+    tree_imp = ast.parse((xfer_dir / "imprint.py").read_text(encoding="utf-8"))
+    for node in tree_imp.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name not in ("fcntl", "arah.store")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod not in ("fcntl", "arah.store")
+            assert not (mod.startswith("arah.store."))
+
+
+def test_xfer_unknown_attribute_raises_attribute_error() -> None:
+    with pytest.raises(AttributeError):
+        _ = xfer.nonexistent_symbol_xyz
+
+
+def test_xfer_all_lazy_exports_resolve_cleanly() -> None:
+    assert xfer.__dir__() == list(xfer.__all__)
+    assert xfer.__all__ == sorted(xfer.__all__, key=lambda s: (s[0].islower(), s))
+    for name in xfer.__all__:
+        obj = getattr(xfer, name)
+        assert obj is not None
+
+
+def test_participation_ratio_isotropic_vs_sink_collapse() -> None:
+    rng = np.random.default_rng(101)
+    # Construct exact isotropic centered cloud with 8 equal singular values -> PR == 8.0
+    q, _ = np.linalg.qr(rng.normal(size=(32, 8)))
+    q = q - np.mean(q, axis=0, keepdims=True)
+    u, _, vt = np.linalg.svd(q, full_matrices=False)
+    x_iso = u @ vt  # all 8 singular values == 1.0
+    rep_iso = audit_geometric_cleanliness(x_iso)
+    assert isinstance(rep_iso, GeometricCleanlinessReport)
+    assert rep_iso.participation_ratio == pytest.approx(8.0, rel=1e-10)
+    assert rep_iso.donor_top1_variance_share == pytest.approx(1.0 / 8.0, rel=1e-10)
+    assert rep_iso.sink_collapse_detected is False
+    assert rep_iso.recommendation == "geometry_clean_for_procrustes_transfer"
+
+    # Collapsed 1-D attention-sink needle: sigma_1 = 500, sigma_2..8 = 1
+    sink_scales = np.array([500.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    x_sink = (u * sink_scales[None, :]) @ vt
+    rep_sink = audit_geometric_cleanliness(x_sink)
+    assert rep_sink.participation_ratio < 1.05
+    assert rep_sink.donor_top1_variance_share > 0.999
+    assert rep_sink.sink_collapse_detected is True
+    assert rep_sink.recommendation == "use_whitened_procrustes_or_neutral_sink_prefix"
+
+    # Recipient-side sink collapse also triggers sink_collapse_detected
+    rep_rec_sink = audit_geometric_cleanliness(x_iso, x_sink)
+    assert rep_rec_sink.sink_collapse_detected is True
+    assert rep_rec_sink.recipient_participation_ratio is not None
+    assert rep_rec_sink.recipient_participation_ratio < 1.05
+    assert rep_rec_sink.recommendation == "use_whitened_procrustes_or_neutral_sink_prefix"
+
+
+def test_entity_interference_orthogonal_and_collinear() -> None:
+    # 4 centered rows forming 2 opposite pairs along orthogonal axes:
+    # e1, -e1, e2, -e2 -> 4 off-diagonal entries of 1.0 and 8 zeros -> 4/12 = 1/3
+    x_axes = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    rep_axes = audit_geometric_cleanliness(x_axes)
+    assert rep_axes.entity_interference == pytest.approx(4.0 / 12.0, abs=1e-12)
+
+    # Purely collinear centered entities -> |cos| = 1.0 for every i != j
+    x_col = np.array([[1.0, 2.0], [2.0, 4.0], [-1.0, -2.0], [-2.0, -4.0]], dtype=np.float64)
+    rep_col = audit_geometric_cleanliness(x_col)
+    assert rep_col.entity_interference == pytest.approx(1.0, abs=1e-12)
+    assert rep_col.sink_collapse_detected is True
+
+
+def test_debiased_linear_cka_and_direct_transfer_decoupling() -> None:
+    rng = np.random.default_rng(202)
+    x = rng.normal(size=(24, 6))
+    # 1. Exact identity -> CKA = 1.0, direct MSE = 0.0, NOT decoupled
+    rep_same = audit_geometric_cleanliness(x, x.copy())
+    assert rep_same.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+    assert rep_same.direct_unaligned_mse == pytest.approx(0.0, abs=1e-12)
+    assert rep_same.cka_transfer_decoupled is False
+    assert rep_same.recommendation == "geometry_clean_for_procrustes_transfer"
+
+    # 2. Orthogonal negation Y = -X -> CKA = 1.0, direct unaligned MSE = 4.0 -> DECOUPLED!
+    rep_neg = audit_geometric_cleanliness(x, -x)
+    assert rep_neg.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+    assert rep_neg.direct_unaligned_mse == pytest.approx(4.0, abs=1e-12)
+    assert rep_neg.cka_transfer_decoupled is True
+    assert rep_neg.recommendation == "fit_orthogonal_procrustes_before_transfer"
+
+    # 3. Cross-dimensional orthogonal embedding (d_donor=6 -> d_recipient=10)
+    q_rect, _ = np.linalg.qr(rng.normal(size=(10, 6)))
+    y_rect = x @ q_rect.T
+    rep_rect = audit_geometric_cleanliness(x, y_rect)
+    assert rep_rect.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+    assert rep_rect.direct_unaligned_mse is None
+    assert rep_rect.cka_transfer_decoupled is True
+
+    # 4. High-dimensional independent clouds (d >> N): debiased CKA near 0 (unlike biased CKA)
+    x_hi = rng.normal(size=(20, 200))
+    y_hi = rng.normal(size=(20, 200))
+    rep_indep = audit_geometric_cleanliness(x_hi, y_hi)
+    assert rep_indep.debiased_linear_cka is not None
+    assert abs(rep_indep.debiased_linear_cka) < 0.25
+    assert rep_indep.cka_transfer_decoupled is False
+
+    # 5. Small N=3 fallback
+    rep_n3 = audit_geometric_cleanliness(x[:3], -x[:3])
+    assert rep_n3.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+    assert rep_n3.cka_transfer_decoupled is True
+
+
+def test_mlp_neuron_selectivity_sparse_vs_dense() -> None:
+    rng = np.random.default_rng(303)
+    n, d, d_ff = 40, 8, 12
+    x = rng.normal(size=(n, d))
+
+    # Sparse selective MLP keys: each neuron spikes on 1 distinct sample
+    k_sparse = np.zeros((n, d_ff), dtype=np.float64)
+    for j in range(d_ff):
+        k_sparse[j, j] = 10.0
+
+    # Dense uniform-like Gaussian MLP keys
+    k_dense = rng.normal(size=(n, d_ff))
+
+    rep_sparse = audit_geometric_cleanliness(x, mlp_keys=k_sparse)
+    rep_dense = audit_geometric_cleanliness(x, mlp_keys=k_dense)
+
+    assert rep_sparse.mlp_neuron_peak_to_rms_mean is not None
+    assert rep_dense.mlp_neuron_peak_to_rms_mean is not None
+    assert rep_sparse.mlp_top5pct_energy_concentration is not None
+    assert rep_dense.mlp_top5pct_energy_concentration is not None
+    assert rep_sparse.mlp_neuron_peak_to_rms_mean > rep_dense.mlp_neuron_peak_to_rms_mean * 2.0
+    assert rep_sparse.mlp_top5pct_energy_concentration > 0.95
+    assert rep_dense.mlp_top5pct_energy_concentration < 0.50
+
+    # Zero MLP keys return exact 0.0 without NaN
+    rep_zero_k = audit_geometric_cleanliness(x, mlp_keys=np.zeros((n, d_ff)))
+    assert rep_zero_k.mlp_neuron_peak_to_rms_mean == 0.0
+    assert rep_zero_k.mlp_top5pct_energy_concentration == 0.0
+
+
+@pytest.mark.parametrize("scale", [1e200, 1e-200, 1e308])
+def test_geometry_extreme_scales_and_json_roundtrip(scale: float) -> None:
+    rng = np.random.default_rng(404)
+    # Keep unit-scale coordinates inside [-0.5, 0.5] so x * 1e308 stays finite (< 1.797e308)
+    x = np.clip(rng.normal(scale=0.15, size=(16, 6)), -0.5, 0.5)
+    q, _ = np.linalg.qr(rng.normal(size=(6, 6)))
+    y = x @ q
+    k = np.clip(rng.normal(scale=0.15, size=(16, 10)), -0.5, 0.5)
+
+    ref = audit_geometric_cleanliness(x, y, mlp_keys=k)
+    scaled = audit_geometric_cleanliness(x * scale, y * scale, mlp_keys=k * scale)
+
+    assert scaled.participation_ratio == pytest.approx(ref.participation_ratio, rel=1e-11)
+    assert scaled.entity_interference == pytest.approx(ref.entity_interference, rel=1e-11)
+    assert scaled.debiased_linear_cka == pytest.approx(ref.debiased_linear_cka, rel=1e-11)
+    assert scaled.direct_unaligned_mse == pytest.approx(ref.direct_unaligned_mse, rel=1e-11)
+    assert scaled.mlp_neuron_peak_to_rms_mean == pytest.approx(
+        ref.mlp_neuron_peak_to_rms_mean, rel=1e-11
+    )
+    assert scaled.mlp_top5pct_energy_concentration == pytest.approx(
+        ref.mlp_top5pct_energy_concentration, rel=1e-11
+    )
+
+    payload = scaled.to_json()
+    text = json.dumps(payload, allow_nan=False)
+    assert text
+    assert canonical_dumps(payload)
+
+
+def test_geometry_accepts_torch_tensors_without_mutation() -> None:
+    x_t = torch.randn(12, 5, dtype=torch.float64)
+    y_t = -x_t.clone()
+    x_snap = x_t.clone()
+    rep = audit_geometric_cleanliness(x_t, y_t)
+    assert torch.equal(x_t, x_snap)
+    assert rep.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+    assert rep.cka_transfer_decoupled is True
+
+
+def test_geometry_strict_validation() -> None:
+    valid = np.ones((4, 3), dtype=np.float64)
+
+    # Constant states -> PR = 0.0, sink detected
+    rep_const = audit_geometric_cleanliness(valid)
+    assert rep_const.participation_ratio == 0.0
+    assert rep_const.sink_collapse_detected is True
+
+    bad_inputs: list[object] = [
+        True,
+        [[True, False], [False, True]],
+        np.array([[np.bool_(True), np.bool_(False)], [np.bool_(False), np.bool_(True)]]),
+        [[math.nan, 1.0], [2.0, 3.0]],
+        [[math.inf, 1.0], [2.0, 3.0]],
+        [[1.0 + 2.0j, 0.0], [0.0, 1.0]],
+        [[10**400, 1.0], [2.0, 3.0]],
+        [],
+        np.array(3.0),  # 0-D
+        [1.0, 2.0, 3.0],  # 1-D
+        [[1.0, 2.0]],  # only 1 sample
+        "not-an-array",
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(XferError) as exc_info:
+            audit_geometric_cleanliness(bad)
+        assert exc_info.value.code is not None
+        assert exc_info.value.code.startswith("xfer.")
+
+    # Row mismatch with recipient_states or mlp_keys
+    with pytest.raises(XferError) as exc_r:
+        audit_geometric_cleanliness(valid, np.ones((5, 3)))
+    assert exc_r.value.code == "xfer.shape_mismatch"
+
+    with pytest.raises(XferError) as exc_k:
+        audit_geometric_cleanliness(valid, mlp_keys=np.ones((5, 3)))
+    assert exc_k.value.code == "xfer.shape_mismatch"
+
+    # Invalid thresholds
+    with pytest.raises(XferError):
+        audit_geometric_cleanliness(valid, sink_pr_threshold=0.0)
+    with pytest.raises(XferError):
+        audit_geometric_cleanliness(valid, sink_pr_threshold=True)  # type: ignore[arg-type]
+    with pytest.raises(XferError):
+        audit_geometric_cleanliness(valid, cka_high_threshold=1.5)
+
+
+def test_geometry_mixed_scale_row_and_column_no_underflow() -> None:
+    # 1. Mixed O(1) and 1e-200 rows: e1, -e1, 1e-200*e2, -1e-200*e2 -> exact interference == 4/12
+    x_mixed = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1e-200, 0.0],
+            [0.0, -1e-200, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    rep_rows = audit_geometric_cleanliness(x_mixed)
+    assert rep_rows.entity_interference == pytest.approx(4.0 / 12.0, abs=1e-12)
+
+    # 2. Mixed O(1) uniform column + 1e-200 highly selective spike column
+    n = 20
+    col_uniform = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(n)], dtype=np.float64)
+    col_spike = np.zeros(n, dtype=np.float64)
+    col_spike[0] = 1.0
+    # Centering col_spike leaves peak = (n-1)/n and remaining n-1 entries = -1/n:
+    # exact centered peak/rms = sqrt(n - 1)
+    k_unit_ref = np.column_stack([col_uniform, col_spike])
+    k_mixed = np.column_stack([col_uniform, col_spike * 1e-200])
+
+    x_dummy = np.eye(n, 4, dtype=np.float64)
+    rep_ref = audit_geometric_cleanliness(x_dummy, mlp_keys=k_unit_ref)
+    rep_mix = audit_geometric_cleanliness(x_dummy, mlp_keys=k_mixed)
+
+    assert rep_ref.mlp_neuron_peak_to_rms_max == pytest.approx(math.sqrt(n - 1), rel=1e-12)
+    assert rep_mix.mlp_neuron_peak_to_rms_max == pytest.approx(
+        rep_ref.mlp_neuron_peak_to_rms_max, rel=1e-12
+    )
+    assert rep_mix.mlp_neuron_peak_to_rms_mean == pytest.approx(
+        rep_ref.mlp_neuron_peak_to_rms_mean, rel=1e-12
+    )
+    assert rep_mix.mlp_top5pct_energy_concentration == pytest.approx(
+        rep_ref.mlp_top5pct_energy_concentration, rel=1e-12
+    )

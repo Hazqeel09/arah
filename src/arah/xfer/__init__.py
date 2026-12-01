@@ -1,0 +1,154 @@
+"""Cross-model representation geometry audit, spectrally whitened trajectory Procrustes,
+reusable causal interfaces, sequential Woodbury null-space imprinting, post-freeze
+strict-absence verification, multi-donor joint-null-space imprinting, and exact RMSNorm
+orthogonal gauge rotation.
+
+Uses PEP 562 lazy exports so importing ``arah.xfer`` never eagerly loads submodules,
+``torch``, ``arah.store``, or POSIX-only modules (off-POSIX safe, zero import-time side
+effects).
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arah.xfer.geometry import (
+        GeometricCleanlinessReport,
+        audit_geometric_cleanliness,
+    )
+    from arah.xfer.imprint import (
+        DonorImprintSpec,
+        DonorStepRecord,
+        FreshFactSpec,
+        ImprintResult,
+        LayerImprintRecord,
+        MultiDonorImprintResult,
+        PreservationPlasticityCurve,
+        PreservationPlasticityPoint,
+        ShuffledControlResult,
+        StrictAbsenceReport,
+        generate_post_freeze_facts,
+        imprint_multi_donor_joint_null_space,
+        imprint_trajectory_into_layers,
+        preservation_plasticity_curve,
+        run_shuffled_imprint_control,
+        verify_strict_absence_transfer,
+    )
+    from arah.xfer.procrustes import (
+        CausalABI,
+        CausalCapabilityModule,
+        CausalCompositionReport,
+        CausalInterface,
+        CycleConsistencyReport,
+        LayerAlignmentEntry,
+        ProcrustesMap,
+        TrajectoryAlignment,
+        apply_procrustes_map,
+        check_n_model_cycle_consistency,
+        compose_via_causal_interface,
+        fit_causal_interface,
+        fit_procrustes_map,
+        fit_trajectory_maps,
+    )
+    from arah.xfer.rotate import (
+        ResidualRotationResult,
+        rotate_residual_block,
+    )
+
+__all__ = [
+    "CausalABI",
+    "CausalCapabilityModule",
+    "CausalCompositionReport",
+    "CausalInterface",
+    "CycleConsistencyReport",
+    "DonorImprintSpec",
+    "DonorStepRecord",
+    "FreshFactSpec",
+    "GeometricCleanlinessReport",
+    "ImprintResult",
+    "LayerAlignmentEntry",
+    "LayerImprintRecord",
+    "MultiDonorImprintResult",
+    "PreservationPlasticityCurve",
+    "PreservationPlasticityPoint",
+    "ProcrustesMap",
+    "ResidualRotationResult",
+    "ShuffledControlResult",
+    "StrictAbsenceReport",
+    "TrajectoryAlignment",
+    "apply_procrustes_map",
+    "audit_geometric_cleanliness",
+    "check_n_model_cycle_consistency",
+    "compose_via_causal_interface",
+    "fit_causal_interface",
+    "fit_procrustes_map",
+    "fit_trajectory_maps",
+    "generate_post_freeze_facts",
+    "imprint_multi_donor_joint_null_space",
+    "imprint_trajectory_into_layers",
+    "preservation_plasticity_curve",
+    "rotate_residual_block",
+    "run_shuffled_imprint_control",
+    "verify_strict_absence_transfer",
+]
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # geometry
+    "GeometricCleanlinessReport": ("arah.xfer.geometry", "GeometricCleanlinessReport"),
+    "audit_geometric_cleanliness": ("arah.xfer.geometry", "audit_geometric_cleanliness"),
+    # procrustes
+    "CausalABI": ("arah.xfer.procrustes", "CausalABI"),
+    "CausalCapabilityModule": ("arah.xfer.procrustes", "CausalCapabilityModule"),
+    "CausalCompositionReport": ("arah.xfer.procrustes", "CausalCompositionReport"),
+    "CausalInterface": ("arah.xfer.procrustes", "CausalInterface"),
+    "CycleConsistencyReport": ("arah.xfer.procrustes", "CycleConsistencyReport"),
+    "LayerAlignmentEntry": ("arah.xfer.procrustes", "LayerAlignmentEntry"),
+    "ProcrustesMap": ("arah.xfer.procrustes", "ProcrustesMap"),
+    "TrajectoryAlignment": ("arah.xfer.procrustes", "TrajectoryAlignment"),
+    "apply_procrustes_map": ("arah.xfer.procrustes", "apply_procrustes_map"),
+    "check_n_model_cycle_consistency": ("arah.xfer.procrustes", "check_n_model_cycle_consistency"),
+    "compose_via_causal_interface": ("arah.xfer.procrustes", "compose_via_causal_interface"),
+    "fit_causal_interface": ("arah.xfer.procrustes", "fit_causal_interface"),
+    "fit_procrustes_map": ("arah.xfer.procrustes", "fit_procrustes_map"),
+    "fit_trajectory_maps": ("arah.xfer.procrustes", "fit_trajectory_maps"),
+    # imprint
+    "DonorImprintSpec": ("arah.xfer.imprint", "DonorImprintSpec"),
+    "DonorStepRecord": ("arah.xfer.imprint", "DonorStepRecord"),
+    "FreshFactSpec": ("arah.xfer.imprint", "FreshFactSpec"),
+    "ImprintResult": ("arah.xfer.imprint", "ImprintResult"),
+    "LayerImprintRecord": ("arah.xfer.imprint", "LayerImprintRecord"),
+    "MultiDonorImprintResult": ("arah.xfer.imprint", "MultiDonorImprintResult"),
+    "PreservationPlasticityCurve": ("arah.xfer.imprint", "PreservationPlasticityCurve"),
+    "PreservationPlasticityPoint": ("arah.xfer.imprint", "PreservationPlasticityPoint"),
+    "ShuffledControlResult": ("arah.xfer.imprint", "ShuffledControlResult"),
+    "StrictAbsenceReport": ("arah.xfer.imprint", "StrictAbsenceReport"),
+    "generate_post_freeze_facts": ("arah.xfer.imprint", "generate_post_freeze_facts"),
+    "imprint_multi_donor_joint_null_space": (
+        "arah.xfer.imprint",
+        "imprint_multi_donor_joint_null_space",
+    ),
+    "imprint_trajectory_into_layers": ("arah.xfer.imprint", "imprint_trajectory_into_layers"),
+    "preservation_plasticity_curve": ("arah.xfer.imprint", "preservation_plasticity_curve"),
+    "run_shuffled_imprint_control": ("arah.xfer.imprint", "run_shuffled_imprint_control"),
+    "verify_strict_absence_transfer": ("arah.xfer.imprint", "verify_strict_absence_transfer"),
+    # rotate
+    "ResidualRotationResult": ("arah.xfer.rotate", "ResidualRotationResult"),
+    "rotate_residual_block": ("arah.xfer.rotate", "rotate_residual_block"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    value = getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return list(__all__)
