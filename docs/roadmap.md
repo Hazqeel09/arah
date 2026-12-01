@@ -191,7 +191,7 @@ Each component consumes what earlier components produce. Read top to bottom, thi
 - **Value-relative overlays** (`delta`, `project_out(current)`), so an edit can be stated relative to the current weights and still rebuild deterministically.
 - **Symmetry-aware edits.** Permuting experts permutes the router rows, the selection bias and the hash table with them, checked by an equivariance contract. Tied and aliased weights stay tied.
 - **Origins beyond authored and imported.** *Fitted-at-inference* components, such as statistics estimated from the input, are first-class, labeled and **never stored as written weights**. Any metric citation requires an ablation that compares against the written-weights-only model. *Beyond current practice.*
-- **Algorithmic stages as provenance objects**: unrolled solvers, Sinkhorn, projections and annealing. Each records its iteration budget, tolerance, stopping rule, residual certificate and whether it converged. Following the deep-unfolding guidelines (2512.03768), an `unroll(step, K)` recipe is checked against K solver iterations.
+- **Algorithmic stages as provenance objects**: unrolled solvers, Sinkhorn, mirror-descent, projections and annealing. Each records its iteration budget, tolerance, stopping rule, residual certificate (including Lean-verified `mirror-descent-barriers` convergence bounds from `../solved`) and whether it converged. Following the deep-unfolding guidelines (2512.03768), an `unroll(step, K)` recipe is checked against K solver iterations.
 - Lazy, memory-mapped imports and layout-aware regions are also Phase 2b items. They are specified with donor handles in INH.1.
 
 **Status.** Phase 1 is done ✅. It passed 10 task reviews and a whole-branch review (831 tests, property-based, shuffled order, CUDA). That review benchmarked a 200M-parameter model: save 1.3 s, load 3.1 s, verify 1.9 s, `audit` 0.09 s, full `drift` 0.34 s. Logged follow-up: `Recipe.materialize` still peaks at several times the tensor size for a single huge tensor; chunked evaluation is next. Phase 2b is planned ⬜.
@@ -215,13 +215,13 @@ Each component consumes what earlier components produce. Read top to bottom, thi
 4. **Diff alarm for sparse, high-magnitude edits**, against backdoors of the size cited above.
 5. CLI: `arah log | show | diff | blame | checkout | verify | fsck`.
 
-**Consumers.** RUN commits through HIST. FB reads diffs, `blame` across history, and `revert` to measure the effect of reverting each committed edit. INH and ARCH record their lineage here.
+**Consumers.** RUN commits through HIST. FB reads diffs, `blame` across history, and `revert` to measure the effect of reverting each committed edit; Milestone 5 extends HIST with **behavioral patch composition** (detecting cross-edit interference) and **e-value-gated behavioral `git-bisect`** to pinpoint regression-inducing commits automatically. INH and ARCH record their lineage here.
 
 **Status.** ✅ Done (Phase 2a: Phase 2 bullets 1, 4, 5, 6 and the CLI). The remaining Phase 2 items are Phase 2b, listed under CORE and INH.1.
 
 ---
 
-### EVAL: Contracts and evaluation (Phase 3 ⬜)
+### EVAL: Contracts and evaluation (Phase 3 ✅)
 
 **Purpose.** Give the loop an honest loss: contracts for what can be checked exactly, and a three-tier evaluation with matched controls for everything else. This prevents edits that are no better than noise, peeked-at dev sets, reused holdouts, mismatched comparisons and evaluators that can be gamed.
 
@@ -245,20 +245,20 @@ Each component consumes what earlier components produce. Read top to bottom, thi
 
    Each kind carries a replayable counterexample and its environment, because VNN-COMP 2025 saw floating-point results flip across hardware.
 4. **Two-layer claims** are specified in CLAIM.5.
-5. **Per-edit matched controls.** Each edit is compared with a random overlay of the same region, size and magnitude distribution. Whole-model random, shuffled and zeroed controls remain. Verdicts include `no_fix_found` and `not_significant`.
-6. **Anytime-valid commit gating.** Dev data is peeked at constantly, so commit decisions use paired e-processes rather than a per-step bootstrap CI (CELEUS 2606.20820; Ramdas & Wang 2410.23614; Ville's inequality). The bootstrap CI is kept for reports and labeled *fixed-horizon*.
-7. **Holdout guard.**
-   - Returns *decision-only* feedback: pass/fail against a pre-registered threshold, with the score sealed in the store (Ladder; REUSE 2609.33180).
+5. **Per-edit matched controls and WSP-12 baselines.** Each edit is compared with a matched random overlay of the same region, size and norm distribution, plus **WSP-12 mandatory baselines**: an **inference-only** arm (prompting/steering without weight edits) and a **mechanical edit** baseline, alongside whole-model random, shuffled and zeroed controls. Verdicts include `no_fix_found`, `not_significant`, and `elicited_by_inference_only`.
+6. **Anytime-valid commit gating.** Dev data is peeked at constantly, so commit decisions use paired e-processes (`grapa_eprocess`, `paired_eb_eprocess`) and online e-GAI / e-LOND / `O(log t)` e-closure controllers (`OnlineEController`, `e_closure`; Lean-verified in `../solved` `online-elond-barriers`; CELEUS 2606.20820; Ramdas & Wang 2410.23614; Ville's inequality) rather than a per-step bootstrap CI. The bootstrap CI is kept for reports and labeled *fixed-horizon*.
+7. **Holdout guard (single unified adaptive-reuse protocol).**
+   - Returns *decision-only* feedback: pass/fail against a pre-registered threshold, with the score sealed in the store (Ladder; REUSE 2609.33180) under a single unified adaptive-reuse ledger (`ExposureLedger`) shared across all tiers and branches.
    - The budget is keyed by the dataset's content hash, across every branch.
    - The guard reports statistical power. For example, certifying a violation rate ≤ α with zero failures needs ⌈ln δ / ln(1−α)⌉ cases: 59 at 5%/95%, 299 at 1%/95%.
-8. **Benchmark freeze specs.** Content-addressed and citable. They record case and input hashes, allowed budgets, a freeze date and the effective sample size, and their reuse labels propagate into reports.
+8. **Benchmark freeze specs and immutable pre-registered scorecards.** Content-addressed and citable. They record case and input hashes, allowed budgets, a freeze date and the effective sample size, and their reuse labels propagate into reports. Multi-gate scorecards are frozen immutably before evaluation, explicitly separating fresh post-cutoff tiers from regression tiers and preserving failed gates verbatim.
 9. **Comparison records.**
    - Each arm records its inputs, information budget, compute budget, metric implementation hash and case set. Comparisons with mismatched case sets, unlabeled budget asymmetry or stale cached numbers are refused.
    - Every arm is marked *measured* or *cached*, with a cache key and input hash, so cached and measured numbers are never mixed unlabeled (was Phase 7.8).
    - Information budgets are matched by default. Each arm's inputs are converted from the same parsed source, which is better than common practice in the literature (was Phase 7.8).
    - **Composite comparisons cannot credit one factor** (case-study lesson 4; Phases 3 and 8). `arah.compare(..., factors=[...])` refuses to attribute a result to a single factor when the arms differ in several. It suggests the factorial or ablation arms that would.
 10. **Protected metric names.** Established metric names can only be written by registered computations, so an internal score cannot be published under a well-known metric's name. Calibration is a separate, labeled empirical post-processor with its own dataset hash.
-11. **Pipeline roles.** Generator, reranker, judge and reporter are recorded separately, so a reranker's quality is never credited to the generator. Whenever a pipeline selects among K generated candidates, arah reports **both** the **generator solvability rate** (share of cases where `oracle@K` meets the bar) and the **conditional selector capture** on solvable cases, so the LLM immediately knows whether to improve the generator or the selector instead of tuning a saturated selector. The tool also detects when a model appears in its own evaluation path.
+11. **Pipeline roles and generator–selector barriers.** Generator, reranker, judge and reporter are recorded separately, so a reranker's quality is never credited to the generator. Whenever a pipeline selects among K generated candidates, arah reports **both** the **generator solvability rate** (share of cases where `oracle@K` meets the bar) and the **conditional selector capture** on solvable cases—along with exact noisy-scorer regret ceilings ($2\varepsilon$) and Best-of-K diminishing-returns sample sandwiches (Lean-verified in `../solved` `generator-selector-barriers`)—so the LLM immediately knows whether to improve the generator or the selector instead of tuning a saturated selector. The tool also detects when a model appears in its own evaluation path.
 12. **Stochastic discipline.** Declared seed sources, per-stage seeds, an execution-environment record, and independence or ESS accounting for ensembles.
 13. **Four isolated data tiers** (was Phase 8.3).
     - **Practice** gives rich feedback.
@@ -277,7 +277,7 @@ Each component consumes what earlier components produce. Read top to bottom, thi
 15. **Donor-aware holdouts** (case-study lesson 7; Phases 3 and 7.1). Each donor records what it claims about its training data, with `donor_exposed="unknown"` as the default (see INH.1).
     - Evaluation items are labelled *fresh-to-author*, not *held out*, unless donor exposure is ruled out.
     - An **exposure ledger** counts every use of every item and blocks the label "sealed holdout" on reused items.
-16. **Evaluator hardening** (was Phase 8.11). Winners are re-executed. Scoring is exact or interval-based. Degenerate solutions are checked for, because of the verifier exploits cited above.
+16. **Evaluator hardening & standalone certification** (was Phase 8.11). Winners are re-executed. Scoring is exact or interval-based. Degenerate solutions are checked for, because of the verifier exploits cited above. Claims of standalone execution are certified in an **isolated subprocess with `sys.meta_path` import-blocking** proving zero donor/external-teacher runtime dependency, paired with **complete end-to-end parameter accounting** (forbidding hidden frozen feature-extractor parameters).
 
 #### Generalization by design, from a second case study
 
@@ -287,12 +287,12 @@ The dominant cause was **adaptive reuse**. A 5-item tuning panel was queried 39 
 
 The items below make each of those failures detectable, or impossible.
 
-17. **Exposure is counted per decision, follows items through rebundling, and deflates the result.**
-    - Every query of an item by a selection, tuning or design decision is recorded.
+17. **Single unified adaptive-reuse protocol: exposure is counted per decision, follows items through rebundling, and deflates the result.**
+    - Every query of an item by a selection, tuning or design decision is recorded in one unified store-backed `ExposureLedger` shared across practice, gate, calibration, and holdout tiers.
     - When items are regrouped into a new panel, that panel inherits their exposure.
     - Reported effects are deflated by the selection that happened, using the selection-deflated estimate.
     - A panel whose items fed earlier decisions cannot be labelled *generalization*, *fresh* or *held out*.
-18. **The degrees-of-freedom ledger counts author choices, not just fits.** Every free constant counts toward model complexity: fitted constants, and typed `author_choice` constants alike. The ledger is compared with the *effective* sample size (`N_eff = G m / (1 + (m - 1) ρ)` under intra-cluster correlation `ρ`, with saturated items discounted), and every linear/ridge smoother reports its exact **Y-randomization null $R^2$ floor** `tr(P)/n` and exact **LOO leverage identity** `(yᵢ - ŷᵢ)/(1 - Hᵢᵢ)` (Lean-verified in `SplitLeakage.lean`). When complexity outruns evidence, the runner says so and *freezes* the undetermined constants instead of re-tuning them.
+18. **The degrees-of-freedom ledger counts author choices, not just fits.** Every free constant counts toward model complexity: fitted constants, and typed `author_choice` constants alike. The ledger is compared with the *effective* sample size (`N_eff = G m / (1 + (m - 1) ρ)` under intra-cluster correlation `ρ`, with saturated items discounted), and every linear/ridge smoother reports its exact **Y-randomization null $R^2$ floor**—scoped strictly to **`tr(P)/n` for idempotent projection smoothers ($P^2 = P$)** and **`tr(H^T H)/n` (`linear_smoother_null_r2`) for general ridge/linear smoothers $H$**—plus the exact **LOO leverage identity** `(yᵢ - ŷᵢ)/(1 - Hᵢᵢ)` (Lean-verified in `SplitLeakage.lean`). When `DoFLedger` and `certification_sample_size` detect a `data_starved` regime, the runner freezes undetermined constants and constrains authoring to low-DOF exact circuits or closed-form ridge/null-space fits instead of unconstrained neural heads.
 19. **Leave-one-family-out and leave-one-generator-out are first-class designs.**
     - Clustered resampling by family, generator, donor, sequence-length bin or any declared grouping is the default, with exact **cluster-split memorization leakage floors** `p_coll ≥ f(1 - 1/m̄)` flagging unsafe random splits.
     - Reporting one mean over a panel that mixes splits is refused.
@@ -315,11 +315,11 @@ The items below make each of those failures detectable, or impossible.
 
     A single offset fitted on two items cannot be called *conformal*.
 
-**Status.** ⬜ Planned.
+**Status.** ✅ Done.
 
 ---
 
-### CLAIM: Claims and theorem links (Phase 4 ⬜)
+### CLAIM: Claims and theorem links (Phase 4 🔨)
 
 **Purpose.** Make every claim about a model traceable to evidence it cannot fake. This prevents self-declared "verified", numbers typed into reports, overstated capability claims, and theorem citations that do not exist or no longer match.
 
@@ -330,20 +330,20 @@ The items below make each of those failures detectable, or impossible.
 
 **Design.** The status ladder itself (speculative → heuristic → checked → formal, with verifier-sealed rungs and downgrade on load) is done in CORE ✅. CLAIM builds on it.
 
-1. **Capability registry.** An evidence-gated state machine: not implemented → prototype → implemented-unvalidated → dev-validated → independently validated → competitive / superior *on a named frozen benchmark*. States are set only by promotion records that the tool reads from artifacts. They decay when the evidence changes.
-2. **Report guard.** Documents declare the claims they make, and every number is rendered from a ledger record ID, never typed. Undeclared or overstated claims fail the build.
-3. **Claims bound to artifacts** (case-study lesson 8). Claim metrics cite an artifact digest plus a field path, never hand-copied numbers. Evaluation status is derived from the controls actually on file, so a selector with no oracle arm stays *heuristic*. Claims that cite recipes FB.10 finds unreached are refused.
-4. **Multiplicity applies to certification too** (case-study lesson 9; Phases 3 and 4). e-BH correction extends from feedback findings (FB.7) to families of certified descriptors.
-5. **Two-layer claims** (was Phase 3). An exact statement over ℝ (its status comes from the theorem link) is kept separate from its float realization (what is bounded, the norm, the input domain, the method). The weight-level gap is computed **exactly**, because stored floats are dyadic rationals. Discrete decisions such as top-k and argmax need margin certificates. *Beyond current practice.*
-6. **TheoremSource adapters.**
-   - **Lean catalogue adapter.** A static check of both registries, the toolchain, the manifest, the declaration and the statement-text hash yields `registered`. Only an **arah-run kernel audit** (`lake build` and `#print axioms` ⊆ {propext, Classical.choice, Quot.sound}) yields `audited`, with a receipt keyed by file hashes. Upstream changes mark links `stale`. That demotes the displayed status and stops reports from citing the link, but does not block commits. Unresolved names fail loudly.
+1. **Capability registry ✅.** An evidence-gated state machine: not implemented → prototype → implemented-unvalidated → dev-validated → independently validated → competitive / superior *on a named frozen benchmark*. States are set only by promotion records that the tool reads from artifacts and re-verifies after serialization (`reverify`). They decay automatically when the evidence or config digest changes, and **executable `AssumptionSpec` assumption-dependency graphs** (`plan_revalidation`) compute the minimal set of capabilities/checks invalidated by any change.
+2. **Report guard ✅.** Documents declare the claims they make, and every number is rendered from a verifier-sealed ledger record ID, never typed. Undeclared, unlinked-number, unreached-weight, or overstated claims fail the build, and `wsp12_checklist` / `require_wsp12=True` enforces mandatory **WSP-12 disclosure checklists**.
+3. **Claims bound to artifacts ✅** (case-study lesson 8). Claim metrics cite an artifact digest plus a field path and exact configuration digest, never hand-copied numbers. Evaluation status is derived from the controls actually on file, so a selector with no oracle arm stays *heuristic*. Claims that cite recipes FB.10 finds unreached are refused.
+4. **Multiplicity applies to certification too ✅** (case-study lesson 9; Phases 3 and 4). e-BH correction (`certify_claim_family`) extends from feedback findings (FB.7) to families of certified descriptors.
+5. **Two-layer claims ✅** (was Phase 3). An exact statement over ℝ (its status comes from the theorem link) is kept separate from its float realization (what is bounded, the norm, the input domain, the method). The weight-level gap is computed **exactly**, because stored floats are dyadic rationals (`verify_weight_gap`), supporting **exact-fit in dyadic rationals $\mathbb{Q}$** for head-sized solves. Discrete decisions such as top-k and argmax carry exact `2δ` margin certificates (`certify_topk_margin`), paired with the **ULP-stability spectrum** (`check_sub_ulp_stagnation`) and Lean-verified `precision-diffusion-barriers` (`../solved`, bounding stage-1 multiplicative drift vs late-stage rounding floor $u_2$). *Beyond current practice.*
+6. **TheoremSource adapters ⬜.**
+   - **Lean catalogue adapter.** A static check of both registries, the toolchain, the manifest, the declaration and the statement-text hash yields `registered` (covering `../solved` entries including 40–50: `online-elond-barriers`, `generator-selector-barriers`, `precision-diffusion-barriers`, `attention-geometry-barriers`, `orthogonal-gauge-transfer`, `se3-frame-equivariance`, `spectral-graph-barriers`, `mirror-descent-barriers`). Only an **arah-run kernel audit** (`lake build` and `#print axioms` ⊆ {propext, Classical.choice, Quot.sound}) yields `audited`, with a receipt keyed by file hashes. Upstream changes mark links `stale`. That demotes the displayed status and stops reports from citing the link, but does not block commits. Unresolved names fail loudly.
    - **TorchLean adapter** (2602.22631). A `formal` claim can then be about the actual network, including finite precision.
-7. **Provenance interop.**
+7. **Provenance interop ⬜.**
    - Checkpoints can be signed unmodified with OpenSSF `model_signing` (Sigstore/DSSE/in-toto). The arah manifest is emitted as an in-toto predicate.
    - Export CycloneDX 1.7 ML-BOM and HF model cards generated from claims.
    - Export to claim graphs (RigorGraph, Mareforma).
 
-**Status.** ⬜ Planned. Items 1–5 are built with EVAL; theorem links and interop (6, 7) come later (see [Build order](#4-build-order)).
+**Status.** 🔨 In progress. Items 1–5 are done ✅ (built with EVAL); theorem links and provenance interop (6, 7) are planned ⬜ (see [Build order](#4-build-order)).
 
 ---
 
@@ -407,12 +407,12 @@ Each comes as a one-off script. None records which donor weights were used, why,
      - closed-form: SVD, round-to-nearest, magnitude;
      - calibrated: Wanda, ASVD, SVD-LLM, SliceGPT;
      - fitted: GPTQ, AWQ, SpinQuant. Fitted results are pinned by hash, because BLAS and LAPACK fits are not bit-reproducible.
-   - **Causal sensitivity and measured kernel latency, not weight error alone.** Per-tensor weight error can misidentify which module drives end-to-end drift (deep sequential residual trunks compound small per-layer errors across hundreds of blocks while noise-tolerant heads absorb much larger errors), and unfused dequantization or dynamic activation quantization can be slower per step than native BF16 Tensor Cores. Format selection therefore combines **leave-one-module-restored causal sensitivity** with **measured per-layer latency on the target hardware** (TGT), never assuming smaller bytes imply faster inference.
+   - **Causal sensitivity, step-aware mixed precision, and measured kernel latency, not weight error alone.** Per-tensor weight error can misidentify which module drives end-to-end drift (deep sequential residual trunks compound small per-layer errors across hundreds of blocks while noise-tolerant heads absorb much larger errors), and unfused dequantization or dynamic activation quantization can be slower per step than native BF16 Tensor Cores. Format selection therefore combines **leave-one-module-restored causal sensitivity** with **measured per-layer latency on the target hardware** (TGT), never assuming smaller bytes imply faster inference. For iterative/refinement pipelines, arah combines the ULP-stability spectrum with Lean-verified `precision-diffusion-barriers` (`../solved`, stage-1 multiplicative drift vs late-stage rounding floor $u_2$) to build **step-aware dynamic precision schedules**—running coarse early steps in fast quantized/BF16 Tensor Cores and promoting only precision-critical tail steps/layers to FP32 dequantized execution.
    - Function error is empirical and must be measured on probes **disjoint from the calibration set**.
-   - **Partition certificates for donor compilers** (case-study lesson 1). A compression or deduplication result carries a certificate, not a ratio:
+   - **Partition certificates and complete end-to-end parameter accounting** (case-study lesson 1). A compression or deduplication result carries a certificate, not a ratio:
      - aliases found by content hash, not by hard-coded name patterns;
      - exact error per tensor and per module;
-     - an `unaccounted` set that must be empty.
+     - an `unaccounted` set that must be empty across the entire end-to-end runtime (forbidding hidden frozen feature-extractor parameters), paired with isolated subprocess `sys.meta_path` zero-dependency certification whenever standalone execution is claimed.
 7. **Merges as multi-parent recipes** (7b). Each records its parents, the per-parent alignment, coefficients and seeds. The alignment step is exact; the averaging is empirical. Before merging, the ensemble-ambiguity identity (Krogh–Vedelsby) shows whether a merge can beat its best parent at all.
 8. **Budgets and roles** (7a ✅).
    - `with_budget(forward=N)` meters forward passes by instrumentation, not by declaration. RUN's `arah.Budget` builds on the same meter.
@@ -433,20 +433,21 @@ Each comes as a one-off script. None records which donor weights were used, why,
     - Value-of-information stopping.
     - A χ²/ESS Goodhart bound on top-k proxy selection.
 11. **Rationale bound to evidence** (7b). `Rationale(author, text, inputs=<digests of the records read>)` ties an LLM's stated reasoning to exactly the inspection and selection records it saw. Every free hyperparameter (k, rank, bits, thresholds) needs either a reason or a guarded sweep record.
-12. **Distillation and short fine-tunes** (7b) are supported steps on the labelled *trained* pathway. Its minimum record is:
+12. **Distillation, multi-objective representation transfer, and short fine-tunes** (7b) are supported steps on the labelled *trained* pathway. Before transfer, arah runs a **pre-flight teacher signal audit** (`surrogate_paradox_check` $\rho_{TS}^2 + \rho_{SY}^2 > 1$, `ground()` Woodbury LOO probes, and `linear_smoother_null_r2`) to refuse noisy single-input teacher targets and recommend richer intermediate/multi-context representations. Its minimum record is:
     - teacher and student-init digests;
     - trainable regions;
     - data and teacher-cache hashes;
     - optimizer configuration, steps and seeds;
     - hardware;
-    - a **mandatory ground-truth-only control arm** at matched budget, because noisy teacher pseudo-labels can actively degrade global generalization relative to clean targets.
+    - a **mandatory 3-arm teacher ablation** at matched budget (**`ground-truth`-only** vs **`unfiltered` teacher** vs **`soft-confidence-weighted` teacher**), because noisy teacher pseudo-labels or hard binary gating can actively degrade global generalization relative to clean targets.
 
     A distilled model can never be presented as written.
-13. **Out-of-core partial-model dissection & cross-family mechanistic synthesis** (7b; *beyond current practice*). Enables an LLM to inspect, selectively activate small slices of, and synthesize strengths across giant heterogeneous donors (e.g. combining DeepSeek-style MLA/MoE, GLM-style dense/GQA, and Kimi-style long-context/MoE models) on consumer hardware (e.g. 8 GB VRAM GPU + 16 GB system RAM) where no full donor fits in memory:
-    - **Zero-forward static circuit & expert geometry** (`0 VRAM`, `< 512 MB RAM`): streamed virtual QK/OV and MLA latent circuit spectra (`W_Q^T W_K`, `W_O W_V`, `W_DKV`/`W_UK`/`W_UV`), MoE router cosine geometry, inter-expert principal angles, dead/redundant expert detection, and single-pass `O(mn)` Schur spectral-norm & depth-`L` residual perturbation amplification certificates (`WeightPerturb`).
+13. **Out-of-core partial-model dissection, surgical subgraph compilation & cross-family mechanistic synthesis** (7b; *beyond current practice*). Enables an LLM to inspect, selectively activate small slices of, and synthesize strengths across giant heterogeneous donors (e.g. combining DeepSeek-style MLA/MoE, GLM-style dense/GQA, and Kimi-style long-context/MoE models) on consumer hardware (e.g. 8 GB VRAM GPU + 16 GB system RAM) where no full donor fits in memory:
+    - **Zero-forward static circuit & expert geometry** (`0 VRAM`, `< 512 MB RAM`): streamed virtual QK/OV and MLA latent circuit spectra (`W_Q^T W_K`, `W_O W_V`, `W_DKV`/`W_UK`/`W_UV`, checked against Lean-verified `attention-geometry-barriers` in `../solved`), MoE router cosine geometry, inter-expert principal angles, dead/redundant expert detection, and single-pass `O(mn)` Schur spectral-norm & depth-`L` residual perturbation amplification certificates (`WeightPerturb`).
+    - **Progressive surgical subgraph compilation ladder**: instead of an all-or-nothing cliff between a heavy donor and a tiny student from scratch, uses `trace_reach`, `donor.stream`, `ground()`, and leave-one-unit-out causal sensitivity to extract the minimal load-bearing donor subgraph (`100% -> 50% -> 20% -> standalone`), verifying quality, latency, and VRAM at every rung while replacing non-essential subnetworks with zero-parameter exact circuits (`SRC`/`ARCH`) and $O(1)$ hashed motif tables.
     - **Out-of-core streaming slice & sparse-MoE activation (`arah.donor.stream`)**: streams one block or `[a..b]` window at a time from mmap (`Donor.view()`) into a strictly budgeted VRAM staging buffer scheduled by TGT's exact live-buffer schedule (`one-shot-registers`), running a compact Kiefer–Wolfowitz D-optimal probe set (`ExperimentalDesign`) and caching compact boundary activations `H_l` on disk while evicting block weights back to `resident_bytes == 0`. For MoE blocks, runs the tiny router first and **pages only the triggered active expert byte-ranges off disk**, skipping 90–97% of the checkpoint while producing bit-exact activations, per-expert skill/routing maps, and single-head/single-expert causal ablations.
-    - **Cross-tokenizer anchor alignment & comparative dissection (`arah.donor.compare_donors`)**: aligns heterogeneous vocabularies via UTF-8 byte-span / semantic anchor pooling, compares layers across different architectures and widths via debiased linear CKA, canonical principal angles, and Procrustes residuals, computes marginal information gain across donors (`PortfolioBounds`), and computes the exact **multi-target Bayes-conflict floor** `C(π, P, y)` (`DistributionShift`) to distinguish complementary circuits (safe to project/graft) from conflicting skills (must be routed via an MoE gate or dedicated `ARCH.3` branch rather than averaged).
-    - **Training-free cross-family synthesis**: translates mechanistic profiles (effective rank -> MLA `d_c`, head entropy -> GQA/sliding-window split, expert co-activation -> compact MoE topology) into a novel target `ArchSpec` sized for the user's GPU (`ARCH` + `TGT`), projects aligned circuits across widths via Orthogonal Procrustes + Woodbury/PRESS LOO-auto-regularized ridge (`ground` + `FB.4` `ridge_fit`), grafts multi-donor skills sequentially into preserved activation null spaces (`FB.4` `null_space_fit`) to avoid forgetting, and verifies discrete top-k token stability via exact `2δ` argmax margin certificates (`WeightPerturb` + `CLAIM.5`).
+    - **Cross-tokenizer anchor alignment & comparative dissection (`arah.donor.compare_donors`)**: aligns heterogeneous vocabularies via UTF-8 byte-span / semantic anchor pooling, compares layers across different architectures and widths via debiased linear CKA (with Lean-verified `orthogonal-gauge-transfer` Theorem 5 CKA-vs-direct-transfer decoupling warning), canonical principal angles, and Procrustes residuals, computes marginal information gain across donors (`PortfolioBounds`), and computes the exact **multi-target Bayes-conflict floor** `C(π, P, y)` (`DistributionShift`) to distinguish complementary circuits (safe to project/graft) from conflicting skills (must be routed via an MoE gate or dedicated `ARCH.3` branch rather than averaged).
+    - **Training-free cross-family synthesis & Beyond Plato's Imprint**: translates mechanistic profiles (effective rank -> MLA `d_c`, head entropy -> GQA/sliding-window split, expert co-activation -> compact MoE topology) into a novel target `ArchSpec` sized for the user's GPU (`ARCH` + `TGT`), runs automatic sink/geometry preflight + spectrally whitened trajectory Procrustes (`XFER`), and imprints multi-donor skills sequentially into preserved joint activation null spaces (`FB.4` `null_space_fit` + `arah.xfer.imprint`) across `W_down`, `W_O`, and MLA projections using multi-phrasing D-optimal keys and Woodbury/PRESS auto-$\lambda$. Verifies discrete top-k token stability via exact `2δ` argmax margin certificates (`WeightPerturb` + `CLAIM.5`) and proves the unplugged recipient runs 100% standalone via **isolated subprocess `sys.meta_path` zero-donor certification**.
     - **Epistemic honesty guard**: partial-slice outputs are tagged `"static-weight-only"` or `"local-slice-activated"` (never `"end-to-end-verified"`); superiority claims require full end-to-end execution of the synthesized compact model on sealed `EVAL` tiers against matched controls.
 
 Licensing is out of scope. The project using arah owns license compliance for its donors; arah records only donor provenance (digests and sources).
@@ -478,7 +479,7 @@ Licensing is out of scope. The project using arah owns license compliance for it
      - what was already tried there;
      - **pre-computed counterfactual previews** for the top legal structured edits (predicted practice delta, exact `df(λ)` cost, exact collateral-drift bound on already-passing items, and `TGT` target-hardware latency delta), so a mid-tier LLM selects structural hypotheses from verified options instead of guessing numeric edits. *Beyond current practice.*
    - Showing what was already tried counters models' resistance to feedback ([2506.11930](https://arxiv.org/abs/2506.11930)).
-   - Proposals cite the findings they address (`addresses="F9"`), and arah tracks which kinds of finding actually lead to committed edits.
+   - Proposals cite the findings they address (`addresses="F9"`), and arah tracks **`location × construction` decomposition** (separating whether an edit failed because it targeted the wrong location vs wrote the wrong construction) and which kinds of finding actually lead to committed edits.
 2. **Forward-only causal measurement is the core.**
    - Methods: activation patching, mean and resample ablation, and Shapley values over ablations.
    - Gradient approximations such as attribution patching only decide what to test first. The [MIB benchmark](https://arxiv.org/abs/2504.13151) shows they approximate causal effects poorly, so a gradient-only finding stays unconfirmed until an ablation confirms it.
@@ -490,8 +491,9 @@ Licensing is out of scope. The project using arah owns license compliance for it
    - Published or derived constants, and anything under an exact contract, are reported by contract status instead.
 4. **arah does the numeric tuning; the LLM never types tuned numbers.** The LLM *requests* an operation and arah runs it, recording it as *fitted* with its degrees of freedom. Available operations:
    - a guarded 1-D sweep;
+   - **exact-fit in dyadic rationals $\mathbb{Q}$** for head-sized linear solves (eliminating BLAS/LAPACK non-determinism and yielding bit-identical exact rational certificates);
    - **exact Woodbury / PRESS leave-one-out ridge solves** (`ridge_fit`), computing one SVD of the activation matrix and evaluating exact analytical LOO error and exact effective degrees of freedom `df(λ) = Σ σᵢ²/(σᵢ² + λ)` across the full regularization spectrum in zero extra forward passes, automatically locating the underfit/overfit sweet spot `λ*` (generalizing [RanPAC](https://arxiv.org/abs/2307.02251));
-   - **null-space-projected zero-regression edits** (`null_space_fit`, inspired by [AlphaEdit](https://arxiv.org/abs/2410.02355), ICLR 2025 Outstanding Paper): projects a closed-form layer update onto the null space (or regularized near-null space) of already-passing practice activations `K₀` with an exact `arah._exact` collateral-drift certificate `‖(ΔW) K₀‖_F`, eliminating sequential whack-a-mole regressions without gradient descent. *Beyond current practice.*;
+   - **null-space-projected zero-regression edits & sequential imprinting** (`null_space_fit`, inspired by [AlphaEdit](https://arxiv.org/abs/2410.02355), ICLR 2025 Outstanding Paper, and extended in `XFER` Beyond Plato's Imprint): projects closed-form layer updates across `W_down`, `W_O`, and MLA `W_UV`/`W_DKV` onto the joint null space (or Woodbury/PRESS auto-$\lambda$ regularized near-null space) of preserved background and prior-donor activations `K₀` using multi-phrasing D-optimal keys, with an exact `arah._exact` collateral-drift certificate `‖(ΔW) K₀‖_F` and **behavioral patch composition** interference checks triggering `AssumptionSpec` smart revalidation. *Beyond current practice.*;
    - OBS-style layer reconstruction from activation covariance ([OBC](https://arxiv.org/abs/2208.11580));
    - bias correction ([Nagel et al.](https://arxiv.org/abs/1906.04721)).
 
@@ -561,13 +563,14 @@ Efficiency findings join the same brief from TGT, and architecture-level finding
    - There are no scaling laws for written models yet, so arah measures where the size frontier is, task by task, instead of assuming one.
 6. **Planning ahead.** The preflight planner reports parameters per layer next to the task's input and output dimensions. It warns when a design is narrower than the information it has to carry, for example a hidden width smaller than the number of distinct classes or features it must keep apart.
 
-7. **Four distinct generalization diagnoses: underfit, capacity-limited, data-limited, and representation/inductive-bias-limited.**
+7. **Five distinct generalization diagnoses: underfit, capacity-limited, data-limited, corpus-memory-limited, and representation/inductive-bias-limited.**
    - When capacity diagnostics show room but more parameters or edits stop helping on fresh data while practice keeps improving, `diagnose_capacity` reports *data-limited*, not *capacity-limited*.
+   - **Controlled capacity-vs-data scaling diagnostics** run `compact` vs `2×` width on identical splits alongside `N` vs `kN` data curves: when doubling dense student width degrades generalization while a massive donor's corpus-scale statistical memory cannot fit through small sample counts, `diagnose_capacity` flags **`corpus_memory_limited`** *before* proposing wider dense layers—directing the loop toward retrieval-augmented external-memory hybrid blocks (`ARCH.1`) or surgical donor subgraph compilation (`INH.13`) instead of parameter bloat.
    - When scaling practice data across nested sample sizes collapses the practice–gate gap while unseen performance remains flat—or when the donor representation hits a Lean-verified **sharp TV-overlap ranking ceiling** (`AUC ≤ 1 - (1 - δ)²/2`, plus exact PR-AUC and Top-χ enrichment ceilings)—`diagnose_capacity` proves *representation/inductive-bias-limited*, directing the loop to switch donor representations (INH) or architecture (ARCH) instead of scaling parameters blindly.
    - Inheritance buys capacity, but it also brings the donor's exposure to public data. Until a post-exposure panel exists, an inherited model's generalization claims stay blocked at the exposure ledger.
-8. **Certified capacity verdicts** (Lean-verified in `../solved` entries 37–39). Each verdict comes with a certificate, not a heuristic:
-   - *underfit*: a large ridge excess over the ridge optimum;
-   - *capacity-limited*: the ridge optimum, or the Eckart–Young rank floor of the layer's best low-rank fit, stays high;
+8. **Probe-class-scoped certified capacity verdicts** (Lean-verified in `../solved` entries 37–39). Every verdict is explicitly scoped to the **tested probe class** (e.g. linear/ridge probe class on cached activations—certifying linear-probe saturation rather than impossibility for nonlinear heads) and comes with a certificate, not a heuristic:
+   - *underfit (for probe class)*: a large ridge excess over the ridge optimum;
+   - *capacity-limited (for probe class)*: the ridge optimum, or the Eckart–Young rank floor of the layer's best low-rank fit, stays high;
    - *data-limited*: a large leave-one-out gap, or effective degrees of freedom df(λ) high against n_eff.
 
    Optimal Brain Surgeon saliency is exact for layer-wise reconstruction ‖XΔw‖², not a Taylor approximation, so it certifies GPTQ-style pruning and quantization steps too.
@@ -608,6 +611,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - Per-operator timings, from Kineto or from ETDump nodes, are attributed to arah regions, recipes and ArchSpec blocks.
    - Peak memory is decomposed into **weight memory vs per-stage activation memory**, using exact one-shot DAG minimum-register / live-buffer scheduling to flag live tensors retained across pipeline stages so the brief can suggest stage-boundary eviction or sparse attention when activations dominate compressed weights.
    - The brief can then say: "on `rpi5-int8`, block 7's FFN is 42% of p95 latency and memory-bound (roofline); Amdahl ceiling 1.7×; suggested ops: `drop_ffn_units`, `quantize`, `moefy_ffn`".
+   - **Step-aware mixed-precision scheduling for iterative/refinement models** (`precision-diffusion-barriers`, `../solved`): combines per-step ULP-stability profiling with target kernel latency so coarse early steps run in fast quantized/BF16 Tensor Cores while only precision-critical tail steps/layers promote to FP32 dequantized execution.
    - Roofline classification marks each hotspot compute-bound or memory-bound, because the right fix differs.
 4. **Efficiency is a gated objective, per target.**
    - Latency (p50/p95), peak memory, model size and energy where available are measured with repeated runs and confidence intervals.
@@ -642,20 +646,22 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
    - **Per-epoch cycle.** Each epoch runs: deterministic brief → K proposals → cascade → gate → commit → ledger compaction → curves → stopping check.
    - **Decision points.** All decisions happen at epoch boundaries, so optional stopping stays valid.
    - **Phased objective and constraint schedules.** Runs support staged phases (e.g. coarse structure before tightening stiff physical or safety penalties) so stiff constraints at initialization do not cause destabilizing early rejections; every phase transition is recorded in HIST.
+   - **Exploratory multi-edit branches, behavioral bisect & `write-then-polish`.** Runs can open exploratory multi-edit branches (with `location × construction` attribution and **e-value-gated behavioral `git-bisect`** isolating regression-inducing commits) and support an explicitly labeled **`write-then-polish`** pathway (authoring exact/closed-form structure first, then optionally polishing a narrow region under full provenance and matched-budget controls).
 2. **A structured action interface where breaking the rules is impossible by construction.**
-   - **Actions.** The typed actions are `inspect` (bounded, paginated views), `probe` (the only way to run a forward pass, metered), `propose` (small value-relative overlays with a reason and expected effect), `submit`, `note` and `finish` (`done | no_fix_found | impossible`).
+   - **Actions.** The typed actions are `inspect` (bounded, paginated views), `probe` (the only way to run a forward pass, metered), `propose` (small value-relative overlays with a reason and expected effect), `acquire` (a **VoI-priced diagnostic action** reporting whether collecting new diverse data families, adding external retrieval memory, or extracting a surgical donor subgraph has higher value of information than further weight edits), `submit`, `note` and `finish` (`done | no_fix_found | impossible`).
    - **Validation.** Each action is checked before it runs. Bad actions get a fix-it error saying what to do next.
    - **State header.** Every response ends with one line of state.
    - **Strong models.** A sandboxed Python kernel is available as an opt-in mode for strong models only.
-3. **Three data tiers.** Specified in EVAL.13.
+3. **Four isolated data tiers.** Specified in EVAL.13.
 4. **A cascade, then an anytime-valid commit.**
    - **Cascade and multi-fidelity control variates.** Checks run from cheapest rejection to most expensive: static checks, contracts, practice probe, gate, holdout, ordered by Lean-verified Smith's rule `cₖ/(1 - rₖ)`. When cheap low-fidelity proxy scores (`c_Y`) and expensive gate checks (`c_X`) satisfy the exact phase-transition threshold `c_Y / c_X < (1 - √(1 - ρ²)) / (1 + √(1 - ρ²))` (`MultiFidelity.lean`), arah combines them as an unbiased control variate with optimal allocation `n₂*/n₁* = √(c_X ρ² / (c_Y(1 - ρ²)))` to cut gate variance under tight forward-pass budgets.
    - **Survivors.** Successive halving inside the gate decides which candidates continue.
    - **Commit.** A commit requires a paired e-process (EVAL.6) to beat **both** the incumbent **and** a matched random overlay.
-   - **False commits.** The false-commit rate is controlled across the whole run with online e-value generalized alpha-investing (**e-GAI / e-LORD** with `O(log t)` **e-closure**; [Zhang et al., ICML 2025](https://proceedings.mlr.press/); [Xu, Fischer et al., 2025](https://arxiv.org/abs/2311.06412)), preserving exact arbitrary-dependence online FDR control while re-investing wealth on genuine commits instead of suffering static e-LOND power decay over long runs.
-5. **Control arms on every run.**
+   - **False commits.** The false-commit rate is controlled across the whole run with online e-value generalized alpha-investing (**e-GAI / e-LORD** with `O(log t)` **e-closure**, Lean-verified in `../solved` `online-elond-barriers`; [Zhang et al., ICML 2025](https://proceedings.mlr.press/); [Xu, Fischer et al., 2025](https://arxiv.org/abs/2311.06412)), preserving exact arbitrary-dependence online FDR control while re-investing wealth on genuine commits instead of suffering static e-LOND power decay over long runs.
+5. **Control arms on every run (including WSP-12 baselines).**
    - **Random search.** A matched-budget random-search arm runs alongside.
    - **Independent sampling.** An independent-sampling arm runs at token parity.
+   - **WSP-12 inference-only & mechanical baselines.** An inference-only arm (prompting/steering without weight edits) and a mechanical edit baseline run alongside every weight-editing claim.
    - **Scripted baseline.** An optional scripted baseline can be added.
 
    In replications, random edits often came close to LLM edits ([wsplab](https://github.com/Ahmedn1/wsplab)), so a run claims nothing until it beats these.
@@ -689,8 +695,9 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
      - memory use.
    - **X-axes.** X-axes are epochs, tokens and forward passes. The area under the best-so-far-vs-cost curve is reported.
    - **Outputs.** The JSONL ledger is the source of truth, with TensorBoard event files and an offline single-file HTML report. Every number traces to a ledger record. No hosted service is needed.
-10. **Principled stopping.**
+10. **Principled stopping, Statistical CEGIS & VoI diagnostic planner.**
     - **When a run stops.** A run stops at the first of: a hard cap; patience; the value-of-information ceiling (√(Δ²+σ̃²)−Δ)/2 falling below the marginal cost; e-process futility; or holdout checks exhausted.
+    - **Statistical CEGIS & VoI diagnostic experiment planner.** Synthesizes targeted counterexample probes (from exact contracts and zero-parameter `POCS`/symmetry circuits) and ranks candidate diagnostic experiments by expected value of information per forward pass.
     - **Before a run.** A preflight planner tells you how many candidates your budget can actually decide.
 11. **Evaluator hardening.** Specified in EVAL.16.
 12. **arah-bench.** Specified in BENCH.1.
@@ -713,7 +720,7 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
 
 **Design.**
 
-1. **`ArchSpec`: architecture as compositional data.** A canonical, typed DAG of blocks—supporting both linear encoder/decoder stacks (e.g., BERT-class models) and **multi-branch multimodal graphs** (combining inherited vision/depth/language trunks with **exact analytical geometry/kinematics blocks** such as `SE(3)` camera projection and forward kinematics plus written/fitted fusion heads). Each neural block declares:
+1. **`ArchSpec`: architecture as compositional data.** A canonical, typed DAG of blocks—supporting linear encoder/decoder stacks (e.g., BERT-class models), **retrieval-augmented / external-memory-native hybrid blocks** (a compact reasoning core coupled via lightweight cross-attention to an indexed/quantized external memory bank, decoupling reasoning weights from corpus-scale memorization), and **multi-branch multimodal graphs** (combining inherited vision/depth/language trunks with **zero-parameter exact constraint & symmetry circuits** such as `POCSProjectionLayer` alternating projections and Lean-verified `se3-frame-equivariance` camera/kinematics blocks plus written/fitted fusion heads). Each neural block declares:
    - its mixer;
    - its heads;
    - its FFN kind;
@@ -730,12 +737,12 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
    Diffs, not whole models: diff-based LLM NAS raised the share of valid architectures from 50.6% to 66–75% ([2605.04903](https://arxiv.org/abs/2605.04903)).
 3. **Starter op catalogue (encoders and multimodal DAGs).**
    - **Approximate, with optional least-squares repair:** `drop_head`, `drop_layer`, `drop_ffn_units`.
-   - **Closed-form attention & latent KV compression:** `kq_svd_compress(layer, rank)` (exact closed-form joint `QKᵀ` low-rank compression with exact weight error certificate; [KQ-SVD](https://arxiv.org/abs/2512.05916)), `mha_to_mla(layer, kv_rank)` (joint KV SVD + contribution-aware partial-RoPE, evaluable training-free or paired with a labelled short fine-tune; [MHA2MLA](https://arxiv.org/abs/2502.14837), [TransMLA](https://arxiv.org/abs/2502.07864)).
-   - **Closed-form depth-bypass rewiring:** `add_ridge_skip(src_layer, dst_layer)` (exact Woodbury-LOO ridge bypass from an intermediate peak-probe layer to eliminate deep-layer over-smoothing without training).
+   - **Closed-form attention & latent KV compression:** `kq_svd_compress(layer, rank)` (exact closed-form joint `QKᵀ` low-rank compression with exact weight error certificate; [KQ-SVD](https://arxiv.org/abs/2512.05916)), `mha_to_mla(layer, kv_rank)` (joint KV SVD + contribution-aware partial-RoPE, evaluable training-free or paired with a labelled short fine-tune; [MHA2MLA](https://arxiv.org/abs/2502.14837), [TransMLA](https://arxiv.org/abs/2502.07864)), audited against Lean-verified `attention-geometry-barriers` (`../solved`).
+   - **Closed-form depth-bypass rewiring:** `add_ridge_skip(src_layer, dst_layer)` (exact Woodbury-LOO ridge bypass from an intermediate peak-probe layer to eliminate deep-layer over-smoothing without training, guided by Lean-verified `spectral-graph-barriers` in `../solved`).
    - **Local attention:** `local_window(layer, w)`.
    - **MoE carving:** `moefy_ffn(E, k)`, with a fitted router.
    - **Fitted:** `quantize`; `early_exit(layer)` with a fitted head.
-   - **Exact:** `widen_replicate`, `insert_identity_block`, `glu_morph` (an exact FFN → GLU morph using a gate bias), and `attach_exact_branch` (attaching an exact geometric/kinematic/algebraic branch with exact contracts).
+   - **Exact:** `widen_replicate`, `insert_identity_block`, `glu_morph` (an exact FFN → GLU morph using a gate bias), and `attach_exact_branch` (attaching zero-parameter `POCSProjectionLayer` alternating-projection constraint circuits or `se3-frame-equivariance` geometric/kinematic/algebraic branches with exact contracts).
    - **Trained-short only:** `linearize_attention`, `rope_convert`.
 
    `swap_donor(ModernBERT)` is a *baseline arm*.
@@ -767,15 +774,16 @@ So "a better BERT" honestly means one of two things: **Pareto-better at the user
 
 ---
 
-### XFER: Cross-model transfer, with Plato's Key and UNLOCK made exact (Phase 6 ⬜)
+### XFER: Cross-model transfer, Beyond Plato's Imprint & exact weight imprinting (Phase 6 ⬜)
 
-**Purpose.** Move knowledge or capabilities from one model into another with a fitted map that is recorded, controlled and, where possible, baked into the weights exactly. This prevents transfers reported without controls, similarity scores passed off as transfer, and runtime hidden-state swaps with no provenance.
+**Purpose.** Move knowledge or capabilities from one or more donor models into a recipient with fitted maps and closed-form null-space updates that are recorded, controlled, and—where possible—imprinted permanently into the recipient's weights so the donor can be unplugged completely. This prevents transfers reported without controls, similarity scores passed off as transfer, dark-memory elicitation passed off as new knowledge, and runtime hidden-state swaps with no provenance.
 
 **Evidence: sources.**
 - [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key) (Hazy Research, 2026-11-25). It moves a factual-recall "key" from one LLM into another with an orthogonal Procrustes rotation plus one global scale, fitted in closed form on paired keys.
   - Across 20 model pairs, median transfer is 41%, against 0.6–2.2% for controls.
   - Chained A→B→C transfer keeps 99% of the direct A→C result.
   - Picking layers by representational similarity (mKNN) gives about a tenth of the transfer that picking by function gives.
+- **Plato's Imprint** (Nov 2026). Extends Plato's Key from online single-layer activation patching to **spectrally whitened multi-layer trajectory alignment + sequential Woodbury null-space imprinting into `W_down`** so the donor can be unplugged completely, while identifying three boundaries: single-phrasing key generalization, single-donor memory limits, and MLP-only imprinting.
 - [UNLOCK / the Master Key Hypothesis](https://arxiv.org/abs/2604.06377) (v3, May 2026). It moves a contrastive "capability direction" through a low-rank least-squares map between models and adds it at inference, for example taking a model from 8.0% to 20.1% on MATH.
   - It only elicits capabilities the model already has. It cannot add missing ones.
   - Its hyperparameters have no universal optimum.
@@ -795,26 +803,26 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
 
 **Design: what arah adds.**
 
-1. **Alignment as a provenance-carrying fitted artifact.**
+1. **Automatic sink & geometry preflight (`arah.xfer.geometry`) and provenance-carrying alignment (`arah.align`).**
+   - Preflight computes Participation Ratio $\mathrm{PR} = (\sum \sigma_i^2)^2 / \sum \sigma_i^4$, Entity Superposition Interference $\mathrm{IE}$, Linear CKA (paired with the Lean-verified `orthogonal-gauge-transfer` Theorem 5 CKA-vs-direct-transfer decoupling warning in `../solved`), and Native MLP Neuron Selectivity ($\max_i |k_{ij}| / \mathrm{RMS}_i(k_{ij})$ + top-5% energy concentration). It automatically detects position-0 attention-sink rank collapse (`PR ~ 1.0`, CKA collapse) on no-BOS models and tests clean neutral sink prefixing (`"\n"` vs destructive special tokens).
    - `arah.align` implements the published closed-form maps:
-     - pairwise: Procrustes with scale, whitened rotation, low-rank least squares, and the unpaired Wasserstein Procrustes;
-     - **N-model generalized Procrustes**, so that any pair map is the composition Ωₘ Ωₙᵀ through one universe and is consistent by construction;
+     - pairwise: **Spectrally Whitened Trajectory Procrustes** $M_\ell = s_\ell V_A (\Sigma_A^2 + \gamma_A I)^{-\alpha/2} R_\ell (\Sigma_B^2 + \gamma_B I)^{+\alpha/2} V_B^\top$ (reducing identically to centered Orthogonal Procrustes at $\alpha = 0$, with exact optimal scalar $s^* = \langle u, y \rangle / \|u\|^2$ from `orthogonal-gauge-transfer` Theorem 2), low-rank least squares, and unpaired Wasserstein Procrustes;
+     - **N-model cycle-consistent generalized Procrustes** (`orthogonal-gauge-transfer` Theorem 3: $T_{b \to c} T_{a \to b} = T_{a \to c}$ through one shared universe space);
+     - **multi-layer trajectory alignment with ghost-token masking** across contiguous enrichment-and-extraction bands (e.g. 20%–80% proportional depth), preserving rotary positions during counterfactual trajectory validation;
      - **relative representations**, which use anchors and no fitted map, and are recorded as *derived* once the anchor set is pinned by hash.
    - Each fit is a sealed record: digests of both checkpoints, layer pair, token position, fit-data hash, centering means, and the full hyperparameter search history. Dev-set queries are counted by the holdout guard (EVAL.7).
    - Its origin is **fitted**, so it can never pass as written weights.
-   - The scale is derived from its stated objective and checked by a contract. It is not copied from the blog's rendered formula.
-2. **Built-in controls with every transfer:** a matched random rotation, shuffled pairings and a self-swap ceiling. Verdicts use the anytime-valid gate.
-3. **Baking transfers into weights exactly.** *Beyond current practice.*
-   - The residual stream of an RMSNorm transformer is invariant under orthogonal rotation once the norm scales are folded into the next linear layer. Inserting Q before the norm and Qᵀ after it leaves the function unchanged; this is the computational invariance of [SliceGPT](https://arxiv.org/pdf/2401.15024) and [QuaRot](https://arxiv.org/pdf/2404.00456).
-   - arah will provide `rotate_residual(model, Q)` as a **weight-space** transform, with an exactness contract: the outputs before and after match within a dtype-derived bound, and Q's orthogonality is certified. INH.5 and CAP.4 reuse it for growth.
-   - Combined with a Procrustes fit, this rewrites model B into model A's coordinate frame. Plato's Key then becomes a written-weight edit with full provenance, rather than a runtime hidden-state swap.
-   - When a steering direction is a constant addition at a point that feeds a linear map, it can likewise be baked into a bias as an exact overlay. Where the intervention is nonlinear, as with UNLOCK's norm-preserving add, arah refuses to bake it and keeps it a declared runtime component.
-4. **Certified alignment quality, using the formal mathematics catalogue.**
-   - Alignment residuals are reported with the sharp dRMSD–Procrustes bounds and Schoenberg/Gram consistency checks (Pareto–Procrustes geometry; distance-geometry entries).
-   - The number of paired facts needed comes from the certification sample-size theorem.
-   - Chained maps (A→B→C) get composed error bounds through the triangle inequality, instead of being measured case by case.
-   - A transfer's reliability under distribution shift uses the weighted-conformal ESS barrier, which refuses to give an interval when the effective sample size is too small.
-5. **Representation-similarity metrics are kept apart from transfer.** Both sources show that geometric similarity (mKNN, CKA) and functional interchangeability come apart. arah will not let a similarity score be reported as evidence of transfer; only a measured transfer with controls counts.
+   - The scale is derived from its stated objective and checked by a contract. It is not copied from a blog's rendered formula.
+2. **Built-in controls with every transfer (including shuffled-target dark-memory vs strictly-absent):** a matched random rotation, shuffled pairings, a **shuffled-target imprint control ($R \to R_\pi$)** separating `elicited-dark-memory` (already ranked near top-k in recipient) from `imprinted-strictly-absent` (genuinely new knowledge transferred from the donor), inference-only controls, and a self-swap ceiling. Verdicts use the anytime-valid gate.
+3. **Baking transfers & sequential null-space imprinting into weights (`arah.xfer.imprint`, Beyond Plato's Imprint).** *Beyond current practice.*
+   - **Exact residual rotation:** The residual stream of an RMSNorm transformer is invariant under orthogonal rotation once the norm scales are folded into the next linear layer (`SliceGPT`, `QuaRot`). `rotate_residual(model, Q)` provides a **weight-space** transform with certified orthogonality defect $\|Q^\top Q - I\|$ and dtype-derived output bounds. Constant linear-input steering directions bake into biases as exact overlays; nonlinear runtime interventions (e.g. UNLOCK's norm-preserving add) stay declared runtime components.
+   - **Multi-phrasing optimal-design sequential null-space imprinting:** Walks sequentially layer by layer (`20% -> 80%`), computes the propagated residual gap $R_\ell = \hat{h}_{B \leftarrow A}^{(\ell)} - h_B^{(\ell)}$, and solves $\min_{\Delta W} \|\Delta W K - R\|_F^2 + \lambda \|\Delta W B_{\text{bg}}\|_F^2$ across **MLP `W_down`, attention OV (`W_O`), and MLA latent projections (`W_UV`/`W_DKV`)** using **multi-phrasing / paraphrase-averaged edit keys** over Kiefer–Wolfowitz D-optimal anchors (`ExperimentalDesign.lean`) and **exact Woodbury/PRESS LOO auto-$\lambda$** (`FB.4`) per layer—plus behavioral patch composition interference checks and `AssumptionSpec` smart revalidation.
+   - **Out-of-core multi-donor joint-null-space imprinting:** Combines `arah.donor.stream` with cycle-consistent `N`-model alignment to imprint Donor B into the joint null space of background + Donor A anchors (and Donor C into background + A + B), gated by the Lean-verified **multi-target Bayes-conflict floor $C(\pi, P, y)$** (`DistributionShift.lean`) so genuinely conflicting donor behaviors route into separate MoE experts or `ARCH.3` `attach_exact_branch` instead of colliding.
+4. **Certified alignment quality, ULP stability & zero-donor standalone verification.**
+   - Alignment residuals carry exact orthogonality defect $\|R^\top R - I\|$, sharp dRMSD–Procrustes bounds and Schoenberg/Gram consistency checks (`orthogonal-gauge-transfer`), exact dyadic weight deltas (`arah._exact`), exact `2δ` argmax margin preservation (`WeightPerturb.lean`), and the ULP-stability spectrum (`precision-diffusion-barriers`).
+   - The number of paired facts needed comes from the certification sample-size theorem; chained maps (A→B→C) get composed error bounds; distribution shift uses the weighted-conformal Kish-ESS barrier.
+   - Every permanent imprint passes **isolated subprocess `sys.meta_path` zero-donor certification** proving the unplugged recipient executes 100% standalone.
+5. **Representation-similarity metrics are kept apart from transfer.** Both empirical sources and Lean-verified `orthogonal-gauge-transfer` Theorem 5 prove that geometric similarity (mKNN, CKA) and functional interchangeability come apart. arah will not let a similarity score be reported as evidence of transfer; only a measured transfer with controls counts.
 
 **Status.** ⬜ Planned.
 
@@ -829,7 +837,7 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
 **Design.**
 
 1. **Compiled recipe sources.** Tracr and ALTA programs act as recipe sources, and their interpreters serve as the independent oracle (EVAL.2). The required dtype is recorded as a claim.
-2. **Theorem-derived constructions.** Centering and double-centering, zero-sum gauges, Chow–Liu tree masks (the tree selection is a fitted step), Hadamard, exact log-odds prior-shift consensus fusion (`consensus-scoring-barriers`), and discrete kinematic-chain reachability / loop-closure contracts (`backbone-kinematics-barriers`). Each is linked to its theorem and carries a two-layer claim (CLAIM.5).
+2. **Theorem-derived & zero-parameter exact constraint constructions.** Centering and double-centering, zero-sum gauges, Chow–Liu tree masks (the tree selection is a fitted step), Hadamard, exact log-odds prior-shift consensus fusion (`consensus-scoring-barriers`), discrete kinematic-chain reachability / loop-closure contracts (`backbone-kinematics-barriers`), first-class zero-parameter **`POCSProjectionLayer`** alternating-projection constraint circuits (soft inequality push followed by inner exact constraint projection), and Lean-verified `se3-frame-equivariance`, `spectral-graph-barriers`, and `mirror-descent-barriers` circuits (`../solved`). Each is linked to its theorem, carries a two-layer claim (CLAIM.5), and doubles as a synthetic counterexample generator for **Statistical CEGIS**.
 3. **Interop.** Reads go through TransformerLens 4 `TransformerBridge` and nnsight. ROME, MEMIT and AlphaEdit results become `rank_one` overlays labeled `computed-by(method, version)`, and gradient-informed where the method optimizes. wsplab patches are imported as pinned overlays.
 4. **MCP agent server.** A WeightBench-style harness: sandbox, metered forward passes, hidden evaluation, verdicts (2611.18553). It exposes RUN's action interface (RUN.2).
 5. **Optional reproducible-forward mode** (RepDL, batch-invariant kernels), labeled separately from rebuild reproducibility.
@@ -862,6 +870,7 @@ Plato's Key and UNLOCK contribute evidence specific to **LLM residual streams** 
    - **Budgets:** matched forward passes, fitted degrees of freedom, and training steps.
    - **Claim:** pre-registered. A Pareto improvement on the sealed holdout, with a hypervolume CI against every arm, on ≥2 hardware targets plus CPU, and ≥5 seeds for any trained arm.
 - **Memorisable-task arm.** Some tasks are deliberately unlearnable from the given data: too few items, or a disjoint shift. On those, the only correct output is "data-limited, do not claim". A harness that claims success there fails the bench.
+- **Walking-skeleton vertical slice & external WSP benchmarks.** Tracks an end-to-end walking-skeleton vertical slice from Milestone 5 onward and evaluates arah harnesses on external weight-space programming suites (**OpenWSP**, **Bench the Weights**, and **WeightBench**) under matched budgets and WSP-12 controls.
 
 **Status.** ⬜ Planned. Runs alongside development from the runner milestone onward.
 
@@ -899,7 +908,7 @@ Each milestone is placed where the components it depends on already exist and wh
 | 1 | Core | CORE (Phase 1) | ✅ | Everything else stores, edits or evaluates recipes. |
 | 2 | History | HIST (Phase 2a) | ✅ | Every later step commits, diffs or reverts through it. |
 | 3 | Donor compiler | INH 7a (Phase 7.1, 7.2, 7.6, 7.8, 7.9), with the Phase 2b lazy imports and layout-aware regions | 🔨 | The most concrete near-term use, with a real baseline: it must exceed the existing hand-built donor compiler from the case study, at least matching its exact zero-error deduplication and every measured gain (disk −78%, weight VRAM −74%, peak VRAM −39%, cold load 1.85×) on the same donor, beating it where measurement allows (per-tensor format chosen by measured Pareto search instead of fixed INT8), and adding what it lacked: a partition certificate, exact per-tensor error, outcome capture with oracle and random arms, reach tracing, donor-aware holdouts and measured training-free status. "Strictly better" means no regression on any of its measured numbers plus every one of those additions. It needs only CORE and HIST. |
-| 4 | Contracts and evaluation | EVAL (Phase 3), with CLAIM 1–5 (Phase 4) | ⬜ | Selection, transplants and every runner commit need controls, gates and holdouts before any quality claim is allowed. Claims bound to artifacts land here so nothing measured is ever reported by hand. |
+| 4 | Contracts and evaluation | EVAL (Phase 3), with CLAIM 1–5 (Phase 4) | ✅ | Selection, transplants and every runner commit need controls, gates and holdouts before any quality claim is allowed. Claims bound to artifacts land here so nothing measured is ever reported by hand. |
 | 5 | Runner with located feedback | RUN (Phase 8), FB (Phase 8b), CAP, INH 7b, remaining CORE 2b constructions | ⬜ | The loop needs EVAL to commit. FB is the runner's gradient, CAP its underfitting signal, and 7b its main edit source. **BENCH starts here** and runs alongside every later milestone. |
 | 6 | Targets and profiling | TGT | ⬜ | Efficiency findings and per-target Pareto gates plug into a runner that already exists, and are a prerequisite for architecture search. |
 | 7 | Architecture | ARCH (Phase 9) | ⬜ | Needs inheritance maps (INH), feedback (FB), measured latency (TGT) and the runner (RUN). |

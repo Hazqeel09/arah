@@ -201,3 +201,40 @@ class RoleError(ArahError):
     (codes ``role.*``)."""
 
     default_code = "role.error"
+
+
+# --- Evaluation & evidence-gated claims (EVAL / CLAIM) ---
+
+
+class EvalError(ArahError):
+    """An evaluation contract, sequential gate, tier split, shift check, or comparison
+    failed or was called with invalid arguments (codes ``eval.*``)."""
+
+    default_code = "eval.error"
+
+
+class OracleError(EvalError):
+    """An evaluation oracle failed independence or falsifiability gating (codes
+    ``eval.oracle*``)."""
+
+    default_code = "eval.oracle"
+
+
+class HoldoutError(EvalError):
+    """A data tier or holdout guard invariant was violated (codes ``eval.holdout*``)."""
+
+    default_code = "eval.holdout"
+
+
+class ShiftError(EvalError):
+    """A distribution-shift, conformal ESS, or applicability-domain barrier was triggered
+    (codes ``eval.shift*``)."""
+
+    default_code = "eval.shift"
+
+
+class ComparisonError(EvalError):
+    """A multi-arm or multi-factor comparison was invalid or under-identified (codes
+    ``eval.compare*``)."""
+
+    default_code = "eval.compare"

@@ -19,13 +19,19 @@ attribute access so ``import arah`` does not import POSIX-only modules at import
   :func:`checkout`, :func:`switch`, :func:`revert`
 * donor compilation & certification: :func:`with_budget`, :func:`trace_reach`,
   :func:`certify_training_free`
+* evaluation & evidence-gated claims: :func:`check_contract`,
+  :func:`verify_contract_claim`, :class:`HoldoutGuard`, :func:`compare_arms`,
+  :class:`CapabilityRegistry`, :class:`ReportGuard`
 * subpackages: :mod:`arah.recipe` (construction algebra), :mod:`arah.donor` (lazy,
   digest-pinned donor handles, layouts, conversion and descriptive inspection),
   :mod:`arah.compress` (weight compression plans, partition certificates, runtime loading
-  and Pareto format search), :mod:`arah.store` (content-addressed commit DAG and ``fsck``),
-  :mod:`arah.edit` (tracking, diff alarms, commit checks and transactions),
-  :mod:`arah.history` (``log``, ``show``, ``diff``, ``blame``, ``checkout``, ``switch``,
-  ``revert``, ``verify_commit``), and module :mod:`arah.errors`
+  and Pareto format search), :mod:`arah.eval` (contracts, oracle gates, sequential
+  testing, isolated tiers, shift barriers, panels, controls and comparisons),
+  :mod:`arah.claim` (artifact-bound claims, two-layer certificates, e-BH certification,
+  capability registry and report guard), :mod:`arah.store` (content-addressed commit DAG
+  and ``fsck``), :mod:`arah.edit` (tracking, diff alarms, commit checks and
+  transactions), :mod:`arah.history` (``log``, ``show``, ``diff``, ``blame``,
+  ``checkout``, ``switch``, ``revert``, ``verify_commit``), and module :mod:`arah.errors`
 """
 
 from __future__ import annotations
@@ -65,11 +71,17 @@ from arah.recipe import EvalBudget, Overlay, Recipe, Region
 from arah.tensor_id import digest
 
 if TYPE_CHECKING:
-    from arah import compress, donor
+    from arah import claim, compress, donor, eval
+    from arah.claim.registry import CapabilityRegistry
+    from arah.claim.report import ReportGuard
     from arah.edit.checks import CommitLimits
     from arah.edit.stats import AlarmPolicy
     from arah.edit.tracking import track, untrack
     from arah.edit.transaction import Transaction, edit
+    from arah.eval.compare import compare_arms
+    from arah.eval.contracts import check_contract
+    from arah.eval.oracles import verify_contract_claim
+    from arah.eval.tiers import HoldoutGuard
     from arah.history.checkout import checkout, revert, switch
     from arah.meter import with_budget
     from arah.reach import trace_reach
@@ -79,20 +91,28 @@ if TYPE_CHECKING:
 
 _LAZY: dict[str, tuple[str, str | None]] = {
     "AlarmPolicy": ("arah.edit.stats", "AlarmPolicy"),
+    "CapabilityRegistry": ("arah.claim.registry", "CapabilityRegistry"),
     "CommitLimits": ("arah.edit.checks", "CommitLimits"),
     "Harness": ("arah.store.objects", "Harness"),
+    "HoldoutGuard": ("arah.eval.tiers", "HoldoutGuard"),
+    "ReportGuard": ("arah.claim.report", "ReportGuard"),
     "Store": ("arah.store.repo", "Store"),
     "Transaction": ("arah.edit.transaction", "Transaction"),
     "certify_training_free": ("arah.training_free", "certify_training_free"),
+    "check_contract": ("arah.eval.contracts", "check_contract"),
     "checkout": ("arah.history.checkout", "checkout"),
+    "claim": ("arah.claim", None),
+    "compare_arms": ("arah.eval.compare", "compare_arms"),
     "compress": ("arah.compress", None),
     "donor": ("arah.donor", None),
     "edit": ("arah.edit", None),
+    "eval": ("arah.eval", None),
     "revert": ("arah.history.checkout", "revert"),
     "switch": ("arah.history.checkout", "switch"),
     "trace_reach": ("arah.reach", "trace_reach"),
     "track": ("arah.edit.tracking", "track"),
     "untrack": ("arah.edit.tracking", "untrack"),
+    "verify_contract_claim": ("arah.eval.oracles", "verify_contract_claim"),
     "with_budget": ("arah.meter", "with_budget"),
 }
 
@@ -101,17 +121,20 @@ __all__ = [
     "AuditReport",
     "Basis",
     "BufferDecl",
+    "CapabilityRegistry",
     "Claim",
     "CommitLimits",
     "DriftEntry",
     "EvalBudget",
     "Exactness",
     "Harness",
+    "HoldoutGuard",
     "Manifest",
     "Module",
     "Overlay",
     "Recipe",
     "Region",
+    "ReportGuard",
     "Status",
     "Store",
     "Transaction",
@@ -126,7 +149,10 @@ __all__ = [
     "buffer",
     "cast",
     "certify_training_free",
+    "check_contract",
     "checkout",
+    "claim",
+    "compare_arms",
     "compress",
     "digest",
     "donor",
@@ -135,6 +161,7 @@ __all__ = [
     "edit",
     "empirical",
     "errors",
+    "eval",
     "exact",
     "load",
     "recipe",
@@ -147,6 +174,7 @@ __all__ = [
     "track",
     "untrack",
     "verify",
+    "verify_contract_claim",
     "weight",
     "with_budget",
 ]
