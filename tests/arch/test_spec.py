@@ -368,6 +368,149 @@ class TestArchSpecAndBlocks:
             m = ModalitySpec(f"m_{kind}", 4, kind)
             assert ModalitySpec.from_json(m.to_json()) == m
 
+    def test_retrieval_memory_2d_and_3d_no_cross_batch_leakage(self) -> None:
+        spec = ArchSpec(
+            name="mem_ext_2d",
+            modalities=(ModalitySpec("q", 8, "generic"), ModalitySpec("mem", 12, "memory")),
+            nodes=(
+                BlockSpec(
+                    node_id="ret",
+                    op_kind="retrieval_memory",
+                    inputs=("q", "mem"),
+                    in_dim=8,
+                    out_dim=8,
+                    config={"memory_dim": 12, "n_heads": 2, "memory_slots": 4},
+                ),
+            ),
+            output_node="ret",
+        )
+        m = build_module(spec, seed=7)
+        gen = torch.Generator().manual_seed(11)
+        q = torch.randn(4, 8, generator=gen)
+        mem_2d = torch.randn(4, 12, generator=gen)
+        out_full = m({"q": q, "mem": mem_2d})
+        out_first = m({"q": q[:1], "mem": mem_2d[:1]})
+        assert torch.allclose(out_full[:1], out_first, atol=1e-6, rtol=0.0)
+        # Perturbing other batch entries must produce BIT-IDENTICAL 0.0 diff on sample 0
+        mem_2d_pert = mem_2d.clone()
+        mem_2d_pert[1:] += 1000.0
+        out_pert = m({"q": q, "mem": mem_2d_pert})
+        assert float(torch.max(torch.abs(out_full[:1] - out_pert[:1])).item()) == 0.0
+
+        # 3-D per-sample multi-slot external memory also has zero cross-batch leakage
+        mem_3d = torch.randn(4, 3, 12, generator=gen)
+        out_full_3d = m({"q": q, "mem": mem_3d})
+        out_first_3d = m({"q": q[:1], "mem": mem_3d[:1]})
+        assert torch.allclose(out_full_3d[:1], out_first_3d, atol=1e-6, rtol=0.0)
+        mem_3d_pert = mem_3d.clone()
+        mem_3d_pert[1:] += 1000.0
+        out_pert_3d = m({"q": q, "mem": mem_3d_pert})
+        assert float(torch.max(torch.abs(out_full_3d[:1] - out_pert_3d[:1])).item()) == 0.0
+
+        # Direct call with mismatched batch size raises ArchError
+        with pytest.raises(ArchError) as exc_bs:
+            m.blocks["ret"](q, torch.randn(2, 12))
+        assert exc_bs.value.code == "arch.dim_mismatch"
+
+    def test_build_module_dotted_and_reserved_node_ids(self) -> None:
+        reserved_ids = ("layer.0.lin", "update", "keys", "items", "clear", "forward", "training")
+        nodes: list[BlockSpec] = []
+        prev = "x"
+        for nid in reserved_ids:
+            nodes.append(BlockSpec(nid, "linear", (prev,), 4, 4))
+            prev = nid
+        spec = ArchSpec(
+            name="reserved_ids_arch",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=tuple(nodes),
+            output_node=reserved_ids[-1],
+        )
+        mod = build_module(spec, seed=13)
+        x = torch.randn(2, 4)
+        y = mod(x)
+        assert y.shape == (2, 4)
+        assert sum(p.numel() for p in mod.parameters()) == spec.total_params()
+        for nid in reserved_ids:
+            assert nid in mod.blocks
+            assert isinstance(mod.blocks[nid], torch.nn.Linear)
+        with pytest.raises(TypeError):
+            mod.blocks["update"] = torch.nn.Linear(4, 4)  # type: ignore[index]
+
+    def test_to_dag_schedule_huge_batch_raises_arch_error(self) -> None:
+        spec = ArchSpec(
+            name="huge_batch_sched",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 4, 4),),
+            output_node="lin",
+        )
+        # Triggers TargetError inside DAGNode(..., output_bytes=out_dim * scale)
+        with pytest.raises(ArchError) as exc_sched:
+            spec.to_dag_schedule(batch_size=10**308)
+        assert exc_sched.value.code == "arch.schedule_failed"
+
+        with pytest.raises(ArchError) as exc_sched2:
+            spec.to_dag_schedule(batch_size=10**200, seq_len=10**200)
+        assert exc_sched2.value.code == "arch.schedule_failed"
+
+    def test_dag_module_forward_validation_dtype_empty_batch_rank(self) -> None:
+        single_spec = ArchSpec(
+            name="single_val",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 4, 4),),
+            output_node="lin",
+        )
+        mod_single = build_module(single_spec, seed=0)
+
+        for bad_tensor in (
+            torch.ones(2, 4, dtype=torch.bool),
+            torch.ones(2, 4, dtype=torch.int64),
+            torch.ones(2, 4, dtype=torch.complex64),
+            torch.empty(0, 4, dtype=torch.float32),
+            torch.empty(2, 0, 4, dtype=torch.float32),
+        ):
+            with pytest.raises(ArchError) as exc:
+                mod_single(bad_tensor)
+            assert exc.value.code == "arch.invalid"
+
+        # Multi-modality batch size mismatch and fused rank/seq mismatch
+        fused_spec = ArchSpec(
+            name="fused_val",
+            modalities=(ModalitySpec("a", 4), ModalitySpec("b", 4)),
+            nodes=(
+                BlockSpec("cat", "concat", ("a", "b"), 8, 8),
+                BlockSpec("out", "linear", ("cat",), 8, 4),
+            ),
+            output_node="out",
+        )
+        mod_fused = build_module(fused_spec, seed=0)
+
+        # Mismatched batch size (2 vs 3)
+        with pytest.raises(ArchError) as exc_batch:
+            mod_fused({"a": torch.randn(2, 4), "b": torch.randn(3, 4)})
+        assert exc_batch.value.code == "arch.invalid"
+
+        # Mismatched rank across fused concat (2-D vs 3-D)
+        with pytest.raises(ArchError) as exc_rank:
+            mod_fused({"a": torch.randn(2, 4), "b": torch.randn(2, 3, 4)})
+        assert exc_rank.value.code == "arch.invalid"
+
+        # Mismatched sequence length across fused concat
+        with pytest.raises(ArchError) as exc_seq:
+            mod_fused({"a": torch.randn(2, 3, 4), "b": torch.randn(2, 5, 4)})
+        assert exc_seq.value.code == "arch.invalid"
+
+        # Mismatched rank across add node
+        add_spec = ArchSpec(
+            name="add_val",
+            modalities=(ModalitySpec("a", 4), ModalitySpec("b", 4)),
+            nodes=(BlockSpec("sum", "add", ("a", "b"), 4, 4),),
+            output_node="sum",
+        )
+        mod_add = build_module(add_spec, seed=0)
+        with pytest.raises(ArchError) as exc_add:
+            mod_add({"a": torch.randn(2, 4), "b": torch.randn(2, 3, 4)})
+        assert exc_add.value.code == "arch.invalid"
+
 
 class TestLazyOffPosixExports:
     def test_off_posix_lazy_import_and_all_symbols(self) -> None:

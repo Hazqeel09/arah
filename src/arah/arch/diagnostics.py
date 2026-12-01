@@ -256,7 +256,13 @@ def _validate_row_stochastic(
             code="arch.invalid_distribution",
         )
     for idx in range(arr.shape[0]):
-        row_sum = math.fsum(arr[idx].tolist())
+        try:
+            row_sum = math.fsum(arr[idx].tolist())
+        except OverflowError as exc:
+            raise ArchError(
+                f"{name} row {idx} sum overflowed float64, expected 1.0 within {_STOCHASTIC_TOL}",
+                code="arch.invalid_distribution",
+            ) from exc
         if not math.isfinite(row_sum) or abs(row_sum - 1.0) > _STOCHASTIC_TOL:
             raise ArchError(
                 f"{name} row {idx} sums to {row_sum!r}, expected 1.0 within {_STOCHASTIC_TOL}",
@@ -272,7 +278,10 @@ def _scaled_l2_norm(vec: np.ndarray[Any, np.dtype[np.float64]]) -> tuple[float, 
         return 1.0, 0.0, 0.0
     scale = _pow2_scale(max_abs)
     scaled = flat / scale
-    sum_sq = math.fsum(float(v * v) for v in scaled.tolist())
+    try:
+        sum_sq = math.fsum(float(v * v) for v in scaled.tolist())
+    except OverflowError as exc:
+        raise ArchError("L2 norm overflowed float64", code="arch.overflow") from exc
     scaled_norm = math.sqrt(sum_sq)
     full_norm = scaled_norm * scale
     if not math.isfinite(full_norm):
@@ -533,7 +542,10 @@ def lse_lipschitz_check(
     # Compare (m_sh + r_sh) - (max_a + eff_shift + res_a) without catastrophic cancellation
     shift_m_err = _safe_diff(_safe_diff(m_sh, max_a, "shift max diff"), eff_shift, "shift err")
     shift_err = abs(shift_m_err + (r_sh - res_a))
-    shift_tol = 1e-9 * max(1.0, abs(eff_shift), abs(max_a) * 1e-12)
+    shift_tol = max(
+        1e-9 * max(1.0, abs(eff_shift)),
+        4.0 * math.ulp(max(abs(max_a), abs(eff_shift), abs(max_a + eff_shift))),
+    )
     shift_ok = shift_err <= shift_tol
 
     # 1-Lipschitz check: |LSE(a) - LSE(b)| <= ||a - b||_inf
@@ -908,18 +920,19 @@ def multihead_pruning_bound(
             pythagorean_holds=True,
         )
 
-    scale = _pow2_scale(global_max)
-    scaled_vecs = [v / scale for v in dropped_vecs]
-
-    scaled_norms: list[float] = []
     full_norms: list[float] = []
-    for sv in scaled_vecs:
-        n_s = math.sqrt(math.fsum(float(x * x) for x in sv.tolist()))
-        n_full = n_s * scale
-        if not math.isfinite(n_full):
-            raise ArchError("head norm overflowed float64", code="arch.overflow")
-        scaled_norms.append(n_s)
-        full_norms.append(_canonical_zero(n_full))
+    unit_vecs: list[np.ndarray[Any, np.dtype[np.float64]] | None] = []
+    for v in dropped_vecs:
+        h_scale, h_scaled_norm, h_full_norm = _scaled_l2_norm(v)
+        full_norms.append(h_full_norm)
+        if h_scaled_norm == 0.0:
+            unit_vecs.append(None)
+        else:
+            unit_vecs.append((v / h_scale) / h_scaled_norm)
+
+    scale = _pow2_scale(global_max)
+    scaled_norms = [n_full / scale for n_full in full_norms]
+    scaled_vecs = [v / scale for v in dropped_vecs]
 
     tri_scaled = math.fsum(scaled_norms)
     pyth_scaled = math.sqrt(math.fsum(n_s * n_s for n_s in scaled_norms))
@@ -943,17 +956,15 @@ def multihead_pruning_bound(
 
     # Pairwise scale-invariant orthogonality defect: max |<O_i, O_j>| / (||O_i|| ||O_j||)
     max_cos = 0.0
-    m = len(scaled_vecs)
+    m = len(unit_vecs)
     for i in range(m):
-        ni = scaled_norms[i]
-        if ni == 0.0:
+        ui = unit_vecs[i]
+        if ui is None:
             continue
-        ui = scaled_vecs[i] / ni
         for j in range(i + 1, m):
-            nj = scaled_norms[j]
-            if nj == 0.0:
+            uj = unit_vecs[j]
+            if uj is None:
                 continue
-            uj = scaled_vecs[j] / nj
             dot = abs(
                 math.fsum(float(a * b) for a, b in zip(ui.tolist(), uj.tolist(), strict=True))
             )

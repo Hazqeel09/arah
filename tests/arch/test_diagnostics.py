@@ -263,3 +263,40 @@ class TestMultiheadPruningBound:
             multihead_pruning_bound(heads, dropped_indices=[2])
         with pytest.raises(ArchError):
             multihead_pruning_bound([np.ones(4), np.ones(5)], dropped_indices=[0])
+
+    def test_multihead_pruning_mixed_extreme_scales(self) -> None:
+        parallel = [np.array([1e200, 0.0]), np.array([1e-200, 0.0])]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            res = multihead_pruning_bound(parallel, dropped_indices=[0, 1])
+        assert res.per_dropped_head_norms[0] == pytest.approx(1e200, rel=1e-12)
+        assert res.per_dropped_head_norms[1] == pytest.approx(1e-200, rel=1e-12)
+        assert res.orthogonality_defect == pytest.approx(1.0, rel=1e-12)
+        assert res.heads_orthogonal is False
+
+        ortho = [np.array([1e200, 0.0]), np.array([0.0, 1e-200])]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            res_o = multihead_pruning_bound(ortho, dropped_indices=[0, 1])
+        assert res_o.per_dropped_head_norms[0] == pytest.approx(1e200, rel=1e-12)
+        assert res_o.per_dropped_head_norms[1] == pytest.approx(1e-200, rel=1e-12)
+        assert res_o.orthogonality_defect == 0.0
+        assert res_o.heads_orthogonal is True
+
+    def test_lse_lipschitz_ulp_aware_shift_tolerance_1e16_to_1e20(self) -> None:
+        for mag in (1e16, 1e17, 1e18, 1e19, 1e20):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                res = lse_lipschitz_check([mag, mag], [mag, mag])
+            assert res.shift_invariance_holds is True, f"failed at {mag}"
+            assert res.lipschitz_holds is True
+            assert res.sandwich_a_holds is True
+
+    def test_row_stochastic_fsum_overflow_raises_arch_error(self) -> None:
+        with pytest.raises(ArchError) as exc_win:
+            sliding_window_truncation_bound([1e308, 1e308], [True, False], value_max_norm=1.0)
+        assert exc_win.value.code == "arch.invalid_distribution"
+
+        with pytest.raises(ArchError) as exc_dob:
+            dobrushin_rank_collapse_diagnostic([[1e308, 1e308], [1e308, 1e308]])
+        assert exc_dob.value.code == "arch.invalid_distribution"

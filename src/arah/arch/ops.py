@@ -98,10 +98,53 @@ def _scaled_frobenius_norm(mat: np.ndarray[Any, np.dtype[np.float64]]) -> float:
         return 0.0
     scale = _pow2_scale(max_abs)
     scaled = mat / scale
-    val = math.sqrt(math.fsum(float(x * x) for x in scaled.reshape(-1).tolist())) * scale
+    try:
+        sum_sq = math.fsum(float(x * x) for x in scaled.reshape(-1).tolist())
+    except OverflowError as exc:
+        raise ArchError("Frobenius norm overflowed float64", code="arch.overflow") from exc
+    val = math.sqrt(sum_sq) * scale
     if not math.isfinite(val):
         raise ArchError("Frobenius norm overflowed float64", code="arch.overflow")
     return _canonical_zero(val)
+
+
+def _mla_block_residual_norm(
+    target: np.ndarray[Any, np.dtype[np.float64]],
+    w_up: np.ndarray[Any, np.dtype[np.float64]],
+    w_down: np.ndarray[Any, np.dtype[np.float64]],
+    label: str,
+) -> float:
+    """Compute exact ``||target - w_up @ w_down||_F`` without overflow or mixed-scale underflow."""
+    max_w = float(np.max(np.abs(target))) if target.size > 0 else 0.0
+    max_u = float(np.max(np.abs(w_up))) if w_up.size > 0 else 0.0
+    max_d = float(np.max(np.abs(w_down))) if w_down.size > 0 else 0.0
+
+    if max_u == 0.0 or max_d == 0.0:
+        return _scaled_frobenius_norm(target)
+
+    e_u, s_u = _pow2_exp(max_u)
+    e_d, s_d = _pow2_exp(max_d)
+    prod_s = (w_up / s_u) @ (w_down / s_d)
+    max_ps = float(np.max(np.abs(prod_s))) if prod_s.size > 0 else 0.0
+    if max_ps == 0.0:
+        return _scaled_frobenius_norm(target)
+
+    e_ps, s_ps = _pow2_exp(max_ps)
+    e_prod = e_u + e_d + e_ps
+    prod_unit = prod_s / s_ps
+
+    if max_w == 0.0:
+        return _safe_ldexp(_scaled_frobenius_norm(prod_unit), e_prod, label)
+
+    e_w, s_w = _pow2_exp(max_w)
+    w_unit = target / s_w
+    e_ref = max(e_w, e_prod)
+    shift_w = e_w - e_ref
+    shift_p = e_prod - e_ref
+    w_aligned = np.zeros_like(w_unit) if shift_w < -1075 else np.ldexp(w_unit, shift_w)
+    p_aligned = np.zeros_like(prod_unit) if shift_p < -1075 else np.ldexp(prod_unit, shift_p)
+    diff_norm = _scaled_frobenius_norm(w_aligned - p_aligned)
+    return _safe_ldexp(diff_norm, e_ref, label)
 
 
 # --------------------------------------------------------------------------- 1. KQ SVD Compress
@@ -349,12 +392,9 @@ def mha_to_mla(
     w_uk = w_ukv[:d_k, :]
     w_uv = w_ukv[d_k:, :]
 
-    # Exact scaled reconstruction residuals (zero overflow/underflow)
-    recon_s = w_ukv_s @ vt_c
-    k_diff_s = (wk / scale) - recon_s[:d_k, :]
-    v_diff_s = (wv / scale) - recon_s[d_k:, :]
-    k_frob_s = math.sqrt(math.fsum(float(x * x) for x in k_diff_s.reshape(-1).tolist()))
-    v_frob_s = math.sqrt(math.fsum(float(x * x) for x in v_diff_s.reshape(-1).tolist()))
+    # Exact per-matrix reconstruction residuals (immune to mixed-scale underflow/overflow)
+    k_frob_err = _mla_block_residual_norm(wk, w_uk, w_dkv, "MLA K Frobenius error")
+    v_frob_err = _mla_block_residual_norm(wv, w_uv, w_dkv, "MLA V Frobenius error")
 
     s_tail = svals[d_c:]
     joint_all_s = math.sqrt(math.fsum(float(v * v) for v in svals.tolist()))
@@ -371,8 +411,8 @@ def mha_to_mla(
         d_v=d_v,
         d_model=d_model,
         kv_cache_compression_ratio=_canonical_zero(kv_ratio),
-        k_frobenius_error=_safe_ldexp(k_frob_s, exp_s, "MLA K Frobenius error"),
-        v_frobenius_error=_safe_ldexp(v_frob_s, exp_s, "MLA V Frobenius error"),
+        k_frobenius_error=k_frob_err,
+        v_frobenius_error=v_frob_err,
         joint_frobenius_error=_safe_ldexp(joint_tail_s, exp_s, "MLA joint Frobenius error"),
         joint_spectral_error=_safe_ldexp(joint_spec_s, exp_s, "MLA joint spectral error"),
         relative_frobenius_error=_canonical_zero(rel_frob),
@@ -911,6 +951,53 @@ def _topk_set(logits: Any, k: int, torch_mod: Any) -> frozenset[int]:
     return frozenset(int(i) for i in indices.tolist())
 
 
+def _validate_single_sample_logits(
+    out: Any,
+    model_label: str,
+    torch_mod: Any,
+    *,
+    expected_shape: tuple[int, ...] | None = None,
+) -> Any:
+    if not isinstance(out, torch_mod.Tensor):
+        raise ArchError(
+            f"{model_label} must return a torch.Tensor of logits, got {type(out).__name__}",
+            code="arch.invalid",
+        )
+    if out.dtype == torch_mod.bool or out.is_complex():
+        raise ArchError(
+            f"{model_label} must return a real numeric torch.Tensor of logits, "
+            f"got dtype {out.dtype}",
+            code="arch.invalid",
+        )
+    if out.is_floating_point() and not bool(torch_mod.isfinite(out).all().item()):
+        raise ArchError(
+            f"{model_label} returned non-finite logits (NaN/Inf)",
+            code="arch.invalid",
+        )
+    if out.ndim == 1:
+        n_classes = int(out.shape[0])
+    elif out.ndim == 2 and int(out.shape[0]) == 1:
+        n_classes = int(out.shape[1])
+    else:
+        raise ArchError(
+            f"{model_label} must return single-sample logits of shape (C,) or (1, C) with "
+            f"C >= 2, got shape {tuple(out.shape)}",
+            code="arch.invalid",
+        )
+    if n_classes < 2:
+        raise ArchError(
+            f"{model_label} output must have at least 2 classes, got shape {tuple(out.shape)}",
+            code="arch.invalid",
+        )
+    if expected_shape is not None and tuple(out.shape) != expected_shape:
+        raise ArchError(
+            f"{model_label} output shape {tuple(out.shape)} does not match fast_model output "
+            f"shape {expected_shape}",
+            code="arch.dim_mismatch",
+        )
+    return out.reshape(-1)
+
+
 @dataclass(frozen=True)
 class ShortcutDecision:
     """Single-input routing decision from :class:`CertifiedShortcutRouter`."""
@@ -1047,19 +1134,7 @@ class CertifiedShortcutRouter:
             t1 = time.perf_counter()
             fast_ms = max(0.0, (t1 - t0) * 1000.0)
 
-            if not isinstance(fast_out, torch.Tensor):
-                raise ArchError(
-                    f"fast_model must return a torch.Tensor of logits, "
-                    f"got {type(fast_out).__name__}",
-                    code="arch.invalid",
-                )
-            logits_1d = fast_out.reshape(-1)
-            if logits_1d.numel() < 2:
-                raise ArchError(
-                    f"fast_model output must have at least 2 classes, "
-                    f"got shape {tuple(fast_out.shape)}",
-                    code="arch.invalid",
-                )
+            logits_1d = _validate_single_sample_logits(fast_out, "fast_model", torch)
 
             tc0 = time.perf_counter()
             try:
@@ -1086,12 +1161,12 @@ class CertifiedShortcutRouter:
             ref_out = _call_model(self.reference_model, x)
             tf1 = time.perf_counter()
             fallback_ms = max(0.0, (tf1 - tf0) * 1000.0)
-            if not isinstance(ref_out, torch.Tensor):
-                raise ArchError(
-                    f"reference_model must return a torch.Tensor of logits, "
-                    f"got {type(ref_out).__name__}",
-                    code="arch.invalid",
-                )
+            _validate_single_sample_logits(
+                ref_out,
+                "reference_model",
+                torch,
+                expected_shape=tuple(fast_out.shape),
+            )
 
             return ShortcutDecision(
                 output=ref_out,
@@ -1164,6 +1239,12 @@ def evaluate_certified_shortcut(
                 fast_count += 1
                 # Separately audit actual agreement with reference_model (outside timed routing)
                 ref_out = _call_model(router.reference_model, x)
+                _validate_single_sample_logits(
+                    ref_out,
+                    "reference_model",
+                    torch,
+                    expected_shape=tuple(decision.output.shape),
+                )
                 if _topk_set(decision.output, router.k, torch) == _topk_set(
                     ref_out, router.k, torch
                 ):

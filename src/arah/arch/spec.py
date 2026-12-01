@@ -975,15 +975,15 @@ class ArchSpec:
 
         scale = bs * sl * bpe
         seed_inputs = {m.name: m.input_dim * scale for m in self.modalities}
-        dag_nodes = tuple(
-            DAGNode(
-                node_id=n.node_id,
-                inputs=n.inputs,
-                output_bytes=n.out_dim * scale,
-            )
-            for n in self.nodes
-        )
         try:
+            dag_nodes = tuple(
+                DAGNode(
+                    node_id=n.node_id,
+                    inputs=n.inputs,
+                    output_bytes=n.out_dim * scale,
+                )
+                for n in self.nodes
+            )
             return minimum_live_buffer_schedule(
                 dag_nodes,
                 seed_inputs=seed_inputs,
@@ -1175,6 +1175,11 @@ def _build_torch_block(
                 kv_src = query if kv is None else kv
                 kv_in = kv_src.unsqueeze(1) if kv_src.ndim == 2 else kv_src
                 bsz, t_q, _ = q_in.shape
+                if int(kv_in.shape[0]) != bsz:
+                    raise ArchError(
+                        f"kv batch size {int(kv_in.shape[0])} != query batch size {bsz}",
+                        code="arch.dim_mismatch",
+                    )
                 t_k = kv_in.shape[1]
                 q = self.q_proj(q_in).view(bsz, t_q, self.n_heads, self.head_dim).transpose(1, 2)
                 k = self.k_proj(kv_in).view(bsz, t_k, self.n_heads, self.head_dim).transpose(1, 2)
@@ -1219,6 +1224,11 @@ def _build_torch_block(
                 kv_src = query if kv is None else kv
                 kv_in = kv_src.unsqueeze(1) if kv_src.ndim == 2 else kv_src
                 bsz, t_q, _ = q_in.shape
+                if int(kv_in.shape[0]) != bsz:
+                    raise ArchError(
+                        f"kv batch size {int(kv_in.shape[0])} != query batch size {bsz}",
+                        code="arch.dim_mismatch",
+                    )
                 t_k = kv_in.shape[1]
                 latent = self.kv_down(kv_in)
                 q = self.q_proj(q_in).view(bsz, t_q, self.n_heads, self.head_dim).transpose(1, 2)
@@ -1356,9 +1366,27 @@ def _build_torch_block(
                 if external_mem is None:
                     mem = self.memory_bank.unsqueeze(0).expand(bsz, -1, -1)
                 elif external_mem.ndim == 2:
-                    mem = external_mem.unsqueeze(0).expand(bsz, -1, -1)
-                else:
+                    if int(external_mem.shape[0]) != bsz:
+                        raise ArchError(
+                            f"external_mem batch size {int(external_mem.shape[0])} != "
+                            f"query batch size {bsz}",
+                            code="arch.dim_mismatch",
+                        )
+                    mem = external_mem.unsqueeze(1)
+                elif external_mem.ndim == 3:
+                    if int(external_mem.shape[0]) != bsz:
+                        raise ArchError(
+                            f"external_mem batch size {int(external_mem.shape[0])} != "
+                            f"query batch size {bsz}",
+                            code="arch.dim_mismatch",
+                        )
                     mem = external_mem
+                else:
+                    raise ArchError(
+                        f"external_mem must be 2-D (B, D) or 3-D (B, slots, D), "
+                        f"got shape {tuple(external_mem.shape)}",
+                        code="arch.dim_mismatch",
+                    )
                 t_m = mem.shape[1]
                 q = self.q_proj(q_in).view(bsz, t_q, self.n_heads, self.head_dim).transpose(1, 2)
                 k = self.k_proj(mem).view(bsz, t_m, self.n_heads, self.head_dim).transpose(1, 2)
@@ -1419,20 +1447,28 @@ def _get_torch_dag_module_class() -> type[Any]:
             super().__init__()
             self.spec = spec
             gen = torch.Generator().manual_seed(seed)
-            block_dict = torch.nn.ModuleDict()
+            block_list: list[torch.nn.Module] = []
+            block_map: dict[str, torch.nn.Module] = {}
             node_map = spec.node_map()
             with torch.random.fork_rng(devices=[]):
                 for nid in spec.topological_order:
-                    block_dict[nid] = _build_torch_block(
+                    blk = _build_torch_block(
                         node_map[nid],
                         gen=gen,
                         dtype=dtype,
                         torch_mod=torch,
                     )
-            self.blocks = block_dict
+                    block_list.append(blk)
+                    block_map[nid] = blk
+            self._block_list = torch.nn.ModuleList(block_list)
+            self._blocks_map: Mapping[str, torch.nn.Module] = MappingProxyType(block_map)
             self._modality_names = tuple(m.name for m in spec.modalities)
             self._modality_dims = {m.name: m.input_dim for m in spec.modalities}
             self._node_map = dict(node_map)
+
+        @property
+        def blocks(self) -> Mapping[str, torch.nn.Module]:
+            return self._blocks_map
 
         def forward(
             self,
@@ -1474,11 +1510,18 @@ def _get_torch_dag_module_class() -> type[Any]:
                     code="arch.missing_input" if missing else "arch.invalid",
                 )
 
+            batch_size: int | None = None
             for mname in self._modality_names:
                 t = raw_map[mname]
                 if not isinstance(t, torch.Tensor):
                     raise ArchError(
                         f"modality input {mname!r} must be a torch.Tensor, got {type(t).__name__}",
+                        code="arch.invalid",
+                    )
+                if not t.is_floating_point():
+                    raise ArchError(
+                        f"modality input {mname!r} must have a real floating-point dtype, "
+                        f"got {t.dtype}",
                         code="arch.invalid",
                     )
                 if t.ndim not in (2, 3):
@@ -1487,18 +1530,43 @@ def _get_torch_dag_module_class() -> type[Any]:
                         f"got shape {tuple(t.shape)}",
                         code="arch.dim_mismatch",
                     )
+                if int(t.shape[0]) < 1 or (t.ndim == 3 and int(t.shape[1]) < 1):
+                    raise ArchError(
+                        f"modality input {mname!r} must have non-empty batch/sequence dimensions "
+                        f"(>= 1), got shape {tuple(t.shape)}",
+                        code="arch.invalid",
+                    )
                 if int(t.shape[-1]) != self._modality_dims[mname]:
                     raise ArchError(
                         f"modality input {mname!r} expected last dim {self._modality_dims[mname]}, "
                         f"got {int(t.shape[-1])}",
                         code="arch.dim_mismatch",
                     )
+                cur_batch = int(t.shape[0])
+                if batch_size is None:
+                    batch_size = cur_batch
+                elif cur_batch != batch_size:
+                    raise ArchError(
+                        f"modality input {mname!r} batch size {cur_batch} != expected batch size "
+                        f"{batch_size}",
+                        code="arch.invalid",
+                    )
                 values[mname] = t
 
             for nid in self.spec.topological_order:
                 node = self._node_map[nid]
-                mod = self.blocks[nid]
+                mod = self._blocks_map[nid]
                 in_tensors = [values[src] for src in node.inputs]
+                if node.op_kind in ("concat", "add") and len(in_tensors) > 1:
+                    lead0 = tuple(in_tensors[0].shape[:-1])
+                    for other in in_tensors[1:]:
+                        if tuple(other.shape[:-1]) != lead0:
+                            raise ArchError(
+                                f"node {nid!r} ({node.op_kind}) requires inputs with matching "
+                                f"rank and leading dimensions, got "
+                                f"{[tuple(x.shape) for x in in_tensors]}",
+                                code="arch.invalid",
+                            )
                 values[nid] = mod(*in_tensors)
 
             return values[self.spec.output_node]

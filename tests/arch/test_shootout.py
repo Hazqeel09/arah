@@ -18,7 +18,7 @@ from arah.arch.shootout import (
     propose_better_bert_spec,
     run_architecture_shootout,
 )
-from arah.arch.spec import ArchSpec, build_module
+from arah.arch.spec import ArchSpec, BlockSpec, ModalitySpec, build_module
 from arah.errors import ArchError
 from arah.tgt.profile import get_target_preset
 
@@ -245,3 +245,122 @@ class TestLifecycleParetoArchive:
         with pytest.raises(ArchError) as exc_dup:
             archive.add(exact_cand)
         assert exc_dup.value.code == "arch.duplicate_candidate"
+
+    def test_shootout_exact_decimal_capacity_boundaries(self) -> None:
+        def _spec_with_params(name: str, target_p: int) -> ArchSpec:
+            return ArchSpec(
+                name=name,
+                modalities=(ModalitySpec("x", 1),),
+                nodes=(BlockSpec("lin", "linear", ("x",), 1, target_p, config={"bias": False}),),
+                output_node="lin",
+            )
+
+        base_exact = _spec_with_params("base_20", 20)
+        assert base_exact.total_params() == 20
+
+        for max_ratio, exact_cand_p in ((1.15, 23), (1.20, 24), (1.30, 26), (1.40, 28)):
+            cand = _spec_with_params(f"cand_{exact_cand_p}", exact_cand_p)
+            ctrl = _spec_with_params(f"ctrl_{exact_cand_p}", exact_cand_p)
+            assert cand.total_params() == exact_cand_p
+
+            res = run_architecture_shootout(
+                base_exact,
+                cand,
+                lambda _s: [0.5, 0.5, 0.5],
+                random_control_spec=ctrl,
+                max_param_ratio=max_ratio,
+                seed=0,
+            )
+            assert res.candidate_params == exact_cand_p
+
+            # Also verify auto random_control_spec path does not under-floor budget
+            res_auto = run_architecture_shootout(
+                base_exact,
+                cand,
+                lambda _s: [0.5, 0.5, 0.5],
+                max_param_ratio=max_ratio,
+                seed=0,
+            )
+            assert res_auto.candidate_params == exact_cand_p
+
+            # One param over exact boundary MUST still be rejected
+            over = _spec_with_params(f"over_{exact_cand_p + 1}", exact_cand_p + 1)
+            with pytest.raises(ArchError) as exc_over:
+                run_architecture_shootout(
+                    base_exact,
+                    over,
+                    lambda _s: [0.5, 0.5, 0.5],
+                    max_param_ratio=max_ratio,
+                    seed=0,
+                )
+            assert exc_over.value.code == "arch.unmatched_capacity"
+
+    def test_shootout_extreme_scores_scaled_mean_and_lifecycle_fsum_overflow(self) -> None:
+        # LifecycleCostBreakdown fsum overflow raises ArchError(code="arch.overflow")
+        with pytest.raises(ArchError) as exc_lc:
+            LifecycleCostBreakdown(1e308, 1e308, 0.0, 0.0, 0)
+        assert exc_lc.value.code == "arch.overflow"
+
+        # run_architecture_shootout with [1e308, 1e308, 1e308] computes mean 1e308 cleanly
+        base = ArchSpec(
+            name="base_ext",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 4, 4),),
+            output_node="lin",
+        )
+        res = run_architecture_shootout(
+            base,
+            base,
+            lambda _s: [1e308, 1e308, 1e308],
+            random_control_spec=base,
+            seed=0,
+        )
+        assert res.baseline_mean == pytest.approx(1e308, rel=1e-12)
+        assert res.candidate_mean == pytest.approx(1e308, rel=1e-12)
+        assert res.random_control_mean == pytest.approx(1e308, rel=1e-12)
+        assert res.mean_gain_vs_baseline == 0.0
+        assert res.mean_gain_vs_random_control == 0.0
+
+    def test_shootout_score_range_enforcement(self) -> None:
+        base = ArchSpec(
+            name="base_rng",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 4, 4),),
+            output_node="lin",
+        )
+        cand = ArchSpec(
+            name="cand_rng",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 4, 4),),
+            output_node="lin",
+        )
+        ctrl = ArchSpec(
+            name="ctrl_rng",
+            modalities=(ModalitySpec("x", 4),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 4, 4),),
+            output_node="lin",
+        )
+
+        # Out-of-range scores with small pairwise diff (0.5 <= 1.0) MUST be rejected
+        with pytest.raises(ArchError) as exc_hi:
+            run_architecture_shootout(
+                base,
+                cand,
+                lambda s: [100.5, 100.5, 100.5] if s.name == "cand_rng" else [100.0, 100.0, 100.0],
+                random_control_spec=ctrl,
+                score_low=0.0,
+                score_high=1.0,
+            )
+        assert exc_hi.value.code == "arch.invalid"
+
+        # Below score_low on random_control also rejected
+        with pytest.raises(ArchError) as exc_lo:
+            run_architecture_shootout(
+                base,
+                cand,
+                lambda s: [-0.5, 0.5, 0.5] if s.name == "ctrl_rng" else [0.5, 0.5, 0.5],
+                random_control_spec=ctrl,
+                score_low=0.0,
+                score_high=1.0,
+            )
+        assert exc_lo.value.code == "arch.invalid"

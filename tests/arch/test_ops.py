@@ -277,25 +277,6 @@ class TestGraphArchOps:
 class TestCertifiedShortcutRouter:
     def test_certified_routing_economics_and_honest_accounting(self) -> None:
         torch.manual_seed(0)
-        ref = torch.nn.Sequential(
-            torch.nn.Linear(8, 32),
-            torch.nn.GELU(),
-            torch.nn.Linear(32, 4),
-        )
-
-        # Construct fast model with exact bounded L_inf perturbation <= 0.15 from reference
-        class _PerturbedFast(torch.nn.Module):
-            def __init__(self, base: torch.nn.Module) -> None:
-                super().__init__()
-                self.proj = torch.nn.Linear(8, 4)
-                self._base = base
-
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
-                # Deterministic bounded offset <= 0.10 from reference
-                base_logits = self._base(x)
-                offset = 0.10 * torch.tanh(self.proj(x))
-                return base_logits + offset
-
         # Create a clean separate fast model that doesn't share parameters with ref
         fast_only = torch.nn.Linear(8, 4)
 
@@ -361,10 +342,6 @@ class TestCertifiedShortcutRouter:
         assert bad_report.fast_path_coverage == 1.0
         assert bad_report.reference_agreement_rate == 0.0
 
-        # Suppress unused local ref warning
-        assert isinstance(ref, torch.nn.Module)
-        assert _PerturbedFast is not None
-
     def test_shortcut_router_validation(self) -> None:
         lin = torch.nn.Linear(4, 3)
         with pytest.raises(ArchError):
@@ -377,3 +354,68 @@ class TestCertifiedShortcutRouter:
             CertifiedShortcutRouter(lin, lin, float("nan"))
         with pytest.raises(ArchError):
             CertifiedShortcutRouter(lin, lin, 0.1, k=True)  # type: ignore[arg-type]
+
+    def test_shortcut_router_single_sample_and_ref_out_validation(self) -> None:
+        class _ConstModel(torch.nn.Module):
+            def __init__(self, out: torch.Tensor) -> None:
+                super().__init__()
+                self.register_buffer("out", out)
+
+            def forward(self, _x: torch.Tensor) -> torch.Tensor:
+                return self.out
+
+        dummy_x = torch.zeros(1, 4)
+        ok_hi = _ConstModel(torch.tensor([[10.0, 0.0, 0.0, 0.0]]))
+        ok_lo = _ConstModel(torch.tensor([[1.0, 0.99, 0.0, 0.0]]))
+        ok_1d = _ConstModel(torch.tensor([10.0, 0.0, 0.0, 0.0]))
+
+        # Single-sample 1-D (C,) and (1, C) are accepted
+        assert CertifiedShortcutRouter(ok_1d, ok_1d, 0.1).route_one(dummy_x).used_fast_path is True
+        assert CertifiedShortcutRouter(ok_hi, ok_hi, 0.1).route_one(dummy_x).used_fast_path is True
+
+        # Multi-sample (2, 4), 3-D (2, 3, 4), 1-class (1, 1), and NaN fast_out rejected
+        for bad_fast_out in (
+            torch.zeros(2, 4),
+            torch.zeros(2, 3, 4),
+            torch.zeros(1, 1),
+            torch.tensor([[float("nan"), 0.0, 0.0, 0.0]]),
+            torch.tensor([[float("inf"), 0.0, 0.0, 0.0]]),
+        ):
+            r = CertifiedShortcutRouter(_ConstModel(bad_fast_out), ok_hi, 0.1)
+            with pytest.raises(ArchError) as exc:
+                r.route_one(dummy_x)
+            assert exc.value.code == "arch.invalid"
+
+        # Mismatched shape or NaN/Inf in ref_out rejected on BOTH fallback AND fast-path audit
+        bad_ref_outputs = (
+            (torch.zeros(1, 5), "arch.dim_mismatch"),
+            (torch.zeros(4), "arch.dim_mismatch"),
+            (torch.zeros(2, 4), "arch.invalid"),
+            (torch.tensor([[float("nan"), 0.0, 0.0, 0.0]]), "arch.invalid"),
+            (torch.tensor([[float("inf"), 0.0, 0.0, 0.0]]), "arch.invalid"),
+        )
+        for bad_ref_out, expected_code in bad_ref_outputs:
+            # Fallback path (route_one)
+            r_fb = CertifiedShortcutRouter(ok_lo, _ConstModel(bad_ref_out), 0.1)
+            with pytest.raises(ArchError) as exc_fb:
+                r_fb.route_one(dummy_x)
+            assert exc_fb.value.code == expected_code
+
+            # Agreement audit path (evaluate_certified_shortcut when fast path triggers)
+            r_fast = CertifiedShortcutRouter(ok_hi, _ConstModel(bad_ref_out), 0.1)
+            with pytest.raises(ArchError) as exc_audit:
+                evaluate_certified_shortcut(r_fast, [dummy_x])
+            assert exc_audit.value.code == expected_code
+
+    def test_mha_to_mla_mixed_extreme_scales_exact_residual(self) -> None:
+        rng = np.random.default_rng(19)
+        wk = rng.standard_normal((4, 8)) * 1e200
+        wv = rng.standard_normal((4, 8)) * 1e-200
+        expected_v_norm = float(np.linalg.norm(wv / 1e-200, ord="fro")) * 1e-200
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            res = mha_to_mla(wk, wv, latent_dim_dc=2)
+        assert res.v_frobenius_error > 0.0
+        assert res.v_frobenius_error == pytest.approx(expected_v_norm, rel=1e-12)
+        assert math.isfinite(res.k_frobenius_error)
+        assert res.k_frobenius_error > 0.0

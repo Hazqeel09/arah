@@ -27,6 +27,7 @@ from arah.arch.spec import (
     ModalitySpec,
     _canonical_zero,
     _freeze_json_value,
+    _pow2_scale,
     _req_bool,
     _req_finite_float,
     _req_int,
@@ -271,7 +272,6 @@ def propose_better_bert_spec(
             blk.param_count() for i, blk in enumerate(converted) if i not in set(mlp_positions)
         )
         rem_budget = base_total - non_mlp_params
-        n_mlps = len(mlp_positions)
         base_mlp_total = sum(baseline_spec.nodes[i].param_count() for i in mlp_positions)
 
         for pos in mlp_positions:
@@ -322,7 +322,6 @@ def propose_better_bert_spec(
                             "bias": bool(blk.config["bias"]),
                         },
                     )
-        _ = n_mlps
 
     return ArchSpec(
         name=out_name,
@@ -333,6 +332,25 @@ def propose_better_bert_spec(
 
 
 # --------------------------------------------------------------------------- 2. Shootout
+
+
+def _scaled_mean(values: Sequence[float]) -> float:
+    """Compute exact arithmetic mean via power-of-2 scaling without intermediate overflow."""
+    n = len(values)
+    if n == 0:
+        return 0.0
+    max_abs = max(abs(v) for v in values)
+    if max_abs == 0.0:
+        return 0.0
+    scale = _pow2_scale(max_abs)
+    try:
+        scaled_sum = math.fsum(v / scale for v in values)
+    except OverflowError as exc:
+        raise ArchError("mean computation overflowed float64", code="arch.overflow") from exc
+    mean_val = (scaled_sum / float(n)) * scale
+    if not math.isfinite(mean_val):
+        raise ArchError("mean computation overflowed float64", code="arch.overflow")
+    return _canonical_zero(mean_val)
 
 
 def _finite_float_seq(values: object, name: str) -> tuple[float, ...]:
@@ -511,6 +529,7 @@ def run_architecture_shootout(
             code="arch.invalid",
         )
     explicit_span: float | None = None
+    explicit_bounds: tuple[float, float] | None = None
     if score_low is not None and score_high is not None:
         lo = _req_finite_float(score_low, "score_low")
         hi = _req_finite_float(score_high, "score_high")
@@ -520,9 +539,11 @@ def run_architecture_shootout(
         if not math.isfinite(span) or span <= 0.0:
             raise ArchError("score_high - score_low overflowed float64", code="arch.overflow")
         explicit_span = span
+        explicit_bounds = (lo, hi)
 
     base_params = baseline_spec.total_params()
     cand_params = candidate_spec.total_params()
+    max_ratio_frac = Fraction(str(max_ratio))
 
     if base_params == 0:
         if cand_params > 0:
@@ -532,7 +553,7 @@ def run_architecture_shootout(
             )
         param_ratio = 1.0
     else:
-        if Fraction(cand_params, base_params) > Fraction(max_ratio):
+        if Fraction(cand_params, base_params) > max_ratio_frac:
             raise ArchError(
                 f"unmatched capacity: candidate has {cand_params} params vs baseline "
                 f"{base_params} params (ratio={cand_params / base_params:.4f} > "
@@ -545,7 +566,7 @@ def run_architecture_shootout(
         ctrl_spec = matched_random_arch_op(
             baseline_spec,
             seed=seed_int,
-            target_params=min(cand_params, math.floor(base_params * max_ratio))
+            target_params=min(cand_params, int(Fraction(base_params) * max_ratio_frac))
             if base_params > 0
             else 0,
         )
@@ -559,7 +580,7 @@ def run_architecture_shootout(
         ctrl_spec = random_control_spec
         ctrl_params_chk = ctrl_spec.total_params()
         if (base_params == 0 and ctrl_params_chk > 0) or (
-            base_params > 0 and Fraction(ctrl_params_chk, base_params) > Fraction(max_ratio)
+            base_params > 0 and Fraction(ctrl_params_chk, base_params) > max_ratio_frac
         ):
             raise ArchError(
                 f"random_control_spec exceeds matched capacity ({ctrl_params_chk} vs "
@@ -580,6 +601,21 @@ def run_architecture_shootout(
             f"candidate={len(cand_scores)}, random_control={len(ctrl_scores)})",
             code="arch.dim_mismatch",
         )
+
+    if explicit_bounds is not None:
+        lo_bound, hi_bound = explicit_bounds
+        for arm_label, arm_scores in (
+            ("baseline", base_scores),
+            ("candidate", cand_scores),
+            ("random_control", ctrl_scores),
+        ):
+            for idx, score in enumerate(arm_scores):
+                if score < lo_bound or score > hi_bound:
+                    raise ArchError(
+                        f"{arm_label} score[{idx}]={score!r} is outside declared range "
+                        f"[{lo_bound!r}, {hi_bound!r}]",
+                        code="arch.invalid",
+                    )
 
     diff_cb = [c - b for c, b in zip(cand_scores, base_scores, strict=True)]
     diff_bc = [b - c for c, b in zip(cand_scores, base_scores, strict=True)]
@@ -727,11 +763,11 @@ def run_architecture_shootout(
         except TargetError as exc:
             raise ArchError(str(exc), code="arch.profile_failed") from exc
 
-    base_mean = _canonical_zero(math.fsum(base_scores) / n_cases)
-    cand_mean = _canonical_zero(math.fsum(cand_scores) / n_cases)
-    ctrl_mean = _canonical_zero(math.fsum(ctrl_scores) / n_cases)
-    gain_base = _canonical_zero(math.fsum(diff_cb) / n_cases)
-    gain_ctrl = _canonical_zero(math.fsum(diff_cr) / n_cases)
+    base_mean = _scaled_mean(base_scores)
+    cand_mean = _scaled_mean(cand_scores)
+    ctrl_mean = _scaled_mean(ctrl_scores)
+    gain_base = _scaled_mean(diff_cb)
+    gain_ctrl = _scaled_mean(diff_cr)
 
     return ArchitectureShootoutResult(
         verdict=verdict,
@@ -841,7 +877,12 @@ class LifecycleCostBreakdown:
                 "n_uses * deployment_cost_per_use overflowed float64",
                 code="arch.overflow",
             )
-        total = math.fsum((c_con, c_eval, c_ver, dep_total))
+        try:
+            total = math.fsum((c_con, c_eval, c_ver, dep_total))
+        except OverflowError as exc:
+            raise ArchError(
+                "total_lifecycle_cost overflowed float64", code="arch.overflow"
+            ) from exc
         if not math.isfinite(total):
             raise ArchError("total_lifecycle_cost overflowed float64", code="arch.overflow")
 
