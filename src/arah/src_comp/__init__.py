@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         ArahMCPServer,
         ToolSpec,
         run_authoring_loop,
+        verify_run_protocol,
     )
     from arah.src_comp.procedures import (
         DiagnosticPrecondition,
@@ -74,6 +75,7 @@ __all__ = [
     "recompile_portable",
     "run_authoring_loop",
     "run_cegis",
+    "verify_run_protocol",
     "verify_se3_equivariance",
 ]
 
@@ -109,6 +111,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ArahMCPServer": ("arah.src_comp.mcp_server", "ArahMCPServer"),
     "ToolSpec": ("arah.src_comp.mcp_server", "ToolSpec"),
     "run_authoring_loop": ("arah.src_comp.mcp_server", "run_authoring_loop"),
+    "verify_run_protocol": ("arah.src_comp.mcp_server", "verify_run_protocol"),
 }
 
 

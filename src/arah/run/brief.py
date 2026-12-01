@@ -145,6 +145,63 @@ def _reject_raw_gate_keys(value: Any, path: str) -> None:
             _reject_raw_gate_keys(item, f"{path}[{i}]")
 
 
+def _coerce_diagnostic_verdict(
+    value: object,
+    name: str,
+    *,
+    kind: Literal["three_axis", "readout"],
+    search_closed: bool,
+) -> str | None:
+    """Normalize a 3-axis noise or readout diagnostic verdict to a UTF-8, leak-free string
+    without eagerly importing ``arah.cap.noise_scaling`` or ``arah.xfer.dark_fold``."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value
+    elif (
+        kind == "three_axis"
+        and hasattr(value, "bottleneck")
+        and hasattr(value, "recommended_action")
+    ):
+        val_any: Any = value
+        bottleneck = val_any.bottleneck
+        action = val_any.recommended_action
+        if not isinstance(bottleneck, str) or not isinstance(action, str):
+            raise _invalid(f"{name} must provide str bottleneck and recommended_action")
+        text = f"{bottleneck} -> {action}"
+    elif kind == "readout" and hasattr(value, "verdict") and hasattr(value, "recommended_action"):
+        val_any = value
+        verdict = val_any.verdict
+        verdict_str = verdict.value if hasattr(verdict, "value") else verdict
+        action = val_any.recommended_action
+        if not isinstance(verdict_str, str) or not isinstance(action, str):
+            raise _invalid(f"{name} must provide str verdict and recommended_action")
+        text = f"{verdict_str} -> {action}"
+    else:
+        raise _invalid(f"{name} must be a str, compatible diagnosis object, or None")
+
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains invalid UTF-8 surrogate characters") from exc
+    if not text.strip():
+        raise _invalid(f"{name} must be a non-empty str or None")
+    if not search_closed:
+        lowered = text.lower()
+        for key in _FORBIDDEN_RAW_GATE_KEYS:
+            if key in lowered:
+                raise RunnerError(
+                    f"raw gate token {key!r} in {name} is forbidden in EpochBrief while "
+                    "search is open",
+                    code="run.leak",
+                    hint=(
+                        "expose only coarse gate decision, bucket, and threshold "
+                        "until close_search()"
+                    ),
+                )
+    return text
+
+
 def _thaw_value(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {k: _thaw_value(v) for k, v in value.items()}
@@ -246,6 +303,8 @@ class EpochBrief:
     edit_family_rankings: tuple[tuple[str, float], ...] = ()
     active_branch: str | None = None
     notes: str = ""
+    three_axis_verdict: str | None = None
+    readout_verdict: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "epoch", _int_value(self.epoch, "epoch", min_value=0))
@@ -344,10 +403,30 @@ class EpochBrief:
             raise _invalid("active_branch must be a non-empty str or None")
         if not isinstance(self.notes, str):
             raise _invalid("notes must be a str")
+        object.__setattr__(
+            self,
+            "three_axis_verdict",
+            _coerce_diagnostic_verdict(
+                self.three_axis_verdict,
+                "three_axis_verdict",
+                kind="three_axis",
+                search_closed=self.search_closed,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "readout_verdict",
+            _coerce_diagnostic_verdict(
+                self.readout_verdict,
+                "readout_verdict",
+                kind="readout",
+                search_closed=self.search_closed,
+            ),
+        )
 
     def to_json(self) -> dict[str, Any]:
         """Canonical-JSON-ready representation."""
-        return {
+        out: dict[str, Any] = {
             "active_branch": self.active_branch,
             "capacity_diagnosis": self.capacity_diagnosis,
             "coarse_gate_status": _thaw_value(self.coarse_gate_status),
@@ -364,6 +443,11 @@ class EpochBrief:
             "top_error_regions": [_thaw_value(r) for r in self.top_error_regions],
             "ulp_fragility_warnings": [_thaw_value(w) for w in self.ulp_fragility_warnings],
         }
+        if self.three_axis_verdict is not None:
+            out["three_axis_verdict"] = self.three_axis_verdict
+        if self.readout_verdict is not None:
+            out["readout_verdict"] = self.readout_verdict
+        return out
 
     def to_markdown(self, max_chars: int = 8000) -> str:
         """Render a deterministic, injection-safe Markdown brief bounded to ``max_chars``."""
@@ -404,6 +488,10 @@ class EpochBrief:
         lines.append(f"- Recommended action: {self.next_action}{reason_str}")
         if self.capacity_diagnosis is not None:
             lines.append(f"- Capacity diagnosis: {_sanitize_md_inline(self.capacity_diagnosis)}")
+        if self.three_axis_verdict is not None:
+            lines.append(f"- Three-axis bottleneck: {_sanitize_md_inline(self.three_axis_verdict)}")
+        if self.readout_verdict is not None:
+            lines.append(f"- Readout diagnosis: {_sanitize_md_inline(self.readout_verdict)}")
 
         if self.edit_family_rankings:
             lines.append("")
@@ -457,6 +545,8 @@ def build_epoch_brief(
     top_error_regions: Sequence[Mapping[str, Any]] = (),
     ulp_fragility_warnings: Sequence[Mapping[str, Any] | str] = (),
     capacity_diagnosis: str | None = None,
+    three_axis_verdict: Any | None = None,
+    readout_verdict: Any | None = None,
     recommendation: ActionRecommendation | None = None,
     notes: str = "",
 ) -> EpochBrief:
@@ -535,4 +625,6 @@ def build_epoch_brief(
         edit_family_rankings=run.prior.ranked(),
         active_branch=run.active_branch,
         notes=notes,
+        three_axis_verdict=three_axis_verdict,
+        readout_verdict=readout_verdict,
     )

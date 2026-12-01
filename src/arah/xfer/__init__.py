@@ -1,7 +1,7 @@
 """Cross-model representation geometry audit, spectrally whitened trajectory Procrustes,
 reusable causal interfaces, sequential Woodbury null-space imprinting, post-freeze
-strict-absence verification, multi-donor joint-null-space imprinting, and exact RMSNorm
-orthogonal gauge rotation.
+strict-absence verification, multi-donor joint-null-space imprinting, exact RMSNorm
+orthogonal gauge rotation, and zero-hook readout diagnosis / rank-1 self-gated folding.
 
 Uses PEP 562 lazy exports so importing ``arah.xfer`` never eagerly loads submodules,
 ``torch``, ``arah.store``, or POSIX-only modules (off-POSIX safe, zero import-time side
@@ -14,6 +14,17 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from arah.xfer import dark_fold
+    from arah.xfer.dark_fold import (
+        FoldedAmplificationResult,
+        ReadoutDiagnosis,
+        ReadoutVerdict,
+        TransferredProbeResult,
+        compute_auroc,
+        diagnose_readout_vs_reasoning,
+        fold_self_gated_amplification,
+        transfer_linear_probe,
+    )
     from arah.xfer.geometry import (
         GeometricCleanlinessReport,
         audit_geometric_cleanliness,
@@ -65,6 +76,7 @@ __all__ = [
     "CycleConsistencyReport",
     "DonorImprintSpec",
     "DonorStepRecord",
+    "FoldedAmplificationResult",
     "FreshFactSpec",
     "GeometricCleanlinessReport",
     "ImprintResult",
@@ -74,27 +86,35 @@ __all__ = [
     "PreservationPlasticityCurve",
     "PreservationPlasticityPoint",
     "ProcrustesMap",
+    "ReadoutDiagnosis",
+    "ReadoutVerdict",
     "ResidualRotationResult",
     "ShuffledControlResult",
     "StrictAbsenceReport",
     "TrajectoryAlignment",
+    "TransferredProbeResult",
     "apply_procrustes_map",
     "audit_geometric_cleanliness",
     "check_n_model_cycle_consistency",
     "compose_via_causal_interface",
+    "compute_auroc",
+    "dark_fold",
+    "diagnose_readout_vs_reasoning",
     "fit_causal_interface",
     "fit_procrustes_map",
     "fit_trajectory_maps",
+    "fold_self_gated_amplification",
     "generate_post_freeze_facts",
     "imprint_multi_donor_joint_null_space",
     "imprint_trajectory_into_layers",
     "preservation_plasticity_curve",
     "rotate_residual_block",
     "run_shuffled_imprint_control",
+    "transfer_linear_probe",
     "verify_strict_absence_transfer",
 ]
 
-_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     # geometry
     "GeometricCleanlinessReport": ("arah.xfer.geometry", "GeometricCleanlinessReport"),
     "audit_geometric_cleanliness": ("arah.xfer.geometry", "audit_geometric_cleanliness"),
@@ -136,6 +156,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # rotate
     "ResidualRotationResult": ("arah.xfer.rotate", "ResidualRotationResult"),
     "rotate_residual_block": ("arah.xfer.rotate", "rotate_residual_block"),
+    # dark_fold
+    "dark_fold": ("arah.xfer.dark_fold", None),
+    "FoldedAmplificationResult": ("arah.xfer.dark_fold", "FoldedAmplificationResult"),
+    "ReadoutDiagnosis": ("arah.xfer.dark_fold", "ReadoutDiagnosis"),
+    "ReadoutVerdict": ("arah.xfer.dark_fold", "ReadoutVerdict"),
+    "TransferredProbeResult": ("arah.xfer.dark_fold", "TransferredProbeResult"),
+    "compute_auroc": ("arah.xfer.dark_fold", "compute_auroc"),
+    "diagnose_readout_vs_reasoning": ("arah.xfer.dark_fold", "diagnose_readout_vs_reasoning"),
+    "fold_self_gated_amplification": ("arah.xfer.dark_fold", "fold_self_gated_amplification"),
+    "transfer_linear_probe": ("arah.xfer.dark_fold", "transfer_linear_probe"),
 }
 
 
@@ -145,7 +175,7 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     mod_name, attr_name = target
     mod = importlib.import_module(mod_name)
-    value = getattr(mod, attr_name)
+    value: Any = mod if attr_name is None else getattr(mod, attr_name)
     globals()[name] = value
     return value
 

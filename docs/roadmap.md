@@ -49,16 +49,16 @@ Legend: ✅ Shipped · 🚧 In Progress · 📋 Planned
 | **EVAL** | Contracts, falsifiable oracle gates, sequential e-processes, 4 isolated tiers, holdout guard, shift/conformal/causal guards, panels, controls, comparisons | ✅ Shipped | `CORE (1)`, `INH (7a)` |
 | **CLAIM (1–5)** | Artifact-bound claims, two-layer ℝ/float certificates, e-BH family certification, capability registry, `ReportGuard` | ✅ Shipped | `EVAL` |
 | **FB** | Forward-only causal ablation, counterfactual previews, 1-ULP stability, Woodbury/PRESS ridge, AlphaEdit null-space & exact-ℚ solvers, epistasis & D-optimal probes | ✅ Shipped | `EVAL`, `HIST` |
-| **CAP** | Probe-class-scoped capacity diagnostics, controlled capacity-vs-data scaling, competing-hypothesis experiment planner | ✅ Shipped | `FB`, `EVAL` |
-| **RUN** | Epoch-based authoring runner, exploratory branches, Hedge edit-family prior, bounded deterministic briefs, VoI stopping, behavioral `git-bisect` | ✅ Shipped | `EVAL`, `CLAIM (1–5)`, `FB`, `CAP` |
+| **CAP** | Probe-class-scoped capacity diagnostics, controlled capacity-vs-data scaling, 3-axis measurement-noise scaling law, competing-hypothesis experiment planner | ✅ Shipped | `FB`, `EVAL` |
+| **RUN** | Epoch-based authoring runner, exploratory branches, Hedge edit-family prior, bounded deterministic briefs (with 3-axis & readout verdicts), VoI stopping, behavioral `git-bisect` | ✅ Shipped | `EVAL`, `CLAIM (1–5)`, `FB`, `CAP` |
 | **INH (7b)** | Out-of-core streaming dissection, representation grounding, controlled selection, surgical transplant, function-preserving growth, multi-parent merges | ✅ Shipped | `INH (7a)`, `EVAL`, `FB` |
 | **CORE (2b)** | Rebuildable edit-shape algebra (`add`, `scale`, `rank1_update`, `project_out`, `prune_mask`, `write_key`), bit-identical recipe compilation, behavioral patch composition | ✅ Shipped | `CORE (1)`, `HIST` |
 | **BENCH** | Pre-registered benchmark suite (`arah-bench`) measuring harness efficacy, feedback lift, null-task false-commit rates, and external WSP suites | ✅ Shipped | `RUN`, `FB`, `INH (7b)` |
 | **TGT** | Deployment target profiling (local & edge), roofline/Amdahl/successive-halving bounds, exact DAG live-buffer memory scheduling, step-aware mixed precision | ✅ Shipped | `RUN`, `FB` |
-| **ARCH** | Compositional `ArchSpec` DAGs, typed `ArchOp` diffs with computed equivalence classes, Pareto archive, matched-capacity architecture shootouts | 📋 Planned | `INH (7b)`, `TGT`, `RUN` |
-| **XFER** | Sink/geometry preflight, multi-layer trajectory Procrustes alignment, multi-donor null-space weight imprinting, zero-donor standalone verification | 📋 Planned | `INH (7b)`, `FB`, `CLAIM (1–5)` |
-| **CLAIM (6–7)** | Pluggable formal theorem adapters (Lean 4 kernel audit, TorchLean) and provenance interop (Sigstore/in-toto, CycloneDX ML-BOM, model cards) | 📋 Planned | `CLAIM (1–5)` |
-| **SRC** | Neural decompilation & compiled recipe sources (Tracr/ALTA), exact constraint circuits, Statistical CEGIS, automated authoring loop & MCP agent server | 📋 Planned | `CORE (2b)`, `RUN`, `CLAIM (6–7)` |
+| **ARCH** | Multimodal `ArchSpec` DAGs, typed `ArchOp` transforms, attention-geometry barriers, verification-aware Pareto archive, certified shortcuts, matched-capacity shootouts | ✅ Shipped | `INH (7b)`, `TGT`, `RUN` |
+| **XFER** | Geometry/sink preflight, auto-whitened trajectory Procrustes, reusable causal interfaces, null-space & multi-donor imprinting, exact RMSNorm rotation, zero-hook dark folding | ✅ Shipped | `INH (7b)`, `FB`, `CLAIM (1–5)` |
+| **CLAIM (6–7)** | Formal theorem adapters (Lean 4 kernel audit, TorchLean), Experimental Protocol Compiler, and open provenance interop (in-toto/DSSE, CycloneDX 1.7 ML-BOM, model cards, claim graphs) | ✅ Shipped | `CLAIM (1–5)` |
+| **SRC** | Zero-parameter geometric/constraint/Fourier circuits, portable inverse compiler, Statistical CEGIS, reusable repair procedure library, protocol-checked `run_authoring_loop`, 12-tool MCP server | ✅ Shipped | `CORE (2b)`, `RUN`, `CLAIM (6–7)` |
 
 ---
 
@@ -103,17 +103,17 @@ Replaces backpropagation with causal fault localization and framework-executed n
 - **Causal attribution & previews:** forward-only activation patching, ablation, 2×2 location × construction attribution, 1-ULP stability spectra, reach-based component pruning (`retained_active`, `optional_diagnostic`, `pruned_harmful`, `pruned_unreached`), and pre-computed counterfactual edit previews (predicted practice gain, DoF cost, collateral-drift bound).
 - **Framework-executed solvers:** guarded 1-D sweeps, exact Woodbury/PRESS leave-one-out ridge regression with automatic $\lambda^*$ selection, AlphaEdit-style null-space-projected zero-regression updates with exact collateral-drift certificates, bit-identical exact dyadic-rational (`ℚ`) solves for head-sized systems, Walsh–Hadamard edit epistasis checks, Kiefer–Wolfowitz D-optimal active probe selection, correlated hit-portfolio envelopes, and e-BH finding selection.
 
-### CAP: Scoped Capacity Diagnostics & Experiment Planning
-Prevents authored models from staying artificially small while distinguishing capacity bottlenecks from data, memory, or representation limits.
+### CAP: Scoped Capacity Diagnostics, 3-Axis Noise Scaling & Experiment Planning
+Prevents authored models from staying artificially small while distinguishing capacity bottlenecks from data, memory, measurement-noise, or representation limits.
 
-- **Five-way diagnosis:** classifies bottlenecks strictly within the declared probe class as `underfit`, `capacity_limited`, `data_limited`, `corpus_memory_limited`, or `representation_limited` using ridge/rank floors, LOO gaps, DoF-to-$N_{\text{eff}}$ ratios, and controlled capacity-vs-data scaling curves.
+- **Five-way diagnosis & 3-axis noise scaling (`arah.cap.diagnose`, `arah.cap.noise_scaling`):** classifies bottlenecks strictly within the declared probe class as `underfit`, `capacity_limited`, `data_limited`, `corpus_memory_limited`, or `representation_limited` using ridge/rank floors, LOO gaps, DoF-to-$N_{\text{eff}}$ ratios, and controlled capacity-vs-data scaling curves; adds the 3rd scaling axis — measurement SNR — via `fit_noise_scaling_law`, calibrated `probe_noise_scaling`, architecture robustness frontier comparison (`compare_architecture_noise_robustness`), and unified 3-axis bottleneck attribution (`diagnose_three_axis_bottleneck`).
 - **Diagnostic experiment planner:** ranks competing-hypothesis experiments by expected Shannon mutual information, value of information, and Smith cascade cost, freezing undetermined constants automatically in data-starved regimes.
 
 ### RUN: Epoch-Based Authoring Runner & Behavioral Bisect
 Orchestrates weight authoring as an inspectable, budgeted, epoch-driven loop.
 
 - **Structured epoch execution:** `AuthoringRun` and `RunLimits` enforce token, forward-pass, edit, wall-time, and holdout budgets; run cheap-first cascades and online `e-GAI` commit gates against matched controls; support exploratory multi-edit branches over `HIST` and explicitly labeled `write-then-polish` pathways; and adapt edit-family selection with a Hedge / KL mirror-descent prior.
-- **Bounded memory & debugging:** deterministic, bounded per-epoch briefs built directly from ledger state (frontier, do-not-repeat signatures, located feedback, capacity flags); value-of-information stopping; and `O(log N)` e-value-gated behavioral `git-bisect` (`bisect_regression`, `bisect_store_commits`) to isolate regression-inducing commits.
+- **Bounded memory & debugging:** deterministic, bounded per-epoch briefs built directly from ledger state (frontier, do-not-repeat signatures, located feedback, capacity, 3-axis noise, and readout verdicts with strict anti-leak guards); value-of-information stopping; and `O(log N)` e-value-gated behavioral `git-bisect` (`bisect_regression`, `bisect_store_commits`) to isolate regression-inducing commits.
 
 ### INH 7b: Out-of-Core Dissection, Surgical Transplant, Growth & Merging
 Extends the donor compiler from whole-checkpoint compression to selective inheritance and cross-family synthesis—even when donors exceed local VRAM.
@@ -140,36 +140,33 @@ Brings hardware-grounded efficiency feedback into the same authoring loop as qua
 - **Declared target profiles (`arah.tgt.profile`)**: named hardware presets (`rtx_5060_8gb_16gb_ram`, `rtx_3090_24gb`, `edge_cpu_4gb`, `datacenter_h100_80gb`) and `profile_model_on_target` reporting per-module weight/activation VRAM, FLOPs, measured wall latency, roofline floor, streaming recommendations, and bottleneck attribution.
 - **Analytical ceilings & exact scheduling (`arah.tgt.roofline`, `arah.tgt.schedule`)**: Amdahl speedup bounds (`amdahl_speedup_bound`), compute/memory/PCIe roofline analysis (`roofline_analysis`), budget-conserved successive halving plans (`successive_halving_budget`), exact minimum live-buffer DAG execution scheduling (`minimum_live_buffer_schedule`), and Lipschitz-certified step-aware mixed-precision planning (`plan_step_aware_precision`).
 
----
+### ARCH: Typed Architecture Editing, Certified Shortcuts & Matched-Capacity Shootouts
+Supports architecture-level edits that inherit weights from existing models rather than restarting from scratch, gated by mathematical attention barriers and strict capacity matching.
 
-## Upcoming Pillars (📋)
+- **Multimodal `ArchSpec` DAGs & typed operators (`arah.arch.spec`, `arah.arch.ops`):** content-addressed declarative DAGs supporting vision, proprioception, sequence, latent, and memory modalities (`build_module`, `to_dag_schedule`) edited via typed transforms (`ffn_to_glu`, `kq_svd_compress`, `mha_to_mla`, `add_ridge_skip`, `attach_exact_branch`, `attach_retrieval_memory_track`, `insert_pocs_circuit`, `matched_random_arch_op`).
+- **Attention-geometry barriers & certified shortcuts (`arah.arch.diagnostics`, `arah.arch.ops`):** analytical checks for Dobrushin rank collapse, Eckart–Young linear-attention rank walls, sliding-window truncation bounds, log-sum-exp Lipschitz stability, and multi-head pruning error; plus `CertifiedShortcutRouter` and `evaluate_certified_shortcut` routing high-margin inputs through fast paths with exact `ParameterAccounting` and reference-agreement guarantees.
+- **Verification-aware Pareto archive & matched-capacity shootouts (`arah.arch.shootout`):** `ParetoArchive` strictly partitions candidates by framework-computed verification equivalence class (`exact-bit`, `exact-value`, `approximate-training-free`, `fitted`, `trained-short`) so empirical models never evict exact ones; `run_architecture_shootout` evaluates candidates (such as `make_bert_encoder_spec` vs. `propose_better_bert_spec`) under matched parameter budgets and matched random `ArchOp` controls.
 
-### ARCH: Typed Architecture Editing & Matched-Capacity Shootouts (📋)
-Supports architecture-level edits that inherit weights from existing models rather than restarting from scratch.
+### XFER: Trajectory Procrustes, Causal Interfaces, Null-Space Imprinting & Zero-Hook Dark Folding
+Transfers representations and knowledge across models with full provenance, strict controls, and permanent weight-space folding so donors and hooks can be unplugged at runtime.
 
-- **`ArchSpec` & `ArchOp`:** content-addressed, default-deny declarative DAGs (supporting standard stacks, external-memory/retrieval-hybrid blocks, and multi-branch multimodal/exact-constraint graphs) edited via typed diffs carrying preconditions, region inheritance maps, and **framework-computed** equivalence classes (`exact-bit`, `exact-value`, `approximate-training-free`, `fitted`, `trained-short`).
-- **Operator catalogue:** approximate pruning with least-squares repair (`drop_head`, `drop_layer`, `drop_ffn_units`), closed-form attention/KV compression (`kq_svd_compress`, `mha_to_mla`), Woodbury-LOO depth-bypass skips (`add_ridge_skip`), `local_window`, `moefy_ffn`, `early_exit`, exact structural transforms (`widen_replicate`, `insert_identity_block`, `glu_morph`, `attach_exact_branch`), and explicitly labeled `trained-short` mechanism conversions (`linearize_attention`, `rope_convert`).
-- **Honest architecture search:** Pareto archive over quality, measured p50/p95 latency, peak memory, and size; matched-random `ArchOp` controls; no LLM-judge fitness; and strictly matched-capacity architecture shootouts so inductive-bias gains are never confounded with parameter or data scale.
+- **Geometry preflight, auto-whitened alignment & reusable causal interfaces (`arah.xfer.geometry`, `arah.xfer.procrustes`):** diagnoses participation ratio, superposition interference, attention-sink collapse, and CKA-vs-transfer decoupling (`audit_geometric_cleanliness`); aligns multi-layer trajectories with automatic spectral whitening on sink collapse (`fit_procrustes_map`, `fit_trajectory_maps`, `check_n_model_cycle_consistency`); and fits reusable `CausalInterface` / `CausalABI` bridges (`fit_causal_interface`, `compose_via_causal_interface`) composing multiple independent capabilities on a single recipient interface.
+- **Null-space weight imprinting & RMSNorm rotation (`arah.xfer.imprint`, `arah.xfer.rotate`):** sequential layer-by-layer Woodbury null-space imprinting (`imprint_trajectory_into_layers`), preservation–plasticity curves (`preservation_plasticity_curve`), post-freeze strict-absence verification (`generate_post_freeze_facts`, `verify_strict_absence_transfer`), shuffled controls (`run_shuffled_imprint_control`), multi-donor joint-null-space imprinting (`imprint_multi_donor_joint_null_space`), and exact RMSNorm orthogonal residual rotations (`rotate_residual_block`).
+- **Readout diagnosis & zero-hook dark folding (`arah.xfer.dark_fold`):** distinguishes recoverable readout bottlenecks from latent reasoning absence (`diagnose_readout_vs_reasoning`), transfers linear probes across aligned models (`transfer_linear_probe`), and folds rank-1 self-gated amplification permanently into weights (`fold_self_gated_amplification`) with optional null-space preservation, zero runtime hooks, and isolated subprocess standalone certification.
 
-### XFER: Multi-Layer Trajectory Procrustes & Null-Space Imprinting (📋)
-Transfers representations and knowledge across models with full provenance, strict controls, and permanent weight-space imprinting so donors can be unplugged at runtime.
+### CLAIM 6–7: Formal Theorem Adapters, Experimental Protocol Compiler & Provenance Interop
+Connects Arah's claim system to external proof checkers, static statistical protocol verification, and open ML supply-chain standards.
 
-- **Geometry & sink preflight (`arah.xfer.geometry`):** diagnoses participation ratio, superposition interference, attention-sink rank collapse, and native MLP selectivity before alignment, keeping geometric similarity (CKA/mKNN) strictly separate from verified functional transfer.
-- **Closed-form alignment (`arah.align`):** spectrally whitened multi-layer trajectory Procrustes (reducing to centered orthogonal Procrustes at $\alpha = 0$), cycle-consistent $N$-model generalized Procrustes, ghost-token-masked trajectory validation, and anchor-pinned relative representations—all sealed with checkpoint digests, search history, and holdout-guard accounting.
-- **Controlled weight imprinting (`arah.xfer.imprint`):** certified exact RMSNorm residual rotations (`rotate_residual`); sequential layer-by-layer null-space imprinting across MLP (`W_down`), attention (`W_O`), and MLA projections using paraphrase-averaged D-optimal edit keys and Woodbury/PRESS auto-$\lambda$; out-of-core multi-donor joint-null-space imprinting gated by multi-target Bayes conflict; shuffled-target controls separating dark-memory elicitation from genuinely new imprinted knowledge; and isolated subprocess zero-donor standalone verification.
+- **Formal theorem adapters (`arah.claim.theorems`):** pluggable `LeanTheoremAdapter` and `TorchLeanAdapter` linking declarations by content hash, auditing `#print axioms` output against standard axioms, demoting stale receipts automatically on file mutation, and promoting verified receipts to `Status.formal` (`promote_formal_claim`).
+- **Experimental Protocol Compiler (`arah.claim.protocol`):** statically and trace-verifies authoring and evaluation transcripts (`ProtocolSpec`, `ProtocolStep`, `compile_and_verify_protocol`) against raw-gate leakage, panel rebundling, human-feedback leakage, holdout contamination, calibration reuse, and decision-budget overruns, emitting verifier-sealed `ProtocolComplianceCertificate`s.
+- **Open provenance interop (`arah.claim.interop`):** exports in-toto v1 statements (`export_in_toto_statement`) wrapped and verified in DSSE envelopes (`wrap_dsse_envelope`, `verify_dsse_envelope`), CycloneDX 1.7 ML-BOMs with zero license fabrication (`export_cyclonedx_ml_bom`), `ReportGuard`-backed Hugging Face model cards (`export_hf_model_card`), and structured claim graphs (`export_claim_graph`).
 
-### CLAIM 6–7: Formal Theorem Adapters & Provenance Interop (📋)
-Connects Arah's claim system to external proof checkers and open ML supply-chain standards.
+### SRC: Exact Circuits, Inverse Compiler, Statistical CEGIS, Repair Procedures & MCP Agent Harness
+Completes the weight-space authoring stack with exact zero-parameter circuits, portable decompilation, counterexample-guided synthesis, cross-family procedure transfer, and sandboxed LLM tooling.
 
-- **`TheoremSource` adapters:** pluggable formal verification backends including a Lean 4 adapter (distinguishing static declaration registration from kernel-audited `lake build` + axiom checks with hash-keyed receipts and staleness demotion) and a TorchLean adapter for finite-precision network proofs.
-- **Open provenance interop:** unmodified checkpoint signing via OpenSSF `model_signing` (Sigstore / DSSE / in-toto predicates), CycloneDX 1.7 ML-BOM export, auto-generated model cards derived strictly from verified claims, and structured claim-graph export.
-
-### SRC: Compiled Sources, Exact Circuits, CEGIS & MCP Agent Server (📋)
-Broadens weight authorship sources and standardizes safe agent access.
-
-- **Compiled & decompiled sources:** Tracr and ALTA program compilers as recipe sources (with their interpreters serving as independent oracles and explicit dtype claims), plus neural decompilation workflows.
-- **Exact constraint & geometric circuits:** reusable zero-parameter constructions (centering, double-centering, zero-sum gauges, Hadamard, Chow–Liu masks, alternating-projection `POCSProjectionLayer`, and `SE(3)`-equivariant geometric/kinematic blocks) carrying two-layer claims and doubling as counterexample generators for **Statistical CEGIS**.
-- **External editor interop, automated authoring loop & MCP server:** read/import adapters for TransformerLens, nnsight, ROME, MEMIT, AlphaEdit, and wsplab patches labeled with tool provenance; a sandboxed, metered **MCP agent server** driving automated authoring loops over `RUN`'s structured action interface (`inspect`, `probe`, `propose`, `acquire`, `submit`, `finish`) with fix-it validation; and an opt-in reproducible-forward mode labeled separately from rebuild determinism.
+- **Exact circuits & portable inverse compiler (`arah.src_comp.circuits`):** zero-parameter `SE3FrameCircuit` (with `verify_se3_equivariance`), alternating-projection `POCSProjectionLayer`, `FourierModAddCircuit`, `LinearThresholdCircuit`, and `FiniteStateTransitionCircuit`; plus `decompile_mod_add_circuit`, `decompile_to_symbolic_ir`, and `recompile_portable` targeting portable Python and exact Torch recipes with exhaustive verification.
+- **Statistical CEGIS & reusable repair procedures (`arah.src_comp.cegis`, `arah.src_comp.procedures`):** McShane–Whitney counterexample-ball repair (`run_cegis`) gated by contracts and anytime-valid e-processes; and `ProcedureLibrary` mining model-agnostic diagnostic-and-edit procedures from winning runs (strictly forbidding raw weight deltas), matching and transferring them across unseen model families, and freezing libraries against mutation.
+- **Turnkey authoring loop & sandboxed MCP server (`arah.src_comp.mcp_server`):** `run_authoring_loop` and `verify_run_protocol` drive LLM callbacks over bounded epoch briefs with automatic procedure recommendations and protocol compliance enforcement; `ArahMCPServer` exposes 12 sandboxed, default-deny JSON-RPC 2.0 tools (closed-form solvers, capacity/noise/readout diagnostics, shift & surrogate checks, protocol verification, briefs, procedures, and `ReportGuard`) ready for any MCP-compatible LLM client.
 
 ---
 
@@ -181,11 +178,11 @@ Broadens weight authorship sources and standardizes safe agent access.
 | 2 | History | `HIST (2a)` | ✅ Shipped | Every subsequent edit, diff, blame, and revert commits through the DAG. |
 | 3 | Donor Compiler | `INH (7a)` | ✅ Shipped | Safe lazy loading, certified compression, reach tracing, and measured training-free verification. |
 | 4 | Evaluation & Claims | `EVAL`, `CLAIM (1–5)` | ✅ Shipped | Controls, isolated tiers, holdout guards, and artifact-bound claims before iterative editing. |
-| 5a | Runner, Feedback & Capacity | `FB`, `CAP`, `RUN` | ✅ Shipped | Forward-only causal localization, closed-form solvers, capacity diagnosis, and epoch runner. |
+| 5a | Runner, Feedback & Capacity | `FB`, `CAP`, `RUN` | ✅ Shipped | Forward-only causal localization, closed-form solvers, capacity & 3-axis noise diagnosis, and epoch runner. |
 | 5b | Inheritance & Edit Algebra | `INH (7b)`, `CORE (2b)` | ✅ Shipped | Out-of-core dissection, transplants, growth, merges, and rebuildable typed edit algebra. |
 | 6 | Targets & Profiling | `TGT`, `BENCH` | ✅ Shipped | Hardware-grounded efficiency feedback, exact scheduling, and pre-registered harness validation. |
-| 7 | Architecture Search | `ARCH` | 📋 Planned | Typed architecture diffs over inherited weights, gated by `TGT`, `FB`, and `RUN`. |
-| 8 | Verification, Transfer & Sources | `CLAIM (6–7)`, `XFER`, `SRC` | 📋 Planned | Formal proof adapters, supply-chain signing, cross-model weight imprinting, compiled sources, and MCP server. |
+| 7 | Architecture Search | `ARCH` | ✅ Shipped | Multimodal DAG specs, typed architecture transforms, attention barriers, Pareto partitioning, certified shortcuts, and matched-capacity shootouts. |
+| 8 | Verification, Transfer & Sources | `CLAIM (6–7)`, `XFER`, `SRC` | ✅ Shipped | Formal proof adapters, Experimental Protocol Compiler, supply-chain interop, cross-model causal interfaces & zero-hook dark folding, inverse compiler, CEGIS, repair procedures, and 12-tool MCP server. |
 
 ---
 

@@ -12,15 +12,17 @@ PyTorch made *training* a solved engineering problem. Arah aims to do the same f
 be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
-> **Status: early, in active development.** Phase 1 (the core), Phase 2a/2b (edit history and
-> rebuildable edit algebra), INH 7a/7b (the donor compiler, out-of-core streaming dissection,
-> surgical transplants, float-exact growth, and standalone merges), Phase 3 + CLAIM 1–5
-> (contracts, honest evaluation, and evidence-gated claims), Phase 8 / 8b + CAP (located
-> feedback, capacity diagnostics, and the authoring runner), BENCH (`arah-bench` and
-> pre-registered scorecards), and TGT (hardware target profiling, roofline bounds, and exact
-> DAG/precision scheduling) are done; later phases are planned. See
-> [what works today](#what-works-today) and the [roadmap](docs/roadmap.md). APIs will change.
-> Not yet on PyPI.
+> **Status: Arah v1 complete (all 8 milestones / 16 pillars shipped).** Core deterministic recipes
+> and self-verifying checkpoints (`CORE 1/2b`), transactional edit history (`HIST`), out-of-core
+> donor compiler and dissection (`INH 7a/7b`), contracts, isolated tiers, and evidence-gated claims
+> (`EVAL`, `CLAIM 1–7`, Experimental Protocol Compiler), forward-only located feedback, 3-axis
+> capacity/data/noise diagnostics, and the epoch runner (`FB`, `CAP`, `RUN`), pre-registered
+> benchmarks and hardware target profiling (`BENCH`, `TGT`), typed multimodal architecture search
+> and certified shortcuts (`ARCH`), cross-model trajectory alignment, null-space imprinting, and
+> zero-hook dark folding (`XFER`), and compiled/decompiled exact circuits, Statistical CEGIS,
+> reusable repair procedures, turnkey `run_authoring_loop`, and a sandboxed 12-tool JSON-RPC 2.0
+> `ArahMCPServer` (`SRC`) are all implemented and verified. See
+> [what works today](#what-works-today) and the [roadmap](docs/roadmap.md). Not yet on PyPI.
 
 ## Why
 
@@ -561,6 +563,132 @@ assert (
 )
 ```
 
+### Architecture search, cross-model transfer, 3-axis noise, formal interop & agent loop
+
+Arah v1 completes the full stack with multimodal DAG specs and matched-capacity Better-BERT
+shootouts (`ARCH`), 3-axis measurement-noise scaling (`CAP`), cross-model causal interfaces,
+null-space weight imprinting, and zero-hook rank-1 readout folding (`XFER`), experimental protocol
+verification and supply-chain provenance (`CLAIM 6–7`), and exact circuit decompilation,
+reusable repair procedures, turnkey `run_authoring_loop`, and a sandboxed 12-tool
+`ArahMCPServer` ready for DeepSeek or any LLM client (`SRC`):
+
+```python
+import hashlib
+import json
+import numpy as np
+import torch
+
+import arah
+from arah.arch import make_bert_encoder_spec, propose_better_bert_spec
+from arah.claim import (
+    ActorRole,
+    GuaranteeType,
+    InfoChannel,
+    ProtocolKind,
+    ProtocolSpec,
+    ProtocolStep,
+)
+from arah.src_comp import FourierModAddCircuit, decompile_to_symbolic_ir, recompile_portable
+
+# 1. Better-BERT matched-capacity shootout (ARCH)
+bert = make_bert_encoder_spec(d_model=32, n_layers=2, n_heads=4, d_ff=64)
+better = propose_better_bert_spec(bert, latent_dim_dc=16, use_glu=True, use_rmsnorm=True)
+better_digest = hashlib.sha256(better.canonical_json().encode()).hexdigest()
+
+
+def score_spec(spec: arah.ArchSpec) -> list[float]:
+    d = hashlib.sha256(spec.canonical_json().encode()).hexdigest()
+    return [0.85] * 40 if d == better_digest else [0.68] * 40
+
+
+shootout = arah.run_architecture_shootout(
+    bert, better, score_spec, max_param_ratio=1.15, score_low=0.0, score_high=1.0
+)
+assert shootout.verdict == "candidate_wins"
+
+# 2. 3-axis measurement-noise scaling & bottleneck attribution (CAP)
+rng = np.random.default_rng(0)
+x_clean = rng.normal(size=(64, 8))
+y_clean = x_clean @ rng.normal(size=(8, 2))
+noise_fit = arah.probe_noise_scaling(lambda x: x, x_clean, y_clean, operating_snr=1.0, seed=0)
+three_axis = arah.diagnose_three_axis_bottleneck(
+    noise_fit, operating_snr=1.0, capacity_gain_per_2x=0.01, data_gain_per_2x=0.01
+)
+assert noise_fit.fit_r2 > 0.9 and three_axis.noise_gain_per_2x > 0.0
+
+# 3. Cross-model causal interface & permanent zero-hook readout folding (XFER)
+q_orth, _ = np.linalg.qr(rng.normal(size=(6, 6)))
+canon = rng.normal(size=(48, 6))
+iface = arah.fit_causal_interface(canon @ q_orth, canon, interface_id="demo-abi")
+u_dir = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+folded = arah.fold_self_gated_amplification(np.eye(6), u_dir, gamma=2.0)
+assert iface.roundtrip_r2 > 0.999 and not folded.requires_runtime_hooks
+
+# 4. Experimental Protocol Compiler & supply-chain provenance (CLAIM 6-7)
+proto = ProtocolSpec(
+    ProtocolKind.decision_only_reuse,
+    GuaranteeType.online_fdr,
+    "candidate <= baseline",
+    0.05,
+    "independent_paired_trials",
+    max_gate_decisions=4,
+)
+cert = arah.compile_and_verify_protocol(
+    proto,
+    (
+        ProtocolStep("p1", ActorRole.author, "propose", reads=(InfoChannel.practice,)),
+        ProtocolStep(
+            "g1",
+            ActorRole.evaluator,
+            "gate",
+            reads=(InfoChannel.gate_raw,),
+            writes=(InfoChannel.gate_decision,),
+        ),
+    ),
+)
+bom = arah.export_cyclonedx_ml_bom("arah-v1-demo", "1.0.0", "a" * 64)
+assert cert.passed and bom["specVersion"] == "1.7"
+
+# 5. Exact inverse compiler + turnkey authoring loop + 12-tool MCP server (SRC)
+mod7 = FourierModAddCircuit(modulus_p=7)
+ir = decompile_to_symbolic_ir(mod7, "mod_add_fourier", modulus_p=7)
+recompiled = recompile_portable(ir, target="python")
+assert recompiled.callable_program(5, 4) == 2
+
+run = arah.AuthoringRun(arah.RunLimits(max_epochs=2, max_forward_passes=50), gate_threshold=0.75)
+summary = arah.run_authoring_loop(
+    run,
+    lambda b: (
+        {"action": "edit", "edit_family": "ridge_fit"} if b.epoch == 0 else {"action": "stop"}
+    ),
+    lambda a, _b: {
+        "edit_family": a["edit_family"],
+        "practice_metric": 0.95,
+        "baseline_gate_scores": [0.30] * 32,
+        "edit_gate_scores": [0.92] * 32,
+        "matched_control_scores": {"matched_random": [0.32] * 32},
+        "inference_only_scores": [0.35] * 32,
+        "mechanical_edit_scores": [0.33] * 32,
+        "forward_passes": 2,
+    },
+    protocol_spec=proto,
+)
+mcp = arah.ArahMCPServer()
+resp = mcp.handle_request(
+    {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "arah_ridge_fit",
+            "arguments": {"X": [[1.0], [2.0], [3.0]], "Y": [[2.0], [4.0], [6.0]], "lambdas": 1e-8},
+        },
+    }
+)
+assert summary.n_committed == 1 and len(mcp.list_tools()) == 12
+assert abs(json.loads(resp["result"]["content"][0]["text"])["weights"][0][0] - 2.0) < 1e-4
+```
+
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
 - **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
 - **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
@@ -582,6 +710,10 @@ assert (
 - **Out-of-core dissection, transplants, growth & merging (INH 7b).** Stream donor layers and sparse MoE blocks through strict RAM/VRAM staging budgets (`arah.stream_layers`, `arah.stream_moe_block`) with zero resident weight retention between blocks; dissect virtual QK/OV circuits, Schur spectral bounds, MoE router geometry, and Cheeger modularity with zero forward passes (`arah.donor.dissect_static_circuits`); ground and compare cross-family donor representations with Bayes-conflict routing (`arah.ground_donors`, `arah.compare_donors`); select units under grounded `Rationale` and matched controls (`arah.donor.select_donor_units`), verify local-equivalence transplants and surgical pruning ladders (`arah.donor.transplant`), grow networks with float-exact `widen_replicate`, `insert_identity_block`, and `permute_units` (`arah.donor.growth`), merge parents under Krogh–Vedelsby ambiguity checks (`arah.donor.merge`), and certify zero-donor standalone execution in an isolated `sys.meta_path` subprocess (`arah.certify_standalone_subprocess`).
 - **Rebuildable edit algebra & benchmark harness (CORE 2b, BENCH).** Represent typed edits (`AddOp`, `ScaleOp`, `Rank1UpdateOp`, `ProjectOutOp`, `PruneMaskOp`, `WriteKeyOp`) that compile to bit-identical `Recipe`s (`arah.edit.compile_edit_recipe`) and compose multi-patch updates with automatic dependency-respecting reordering and conflict diagnosis (`arah.compose_patches`); evaluate authoring harnesses across built-in and external WSP tasks under single-use `HoldoutGuard` isolation and immutable `arah.PreRegisteredScorecard`s (`arah.run_benchmark_suite`).
 - **Hardware target profiling, roofline & scheduling (TGT).** Profile models against named local/edge/datacenter presets (`arah.profile_model_on_target`), bound acceleration and compute/memory/PCIe regimes (`arah.tgt.amdahl_speedup_bound`, `arah.tgt.roofline_analysis`, `arah.tgt.successive_halving_budget`), compute exact minimum live-buffer DAG execution orders (`arah.minimum_live_buffer_schedule`), and certify step-aware mixed-precision switch schedules (`arah.plan_step_aware_precision`).
+- **Architecture search, 3-axis noise & certified shortcuts (ARCH, CAP).** Declare multimodal `arah.ArchSpec` DAGs with typed structural operations (`ffn_to_glu`, `kq_svd_compress`, `mha_to_mla`, `add_ridge_skip`, `attach_exact_branch`, `insert_pocs_circuit`, `matched_random_arch_op`), diagnose attention-geometry barriers (`dobrushin_rank_collapse_diagnostic`, `linear_attention_rank_wall`, `sliding_window_truncation_bound`, `lse_lipschitz_check`), run matched-capacity shootouts (`arah.run_architecture_shootout`), partition Pareto frontiers strictly by verification equivalence class (`arah.ParetoArchive`), deploy margin-certified fast-path shortcuts (`arah.CertifiedShortcutRouter`), and quantify the 3rd scaling axis — measurement SNR — via `arah.probe_noise_scaling`, `compare_architecture_noise_robustness`, and `arah.diagnose_three_axis_bottleneck`.
+- **Cross-model alignment, null-space imprinting & zero-hook dark folding (XFER).** Preflight representation geometry and attention-sink collapse (`audit_geometric_cleanliness`), align multi-layer trajectories with auto-whitened Procrustes (`arah.fit_procrustes_map`, `fit_trajectory_maps`) and reusable multi-capability causal interfaces (`arah.fit_causal_interface`, `compose_via_causal_interface`), imprint trajectories into recipient layers with Woodbury null-space protection and post-freeze strict-absence controls (`arah.imprint_trajectory_into_layers`, `preservation_plasticity_curve`, `imprint_multi_donor_joint_null_space`, `verify_strict_absence_transfer`), rotate RMSNorm residual blocks exactly (`arah.rotate_residual_block`), diagnose readout vs. reasoning bottlenecks (`arah.diagnose_readout_vs_reasoning`, `transfer_linear_probe`), and fold rank-1 self-gated amplification permanently into weights with zero runtime hooks (`arah.fold_self_gated_amplification`).
+- **Formal theorems, protocol compiler & provenance interop (CLAIM 6–7).** Compile and trace-verify experimental evaluation transcripts against statistical protocols (`arah.compile_and_verify_protocol`), link Lean 4 and TorchLean proofs with axiom and staleness audits (`arah.LeanTheoremAdapter`, `TorchLeanAdapter`, `promote_formal_claim`), and export in-toto statements wrapped in DSSE envelopes (`arah.export_in_toto_statement`, `wrap_dsse_envelope`), CycloneDX 1.7 ML-BOMs without license fabrication (`arah.export_cyclonedx_ml_bom`), `ReportGuard`-backed Hugging Face model cards, and structured claim graphs.
+- **Compiled/decompiled circuits, Statistical CEGIS, repair procedures & MCP agent harness (SRC).** Build exact zero-parameter geometric/constraint/Fourier circuits (`SE3FrameCircuit`, `POCSProjectionLayer`, `FourierModAddCircuit`), decompile circuits to compact `SymbolicProgramIR` and recompile portably (`arah.decompile_mod_add_circuit`, `decompile_to_symbolic_ir`, `recompile_portable`), repair contract counterexamples via McShane–Whitney Statistical CEGIS (`arah.run_cegis`), mine and transfer model-agnostic repair procedures across families (`arah.ProcedureLibrary`), and drive LLM-authored weight engineering through protocol-checked `arah.run_authoring_loop` and the sandboxed 12-tool JSON-RPC 2.0 `arah.ArahMCPServer`.
 
 ## What arah does not claim
 
@@ -589,16 +721,9 @@ assert (
 - Recipes with user code or transcendental constructions are flagged as not portable.
 - The holdout guard is bookkeeping, not security.
 
-## What's next
+## Roadmap
 
-Remaining phases are planned, not yet built:
-
-- typed architecture search over inherited weights (ARCH);
-- theorem links to Lean and provenance interop (CLAIM 6–7);
-- cross-model trajectory alignment and null-space weight imprinting (XFER);
-- compiled recipe sources and MCP agent harness (SRC).
-
-The full plan, with the research behind each item, is in [`docs/roadmap.md`](docs/roadmap.md).
+All 8 milestones and 16 pillars of **Arah v1** are shipped. The full architectural map, guarantees, and research references are in [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Development
 
