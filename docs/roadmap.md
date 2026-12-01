@@ -456,7 +456,7 @@ Licensing is out of scope. The project using arah owns license compliance for it
 
 ---
 
-### FB: Located feedback, the part that replaces the gradient (Phase 8b ⬜)
+### FB: Located feedback, the part that replaces the gradient (Phase 8b ✅)
 
 **Purpose.** Tell the LLM *where* the errors are, *which* units, regions or constants cause them, *which numbers are right*, and *which need tuning, in which direction and by about how much*. Do it with forward-only causal measurement and closed-form math, not gradient descent. This prevents blind edits, LLM-written guesses presented as feedback, and fits that silently overfit by stacking.
 
@@ -466,7 +466,7 @@ Licensing is out of scope. The project using arah owns license compliance for it
 - LLM-written critique was the *worst* feedback type tested ([FeedbackEval](https://arxiv.org/abs/2504.06939)). So **arah computes the feedback; the LLM does not write it**.
 - We found no tool that gives a weight-writing LLM located feedback with controls and multiple-testing correction. The pieces exist separately; arah combines them. *Beyond current practice.*
 
-**Design (`arah.feedback`).**
+**Design (`arah.fb`).**
 
 1. **Findings with counterfactual previews, not prose.**
    - Each epoch, arah emits ranked findings, one per line, each with:
@@ -522,11 +522,11 @@ Licensing is out of scope. The project using arah owns license compliance for it
 
 Efficiency findings join the same brief from TGT, and architecture-level findings from ARCH.4.
 
-**Status.** ⬜ Planned. Built with RUN.
+**Status.** ✅ Done (`arah.fb`: forward-only causal attribution, 2×2 location × construction decomposition, counterfactual edit previews, 1-ULP stability spectra, Woodbury/PRESS ridge, AlphaEdit null-space projection, exact dyadic-rational solves, Walsh–Hadamard epistasis, Kiefer–Wolfowitz D-optimal probes, correlated hit-portfolio envelopes, and e-BH finding selection).
 
 ---
 
-### CAP: Capacity, so written models do not stay too small (cross-cutting ⬜)
+### CAP: Capacity, so written models do not stay too small (cross-cutting ✅)
 
 **Purpose.** Hand-written models drift toward being tiny, for example a few hundred parameters. Every number an LLM writes costs it attention and tokens. The size then reflects authoring effort, not the task, and capacity quietly caps what the model can learn to do. CAP makes size a deliberate, measured decision.
 
@@ -579,7 +579,7 @@ Efficiency findings join the same brief from TGT, and architecture-level finding
    - The composed bound is informative for small written models and vacuous at LLM depth; arah says which.
    - Float forward error is a separate bound.
 
-**Status.** ⬜ Planned. Built with RUN.
+**Status.** ✅ Done (`arah.cap`: probe-class-scoped capacity diagnostics, ERT-style editability scoring, controlled capacity-vs-data scaling with DoF freezing, and competing-hypothesis Shannon-MI/VoI/Smith diagnostic experiment planning).
 
 ---
 
@@ -628,7 +628,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
 
 ---
 
-### RUN: The runner, run it like training (Phase 8 ⬜)
+### RUN: The runner, run it like training (Phase 8 ✅)
 
 **Purpose.** Weight authoring should feel like training. You set the limits, arah runs in **epochs**, and you watch the **curves**. arah's guidance, constraints and feedback carry the intelligence, so a fast, cheap model such as DeepSeek V4 Flash can still produce excellent models. RUN prevents rule-breaking agents, repeated failed edits, false commits from constant peeking, and curves that flatter the result.
 
@@ -702,7 +702,7 @@ The trap it must avoid: people author on a PC and deploy on a phone, a Raspberry
 11. **Evaluator hardening.** Specified in EVAL.16.
 12. **arah-bench.** Specified in BENCH.1.
 
-**Status.** ⬜ Planned.
+**Status.** ✅ Done (`arah.run`: epoch-like authoring runner with isolated tiers, matched + WSP-12 controls, online e-GAI gating, exploratory multi-edit branches, Hedge / KL mirror-descent edit-family prior, deterministic bounded epoch briefs, VoI stopping, and behavioral `git-bisect`).
 
 ---
 
@@ -909,7 +909,7 @@ Each milestone is placed where the components it depends on already exist and wh
 | 2 | History | HIST (Phase 2a) | ✅ | Every later step commits, diffs or reverts through it. |
 | 3 | Donor compiler | INH 7a (Phase 7.1, 7.2, 7.6, 7.8, 7.9), with the Phase 2b lazy imports and layout-aware regions | 🔨 | The most concrete near-term use, with a real baseline: it must exceed the existing hand-built donor compiler from the case study, at least matching its exact zero-error deduplication and every measured gain (disk −78%, weight VRAM −74%, peak VRAM −39%, cold load 1.85×) on the same donor, beating it where measurement allows (per-tensor format chosen by measured Pareto search instead of fixed INT8), and adding what it lacked: a partition certificate, exact per-tensor error, outcome capture with oracle and random arms, reach tracing, donor-aware holdouts and measured training-free status. "Strictly better" means no regression on any of its measured numbers plus every one of those additions. It needs only CORE and HIST. |
 | 4 | Contracts and evaluation | EVAL (Phase 3), with CLAIM 1–5 (Phase 4) | ✅ | Selection, transplants and every runner commit need controls, gates and holdouts before any quality claim is allowed. Claims bound to artifacts land here so nothing measured is ever reported by hand. |
-| 5 | Runner with located feedback | RUN (Phase 8), FB (Phase 8b), CAP, INH 7b, remaining CORE 2b constructions | ⬜ | The loop needs EVAL to commit. FB is the runner's gradient, CAP its underfitting signal, and 7b its main edit source. **BENCH starts here** and runs alongside every later milestone. |
+| 5 | Runner with located feedback | RUN (Phase 8) ✅, FB (Phase 8b) ✅, CAP ✅; INH 7b ⬜, remaining CORE 2b constructions ⬜ | 🔨 | The loop needs EVAL to commit. FB is the runner's gradient, CAP its underfitting signal, and 7b its main edit source. Milestone 5a (`RUN`, `FB`, `CAP` and the end-to-end walking skeleton) is done; INH 7b and remaining CORE 2b constructions follow. **BENCH starts here** and runs alongside every later milestone. |
 | 6 | Targets and profiling | TGT | ⬜ | Efficiency findings and per-target Pareto gates plug into a runner that already exists, and are a prerequisite for architecture search. |
 | 7 | Architecture | ARCH (Phase 9) | ⬜ | Needs inheritance maps (INH), feedback (FB), measured latency (TGT) and the runner (RUN). |
 | 8 | Theorem links, transfer, compiled sources and the MCP agent | CLAIM 6–7 (Phase 4), XFER (Phase 6), SRC (Phase 5) | ⬜ | Each extends a working loop: theorem links raise claim status, transfer and compiled sources add weight sources, and the MCP server exposes the finished action interface to any agent. |

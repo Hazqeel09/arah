@@ -13,8 +13,9 @@ be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
 > **Status: early, in active development.** Phase 1 (the core), Phase 2a (edit history), INH 7a
-> (the donor compiler), and Phase 3 + CLAIM 1–5 (contracts, honest evaluation, and evidence-gated
-> claims) are done; later phases are planned. See [what works today](#what-works-today)
+> (the donor compiler), Phase 3 + CLAIM 1–5 (contracts, honest evaluation, and evidence-gated
+> claims), and Phase 8 / 8b + CAP (located feedback, capacity diagnostics, and the authoring
+> runner) are done; later phases are planned. See [what works today](#what-works-today)
 > and the [roadmap](docs/roadmap.md). APIs will change. Not yet on PyPI.
 
 ## Why
@@ -314,6 +315,94 @@ report = arah.ReportGuard([rec]).render(
 assert "0.3" in report.text
 ```
 
+### Located feedback & authoring loop
+
+Instead of backpropagating gradients, Arah locates causal faults with forward-only ablation and
+1-ULP stability probes, solves closed-form updates (Woodbury/PRESS ridge, AlphaEdit null-space
+projection preserving anchor behavior, and exact dyadic-rational solves), previews edits
+counterfactually, diagnoses capacity within a declared probe class, and gates commits in an
+epoch-like `AuthoringRun` under matched controls and online `e-gai`:
+
+```python
+import torch
+from torch import nn
+
+import arah
+from arah.recipe import literal
+from arah.run import build_epoch_brief
+
+
+class AnchorTaskHead(arah.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.head = nn.Linear(4, 2, bias=False)
+        arah.author(
+            self,
+            {
+                "head.weight": arah.weight(
+                    literal([[2.0, -1.0, -1.5, 1.0], [-2.0, 1.0, 1.5, -1.0]]),
+                    why="dims 0..1 preserve anchors; dims 2..3 carry a deliberate sign fault",
+                    author="you",
+                ),
+            },
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(x)
+
+
+w_true = torch.tensor([[2.0, -1.0, 2.0, -1.5], [-2.0, 1.0, -2.0, 1.5]])
+torch.manual_seed(0)
+x_prac = torch.cat([0.1 * torch.randn(48, 2), torch.randn(48, 2)], dim=1)
+y_prac = x_prac @ w_true.T
+x_anchor = torch.cat([torch.randn(16, 2), torch.zeros(16, 2)], dim=1)
+y_anchor = x_anchor @ w_true.T
+
+net = AnchorTaskHead()
+loc = arah.locate_causal_regions(net, lambda m: ((m(x_prac) - y_prac) ** 2).mean(), seed=0)
+ulp = arah.ulp_stability_spectrum(net, lambda m: m(x_prac), seed=0)
+assert loc.causal_ranking[0] == "head.weight" and len(ulp.entries) == 1
+
+# AlphaEdit null-space solve updates task dims 2..3 while leaving anchors (dims 0..1) untouched
+nsf = arah.null_space_fit(x_prac.T, (y_prac - net(x_prac)).T, x_anchor.T, lam=10.0)
+assert nsf.used_exact_null_projection and nsf.preserve_drift_fro < 1e-10
+
+# Exact dyadic-rational ridge solve is bit-identical across runs
+q_fit = arah.exact_rational_ridge_fit(x_prac[:12], y_prac[:12], lam=0.25)
+assert torch.equal(
+    q_fit.weights, arah.exact_rational_ridge_fit(x_prac[:12], y_prac[:12], lam=0.25).weights
+)
+
+# Counterfactual preview before touching weights + scoped capacity diagnosis
+prev = arah.preview_edit(
+    net,
+    lambda m: -float(((m(x_prac) - y_prac) ** 2).mean()),
+    "head.weight",
+    nsf.delta_w.to(torch.float32),
+    preserve_fn=lambda m: float(((m(x_anchor) - y_anchor) ** 2).mean()),
+)
+assert prev.predicted_gain > 5.0 and abs(prev.preservation_delta or 0.0) < 1e-6
+
+diag = arah.diagnose_capacity(train_loss=0.01, val_loss=0.02, n_eff=48.0, dof_count=4.0)
+assert diag.probe_class_scope == "linear-ridge-probe"
+
+# Gate the edit in an epoch-like AuthoringRun with matched + WSP-12 controls and online e-gai
+run = arah.AuthoringRun(arah.RunLimits(max_epochs=4, max_forward_passes=200), gate_threshold=0.75)
+rec = run.record_epoch(
+    edit_family="null_space_fit",
+    practice_metric=1.0,
+    baseline_gate_scores=[0.15] * 48,
+    edit_gate_scores=[0.98] * 48,
+    matched_control_scores={"matched_random": [0.20] * 48},
+    inference_only_scores=[0.22] * 48,
+    mechanical_edit_scores=[0.18] * 48,
+    forward_passes=4,
+)
+brief = build_epoch_brief(run, capacity_diagnosis=diag.verdict.value)
+assert rec.committed and "Epoch 1 Brief" in brief.to_markdown(max_chars=2000)
+assert run.close_search(reason="target_met").n_committed == 1
+```
+
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
 - **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
 - **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
@@ -331,6 +420,7 @@ assert "0.3" in report.text
 - **Edit transactions and history.** Track a model against a content-addressed `.arah/` store with `track` and `with model.edit(why, author=...) as tx:`. Every commit records its parent, tree, rationale, measured gradient label (`detected`, `declared`, or `unknown`), harness record, checks and sparse high-magnitude diff alarms. Ref updates use compare-and-swap under `flock`, failed transactions roll back atomically in place, and history is inspectable via `log`, `show`, `diff`, `blame`, `checkout`, `switch`, `revert`, `verify_commit`, `fsck` and the `arah` CLI.
 - **Donor compiler (INH 7a).** Open safetensors, sharded checkpoints, torch zip archives and TorchScript archives lazily with `arah.donor.open` (never executing pickle code), pin by SHA-256, inspect descriptively with shuffled baselines (`arah.donor.inspect`), stream-convert to safetensors (`arah.donor.convert`), search per-tensor compression formats on a measured Pareto frontier with oracle and random controls (`arah.compress`), certify exact dyadic weight errors and parameter partitions (`certify`), build verified low-memory runtimes (`build_runtime`, `verify_runtime_effective`), meter forward passes and dataset exposure (`arah.with_budget`), trace reach (`arah.trace_reach`), certify training-free runs by measurement (`arah.certify_training_free`), and commit compiled artifacts into `.arah/` (`commit_compiled`).
 - **Evaluation & evidence-gated claims (EVAL + CLAIM 1–5).** Verify exact/numeric contracts behind independent, falsifiable oracle gates (`arah.check_contract`, `arah.eval.run_oracle_gate`, `arah.verify_contract_claim`); isolate practice/gate/calibration/holdout tiers with cluster-aware splits, LOFO/LOGO, and store-backed decision-only `arah.HoldoutGuard`; detect covariate shift, Kish-ESS conformal barriers, surrogate paradoxes, Goodhart bounds, and linear-smoother null $R^2$ floors (`arah.eval`); gate edits against matched random, inference-only, and mechanical controls with GRAPA/empirical-Bernstein e-processes and online e-GAI/e-LOND/e-closure controllers; refuse confounded multi-factor or self-judging comparisons (`arah.compare_arms`); bind claims to artifact/config digests and reach traces (`arah.claim`), certify exact dyadic weight gaps and $2\delta$ margins (`TwoLayerClaim`), apply e-BH family certification, track maturity with executable `AssumptionSpec` revalidation (`arah.CapabilityRegistry`), and render WSP-12-audited reports without hand-typed numbers (`arah.ReportGuard`).
+- **Located feedback, capacity diagnostics & authoring runner (FB, CAP, RUN).** Locate causal faults without gradients via `arah.locate_causal_regions`, 2×2 location × construction decomposition (`arah.fb.decompose_location_construction`), counterfactual `arah.preview_edit`, and 1-ULP stability spectra (`arah.ulp_stability_spectrum`); compute closed-form updates with Woodbury/PRESS LOO ridge (`arah.ridge_fit`), AlphaEdit null-space projection (`arah.null_space_fit`), and bit-identical dyadic-rational solves (`arah.exact_rational_ridge_fit`), plus Walsh–Hadamard epistasis, Kiefer–Wolfowitz D-optimal probes, correlated hit-portfolio bounds, and e-BH finding selection (`arah.fb`); diagnose capacity strictly scoped to the tested probe class (`arah.diagnose_capacity`), analyze controlled capacity-vs-data scaling, and plan competing-hypothesis experiments by Shannon mutual information and Smith cascade order (`arah.cap`); orchestrate epoch-like authoring with `arah.AuthoringRun`, `arah.RunLimits`, exploratory multi-edit branches, Hedge edit-family priors, deterministic bounded epoch briefs (`arah.run.build_epoch_brief`), and `O(log N)` e-value-gated behavioral `git-bisect` (`arah.bisect_regression`, `arah.run.bisect_store_commits`).
 
 ## What arah does not claim
 
@@ -343,7 +433,6 @@ assert "0.3" in report.text
 Remaining phases are planned, not yet built:
 
 - Phase 2b edit-shape constructions and value-relative overlays;
-- epoch runner, located feedback, and capacity diagnosis (RUN, FB, CAP);
 - inheriting, selecting, transplanting, growing, and out-of-core dissecting donor parts (INH 7b);
 - target-aware profiling and typed architecture search (TGT, ARCH);
 - theorem links to Lean and provenance interop (CLAIM 6–7);

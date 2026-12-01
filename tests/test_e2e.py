@@ -154,6 +154,7 @@ def test_public_api_surface() -> None:
         [
             "AlarmPolicy",
             "AuditReport",
+            "AuthoringRun",
             "Basis",
             "BufferDecl",
             "CapabilityRegistry",
@@ -170,6 +171,7 @@ def test_public_api_surface() -> None:
             "Recipe",
             "Region",
             "ReportGuard",
+            "RunLimits",
             "Status",
             "Store",
             "Transaction",
@@ -181,7 +183,9 @@ def test_public_api_surface() -> None:
             "approximate",
             "audit",
             "author",
+            "bisect_regression",
             "buffer",
+            "cap",
             "cast",
             "certify_training_free",
             "check_contract",
@@ -189,6 +193,7 @@ def test_public_api_surface() -> None:
             "claim",
             "compare_arms",
             "compress",
+            "diagnose_capacity",
             "digest",
             "donor",
             "drift",
@@ -198,15 +203,23 @@ def test_public_api_surface() -> None:
             "errors",
             "eval",
             "exact",
+            "exact_rational_ridge_fit",
+            "fb",
             "load",
+            "locate_causal_regions",
+            "null_space_fit",
+            "preview_edit",
             "recipe",
             "records",
             "revert",
+            "ridge_fit",
+            "run",
             "save",
             "speculative",
             "switch",
             "trace_reach",
             "track",
+            "ulp_stability_spectrum",
             "untrack",
             "verify",
             "verify_contract_claim",
@@ -227,7 +240,7 @@ def test_public_api_surface() -> None:
 
 def test_import_arah_does_not_import_store_or_fcntl() -> None:
     # 1. Fresh process: importing arah must never eagerly import store, edit, history,
-    #    POSIX donor/compress modules, meter, reach, or training_free.
+    #    eval, claim, fb, cap, run, POSIX donor/compress modules, meter, reach, or training_free.
     code_lazy = (
         "import sys, arah\n"
         "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
@@ -235,15 +248,20 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "or m == 'arah.history' or m.startswith('arah.history.') "
         "or m == 'arah.eval' or m.startswith('arah.eval.') "
         "or m == 'arah.claim' or m.startswith('arah.claim.') "
+        "or m == 'arah.fb' or m.startswith('arah.fb.') "
+        "or m == 'arah.cap' or m.startswith('arah.cap.') "
+        "or m == 'arah.run' or m.startswith('arah.run.') "
         "or m in ('arah.donor.handle', 'arah.donor.convert', 'arah.donor.inspect', "
         "'arah.compress.artifact', 'arah.compress.certificate', 'arah.compress.plan', "
         "'arah.compress.runtime', 'arah.compress.pareto', "
         "'arah.meter', 'arah.reach', 'arah.training_free')]\n"
         "assert not bad, bad\n"
-        "for name in ('Store', 'edit', 'donor', 'compress', 'eval', 'claim', "
+        "for name in ('Store', 'edit', 'donor', 'compress', 'eval', 'claim', 'fb', 'cap', 'run', "
         "'check_contract', 'verify_contract_claim', 'HoldoutGuard', 'compare_arms', "
         "'CapabilityRegistry', 'ReportGuard', 'with_budget', 'trace_reach', "
-        "'certify_training_free'):\n"
+        "'certify_training_free', 'ridge_fit', 'null_space_fit', 'exact_rational_ridge_fit', "
+        "'locate_causal_regions', 'preview_edit', 'ulp_stability_spectrum', 'diagnose_capacity', "
+        "'AuthoringRun', 'RunLimits', 'bisect_regression'):\n"
         "    assert name in dir(arah), name\n"
         "print('ok')\n"
     )
@@ -253,7 +271,7 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
     assert res1.returncode == 0, res1.stderr
     assert res1.stdout.strip() == "ok"
 
-    # 2. Simulated off-POSIX (no fcntl): import arah and core authoring still succeed,
+    # 2. Simulated off-POSIX (no fcntl): import arah and core/fb/cap/run authoring still succeed,
     #    and only accessing the POSIX store raises UnsupportedPlatformError.
     code_no_fcntl = (
         "import sys\n"
@@ -262,9 +280,19 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "assert 'arah.store' not in sys.modules\n"
         "assert 'arah.edit' not in sys.modules\n"
         "assert 'arah.history' not in sys.modules\n"
+        "assert 'arah.fb' not in sys.modules\n"
+        "assert 'arah.cap' not in sys.modules\n"
+        "assert 'arah.run' not in sys.modules\n"
         "m = arah.Module()\n"
         "m.w = arah.weight(arah.recipe.eye(2), why='identity', author='a')\n"
         "assert arah.audit(m).ok\n"
+        "_ = arah.fb\n"
+        "_ = arah.cap\n"
+        "_ = arah.run\n"
+        "_ = arah.ridge_fit\n"
+        "_ = arah.diagnose_capacity\n"
+        "_ = arah.AuthoringRun\n"
+        "assert 'arah.store' not in sys.modules\n"
         "try:\n"
         "    _ = arah.Store\n"
         "except arah.errors.UnsupportedPlatformError:\n"
