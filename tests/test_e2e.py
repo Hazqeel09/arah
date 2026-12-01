@@ -596,3 +596,20 @@ print("ok")
     )
     assert res2.returncode == 0, (res2.stdout, res2.stderr)
     assert res2.stdout.strip() == "ok"
+
+
+def test_sdist_uses_default_deny_allowlist_and_cli_entrypoint() -> None:
+    """Packaging hygiene: sdist must use an explicit allowlist so untracked local scratch
+    directories can never leak into a built source distribution."""
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    sdist_cfg = data["tool"]["hatch"]["build"]["targets"]["sdist"]
+    only_include = sdist_cfg.get("only-include")
+    assert isinstance(only_include, list)
+    assert only_include
+    assert set(only_include) == {"src/arah", "tests", "README.md", "LICENSE", "pyproject.toml"}
+    assert "exclude" not in sdist_cfg
+    assert data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == ["src/arah"]
+    assert data["project"]["scripts"]["arah"] == "arah.cli:main"

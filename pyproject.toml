@@ -61,10 +61,12 @@ dev = [
 packages = ["src/arah"]
 
 [tool.hatch.build.targets.sdist]
-exclude = [
-    "benchmarks",
-    "assets/fonts",
-    "scripts",
+only-include = [
+    "src/arah",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
 ]
 
 [tool.ruff]
