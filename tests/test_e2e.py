@@ -153,12 +153,16 @@ def test_public_api_surface() -> None:
     expected = sorted(
         [
             "AlarmPolicy",
+            "ArahMCPServer",
+            "ArchError",
+            "ArchSpec",
             "AuditReport",
             "AuthoringRun",
             "Basis",
             "BenchError",
             "BufferDecl",
             "CapabilityRegistry",
+            "CertifiedShortcutRouter",
             "Claim",
             "CommitLimits",
             "DriftEntry",
@@ -166,14 +170,18 @@ def test_public_api_surface() -> None:
             "Exactness",
             "Harness",
             "HoldoutGuard",
+            "LeanTheoremAdapter",
             "Manifest",
             "Module",
             "Overlay",
+            "ParetoArchive",
             "PreRegisteredScorecard",
+            "ProcedureLibrary",
             "Recipe",
             "Region",
             "ReportGuard",
             "RunLimits",
+            "SourceError",
             "Status",
             "Store",
             "TargetError",
@@ -181,9 +189,11 @@ def test_public_api_surface() -> None:
             "VerifyReport",
             "WeightDecl",
             "WeightRecord",
+            "XferError",
             "__version__",
             "aliases",
             "approximate",
+            "arch",
             "audit",
             "author",
             "bench",
@@ -198,9 +208,13 @@ def test_public_api_surface() -> None:
             "claim",
             "compare_arms",
             "compare_donors",
+            "compile_and_verify_protocol",
             "compose_patches",
             "compress",
+            "decompile_mod_add_circuit",
             "diagnose_capacity",
+            "diagnose_readout_vs_reasoning",
+            "diagnose_three_axis_bottleneck",
             "digest",
             "donor",
             "drift",
@@ -211,23 +225,35 @@ def test_public_api_surface() -> None:
             "eval",
             "exact",
             "exact_rational_ridge_fit",
+            "export_cyclonedx_ml_bom",
+            "export_in_toto_statement",
             "fb",
+            "fit_causal_interface",
+            "fit_procrustes_map",
+            "fold_self_gated_amplification",
             "ground_donors",
+            "imprint_trajectory_into_layers",
             "load",
             "locate_causal_regions",
             "minimum_live_buffer_schedule",
             "null_space_fit",
             "plan_step_aware_precision",
             "preview_edit",
+            "probe_noise_scaling",
             "profile_model_on_target",
             "recipe",
             "records",
             "revert",
             "ridge_fit",
+            "rotate_residual_block",
             "run",
+            "run_architecture_shootout",
+            "run_authoring_loop",
             "run_benchmark_suite",
+            "run_cegis",
             "save",
             "speculative",
+            "src_comp",
             "stream_layers",
             "stream_moe_block",
             "switch",
@@ -240,6 +266,7 @@ def test_public_api_surface() -> None:
             "verify_contract_claim",
             "weight",
             "with_budget",
+            "xfer",
         ]
     )
     assert sorted(arah.__all__) == expected
@@ -255,7 +282,8 @@ def test_public_api_surface() -> None:
 
 def test_import_arah_does_not_import_store_or_fcntl() -> None:
     # 1. Fresh process: importing arah must never eagerly import store, edit, history,
-    #    eval, claim, fb, cap, run, POSIX donor/compress modules, meter, reach, or training_free.
+    #    eval, claim, fb, cap, run, bench, tgt, arch, xfer, src_comp, POSIX donor/compress
+    #    modules, meter, reach, or training_free.
     code_lazy = (
         "import sys, arah\n"
         "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
@@ -268,6 +296,9 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "or m == 'arah.run' or m.startswith('arah.run.') "
         "or m == 'arah.bench' or m.startswith('arah.bench.') "
         "or m == 'arah.tgt' or m.startswith('arah.tgt.') "
+        "or m == 'arah.arch' or m.startswith('arah.arch.') "
+        "or m == 'arah.xfer' or m.startswith('arah.xfer.') "
+        "or m == 'arah.src_comp' or m.startswith('arah.src_comp.') "
         "or m in ('arah.donor.handle', 'arah.donor.convert', 'arah.donor.inspect', "
         "'arah.donor.stream', 'arah.donor.dissect', 'arah.donor.select', "
         "'arah.donor.transplant', 'arah.donor.growth', 'arah.donor.merge', "
@@ -276,7 +307,15 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "'arah.meter', 'arah.reach', 'arah.training_free')]\n"
         "assert not bad, bad\n"
         "for name in ('Store', 'edit', 'donor', 'compress', 'eval', 'claim', 'fb', 'cap', 'run', "
-        "'bench', 'tgt', 'BenchError', 'TargetError', 'stream_layers', 'stream_moe_block', "
+        "'bench', 'tgt', 'arch', 'xfer', 'src_comp', 'BenchError', 'TargetError', 'ArchError', "
+        "'XferError', 'SourceError', 'ArchSpec', 'run_architecture_shootout', "
+        "'CertifiedShortcutRouter', 'ParetoArchive', 'fit_procrustes_map', "
+        "'fit_causal_interface', 'imprint_trajectory_into_layers', 'rotate_residual_block', "
+        "'diagnose_readout_vs_reasoning', 'fold_self_gated_amplification', 'probe_noise_scaling', "
+        "'diagnose_three_axis_bottleneck', 'run_cegis', 'decompile_mod_add_circuit', "
+        "'ProcedureLibrary', 'run_authoring_loop', 'ArahMCPServer', 'LeanTheoremAdapter', "
+        "'compile_and_verify_protocol', 'export_cyclonedx_ml_bom', 'export_in_toto_statement', "
+        "'stream_layers', 'stream_moe_block', "
         "'ground_donors', 'compare_donors', 'certify_standalone_subprocess', "
         "'profile_model_on_target', 'minimum_live_buffer_schedule', 'plan_step_aware_precision', "
         "'compose_patches', 'PreRegisteredScorecard', 'run_benchmark_suite', "
@@ -294,8 +333,9 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
     assert res1.returncode == 0, res1.stderr
     assert res1.stdout.strip() == "ok"
 
-    # 2. Simulated off-POSIX (no fcntl): import arah and core/fb/cap/run authoring still succeed,
-    #    and only accessing the POSIX store raises UnsupportedPlatformError.
+    # 2. Simulated off-POSIX (no fcntl): import arah and core/fb/cap/run/arch/xfer/src_comp/claim
+    #    authoring still succeed, and only accessing the POSIX store raises
+    #    UnsupportedPlatformError.
     code_no_fcntl = (
         "import sys\n"
         "sys.modules['fcntl'] = None\n"
@@ -306,14 +346,27 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "assert 'arah.fb' not in sys.modules\n"
         "assert 'arah.cap' not in sys.modules\n"
         "assert 'arah.run' not in sys.modules\n"
+        "assert 'arah.arch' not in sys.modules\n"
+        "assert 'arah.xfer' not in sys.modules\n"
+        "assert 'arah.src_comp' not in sys.modules\n"
         "m = arah.Module()\n"
         "m.w = arah.weight(arah.recipe.eye(2), why='identity', author='a')\n"
         "assert arah.audit(m).ok\n"
         "_ = arah.fb\n"
         "_ = arah.cap\n"
         "_ = arah.run\n"
+        "_ = arah.arch\n"
+        "_ = arah.xfer\n"
+        "_ = arah.src_comp\n"
+        "_ = arah.claim\n"
         "_ = arah.ridge_fit\n"
         "_ = arah.diagnose_capacity\n"
+        "_ = arah.probe_noise_scaling\n"
+        "_ = arah.ArchSpec\n"
+        "_ = arah.fit_procrustes_map\n"
+        "_ = arah.fold_self_gated_amplification\n"
+        "_ = arah.ArahMCPServer\n"
+        "_ = arah.compile_and_verify_protocol\n"
         "_ = arah.AuthoringRun\n"
         "assert 'arah.store' not in sys.modules\n"
         "try:\n"
