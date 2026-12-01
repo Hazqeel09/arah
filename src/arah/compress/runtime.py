@@ -1848,7 +1848,7 @@ def build_runtime(
                                 t_cpu = _apply_compute_dtype(
                                     buf_f64, fmt.compute_dtype, return_f64=False
                                 )
-                            elif t_cpu.dtype.is_floating_point and t_cpu.dtype != torch.float64:
+                            elif t_cpu.dtype in (torch.float16, torch.bfloat16, torch.float32):
                                 cand = _cast_exact_device(buf_f64, t_cpu.dtype)
                                 if bool(cand.isfinite().all()) and _tensors_bit_equal(
                                     cand.to(torch.float64), buf_f64

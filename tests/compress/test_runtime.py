@@ -1672,3 +1672,38 @@ def test_l1_input_validation_dropped_parameter_and_forward() -> None:
             with pytest.raises(CompressionError) as exc_fwd:
                 layer(bad_x)
             assert exc_fwd.value.code == "compress.runtime"
+
+
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_fp8_keep_compute_dtype_none_with_overlay(tmp_path: Path, fp8_dtype: torch.dtype) -> None:
+    """FP8 Keep(compute_dtype=None) + overlay falls back cleanly to exact float64 without
+    hitting _cast_exact_device AssertionError and passes verify_runtime_effective."""
+
+    class Fp8TableNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("table", torch.zeros(4, 4, dtype=fp8_dtype))
+
+    torch.manual_seed(909)
+    base_fp8 = torch.randn(4, 4, dtype=torch.float32).clamp(-2.0, 2.0).to(fp8_dtype)
+    sd = {"table": base_fp8}
+
+    def configure(donor: Any) -> CompressionPlan:
+        plan = CompressionPlan(donor)
+        plan.assign("table", Keep(compute_dtype=None), why="keep fp8 table")
+        plan.overlay(
+            "table",
+            (slice(0, 2), slice(0, 2)),
+            full(0.125, shape=(2, 2)),
+            why="add exact dyadic delta",
+            op="add",
+        )
+        return plan
+
+    art, _ = _compile_model_to_artifact(tmp_path, sd, configure, name=f"fp8_{fp8_dtype}")
+    rt = build_runtime(Fp8TableNet, art, device="cpu")
+    assert rt.table.dtype == torch.float64
+    assert verify_runtime_effective(rt, art) is True
+    expected = base_fp8.to(torch.float64).clone()
+    expected[:2, :2] += 0.125
+    assert _bit_equal(rt.table, expected)

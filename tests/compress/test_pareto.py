@@ -1799,3 +1799,37 @@ def test_l10_3d_dedup_identical_objectives_and_chebyshev_fsum_no_drift() -> None
     for a, b in itertools.pairwise(front):
         assert a.total_bytes < b.total_bytes
         assert a.total_weighted_error > b.total_weighted_error
+
+
+@pytest.mark.parametrize("noise_units", [0.0, 0.05])
+def test_select_huge_selection_k_raises_compression_overflow(noise_units: float) -> None:
+    """Huge selection_k (e.g. 10**400) raises CompressionError('compress.overflow')
+    instead of raw OverflowError inside math.sqrt."""
+    alloc = Allocation({"t0": Keep()}, 16, Dyadic(0, 0))
+    rep = ArmOutcome(
+        name="replica",
+        alloc_digest=alloc.config_digest,
+        bytes=16,
+        latency_ms=None,
+        fidelity_sel=0.9,
+        fidelity_eval_by_cluster={"c0": 0.9, "c1": 0.85},
+        forwards_used=2,
+    )
+    rnd = ArmOutcome(
+        name="random",
+        alloc_digest=alloc.config_digest,
+        bytes=16,
+        latency_ms=None,
+        fidelity_sel=0.5,
+        fidelity_eval_by_cluster={"c0": 0.5, "c1": 0.45},
+        forwards_used=2,
+    )
+    with pytest.raises(CompressionError) as exc_info:
+        select(
+            [rep, rnd],
+            noise_units=noise_units,
+            seed=0,
+            n_boot=20,
+            selection_k=10**400,
+        )
+    assert exc_info.value.code == "compress.overflow"

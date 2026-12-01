@@ -347,7 +347,7 @@ The items below make each of those failures detectable, or impossible.
 
 ---
 
-### INH: Inheritance by reasoning, not training (Phase 7 ⬜)
+### INH: Inheritance by reasoning, not training (Phase 7 🔨)
 
 **Purpose.** A user hands arah one or more pretrained *donor* models. An LLM, working through arah, reads them and decides which parts are worth keeping, then transplants and compresses those parts into a target. This does the work distillation and quantization do, but through reasoning and closed-form analysis, without a GPU training loop. It prevents selections that are no better than random, transplants that silently stop computing what they computed in the donor, and compression results that cannot be checked.
 
@@ -362,7 +362,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
 
 **Design.** Items are split into two milestones: **7a, the donor compiler** (items 1, 2, 6, 8, 9) and **7b, selection and transplant** (items 3, 4, 5, 7, 10, 11, 12).
 
-1. **Donor handles: lazy, pinned and bounded** (7a; includes the Phase 2b lazy-import and layout items).
+1. **Donor handles: lazy, pinned and bounded** (7a ✅; includes the Phase 2b lazy-import and layout items).
    - `arah.donor.open(path, digest=…, budget_bytes=…)` reads the header only and streams the content digest. It never calls `read_bytes()` on a multi-gigabyte file and never uses `torch.load(weights_only=False)`.
    - Imports are lazy and memory-mapped, with shards treated as views of one logical tensor, as needed at DeepSeek-V3 scale.
    - Layout adapters give **logical names** for fused or packed storage (fused QKV, gated MLPs, MLA latent/rope, per-head interleaving, MoE expert stacks, TorchScript archives), and `reach()` shows what an edit to a packed tensor really touches. Blame reports how far an edit reaches when it touches a block-scaled quantized weight.
@@ -370,7 +370,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
    - `convert(src, to="safetensors")` streams the conversion and records the source digest.
    - Inside a recipe, `slice_of(imported_lazy(donor, unit), region)` rebuilds transplanted weights from the pinned donor, and blame points into the donor.
    - Each donor records what it claims about its training data, with `donor_exposed="unknown"` as the default; EVAL.15 uses this for donor-aware holdouts (case-study lesson 7).
-2. **Inspection and representation grounding built for an LLM reader** (7a, 7b).
+2. **Inspection and representation grounding built for an LLM reader** (7a ✅, 7b ⬜).
    - `inspect(donor, units=…)` (7a) returns a compact, bounded summary of each module: shapes, norms, spectra (power-law α, stable and effective rank), outlier channels, the same statistics for an entry-shuffled baseline, and **which intermediate internal representations** (1D embeddings, 2D attention/pair maps, intermediate hidden states) the donor exposes—because a smaller donor exposing structured intermediate maps often beats a much larger donor exposing only final embeddings. Everything is labelled *descriptive*, and none of it can back a capability claim.
    - `ground(donors, practice, budget=…)` (7b) runs a single metered forward pass per candidate donor and evaluates exact Woodbury leave-one-out ridge probes across intermediate representations against matched random-projection controls, immediately ranking *which layer of which donor* already linearly carries each task signal (and flagging where no donor carries a required feature). *Beyond current practice.*
 3. **Selection records with mandatory controls** (7b).
@@ -401,7 +401,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
    - `rotate_residual`: orthogonality certified exactly (specified in XFER.3).
 
    Initialization-only methods (weight selection, depth up-scaling, Learngene) carry no function claim. CAP uses these transforms to grow a model that is too small.
-6. **Compression as recipe steps with exact error** (7a).
+6. **Compression as recipe steps with exact error** (7a ✅).
    - The weight-level error is computed **exactly**, since stored floats are dyadic rationals: Frobenius, max, ‖·‖₁ and ‖·‖∞. The spectral norm gets the rigorous upper bound `min(√(‖ΔW‖₁‖ΔW‖∞), ‖ΔW‖_F)`.
    - Formats span native `BF16`/`FP16`, per-channel INT8, group-wise symmetric INT8 (`group=64`), group-wise INT4, low-rank and exact `Keep`/`Drop`/`AliasOf`. Methods fall into three classes, which are recorded:
      - closed-form: SVD, round-to-nearest, magnitude;
@@ -414,11 +414,11 @@ Each comes as a one-off script. None records which donor weights were used, why,
      - exact error per tensor and per module;
      - an `unaccounted` set that must be empty.
 7. **Merges as multi-parent recipes** (7b). Each records its parents, the per-parent alignment, coefficients and seeds. The alignment step is exact; the averaging is empirical. Before merging, the ensemble-ambiguity identity (Krogh–Vedelsby) shows whether a merge can beat its best parent at all.
-8. **Budgets and roles** (7a).
+8. **Budgets and roles** (7a ✅).
    - `with_budget(forward=N)` meters forward passes by instrumentation, not by declaration. RUN's `arah.Budget` builds on the same meter.
    - Calibration data is its own dataset role. Using holdout data for calibration is refused, and calibration overlap taints later metrics.
    - Measured-versus-cached labelling and matched information budgets for comparison arms are specified in EVAL.9.
-9. **Training-free certification by measurement** (7a).
+9. **Training-free certification by measurement** (7a ✅).
    - `certify_training_free(model, run=…)` detects optimizer steps, LBFGS or Adam inner loops, and backward passes during a run. There is no author-settable "zero training" field.
    - Inference-time optimization is legitimate, but it is labelled *fitted at inference*.
    - The verdict is `elicited-only` when the donor already had the capability and the target only exposes it, and `inherited` when a capability moves to a target that lacked it. Each verdict is checked against a donor-ceiling arm and a matched-noise floor.
@@ -445,7 +445,7 @@ Each comes as a one-off script. None records which donor weights were used, why,
 
 Licensing is out of scope. The project using arah owns license compliance for its donors; arah records only donor provenance (digests and sources).
 
-**Status.** ⬜ Planned. Milestone 7a is next after HIST (see [Build order](#4-build-order)).
+**Status.** 🔨 In progress. Milestone 7a (donor compiler: items 1, 2 (`inspect`), 6, 8, 9) is implemented ✅; milestone 7b (selection, transplant, growth, merges, representation grounding) is planned ⬜.
 
 ---
 
@@ -892,7 +892,7 @@ Each milestone is placed where the components it depends on already exist and wh
 |---|---|---|---|---|
 | 1 | Core | CORE (Phase 1) | ✅ | Everything else stores, edits or evaluates recipes. |
 | 2 | History | HIST (Phase 2a) | ✅ | Every later step commits, diffs or reverts through it. |
-| 3 | Donor compiler | INH 7a (Phase 7.1, 7.2, 7.6, 7.8, 7.9), with the Phase 2b lazy imports and layout-aware regions | ⬜ | The most concrete near-term use, with a real baseline: it must exceed the existing hand-built donor compiler from the case study, at least matching its exact zero-error deduplication and every measured gain (disk −78%, weight VRAM −74%, peak VRAM −39%, cold load 1.85×) on the same donor, beating it where measurement allows (per-tensor format chosen by measured Pareto search instead of fixed INT8), and adding what it lacked: a partition certificate, exact per-tensor error, outcome capture with oracle and random arms, reach tracing, donor-aware holdouts and measured training-free status. "Strictly better" means no regression on any of its measured numbers plus every one of those additions. It needs only CORE and HIST. |
+| 3 | Donor compiler | INH 7a (Phase 7.1, 7.2, 7.6, 7.8, 7.9), with the Phase 2b lazy imports and layout-aware regions | 🔨 | The most concrete near-term use, with a real baseline: it must exceed the existing hand-built donor compiler from the case study, at least matching its exact zero-error deduplication and every measured gain (disk −78%, weight VRAM −74%, peak VRAM −39%, cold load 1.85×) on the same donor, beating it where measurement allows (per-tensor format chosen by measured Pareto search instead of fixed INT8), and adding what it lacked: a partition certificate, exact per-tensor error, outcome capture with oracle and random arms, reach tracing, donor-aware holdouts and measured training-free status. "Strictly better" means no regression on any of its measured numbers plus every one of those additions. It needs only CORE and HIST. |
 | 4 | Contracts and evaluation | EVAL (Phase 3), with CLAIM 1–5 (Phase 4) | ⬜ | Selection, transplants and every runner commit need controls, gates and holdouts before any quality claim is allowed. Claims bound to artifacts land here so nothing measured is ever reported by hand. |
 | 5 | Runner with located feedback | RUN (Phase 8), FB (Phase 8b), CAP, INH 7b, remaining CORE 2b constructions | ⬜ | The loop needs EVAL to commit. FB is the runner's gradient, CAP its underfitting signal, and 7b its main edit source. **BENCH starts here** and runs alongside every later milestone. |
 | 6 | Targets and profiling | TGT | ⬜ | Efficiency findings and per-target Pareto gates plug into a runner that already exists, and are a prerequisite for architecture search. |

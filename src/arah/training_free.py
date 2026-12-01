@@ -49,7 +49,10 @@ exit, ``KeyboardInterrupt`` included:
   ``torch._C.DisableTorchFunction``.
 
 The engine and optimizer counters are process-wide. Concurrent certifications therefore
-each count the other's backward passes and steps, which errs toward detection.
+each count the other's backward passes and steps, and unrelated concurrent training on
+another model or thread in the same process counts toward the verdict and can flip it to
+``trained`` (if a stored tensor also changed) or ``fitted-at-inference``. This errs toward
+detection; run certification in a quiet process with no concurrent training.
 
 **What is snapshotted.** Before and after the run, the call takes a content digest
 (:func:`arah.digest`) of every parameter, every buffer, and every plain tensor attribute
@@ -440,6 +443,9 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
     """Run ``run()`` once and certify, from measurements, whether it trained ``model``.
 
     The meters are installed only for the duration of the call and removed on every exit.
+    Because the autograd engine and optimizer-step meters are process-wide, unrelated
+    concurrent training in the same process counts toward the verdict and can flip it to
+    ``trained`` (or ``fitted-at-inference``); run certification in a quiet process.
     An exception from ``run``, ``KeyboardInterrupt`` included, propagates unchanged, and no
     verdict is returned. ``run``'s return value is ignored. ``torch.compile`` wrappers are
     unwrapped. ``training_free.torch_changed`` is raised, before ``run`` is called, if the

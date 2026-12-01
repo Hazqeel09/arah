@@ -3270,7 +3270,10 @@ def select(
         _check_finite_result(sigma * math.sqrt(2.0 * math.log(k_sel)), "Gaussian penalty")
     )
     penalty_dist_free = _norm_zero(
-        _check_finite_result(sigma * math.sqrt(k_sel - 1), "distribution-free penalty")
+        _check_finite_result(
+            sigma * math.sqrt(_safe_float_int(k_sel - 1, "selection_k")),
+            "distribution-free penalty",
+        )
     )
 
     # Evaluation-probe outcome capture.

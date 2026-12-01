@@ -878,6 +878,9 @@ def test_fuzz_torch_zip_bytes(
     p.write_bytes(bytes(raw))
     fd = os.open(p, os.O_RDONLY)
     calls: list[str] = []
+    # Pre-warm cp437 codec before tripwires block imports so fuzzed non-UTF8 zip filenames
+    # do not trigger a spurious lazy import of encodings.cp437 inside _torchzip._directory.
+    b"a".decode("cp437")
     try:
         with fx.tripwires(calls), contextlib.suppress(DonorError):
             read_torch_zip(fd)

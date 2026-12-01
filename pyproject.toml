@@ -62,6 +62,7 @@ packages = ["src/arah"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
+    "benchmarks",
     "docs/superpowers",
     ".superpowers",
     "assets/fonts",
@@ -84,4 +85,7 @@ files = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
-markers = ["cuda: tests that require a CUDA device"]
+markers = [
+    "cuda: tests that require a CUDA device",
+    "benchmark: manual GPU benchmark tests",
+]

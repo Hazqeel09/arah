@@ -12,9 +12,9 @@ PyTorch made *training* a solved engineering problem. Arah aims to do the same f
 be backed by evidence. A training loop fits weights to data. Arah's loop is
 **inspect → propose an edit (with a reason) → check → evaluate against controls → commit or reject.**
 
-> **Status: early, in active development.** Phase 1 (the core) and Phase 2a (edit history) are done;
-> later phases are planned. See [what works today](#what-works-today) and the [roadmap](docs/roadmap.md).
-> APIs will change. Not yet on PyPI.
+> **Status: early, in active development.** Phase 1 (the core), Phase 2a (edit history) and INH 7a
+> (the donor compiler) are done; later phases are planned. See [what works today](#what-works-today)
+> and the [roadmap](docs/roadmap.md). APIs will change. Not yet on PyPI.
 
 ## Why
 
@@ -157,6 +157,85 @@ with arah.Store.init(".") as store:
     assert net.w[0, 1] == 0.0 and store.fsck().ok
 ```
 
+### Donor compiler
+
+Pretrained third-party checkpoints can be opened lazily without executing pickle code, pinned by
+content digest, inspected descriptively, streamed to safetensors, compressed into a certified
+partition artifact, loaded into a meta-built runtime, checked for reach and training-free execution,
+and committed to `.arah/`:
+
+```python
+import json
+from pathlib import Path
+import torch
+from torch import nn
+
+import arah
+from arah.compress import (
+    CompressionPlan,
+    Int8Channel,
+    Keep,
+    build_runtime,
+    certify,
+    commit_compiled,
+    read_compiled,
+    verify_runtime_effective,
+    write_compiled,
+)
+
+
+class TinyNet(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(16, 16)
+        self.out = nn.Linear(16, 4)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.out(torch.relu(self.proj(x)))
+
+
+torch.manual_seed(0)
+src_ckpt = Path("donor.pt")
+torch.save({"state_dict": TinyNet().state_dict()}, src_ckpt)
+
+BUDGET = 16 * 1024 * 1024
+with arah.donor.open(src_ckpt, digest=None, budget_bytes=BUDGET) as unpinned:
+    pin = unpinned.pin()
+
+with arah.donor.open(src_ckpt, digest=pin, budget_bytes=BUDGET, root="state_dict") as donor:
+    summary = arah.donor.inspect(donor, seed=0)
+    assert summary.forward_passes_used == 0 and "descriptive" in summary.labels
+
+    st_path = arah.donor.convert(donor, Path("donor.safetensors"), to="safetensors")
+    sidecar = json.loads(st_path.with_suffix(".arah-convert.json").read_text())
+
+with arah.donor.open(st_path, digest=sidecar["dest_sha256"], budget_bytes=BUDGET) as st_donor:
+    plan = CompressionPlan(st_donor).dedup_exact()
+    plan.assign("proj.weight", Int8Channel(compute_dtype="float32"), why="quantize hidden layer")
+    plan.assign(
+        lambda _n, _i: True,
+        Keep(),
+        why="keep remaining tensors exact",
+        rule_text="remaining tensors",
+    )
+    cert, packed = certify(plan)
+    assert cert.partition_exact and cert.unaccounted == ()
+
+    write_compiled(plan, cert, Path("compiled.arah"), packed=packed)
+    artifact = read_compiled(Path("compiled.arah"), verify="full")
+    runtime = build_runtime(TinyNet, artifact, device="cpu")
+    assert verify_runtime_effective(runtime, artifact)
+
+    x = torch.randn(2, 16)
+    verdict = arah.certify_training_free(lambda: runtime(x), model=runtime)
+    reach = arah.trace_reach(runtime, lambda: runtime(x), max_ablations=32)
+    assert verdict.verdict == "no-training-observed" and "proj.qweight" in reach.reached
+
+    with arah.Store.init(".") as store:
+        commit_id = commit_compiled(store, artifact, "compile donor", author="you")
+        assert "inh.compile" in store.commit(commit_id).extensions and store.fsck().ok
+```
+
 - **Weights are recipes.** Each weight is built from small, readable constructions: `eye`, `one_hot`, `permutation`, `diag`, `block`, `kron`, `givens`, `dft`, `literal`, `full`, arithmetic, plus `imported` tensors pinned by hash and `@weight_function` user code. Write structured statements, not thousand-number dumps.
 - **Every weight and every edit has a basis**: `published_constant` (needs a citation), `derived` (needs a derivation) or `author_choice` (the default). `audit` counts them and lists the author choices. State that affects `forward` but has no recipe (plain tensor attributes, non-persistent buffers) fails `audit`, and `save` refuses it unless you name it in `allow_unchecked=`, which the manifest records.
 - **Edits are recorded.** Each edit is an overlay on an exact region with a reason, an author and an operation: `set`, or `add` and `mul` for deltas and scalings (one float64 rounding each, in order). `blame` tells you which edit last touched any element and `blame_chain` every edit its value depends on; dead edits (fully overwritten by later `set`s) are detected.
@@ -172,6 +251,7 @@ with arah.Store.init(".") as store:
 - **Strict canonical JSON** stores every float exactly. Loading never imports or runs code named in a file.
 - **Claims follow a status ladder** taken from mathematical practice: `speculative`, `heuristic`, `checked`, `formal`, `withdrawn`. `checked` and `formal` can only be granted by verifiers, never self-declared. A file cannot grant them either: when loaded, they are downgraded to `heuristic`, with the stored evidence kept as unverified.
 - **Edit transactions and history.** Track a model against a content-addressed `.arah/` store with `track` and `with model.edit(why, author=...) as tx:`. Every commit records its parent, tree, rationale, measured gradient label (`detected`, `declared`, or `unknown`), harness record, checks and sparse high-magnitude diff alarms. Ref updates use compare-and-swap under `flock`, failed transactions roll back atomically in place, and history is inspectable via `log`, `show`, `diff`, `blame`, `checkout`, `switch`, `revert`, `verify_commit`, `fsck` and the `arah` CLI.
+- **Donor compiler (INH 7a).** Open safetensors, sharded checkpoints, torch zip archives and TorchScript archives lazily with `arah.donor.open` (never executing pickle code), pin by SHA-256, inspect descriptively with shuffled baselines (`arah.donor.inspect`), stream-convert to safetensors (`arah.donor.convert`), search per-tensor compression formats on a measured Pareto frontier with oracle and random controls (`arah.compress`), certify exact dyadic weight errors and parameter partitions (`certify`), build verified low-memory runtimes (`build_runtime`, `verify_runtime_effective`), meter forward passes and dataset exposure (`arah.with_budget`), trace reach (`arah.trace_reach`), certify training-free runs by measurement (`arah.certify_training_free`), and commit compiled artifacts into `.arah/` (`commit_compiled`).
 
 ## What arah does not claim
 
@@ -187,7 +267,7 @@ Phases 2b to 9 are planned, not built:
 - contracts with independent, falsifiable oracles;
 - honest evaluation (matched controls, anytime-valid commit gates, holdout guard);
 - theorem links to Lean;
-- inheriting knowledge from pretrained donor models by reasoning rather than training;
+- inheriting, selecting, transplanting and growing pretrained donor parts (INH 7b);
 - cross-model transfer that can be folded into the weights exactly.
 
 The full plan, with the research behind each item, is in [`docs/roadmap.md`](docs/roadmap.md).

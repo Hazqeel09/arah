@@ -180,8 +180,11 @@ def test_public_api_surface() -> None:
             "author",
             "buffer",
             "cast",
+            "certify_training_free",
             "checkout",
+            "compress",
             "digest",
+            "donor",
             "drift",
             "drift_report",
             "edit",
@@ -195,10 +198,12 @@ def test_public_api_surface() -> None:
             "save",
             "speculative",
             "switch",
+            "trace_reach",
             "track",
             "untrack",
             "verify",
             "weight",
+            "with_budget",
         ]
     )
     assert sorted(arah.__all__) == expected
@@ -213,14 +218,21 @@ def test_public_api_surface() -> None:
 
 
 def test_import_arah_does_not_import_store_or_fcntl() -> None:
-    # 1. Fresh process: importing arah must never eagerly import store, edit, or history.
+    # 1. Fresh process: importing arah must never eagerly import store, edit, history,
+    #    POSIX donor/compress modules, meter, reach, or training_free.
     code_lazy = (
         "import sys, arah\n"
         "bad = [m for m in sys.modules if m == 'arah.store' or m.startswith('arah.store.') "
         "or m == 'arah.edit' or m.startswith('arah.edit.') "
-        "or m == 'arah.history' or m.startswith('arah.history.')]\n"
+        "or m == 'arah.history' or m.startswith('arah.history.') "
+        "or m in ('arah.donor.handle', 'arah.donor.convert', 'arah.donor.inspect', "
+        "'arah.compress.artifact', 'arah.compress.certificate', 'arah.compress.plan', "
+        "'arah.compress.runtime', 'arah.compress.pareto', "
+        "'arah.meter', 'arah.reach', 'arah.training_free')]\n"
         "assert not bad, bad\n"
-        "assert 'Store' in dir(arah) and 'edit' in dir(arah)\n"
+        "for name in ('Store', 'edit', 'donor', 'compress', 'with_budget', 'trace_reach', "
+        "'certify_training_free'):\n"
+        "    assert name in dir(arah), name\n"
         "print('ok')\n"
     )
     res1 = subprocess.run(
