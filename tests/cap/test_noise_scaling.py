@@ -145,6 +145,7 @@ class TestFitNoiseScalingLaw:
         assert "-0x0.0p+0" not in text
         loaded = canonical_loads(text)
         assert loaded["fit_digest"] == fit1.fit_digest
+        assert fit1.operating_regime is not None
         assert loaded["operating_regime"] == fit1.operating_regime.value
         assert len(fit1.digest()) == 64
 
@@ -171,6 +172,61 @@ class TestFitNoiseScalingLaw:
         fit_small = fit_noise_scaling_law(pts_small, operating_snr=2.0)
         assert fit_small.i_max == pytest.approx(1e-200, rel=1e-6)
         assert fit_small.eta_bar == pytest.approx(2.0, rel=1e-6)
+
+    def test_predict_and_marginal_gain_log_space_no_false_underflow(self) -> None:
+        pts = _make_synthetic_points([0.5, 2.0, 8.0], i_max=2.0, eta_bar=1.0)
+        fit = NoiseScalingFit(
+            i_max=1e300,
+            eta_bar=1e200,
+            fit_r2=1.0,
+            loo_cv_r2=None,
+            operating_snr=None,
+            operating_regime=None,
+            marginal_gain_per_2x_snr=None,
+            n_points=len(pts),
+            points=tuple(pts),
+        )
+        expected = _E_MINUS_1 * 1e-100
+        assert fit.predict(1e-200) == pytest.approx(expected, rel=1e-12)
+        assert fit.marginal_gain_2x(1e-200) == pytest.approx(expected, rel=1e-12)
+
+    def test_subnormal_and_near_max_snr_brackets(self) -> None:
+        # Subnormal SNR range (~1e-320 .. 1e-316) with eta_bar = 1e-318
+        pts_sub = _make_synthetic_points(
+            [1e-320, 1e-318, 1e-316],
+            i_max=3.0,
+            eta_bar=1e-318,
+        )
+        fit_sub = fit_noise_scaling_law(pts_sub, operating_snr=1e-318)
+        assert fit_sub.i_max == pytest.approx(3.0, rel=1e-4)
+        assert fit_sub.eta_bar == pytest.approx(1e-318, rel=1e-4)
+        assert fit_sub.fit_r2 == pytest.approx(1.0, abs=1e-10)
+
+        # Near-float64-max SNR range (~1e304 .. 1e308) with eta_bar = 1e306
+        pts_max = _make_synthetic_points(
+            [1e304, 1e306, 1e308],
+            i_max=3.0,
+            eta_bar=1e306,
+        )
+        fit_max = fit_noise_scaling_law(pts_max, operating_snr=1e306)
+        assert fit_max.i_max == pytest.approx(3.0, rel=1e-6)
+        assert fit_max.eta_bar == pytest.approx(1e306, rel=1e-6)
+        assert fit_max.fit_r2 == pytest.approx(1.0, abs=1e-12)
+
+    def test_loo_cv_fold_overflow_falls_back_to_none_preserving_valid_fit(self) -> None:
+        pts = [
+            NoiseScalingPoint(snr=1.0, mutual_info_nats=1e307),
+            NoiseScalingPoint(snr=2.0, mutual_info_nats=1.5e307),
+            NoiseScalingPoint(snr=4.0, mutual_info_nats=1e308),
+            NoiseScalingPoint(snr=1e10, mutual_info_nats=1.1e308),
+        ]
+        fit = fit_noise_scaling_law(pts, operating_snr=4.0)
+        assert math.isfinite(fit.i_max)
+        assert fit.i_max > 0.0
+        assert math.isfinite(fit.eta_bar)
+        assert fit.eta_bar > 0.0
+        assert 0.0 <= fit.fit_r2 <= 1.0
+        assert fit.loo_cv_r2 is None
 
 
 class TestProbeNoiseScaling:
@@ -305,6 +361,122 @@ class TestProbeNoiseScaling:
         assert fit_raw.i_max > fit_robust.i_max
         assert fit_robust.eta_bar < fit_raw.eta_bar
 
+    def test_inject_calibrated_noise_extreme_overflows_clean_without_warnings(self) -> None:
+        from arah.cap.noise_scaling import _inject_calibrated_noise, _safe_rms_f64
+
+        rng = np.random.default_rng(0)
+
+        # feature_dropout at snr=1e-310: must raise CapacityError, not ZeroDivisionError
+        x_unit = np.ones((8, 4), dtype=np.float64)
+        with pytest.raises(CapacityError) as exc_sub:
+            _inject_calibrated_noise(
+                x_unit, rms_signal=1.0, snr=1e-310, noise_kind="feature_dropout", rng=rng
+            )
+        assert exc_sub.value.code == "cap.noise_overflow"
+
+        # feature_dropout at x ~ 1e200, snr = 1e-200: zero RuntimeWarnings under -W error
+        x_200 = np.full((8, 4), 1e200, dtype=np.float64)
+        noisy_200 = _inject_calibrated_noise(
+            x_200,
+            rms_signal=_safe_rms_f64(x_200),
+            snr=1e-200,
+            noise_kind="feature_dropout",
+            rng=np.random.default_rng(1),
+        )
+        assert noisy_200.shape == x_200.shape
+        assert bool(np.all(np.isfinite(noisy_200)))
+
+        # feature_dropout at x ~ 1e308, snr = 1.0: overflow raises CapacityError, zero warnings
+        x_308 = np.full((16, 4), 1e308, dtype=np.float64)
+        with pytest.raises(CapacityError) as exc_drop_308:
+            _inject_calibrated_noise(
+                x_308,
+                rms_signal=_safe_rms_f64(x_308),
+                snr=1.0,
+                noise_kind="feature_dropout",
+                rng=np.random.default_rng(2),
+            )
+        assert exc_drop_308.value.code == "cap.noise_overflow"
+
+        # multiplicative at x ~ 1e308, snr = 0.01: overflow raises CapacityError, zero warnings
+        with pytest.raises(CapacityError) as exc_mult_308:
+            _inject_calibrated_noise(
+                x_308,
+                rms_signal=_safe_rms_f64(x_308),
+                snr=0.01,
+                noise_kind="multiplicative",
+                rng=np.random.default_rng(3),
+            )
+        assert exc_mult_308.value.code == "cap.noise_overflow"
+
+        # gaussian at x ~ 1e308, snr = 1.0: overflow raises CapacityError cleanly, zero warnings
+        with pytest.raises(CapacityError) as exc_gauss_308:
+            _inject_calibrated_noise(
+                x_308,
+                rms_signal=_safe_rms_f64(x_308),
+                snr=1.0,
+                noise_kind="gaussian",
+                rng=np.random.default_rng(4),
+            )
+        assert exc_gauss_308.value.code == "cap.noise_overflow"
+
+    def test_probe_extreme_target_and_representation_scales_zero_warnings(self) -> None:
+        rng = np.random.default_rng(77)
+        n, d = 80, 4
+        x = rng.normal(0.0, 1.0, size=(n, d))
+        y_base = x @ np.array([1.5, -1.0, 0.8, -0.4])
+        grid = (0.5, 2.0, 8.0, 32.0)
+
+        fit_ref = probe_noise_scaling(lambda z: z, x, y_base, snr_grid=grid, seed=5)
+
+        # z ~ 1e-310 (subnormal representations): must not overflow ridge weights
+        fit_tiny_z = probe_noise_scaling(
+            lambda z: z * 1e-310,
+            x,
+            y_base,
+            snr_grid=grid,
+            seed=5,
+        )
+        assert fit_tiny_z.i_max == pytest.approx(fit_ref.i_max, rel=1e-4)
+        assert fit_tiny_z.eta_bar == pytest.approx(fit_ref.eta_bar, rel=1e-4)
+
+        # z ~ +-1.5e308: must not overflow centering inside ridge_fit
+        def huge_z(z: np.ndarray) -> np.ndarray:
+            scale = 1.5e308 / float(np.max(np.abs(z)))
+            return z * scale
+
+        fit_huge_z = probe_noise_scaling(huge_z, x, y_base, snr_grid=grid, seed=5)
+        assert fit_huge_z.i_max == pytest.approx(fit_ref.i_max, rel=1e-5)
+        assert fit_huge_z.eta_bar == pytest.approx(fit_ref.eta_bar, rel=1e-5)
+
+        # y ~ +-1.5e308 with non-zero mean (so naive y - mean would overflow float64)
+        y_shifted = y_base + 0.5 * float(np.max(np.abs(y_base)))
+        y_huge = y_shifted * (1.5e308 / float(np.max(np.abs(y_shifted))))
+        fit_huge_y = probe_noise_scaling(lambda z: z, x, y_huge, snr_grid=grid, seed=5)
+        assert fit_huge_y.i_max == pytest.approx(fit_ref.i_max, rel=1e-6)
+        assert fit_huge_y.eta_bar == pytest.approx(fit_ref.eta_bar, rel=1e-6)
+
+    def test_probe_integer_torch_inputs_keep_float64_continuous_noise(self) -> None:
+        rng = np.random.default_rng(19)
+        x_int_np = rng.integers(-5, 6, size=(80, 4), dtype=np.int64)
+        y_np = x_int_np.astype(np.float64) @ np.array([2.0, -1.5, 1.0, 0.5])
+        x_int_t = torch.from_numpy(x_int_np.copy())
+        y_t = torch.from_numpy(y_np.copy())
+
+        seen_dtypes: list[torch.dtype] = []
+
+        def rep_torch(inp: torch.Tensor) -> torch.Tensor:
+            seen_dtypes.append(inp.dtype)
+            return inp
+
+        grid = (0.5, 2.0, 8.0, 32.0)
+        fit_np = probe_noise_scaling(lambda z: z, x_int_np, y_np, snr_grid=grid, seed=9)
+        fit_t = probe_noise_scaling(rep_torch, x_int_t, y_t, snr_grid=grid, seed=9)
+
+        assert seen_dtypes
+        assert all(dt == torch.float64 for dt in seen_dtypes)
+        assert fit_t.fit_digest == fit_np.fit_digest
+
 
 class TestCompareArchitectureNoiseRobustness:
     def test_tradeoff_crossover_detected_and_exact(self) -> None:
@@ -395,6 +567,96 @@ class TestCompareArchitectureNoiseRobustness:
         assert cmp.more_noise_robust_arch == "tie"
         assert cmp.has_tradeoff_crossover is False
         assert cmp.crossover_snr is None
+
+    def test_small_scale_parameters_never_produce_spurious_ties(self) -> None:
+        # Reproducer 1: tiny eta_bar (4e-50 vs 0.5e-50)
+        fit_a1 = fit_noise_scaling_law(
+            _make_synthetic_points(
+                [0.25e-50, 1e-50, 4e-50, 16e-50, 64e-50], i_max=4.0, eta_bar=4e-50
+            )
+        )
+        fit_b1 = fit_noise_scaling_law(
+            _make_synthetic_points(
+                [0.25e-50, 1e-50, 4e-50, 16e-50, 64e-50], i_max=2.5, eta_bar=0.5e-50
+            )
+        )
+        cmp1 = compare_architecture_noise_robustness(
+            "arch_a", fit_a1, "arch_b", fit_b1, operating_snr=1e-50
+        )
+        assert cmp1.higher_ceiling_arch == "arch_a"
+        assert cmp1.more_noise_robust_arch == "arch_b"
+        assert cmp1.has_tradeoff_crossover is True
+        assert cmp1.crossover_snr is not None
+        assert cmp1.winner_at_operating_snr == "arch_b"
+        assert "(arch_b wins below, arch_a wins above)" in cmp1.recommendation
+
+        # Reproducer 2: tiny i_max and tiny eta_bar (4e-13 vs 2.5e-13, 4e-13 vs 0.5e-13)
+        fit_a2 = fit_noise_scaling_law(
+            _make_synthetic_points(
+                [0.25e-13, 1e-13, 4e-13, 16e-13, 64e-13], i_max=4e-13, eta_bar=4e-13
+            )
+        )
+        fit_b2 = fit_noise_scaling_law(
+            _make_synthetic_points(
+                [0.25e-13, 1e-13, 4e-13, 16e-13, 64e-13], i_max=2.5e-13, eta_bar=0.5e-13
+            )
+        )
+        cmp2_low = compare_architecture_noise_robustness(
+            "arch_a", fit_a2, "arch_b", fit_b2, operating_snr=1e-13
+        )
+        assert cmp2_low.higher_ceiling_arch == "arch_a"
+        assert cmp2_low.more_noise_robust_arch == "arch_b"
+        assert cmp2_low.has_tradeoff_crossover is True
+        assert cmp2_low.crossover_snr is not None
+        assert cmp2_low.winner_at_operating_snr == "arch_b"
+        assert "(arch_b wins below, arch_a wins above)" in cmp2_low.recommendation
+
+        cmp2_at = compare_architecture_noise_robustness(
+            "arch_a", fit_a2, "arch_b", fit_b2, operating_snr=cmp2_low.crossover_snr
+        )
+        assert cmp2_at.winner_at_operating_snr == "tie"
+        assert "use arch_b below" in cmp2_at.recommendation
+        assert "and arch_a above it" in cmp2_at.recommendation
+
+    def test_extreme_scale_crossover_solved_accurately_in_log_space(self) -> None:
+        pts = tuple(_make_synthetic_points([0.5, 2.0, 8.0], i_max=2.0, eta_bar=1.0))
+        fit_a = NoiseScalingFit(
+            i_max=1e308,
+            eta_bar=1e200,
+            fit_r2=1.0,
+            loo_cv_r2=None,
+            operating_snr=None,
+            operating_regime=None,
+            marginal_gain_per_2x_snr=None,
+            n_points=len(pts),
+            points=pts,
+        )
+        fit_b = NoiseScalingFit(
+            i_max=1e-100,
+            eta_bar=1e-300,
+            fit_r2=1.0,
+            loo_cv_r2=None,
+            operating_snr=None,
+            operating_regime=None,
+            marginal_gain_per_2x_snr=None,
+            n_points=len(pts),
+            points=pts,
+        )
+        cmp = compare_architecture_noise_robustness(
+            "giant", fit_a, "robust", fit_b, operating_snr=1e-209
+        )
+        assert cmp.has_tradeoff_crossover is True
+        assert cmp.crossover_snr is not None
+        # True crossover is ~5.79e-209 (not the old float64 underflow cliff ~1.64e-124)
+        assert 5e-209 < cmp.crossover_snr < 7e-209
+        assert fit_a.predict(cmp.crossover_snr) == pytest.approx(
+            fit_b.predict(cmp.crossover_snr), rel=1e-12
+        )
+        assert cmp.winner_at_operating_snr == "robust"
+        cmp_above = compare_architecture_noise_robustness(
+            "giant", fit_a, "robust", fit_b, operating_snr=cmp.crossover_snr * 10.0
+        )
+        assert cmp_above.winner_at_operating_snr == "giant"
 
 
 class TestDiagnoseThreeAxisBottleneck:
@@ -514,6 +776,54 @@ class TestDiagnoseThreeAxisBottleneck:
         assert loaded["noise_regime"] == "saturated_above_noise_floor"
         assert len(d_cap.digest()) == 64
 
+    def test_small_scale_i_max_diagnosis_has_no_unit_floor_bias(self) -> None:
+        fit_tiny = fit_noise_scaling_law(
+            _make_synthetic_points([0.25, 1.0, 4.0, 16.0], i_max=1e-200, eta_bar=2.0)
+        )
+        # Saturated regime: capacity gain 1e-200 must strictly beat data gain 1e-201
+        d_sat = diagnose_three_axis_bottleneck(
+            fit_tiny,
+            operating_snr=20.0,
+            capacity_gain_per_2x=1e-200,
+            data_gain_per_2x=1e-201,
+        )
+        assert d_sat.bottleneck == "capacity_limited"
+        assert d_sat.recommended_action == "scale_capacity"
+
+        # Knee transition regime: data gain 1e-200 beats noise_gain (~1.4e-201) and capacity
+        d_knee = diagnose_three_axis_bottleneck(
+            fit_tiny,
+            operating_snr=3.0,
+            capacity_gain_per_2x=1e-202,
+            data_gain_per_2x=1e-200,
+        )
+        assert d_knee.bottleneck == "data_limited"
+        assert d_knee.recommended_action == "acquire_more_data"
+
+        # Noise-limited regime: capacity gain 1e-200 beats noise_gain and data
+        d_nl = diagnose_three_axis_bottleneck(
+            fit_tiny,
+            operating_snr=1.0,
+            capacity_gain_per_2x=1e-200,
+            data_gain_per_2x=1e-202,
+        )
+        assert d_nl.bottleneck == "capacity_limited"
+        assert d_nl.recommended_action == "scale_capacity"
+
+    def test_noise_limited_cap_data_tie_above_noise_gain_is_balanced(self) -> None:
+        fit = self._base_fit()
+        op_snr = 1.0  # < eta_bar (2.0) -> NOISE_LIMITED
+        ng = fit.marginal_gain_2x(op_snr)
+        d_tie = diagnose_three_axis_bottleneck(
+            fit,
+            operating_snr=op_snr,
+            capacity_gain_per_2x=ng + 1.0,
+            data_gain_per_2x=ng + 1.0,
+        )
+        assert d_tie.noise_regime is NoiseRegime.NOISE_LIMITED
+        assert d_tie.bottleneck == "balanced_or_saturated"
+        assert d_tie.recommended_action == "refine_representation"
+
 
 class TestValidationAndOffPosix:
     @pytest.mark.parametrize(
@@ -531,7 +841,7 @@ class TestValidationAndOffPosix:
                 NoiseScalingPoint(snr=1.0, mutual_info_nats=bad_mi)  # type: ignore[arg-type]
         for bad_r2 in (-0.01, 1.0, 1.1, float("nan"), True, 10**400):
             with pytest.raises(CapacityError):
-                NoiseScalingPoint(snr=1.0, mutual_info_nats=0.5, loo_r2=bad_r2)  # type: ignore[arg-type]
+                NoiseScalingPoint(snr=1.0, mutual_info_nats=0.5, loo_r2=bad_r2)
         with pytest.raises(CapacityError):
             NoiseScalingPoint(snr=1.0, mutual_info_nats=0.5, label="bad\ud800surrogate")
         with pytest.raises(CapacityError):
@@ -584,7 +894,7 @@ class TestValidationAndOffPosix:
         with pytest.raises(CapacityError):
             probe_noise_scaling(lambda z: z, np.array([[True, False]] * 5), np.arange(5.0))
         with pytest.raises(CapacityError):
-            probe_noise_scaling(lambda z: z, x, y, n_repeats=True)  # type: ignore[arg-type]
+            probe_noise_scaling(lambda z: z, x, y, n_repeats=True)
         with pytest.raises(CapacityError):
             probe_noise_scaling(lambda z: z, x, y, seed=-1)
 

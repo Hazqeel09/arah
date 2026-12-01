@@ -42,7 +42,7 @@ from numpy.typing import NDArray
 
 from arah._canonical import canonical_digest, canonical_dumps
 from arah.cap.scaling import BottleneckKind, ScalingReport
-from arah.errors import CapacityError
+from arah.errors import CapacityError, FeedbackError
 
 __all__ = [
     "NoiseKind",
@@ -90,8 +90,8 @@ _PHI_INV = 0.5 * (math.sqrt(5.0) - 1.0)  # ~0.6180339887498949
 _R2_CLIP_MAX = 1.0 - 1e-12
 _GRID_SIZE = 257
 _GRID_PAD_NATS = 16.0
-_LOG_ETA_MIN = -700.0
-_LOG_ETA_MAX = 700.0
+_LOG_ETA_MIN = -740.0
+_LOG_ETA_MAX = _LOG_MAX_F64 - 0.5
 _GOLDEN_ITERS = 80
 _SEVERE_NOISE_RATIO = 0.25
 _PROBE_RNG_DOMAIN_TAG = 0x415241484E4F4953  # domain-separate probe RNG from caller seed
@@ -268,14 +268,6 @@ def _safe_rms_f64(arr: NDArray[np.float64]) -> float:
     return (scale * math.sqrt(mean_sq_scaled)) + 0.0
 
 
-def _safe_col_mean_f64(arr: NDArray[np.float64]) -> NDArray[np.float64]:
-    max_abs = float(np.max(np.abs(arr)))
-    if max_abs == 0.0:
-        return np.zeros((1, arr.shape[1]), dtype=np.float64)
-    scale = _power_of_two_scale(max_abs)
-    return np.asarray(np.mean(arr / scale, axis=0, keepdims=True) * scale, dtype=np.float64)
-
-
 # --- exact saturating logarithmic channel math -------------------------------------------
 
 
@@ -301,12 +293,39 @@ def _log_channel_basis_from_logs(log_snr: float, log_eta_bar: float) -> float:
     return (u / (u + 1.0)) + 0.0
 
 
+def _log_channel_log_basis(log_snr: float, log_eta_bar: float) -> float:
+    """Evaluate ``ln(g(snr; eta_bar))`` stably in log space without underflow."""
+    if log_snr == log_eta_bar:
+        return -_LOG_TWO
+    log_r = log_snr - log_eta_bar + _LOG_E_MINUS_1
+    if log_r < -40.0:
+        return log_r
+    u = _log_channel_u_from_logs(log_snr, log_eta_bar)
+    return math.log(u) - math.log1p(u)
+
+
 def _log_channel_delta_2x(log_snr: float, log_eta_bar: float) -> float:
     """Compute ``g(2 * snr; eta_bar) - g(snr; eta_bar)`` cancellation-free."""
     u1 = _log_channel_u_from_logs(log_snr, log_eta_bar)
     u2 = _log_channel_u_from_logs(log_snr + _LOG_TWO, log_eta_bar)
     du = max(0.0, u2 - u1)
     return (du / ((u2 + 1.0) * (u1 + 1.0))) + 0.0
+
+
+def _predict_marginal_gain_2x(i_max: float, snr: float, eta_bar: float) -> float:
+    """Compute ``I(2 * snr) - I(snr)`` stably across the entire float64 range."""
+    log_snr = math.log(snr)
+    log_eta = math.log(eta_bar)
+    log_r = log_snr - log_eta + _LOG_E_MINUS_1
+    if log_r < -40.0:
+        log_mg = math.log(i_max) + log_r
+        if log_mg < -745.0:
+            return 0.0
+        if log_mg > _LOG_MAX_F64:
+            return sys.float_info.max
+        return math.exp(log_mg) + 0.0
+    dg = _log_channel_delta_2x(log_snr, log_eta)
+    return (i_max * dg) + 0.0
 
 
 def _classify_noise_regime(snr: float, eta_bar: float) -> NoiseRegime:
@@ -503,7 +522,17 @@ class NoiseScalingFit:
         x = _positive_float(snr, "snr")
         if x == self.eta_bar:
             return (0.5 * self.i_max) + 0.0
-        g = _log_channel_basis_from_logs(math.log(x), math.log(self.eta_bar))
+        log_snr = math.log(x)
+        log_eta = math.log(self.eta_bar)
+        log_r = log_snr - log_eta + _LOG_E_MINUS_1
+        if log_r < -40.0:
+            log_pred = math.log(self.i_max) + _log_channel_log_basis(log_snr, log_eta)
+            if log_pred < -745.0:
+                return 0.0
+            if log_pred > _LOG_MAX_F64:
+                return sys.float_info.max
+            return math.exp(log_pred) + 0.0
+        g = _log_channel_basis_from_logs(log_snr, log_eta)
         return (self.i_max * g) + 0.0
 
     def classify_regime(self, snr: float) -> NoiseRegime:
@@ -514,8 +543,7 @@ class NoiseScalingFit:
     def marginal_gain_2x(self, snr: float) -> float:
         """Exact predicted marginal MI gain ``I(2 * snr) - I(snr)`` in nats."""
         x = _positive_float(snr, "snr")
-        dg = _log_channel_delta_2x(math.log(x), math.log(self.eta_bar))
-        return (self.i_max * dg) + 0.0
+        return _predict_marginal_gain_2x(self.i_max, x, self.eta_bar)
 
     def to_json(self) -> dict[str, Any]:
         payload = _fit_payload_without_digest(
@@ -789,11 +817,14 @@ def _fit_params_scaled(
     y_scale = _power_of_two_scale(max_y)
     ys_scaled = [y / y_scale for y in ys]
 
-    lo = max(_LOG_ETA_MIN, min(log_snrs) - _GRID_PAD_NATS)
-    hi = min(_LOG_ETA_MAX, max(log_snrs) + _GRID_PAD_NATS)
+    min_ls = min(log_snrs)
+    max_ls = max(log_snrs)
+    lo = min(max(min_ls - _GRID_PAD_NATS, _LOG_ETA_MIN), _LOG_ETA_MAX - 1.0)
+    hi = max(min(max_ls + _GRID_PAD_NATS, _LOG_ETA_MAX), _LOG_ETA_MIN + 1.0)
     if lo >= hi:
-        lo = max(_LOG_ETA_MIN, min(log_snrs) - 1.0)
-        hi = min(_LOG_ETA_MAX, max(log_snrs) + 1.0)
+        center = min(max(0.5 * (min_ls + max_ls), _LOG_ETA_MIN + 1.0), _LOG_ETA_MAX - 1.0)
+        lo = max(_LOG_ETA_MIN, center - 1.0)
+        hi = min(_LOG_ETA_MAX, center + 1.0)
 
     step = (hi - lo) / float(_GRID_SIZE - 1)
     grid = [lo + step * i for i in range(_GRID_SIZE)]
@@ -894,11 +925,13 @@ def fit_noise_scaling_law(
     if len(distinct_snrs) >= 4:
         max_y = max(ys)
         y_scale = _power_of_two_scale(max_y)
+        log_y_scale = math.log(y_scale)
         ys_scaled = [y / y_scale for y in ys]
         mean_ys = math.fsum(ys_scaled) / float(len(ys_scaled))
         sst_scaled = math.fsum((y - mean_ys) ** 2 for y in ys_scaled)
         if sst_scaled > 0.0:
             sq_err_scaled: list[float] = []
+            loo_failed = False
             for held_snr in distinct_snrs:
                 train_log_snrs: list[float] = []
                 train_ys: list[float] = []
@@ -912,23 +945,44 @@ def fit_noise_scaling_law(
                 if max(train_ys) <= 0.0:
                     pred_scaled = 0.0
                 else:
-                    sub_i_max, sub_eta_bar, _ = _fit_params_scaled(train_log_snrs, train_ys)
-                    g_held = _log_channel_basis_from_logs(math.log(held_snr), math.log(sub_eta_bar))
-                    pred_scaled = (sub_i_max / y_scale) * g_held
+                    try:
+                        sub_i_max, sub_eta_bar, _ = _fit_params_scaled(train_log_snrs, train_ys)
+                    except CapacityError as exc:
+                        if exc.code == _OVERFLOW:
+                            loo_failed = True
+                            break
+                        raise
+                    log_held = math.log(held_snr)
+                    log_sub_eta = math.log(sub_eta_bar)
+                    log_pred_s = (
+                        math.log(sub_i_max)
+                        - log_y_scale
+                        + _log_channel_log_basis(log_held, log_sub_eta)
+                    )
+                    if not math.isfinite(log_pred_s) or log_pred_s > _LOG_MAX_F64:
+                        loo_failed = True
+                        break
+                    pred_scaled = 0.0 if log_pred_s < -745.0 else math.exp(log_pred_s)
                 for idx in held_indices:
                     diff = ys_scaled[idx] - pred_scaled
-                    sq_err_scaled.append(diff * diff)
-            sse_loo_scaled = math.fsum(sq_err_scaled)
-            raw_loo = 1.0 - sse_loo_scaled / sst_scaled
-            if math.isfinite(raw_loo):
-                loo_cv_r2 = min(1.0, raw_loo) + 0.0
+                    sq = diff * diff
+                    if not math.isfinite(sq):
+                        loo_failed = True
+                        break
+                    sq_err_scaled.append(sq)
+                if loo_failed:
+                    break
+            if not loo_failed:
+                sse_loo_scaled = math.fsum(sq_err_scaled)
+                raw_loo = 1.0 - sse_loo_scaled / sst_scaled
+                if math.isfinite(raw_loo):
+                    loo_cv_r2 = min(1.0, raw_loo) + 0.0
 
     op_regime: NoiseRegime | None = None
     mg2x: float | None = None
     if op_snr is not None:
         op_regime = _classify_noise_regime(op_snr, eta_bar)
-        dg = _log_channel_delta_2x(math.log(op_snr), math.log(eta_bar))
-        mg2x = (i_max * dg) + 0.0
+        mg2x = _predict_marginal_gain_2x(i_max, op_snr, eta_bar)
 
     digest = canonical_digest(
         _fit_payload_without_digest(
@@ -966,33 +1020,58 @@ def _inject_calibrated_noise(
     rng: np.random.Generator,
 ) -> NDArray[np.float64]:
     """Inject calibrated noise achieving ``E[S^2] / E[noise^2] == snr``."""
-    if noise_kind == "gaussian":
-        log_sigma = math.log(rms_signal) - 0.5 * math.log(snr)
-        if log_sigma > _LOG_MAX_F64:
-            raise _invalid(
-                f"Gaussian noise std overflows float64 at snr={snr!r}",
-                code=_OVERFLOW,
-            )
-        sigma = 0.0 if log_sigma < -745.0 else math.exp(log_sigma)
-        noisy = x_clean + rng.normal(0.0, sigma, size=x_clean.shape)
-    elif noise_kind == "multiplicative":
-        log_eps_std = -0.5 * math.log(snr)
-        if log_eps_std > _LOG_MAX_F64:
-            raise _invalid(
-                f"multiplicative noise std overflows float64 at snr={snr!r}",
-                code=_OVERFLOW,
-            )
-        eps_std = 0.0 if log_eps_std < -745.0 else math.exp(log_eps_std)
-        jitter = rng.normal(0.0, eps_std, size=x_clean.shape)
-        noisy = x_clean * (1.0 + jitter)
-    else:
-        # feature_dropout: drop prob p = 1 / (1 + snr), keep prob q = snr / (1 + snr).
-        # Unbiased inverted dropout (M / q) * S satisfies E[X_noisy|S] = S and
-        # E[(X_noisy - S)^2] = ((1 - q) / q) * E[S^2] = E[S^2] / snr.
-        keep_prob = (1.0 / (1.0 + 1.0 / snr)) if snr < 1.0 else (1.0 - 1.0 / (1.0 + snr))
-        mask = rng.random(size=x_clean.shape) < keep_prob
-        inv_q = 1.0 / keep_prob
-        noisy = np.where(mask, x_clean * inv_q, 0.0)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if noise_kind == "gaussian":
+            log_sigma = math.log(rms_signal) - 0.5 * math.log(snr)
+            if log_sigma > _LOG_MAX_F64:
+                raise _invalid(
+                    f"Gaussian noise std overflows float64 at snr={snr!r}",
+                    code=_OVERFLOW,
+                )
+            try:
+                sigma = 0.0 if log_sigma < -745.0 else math.exp(log_sigma)
+            except OverflowError as exc:
+                raise _invalid(
+                    f"Gaussian noise std overflows float64 at snr={snr!r}",
+                    code=_OVERFLOW,
+                ) from exc
+            noisy = x_clean + rng.normal(0.0, sigma, size=x_clean.shape)
+        elif noise_kind == "multiplicative":
+            log_eps_std = -0.5 * math.log(snr)
+            if log_eps_std > _LOG_MAX_F64:
+                raise _invalid(
+                    f"multiplicative noise std overflows float64 at snr={snr!r}",
+                    code=_OVERFLOW,
+                )
+            try:
+                eps_std = 0.0 if log_eps_std < -745.0 else math.exp(log_eps_std)
+            except OverflowError as exc:
+                raise _invalid(
+                    f"multiplicative noise std overflows float64 at snr={snr!r}",
+                    code=_OVERFLOW,
+                ) from exc
+            jitter = rng.normal(0.0, eps_std, size=x_clean.shape)
+            noisy = x_clean * (1.0 + jitter)
+        else:
+            # feature_dropout: drop prob p = 1 / (1 + snr), keep prob q = snr / (1 + snr).
+            # Unbiased inverted dropout (M / q) * S satisfies E[X_noisy|S] = S and
+            # E[(X_noisy - S)^2] = ((1 - q) / q) * E[S^2] = E[S^2] / snr.
+            keep_prob = (snr / (1.0 + snr)) if snr < 1.0 else (1.0 - 1.0 / (1.0 + snr))
+            if keep_prob <= 0.0:
+                raise _invalid(
+                    f"feature_dropout keep probability underflowed at snr={snr!r}",
+                    code=_OVERFLOW,
+                )
+            inv_q = 1.0 / keep_prob
+            if not math.isfinite(inv_q):
+                raise _invalid(
+                    f"feature_dropout inverse keep probability overflows float64 at snr={snr!r}",
+                    code=_OVERFLOW,
+                )
+            mask = rng.random(size=x_clean.shape) < keep_prob
+            noisy = np.zeros_like(x_clean)
+            if bool(np.any(mask)):
+                noisy[mask] = x_clean[mask] * inv_q
 
     if not bool(np.all(np.isfinite(noisy))):
         raise _invalid(
@@ -1094,10 +1173,16 @@ def probe_noise_scaling(
     else:
         raise _invalid(f"targets must be 1-D or 2-D, got {y_raw.ndim}-D")
 
-    y_mean = _safe_col_mean_f64(y_2d)
-    y_centered = y_2d - y_mean
-    if not bool(np.all(np.isfinite(y_centered))):
-        raise _invalid("centering targets overflowed float64", code=_OVERFLOW)
+    y_raw_max = float(np.max(np.abs(y_2d)))
+    if y_raw_max == 0.0:
+        raise _invalid(
+            "targets have zero variance; cannot estimate predictive mutual information",
+            code=_DEGENERATE_TARGETS,
+        )
+    y_pre_scale = _power_of_two_scale(y_raw_max)
+    y_prescaled = y_2d / y_pre_scale
+    y_mean = np.mean(y_prescaled, axis=0, keepdims=True)
+    y_centered = y_prescaled - y_mean
     y_max_abs = float(np.max(np.abs(y_centered)))
     if y_max_abs == 0.0:
         raise _invalid(
@@ -1122,7 +1207,9 @@ def probe_noise_scaling(
     torch_mod: Any = None
     if inputs_were_torch:
         torch_mod = sys.modules["torch"]
-        orig_torch_dtype = clean_inputs.dtype
+        orig_torch_dtype = (
+            clean_inputs.dtype if clean_inputs.is_floating_point() else torch_mod.float64
+        )
         orig_torch_device = clean_inputs.device
 
     rng = np.random.default_rng(np.random.SeedSequence([_PROBE_RNG_DOMAIN_TAG, seed_int]))
@@ -1148,7 +1235,19 @@ def probe_noise_scaling(
                 raw_z = represent_fn(x_noisy)
 
             z_arr = _normalize_rep_output(raw_z, n_samples)
-            fit_res = ridge_fit(z_arr, y_unit, auto_loo=True, fit_intercept=True)
+            z_max_abs = float(np.max(np.abs(z_arr)))
+            if z_max_abs > 0.0:
+                z_scale = _power_of_two_scale(z_max_abs)
+                z_fit = np.ascontiguousarray(z_arr / z_scale, dtype=np.float64)
+            else:
+                z_fit = z_arr
+            try:
+                fit_res = ridge_fit(z_fit, y_unit, auto_loo=True, fit_intercept=True)
+            except FeedbackError as exc:
+                raise _invalid(
+                    f"ridge probe failed at snr={eta!r}: {exc}",
+                    code=_OVERFLOW if exc.code == "fb.overflow" else _INVALID,
+                ) from exc
             if fit_res.loo_mse is None or not math.isfinite(fit_res.loo_mse):
                 clipped_r2 = 0.0
             else:
@@ -1206,12 +1305,9 @@ def _solve_crossover_snr(fit_a: NoiseScalingFit, fit_b: NoiseScalingFit) -> floa
     # D(t) = log(I_hi(exp(t))) - log(I_lo(exp(t))) is strictly increasing in t = log(eta)
     # with lim_{t -> -inf} D(t) < 0 and lim_{t -> +inf} D(t) > 0.
     def _log_diff(t: float) -> float:
-        g_hi = _log_channel_basis_from_logs(t, log_e_hi)
-        g_lo = _log_channel_basis_from_logs(t, log_e_lo)
-        if g_hi == 0.0 or g_lo == 0.0:
-            # Asymptotic low-SNR limit: (i_hi / eta_hi) / (i_lo / eta_lo)
-            return (log_i_hi - log_e_hi) - (log_i_lo - log_e_lo)
-        return (log_i_hi - log_i_lo) + (math.log(g_hi) - math.log(g_lo))
+        return (log_i_hi - log_i_lo) + (
+            _log_channel_log_basis(t, log_e_hi) - _log_channel_log_basis(t, log_e_lo)
+        )
 
     t_mid = 0.5 * (log_e_hi + log_e_lo)
     t_lo = t_mid
@@ -1264,26 +1360,29 @@ def compare_architecture_noise_robustness(
     pred_a = fit_a.predict(op_snr)
     pred_b = fit_b.predict(op_snr)
 
-    pred_tol = 1e-12 * max(1.0, pred_a, pred_b)
-    if pred_a > pred_b + pred_tol:
+    rel_tol = 1e-12
+    pred_tol = rel_tol * max(pred_a, pred_b)
+    if pred_a - pred_b > pred_tol:
         winner = na
-    elif pred_b > pred_a + pred_tol:
+    elif pred_b - pred_a > pred_tol:
         winner = nb
     else:
         winner = "tie"
 
-    imax_tol = 1e-12 * max(1.0, fit_a.i_max, fit_b.i_max)
-    if fit_a.i_max > fit_b.i_max + imax_tol:
+    log_ia = math.log(fit_a.i_max)
+    log_ib = math.log(fit_b.i_max)
+    if log_ia - log_ib > rel_tol:
         higher_ceiling = na
-    elif fit_b.i_max > fit_a.i_max + imax_tol:
+    elif log_ib - log_ia > rel_tol:
         higher_ceiling = nb
     else:
         higher_ceiling = "tie"
 
-    eta_tol = 1e-12 * max(1.0, fit_a.eta_bar, fit_b.eta_bar)
-    if fit_a.eta_bar < fit_b.eta_bar - eta_tol:
+    log_ea = math.log(fit_a.eta_bar)
+    log_eb = math.log(fit_b.eta_bar)
+    if log_eb - log_ea > rel_tol:
         more_robust = na
-    elif fit_b.eta_bar < fit_a.eta_bar - eta_tol:
+    elif log_ea - log_eb > rel_tol:
         more_robust = nb
     else:
         more_robust = "tie"
@@ -1379,7 +1478,6 @@ def diagnose_three_axis_bottleneck(
     g_data = None if raw_data_gain is None else max(0.0, raw_data_gain)
 
     gain_scale = max(
-        1.0,
         noise_fit.i_max,
         noise_gain,
         0.0 if g_cap is None else g_cap,
@@ -1400,7 +1498,7 @@ def diagnose_three_axis_bottleneck(
         cap_pos = g_cap is not None and g_cap > tol
         data_pos = g_data is not None and g_data > tol
         if cap_pos and (
-            not data_pos or (g_cap is not None and g_data is not None and g_cap > g_data + tol)
+            not data_pos or (g_cap is not None and g_data is not None and g_cap - g_data > tol)
         ):
             bottleneck = "capacity_limited"
             action = "scale_capacity"
@@ -1410,7 +1508,7 @@ def diagnose_three_axis_bottleneck(
                 f"({g_cap:.4g}) dominates."
             )
         elif data_pos and (
-            not cap_pos or (g_data is not None and g_cap is not None and g_data > g_cap + tol)
+            not cap_pos or (g_data is not None and g_cap is not None and g_data - g_cap > tol)
         ):
             bottleneck = "data_limited"
             action = "acquire_more_data"
@@ -1431,8 +1529,8 @@ def diagnose_three_axis_bottleneck(
         other_max = max(0.0 if g_cap is None else g_cap, 0.0 if g_data is None else g_data)
         if (
             g_cap is not None
-            and g_cap > noise_gain + tol
-            and (g_data is None or g_cap > g_data + tol)
+            and g_cap - noise_gain > tol
+            and (g_data is None or g_cap - g_data > tol)
         ):
             bottleneck = "capacity_limited"
             action = "scale_capacity"
@@ -1443,8 +1541,8 @@ def diagnose_three_axis_bottleneck(
             )
         elif (
             g_data is not None
-            and g_data > noise_gain + tol
-            and (g_cap is None or g_data > g_cap + tol)
+            and g_data - noise_gain > tol
+            and (g_cap is None or g_data - g_cap > tol)
         ):
             bottleneck = "data_limited"
             action = "acquire_more_data"
@@ -1452,6 +1550,20 @@ def diagnose_three_axis_bottleneck(
                 f"Although operating SNR {op_snr:g} < eta_bar ({noise_fit.eta_bar:.4g}), "
                 f"2x data gain ({g_data:.4g}) exceeds 2x SNR gain ({noise_gain:.4g}); "
                 f"acquire more data first, then address measurement noise."
+            )
+        elif (
+            g_cap is not None
+            and g_data is not None
+            and g_cap - noise_gain > tol
+            and g_data - noise_gain > tol
+        ):
+            bottleneck = "balanced_or_saturated"
+            action = "refine_representation"
+            rationale = (
+                f"Although operating SNR {op_snr:g} < eta_bar ({noise_fit.eta_bar:.4g}), "
+                f"both 2x capacity gain ({g_cap:.4g}) and 2x data gain ({g_data:.4g}) "
+                f"exceed 2x SNR gain ({noise_gain:.4g}) and tie; refine representation "
+                f"or co-scale capacity and data."
             )
         else:
             bottleneck = "noise_limited"
@@ -1484,7 +1596,7 @@ def diagnose_three_axis_bottleneck(
         else:
             c_val = 0.0 if g_cap is None else g_cap
             d_val = 0.0 if g_data is None else g_data
-            if noise_gain > max(c_val, d_val) + tol:
+            if noise_gain - max(c_val, d_val) > tol:
                 bottleneck = "noise_limited"
                 action = "denoise_or_increase_snr"
                 rationale = (
@@ -1492,7 +1604,7 @@ def diagnose_three_axis_bottleneck(
                     f"({noise_gain:.4g}) exceeds 2x capacity ({c_val:.4g}) and 2x data "
                     f"({d_val:.4g})."
                 )
-            elif c_val > max(noise_gain, d_val) + tol:
+            elif c_val - max(noise_gain, d_val) > tol:
                 bottleneck = "capacity_limited"
                 action = "scale_capacity"
                 rationale = (
@@ -1500,7 +1612,7 @@ def diagnose_three_axis_bottleneck(
                     f"gain ({c_val:.4g}) exceeds 2x SNR ({noise_gain:.4g}) and 2x data "
                     f"({d_val:.4g})."
                 )
-            elif d_val > max(noise_gain, c_val) + tol:
+            elif d_val - max(noise_gain, c_val) > tol:
                 bottleneck = "data_limited"
                 action = "acquire_more_data"
                 rationale = (
