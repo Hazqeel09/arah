@@ -11,7 +11,9 @@ theorems in ``Formal.Stats.AnytimeEValue``, ``Formal.Stats.MultiFidelity``, and
 from __future__ import annotations
 
 import bisect
+import heapq
 import math
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -116,6 +118,8 @@ def _float_sequence(
 ) -> list[float]:
     if isinstance(values, str | bytes) or not isinstance(values, Sequence | np.ndarray):
         raise _invalid(f"{name} must be a sequence of finite numbers, got {type(values).__name__}")
+    if isinstance(values, np.ndarray) and values.ndim != 1:
+        raise _invalid(f"{name} must be a 1-D sequence, got {values.ndim}-D ndarray")
     out: list[float] = []
     for idx, item in enumerate(values):
         x = (
@@ -129,6 +133,13 @@ def _float_sequence(
     return out
 
 
+def _pow2_scale(max_abs: float) -> float:
+    """Return a normal power-of-2 scale for bit-exact mantissa rescaling without overflow."""
+    _, exp = math.frexp(max_abs)
+    clamped = max(-1022, min(1023, exp - 1))
+    return math.ldexp(1.0, clamped)
+
+
 def _safe_exp(log_val: float) -> float:
     if log_val > _LOG_OVERFLOW:
         return math.inf
@@ -137,6 +148,8 @@ def _safe_exp(log_val: float) -> float:
 
 def _psi_e(lam: float) -> float:
     """Sub-exponential cumulant function ``-log(1 - lam) - lam`` for ``lam in [0, 1)``."""
+    if lam < 1e-4:
+        return (lam * lam * (0.5 + lam * (1.0 / 3.0 + lam * (0.25 + lam * 0.2)))) + 0.0
     return (-math.log1p(-lam) - lam) + 0.0
 
 
@@ -154,13 +167,17 @@ class EProcessState:
     rejected: bool
     method: str
     horizon: Literal["anytime-valid"] = "anytime-valid"
+    log_e_value: float = 0.0
+    max_log_e_value: float = 0.0
 
     def to_json(self) -> dict[str, Any]:
         return {
             "alpha": self.alpha,
             "e_value": self.e_value,
             "horizon": self.horizon,
+            "log_e_value": self.log_e_value,
             "max_e_value": self.max_e_value,
+            "max_log_e_value": self.max_log_e_value,
             "method": self.method,
             "n_obs": self.n_obs,
             "rejected": self.rejected,
@@ -180,6 +197,8 @@ class EProcessResult:
     horizon: Literal["anytime-valid"] = "anytime-valid"
     history: tuple[float, ...] = ()
     stopping_time: int | None = None
+    log_e_value: float = 0.0
+    max_log_e_value: float = 0.0
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -187,7 +206,9 @@ class EProcessResult:
             "e_value": self.e_value,
             "history": list(self.history),
             "horizon": self.horizon,
+            "log_e_value": self.log_e_value,
             "max_e_value": self.max_e_value,
+            "max_log_e_value": self.max_log_e_value,
             "method": self.method,
             "n_obs": self.n_obs,
             "rejected": self.rejected,
@@ -240,8 +261,34 @@ class EProcess:
         self._record_history = record_history
 
         self._span = self._high - self._low
+        if not (math.isfinite(self._span) and self._span > 0.0):
+            raise _invalid(
+                f"high - low must be finite and positive, got span={self._span!r} "
+                f"for low={self._low!r}, high={self._high!r}",
+            )
         self._m0 = (self._mu0 - self._low) / self._span
+        if not (0.0 < self._m0 < 1.0):
+            raise _invalid(
+                f"normalized null mean m0=(mu0 - low)/(high - low) must lie strictly in (0, 1) "
+                f"in float64 precision, got {self._m0!r}",
+            )
+        self._lam_cap = 0.0
+        if self._method == "grapa":
+            lam_cap = self._c / self._m0
+            if not (math.isfinite(lam_cap) and lam_cap > 0.0):
+                raise _invalid(
+                    f"c / m0 must be finite and positive for grapa, got {lam_cap!r}",
+                )
+            while lam_cap * self._m0 >= 1.0:
+                lam_cap = math.nextafter(lam_cap, 0.0)
+            if not (lam_cap > 0.0):
+                raise _invalid(
+                    f"grapa betting cap underflowed for c={self._c!r}, m0={self._m0!r}",
+                )
+            self._lam_cap = lam_cap
+
         self._threshold = 1.0 / self._alpha
+        self._log_threshold = -math.log(self._alpha)
 
         # Online sufficient statistics (Welford + Neumaier log-wealth)
         self._n = 0
@@ -249,6 +296,7 @@ class EProcess:
         self._m2_x = 0.0
         self._log_e = 0.0
         self._log_e_comp = 0.0  # Neumaier compensation term
+        self._max_log_e = 0.0
         self._e_value = 1.0
         self._max_e_value = 1.0
         self._stopping_time: int | None = None
@@ -275,6 +323,11 @@ class EProcess:
             self._log_e_comp += (inc - t) + self._log_e
         self._log_e = t
 
+    def _is_rejected(self) -> bool:
+        if math.isfinite(self._threshold):
+            return self._max_e_value >= self._threshold
+        return self._max_log_e >= self._log_threshold
+
     def update(self, delta: float) -> EProcessState:
         """Ingest one paired difference ``delta in [low, high]`` and return updated state."""
         d = _finite_float(delta, "delta")
@@ -291,15 +344,13 @@ class EProcess:
         gap = mu_hat - self._m0
 
         if self._method == "grapa":
-            lam_cap = self._c / self._m0
             if gap <= 0.0:
                 lam = 0.0
             else:
                 denom = v_hat + gap * gap
-                lam = min(lam_cap, gap / denom) if denom > 0.0 else lam_cap
-            factor = 1.0 + lam * (x - self._m0)
-            # factor >= 1 - c > 0 strictly by construction
-            log_inc = math.log(factor)
+                lam = min(self._lam_cap, gap / denom) if denom > 0.0 else self._lam_cap
+            # lam <= self._lam_cap guarantees lam * (x - m0) >= -(lam_cap * m0) > -1 in IEEE-754
+            log_inc = math.log1p(lam * (x - self._m0))
         else:
             # Empirical-Bernstein psi_E supermartingale (Waudby-Smith & Ramdas Prop. 2):
             # Exact log-growth maximizer of lam*gap - psi_E(lam)*v_hat is gap / (v_hat + gap)
@@ -308,7 +359,8 @@ class EProcess:
             log_inc = lam * (x - self._m0) - _psi_e(lam) * (resid * resid)
 
         self._add_log_wealth(log_inc)
-        self._e_value = _safe_exp(self._log_e + self._log_e_comp)
+        cur_log_e = (self._log_e + self._log_e_comp) + 0.0
+        self._e_value = _safe_exp(cur_log_e)
 
         # Welford update AFTER computing predictable factor
         self._n += 1
@@ -317,9 +369,16 @@ class EProcess:
         delta_w2 = x - self._mean_x
         self._m2_x += delta_w * delta_w2
 
+        if cur_log_e > self._max_log_e:
+            self._max_log_e = cur_log_e
         if self._e_value > self._max_e_value:
             self._max_e_value = self._e_value
-        if self._stopping_time is None and self._e_value >= self._threshold:
+        crossed = (
+            self._e_value >= self._threshold
+            if math.isfinite(self._threshold)
+            else cur_log_e >= self._log_threshold
+        )
+        if self._stopping_time is None and crossed:
             self._stopping_time = self._n
         if self._record_history:
             self._history.append(self._e_value)
@@ -340,9 +399,11 @@ class EProcess:
             max_e_value=self._max_e_value,
             n_obs=self._n,
             alpha=self._alpha,
-            rejected=self._max_e_value >= self._threshold,
+            rejected=self._is_rejected(),
             method=self._method,
             horizon="anytime-valid",
+            log_e_value=(self._log_e + self._log_e_comp) + 0.0,
+            max_log_e_value=self._max_log_e + 0.0,
         )
 
     def result(self, *, record_history: bool | None = None) -> EProcessResult:
@@ -352,11 +413,13 @@ class EProcess:
             max_e_value=self._max_e_value,
             n_obs=self._n,
             alpha=self._alpha,
-            rejected=self._max_e_value >= self._threshold,
+            rejected=self._is_rejected(),
             method=self._method,
             horizon="anytime-valid",
             history=tuple(self._history) if keep_hist else (),
             stopping_time=self._stopping_time,
+            log_e_value=(self._log_e + self._log_e_comp) + 0.0,
+            max_log_e_value=self._max_log_e + 0.0,
         )
 
 
@@ -420,8 +483,12 @@ def combine_evalues_mixture(
     """
     es = _float_sequence(e_values, "e_values", non_empty=True, non_negative=True)
     k = len(es)
+    max_e = max(es)
     if weights is None:
-        return (math.fsum(es) / k) + 0.0
+        if max_e == 0.0:
+            return 0.0
+        scale = _pow2_scale(max_e)
+        return min(sys.float_info.max, (math.fsum(e / scale for e in es) / k) * scale) + 0.0
     ws = _float_sequence(weights, "weights", non_empty=True, non_negative=True)
     if len(ws) != k:
         raise _invalid(f"weights length ({len(ws)}) must match e_values length ({k})")
@@ -431,7 +498,16 @@ def combine_evalues_mixture(
             f"convex mixture weights must sum to 1.0 (got {w_sum!r})",
             hint="normalize weights so sum(weights) == 1 before combining e-values",
         )
-    return math.fsum(w * e for w, e in zip(ws, es, strict=True)) + 0.0
+    if max_e == 0.0:
+        return 0.0
+    scale = _pow2_scale(max_e)
+    return (
+        min(
+            sys.float_info.max,
+            math.fsum(w * (e / scale) for w, e in zip(ws, es, strict=True)) * scale,
+        )
+        + 0.0
+    )
 
 
 def combine_evalues_product(e_values: Sequence[float]) -> float:
@@ -675,44 +751,68 @@ def e_closure(e_values: Sequence[float], alpha: float = 0.05) -> EClosureResult:
     es = _float_sequence(e_values, "e_values", non_empty=True, non_negative=True)
     a = _open_unit_float(alpha, "alpha")
     k_total = len(es)
-    inv_alpha = 1.0 / a
+    max_e = max(es)
+    if max_e == 0.0:
+        return EClosureResult(
+            closed_e_values=tuple(0.0 for _ in range(k_total)),
+            rejected_indices=(),
+            n_hypotheses=k_total,
+            alpha=a,
+            threshold=(k_total / a) + 0.0,
+            fwer_bound=a,
+            dependence="arbitrary",
+        )
 
-    # Sort ascending with Neumaier-compensated prefix sums
+    # Power-of-2 rescaling keeps scaled values in [0, 2) with exact mantissas and zero overflow
+    scale = _pow2_scale(max_e)
     order = sorted(range(k_total), key=lambda idx: (es[idx], idx))
-    sorted_vals = [es[idx] for idx in order]
-    prefix = [0.0] * (k_total + 1)
+    sorted_scaled = [es[idx] / scale for idx in order]
+    prefix_scaled = [0.0] * (k_total + 1)
     running = 0.0
     comp = 0.0
-    for i, val in enumerate(sorted_vals):
+    for i, val in enumerate(sorted_scaled):
         t = running + val
         if abs(running) >= abs(val):
             comp += (running - t) + val
         else:
             comp += (val - t) + running
         running = t
-        prefix[i + 1] = running + comp
+        prefix_scaled[i + 1] = running + comp
 
-    closed = [0.0] * k_total
+    closed_scaled = [0.0] * k_total
     for pos, orig_idx in enumerate(order):
-        e_i = sorted_vals[pos]
+        e_i = sorted_scaled[pos]
         # Minimize g(m) = (e_i + prefix[m]) / (m + 1) over m in [0, pos].
-        # Predicate sorted_vals[m] <= g(m) is monotone True..True False..False.
+        # Predicate sorted_scaled[m] <= g(m) is monotone True..True False..False.
         lo = 0
         hi = pos
         while lo < hi:
             mid = (lo + hi) // 2
-            g_mid = (e_i + prefix[mid]) / (mid + 1)
-            if sorted_vals[mid] <= g_mid:
+            g_mid = (e_i + prefix_scaled[mid]) / (mid + 1)
+            if sorted_scaled[mid] <= g_mid:
                 lo = mid + 1
             else:
                 hi = mid
-        closed[orig_idx] = ((e_i + prefix[lo]) / (lo + 1)) + 0.0
+        closed_scaled[orig_idx] = (e_i + prefix_scaled[lo]) / (lo + 1)
+
+    # Exact scaled threshold: 1 / (a * scale) without intermediate 1/a overflow
+    prod_a_scale = a * scale
+    scaled_inv_alpha = (1.0 / prod_a_scale) if prod_a_scale > 0.0 else math.inf
 
     # Exact rejection threshold from below-1/alpha pool U
-    u_count = bisect.bisect_left(sorted_vals, inv_alpha)
-    u_sum = prefix[u_count]
-    thresh = (max(inv_alpha, (u_count + 1) / a - u_sum)) + 0.0
-    rejected = tuple(i for i in range(k_total) if closed[i] >= inv_alpha)
+    u_count = bisect.bisect_left(sorted_scaled, scaled_inv_alpha)
+    u_sum_scaled = prefix_scaled[u_count]
+    if math.isfinite(scaled_inv_alpha):
+        raw_thresh_scaled = max(
+            scaled_inv_alpha,
+            (u_count + 1) * scaled_inv_alpha - u_sum_scaled,
+        )
+        thresh = (raw_thresh_scaled * scale) + 0.0
+    else:
+        thresh = math.inf
+
+    closed = [min(sys.float_info.max, val * scale) + 0.0 for val in closed_scaled]
+    rejected = tuple(i for i in range(k_total) if closed_scaled[i] >= scaled_inv_alpha)
 
     return EClosureResult(
         closed_e_values=tuple(closed),
@@ -726,7 +826,8 @@ def e_closure(e_values: Sequence[float], alpha: float = 0.05) -> EClosureResult:
 
 
 def _default_discount(j: int) -> float:
-    return 6.0 / (math.pi * math.pi * j * j)
+    # sum_{j=1}^inf 1 / j^1.5 = zeta(1.5) ~= 2.61237535 -> 0.382793 * zeta(1.5) < 1 strictly
+    return 0.382793 / (j * math.sqrt(j))
 
 
 @dataclass(frozen=True)
@@ -756,11 +857,16 @@ class OnlineStepResult:
 
 
 class OnlineEController:
-    """Online e-value FDR controller implementing ``e-LORD`` and ``e-GAI`` with ``O(log t)``
-    incremental ``e-closure``.
+    """Online e-value FDR controller implementing ``e-GAI``, ``e-LOND``, and ``e-LORD`` with
+    amortized ``O(log t)`` incremental ``e-closure``.
 
-    Maintains nonnegative alpha-wealth ``W_t`` starting from ``W_0 = w0 <= alpha`` and enforces
-    the online FDR invariant ``sum_{i <= t} alpha_i <= alpha * (1 + R_t)`` at every step.
+    - ``method="e-gai"`` (default) and ``method="e-lond"`` enforce the exact harmonic wealth
+      invariant ``sum_{i <= t} alpha_i / (R_{i-1} + 1) <= w0 <= alpha``, guaranteeing
+      ``FDR(T) <= alpha`` for all stopping times under **arbitrary sequential dependence**
+      (``dependence="arbitrary_sequential"``).
+    - ``method="e-lord"`` implements classical LORD++ wealth dynamics maintaining
+      ``sum_{i <= t} alpha_i + W_t <= alpha * max(1, R_t)``, guaranteeing ``FDR(T) <= alpha``
+      under independence / PRDS (``dependence="independent_or_prds_mfdr"``).
     """
 
     def __init__(
@@ -768,16 +874,17 @@ class OnlineEController:
         *,
         alpha: float = 0.05,
         w0: float | None = None,
-        method: Literal["e-lord", "e-gai"] = "e-lord",
+        method: Literal["e-gai", "e-lond", "e-lord"] = "e-gai",
         discount: Callable[[int], float] | None = None,
     ) -> None:
-        if method not in ("e-lord", "e-gai"):
-            raise _invalid(f"method must be 'e-lord' or 'e-gai', got {method!r}")
+        if method not in ("e-gai", "e-lond", "e-lord"):
+            raise _invalid(f"method must be 'e-gai', 'e-lond', or 'e-lord', got {method!r}")
         self._alpha = _open_unit_float(alpha, "alpha")
-        self._w0 = (self._alpha / 2.0) if w0 is None else _positive_float(w0, "w0")
+        default_w0 = (self._alpha / 2.0) if method == "e-lord" else self._alpha
+        self._w0 = default_w0 if w0 is None else _positive_float(w0, "w0")
         if self._w0 > self._alpha:
             raise _invalid(f"w0 ({self._w0}) must satisfy 0 < w0 <= alpha ({self._alpha})")
-        self._method: Literal["e-lord", "e-gai"] = method
+        self._method: Literal["e-gai", "e-lond", "e-lord"] = method
         self._discount: Callable[[int], float] = _default_discount if discount is None else discount
 
         self._wealth = self._w0
@@ -785,6 +892,8 @@ class OnlineEController:
         self._n_rejections = 0
         self._total_alpha_spent = 0.0
         self._spent_comp = 0.0
+        self._harmonic_spent = 0.0
+        self._harmonic_comp = 0.0
         self._rejected_indices: list[int] = []
         self._history: list[OnlineStepResult] = []
 
@@ -794,12 +903,12 @@ class OnlineEController:
         self._gai_offset = 0
         self._gai_gamma_used = 0.0
 
-        # Online O(log t) e-closure maintenance
+        # Online amortized O(log t) e-closure maintenance (min-heap + overflow-safe deficit)
         self._inv_alpha = 1.0 / self._alpha
         self._u_count = 0
-        self._u_sum = 0.0
-        self._u_comp = 0.0
-        self._above: list[tuple[float, int]] = []  # sorted (e_val, 0-based index)
+        self._u_deficit = 0.0
+        self._u_deficit_comp = 0.0
+        self._above: list[tuple[float, int]] = []  # min-heap of (e_val, 0-based index)
 
     def _gamma(self, j: int) -> float:
         g = _nonneg_float(self._discount(j), f"discount({j})")
@@ -815,76 +924,130 @@ class OnlineEController:
             self._spent_comp += (amount - t) + self._total_alpha_spent
         self._total_alpha_spent = t
 
-    def _add_u_sum(self, val: float) -> None:
-        t = self._u_sum + val
-        if abs(self._u_sum) >= abs(val):
-            self._u_comp += (self._u_sum - t) + val
+    def _add_harmonic_spent(self, amount: float) -> None:
+        t = self._harmonic_spent + amount
+        if abs(self._harmonic_spent) >= abs(amount):
+            self._harmonic_comp += (self._harmonic_spent - t) + amount
         else:
-            self._u_comp += (val - t) + self._u_sum
-        self._u_sum = t
+            self._harmonic_comp += (amount - t) + self._harmonic_spent
+        self._harmonic_spent = t
 
-    def _next_alpha(self) -> float:
+    def _add_u_deficit(self, deficit_inc: float) -> None:
+        t = self._u_deficit + deficit_inc
+        if abs(self._u_deficit) >= abs(deficit_inc):
+            self._u_deficit_comp += (self._u_deficit - t) + deficit_inc
+        else:
+            self._u_deficit_comp += (deficit_inc - t) + self._u_deficit
+        self._u_deficit = t
+
+    def _current_deficit(self) -> float:
+        return self._u_deficit + self._u_deficit_comp
+
+    def _prune_above(self) -> None:
+        if self._u_count == 0 or not self._above:
+            return
+        deficit = self._current_deficit()
+        alpha = self._alpha
+        while self._above and (alpha * self._above[0][0] - 1.0) < deficit:
+            heapq.heappop(self._above)
+
+    def next_alpha(self) -> float:
+        """Return the exact ``F_{t-1}``-measurable rejection level ``alpha_t`` for the next step
+        without mutating controller state."""
         next_step = self._step + 1
         if self._method == "e-lord":
             proposed = math.fsum(
                 amount * self._gamma(next_step - start) for start, amount in self._tranches
             )
-            return min(self._wealth, max(0.0, proposed))
-        # e-GAI: proportional spend from current wealth via remaining discount tail,
-        # capped per step so a single null cannot exhaust accumulated wealth after a rejection.
-        k = next_step - self._gai_offset
-        g_k = self._gamma(k)
-        rem_tail = max(1e-15, 1.0 - self._gai_gamma_used)
-        frac = min(0.2, g_k / rem_tail)
-        self._gai_gamma_used = min(1.0, self._gai_gamma_used + g_k)
-        return min(self._wealth, max(0.0, self._wealth * frac))
+            return min(1.0, self._wealth, max(0.0, proposed)) + 0.0
+        r_mult = self._n_rejections + 1
+        if self._method == "e-lond":
+            phi = min(self._wealth, max(0.0, self._w0 * self._gamma(next_step)))
+            spend = min(1.0, r_mult * phi)
+        else:
+            # e-GAI: adaptive proportional spend from remaining harmonic budget H_{t-1},
+            # multiplied by (R_{t-1} + 1) to buy alpha_t while preserving harmonic invariant.
+            k = next_step - self._gai_offset
+            g_k = self._gamma(k)
+            rem_tail = max(1e-15, 1.0 - self._gai_gamma_used)
+            frac = min(0.08, 0.5 * g_k / rem_tail)
+            phi = min(self._wealth, max(0.0, self._wealth * frac))
+            spend = min(1.0, r_mult * phi)
+        while spend > 0.0 and (spend / r_mult) > self._wealth:
+            spend = math.nextafter(spend, 0.0)
+        return spend + 0.0
 
     def step(self, e_value: float, *, alpha_t: float | None = None) -> OnlineStepResult:
         """Process one incoming e-value and update wealth, rejections, and online e-closure."""
         e_val = _nonneg_float(e_value, "e_value")
-        if alpha_t is None:
-            spend = self._next_alpha()
+        r_prev = self._n_rejections
+        r_mult = r_prev + 1
+
+        if self._method == "e-lord":
+            if alpha_t is None:
+                spend = self.next_alpha()
+            else:
+                spend = _nonneg_float(alpha_t, "alpha_t")
+                if spend > self._wealth + 1e-15:
+                    raise _invalid(
+                        f"alpha_t ({spend}) exceeds current available wealth ({self._wealth})",
+                    )
+                spend = min(spend, self._wealth)
+            harmonic_cost = spend / r_mult
+            wealth_deduct = spend
         else:
-            spend = _nonneg_float(alpha_t, "alpha_t")
-            if spend > self._wealth + 1e-15:
-                raise _invalid(
-                    f"alpha_t ({spend}) exceeds current available wealth ({self._wealth})",
-                )
-            spend = min(spend, self._wealth)
+            if alpha_t is None:
+                spend = self.next_alpha()
+                if self._method == "e-gai":
+                    g_k = self._gamma((self._step + 1) - self._gai_offset)
+                    self._gai_gamma_used = min(1.0, self._gai_gamma_used + g_k)
+            else:
+                spend = _nonneg_float(alpha_t, "alpha_t")
+                if spend / r_mult > self._wealth + 1e-15:
+                    raise _invalid(
+                        f"alpha_t ({spend}) exceeds current harmonic capacity "
+                        f"({r_mult * self._wealth})",
+                    )
+                spend = min(spend, r_mult * self._wealth)
+                while spend > 0.0 and (spend / r_mult) > self._wealth:
+                    spend = math.nextafter(spend, 0.0)
+            harmonic_cost = spend / r_mult
+            wealth_deduct = harmonic_cost
 
         self._step += 1
         idx = self._step - 1
         threshold = (1.0 / spend) if spend > 0.0 else math.inf
         rejected = spend > 0.0 and e_val >= threshold
 
-        self._wealth = max(0.0, self._wealth - spend)
+        self._wealth = max(0.0, self._wealth - wealth_deduct)
         self._add_spent(spend)
+        self._add_harmonic_spent(harmonic_cost)
 
         payout = 0.0
         if rejected:
             if self._method == "e-lord":
-                payout = (self._alpha - self._w0) if self._n_rejections == 0 else self._alpha
+                new_r = self._n_rejections + 1
+                target_cap = self._alpha * max(1, new_r)
+                raw_payout = (self._alpha - self._w0) if self._n_rejections == 0 else self._alpha
+                headroom = max(0.0, target_cap - (self.total_alpha_spent + self._wealth))
+                payout = max(0.0, min(raw_payout, headroom))
                 if payout > 0.0:
                     self._tranches.append((self._step, payout))
-            else:
-                # Proportional credit bounded strictly by online FDR invariant
-                raw_credit = spend + 0.5 * max(0.0, self._alpha - spend)
-                budget_cap = self._alpha * (1 + self._n_rejections + 1) - (
-                    self.total_alpha_spent + self._wealth
-                )
-                payout = max(0.0, min(self._alpha, raw_credit, budget_cap))
+                self._wealth += payout
+            elif self._method == "e-gai":
                 self._gai_offset = self._step
                 self._gai_gamma_used = 0.0
-            self._wealth += payout
             self._n_rejections += 1
             self._rejected_indices.append(idx)
 
-        # Incremental O(log t) e-closure maintenance
-        if e_val < self._inv_alpha:
+        # Incremental amortized O(log t) e-closure maintenance (overflow-safe)
+        is_below = (e_val < self._inv_alpha) if math.isfinite(self._inv_alpha) else True
+        if is_below:
             self._u_count += 1
-            self._add_u_sum(e_val)
-        else:
-            bisect.insort(self._above, (e_val, idx))
+            self._add_u_deficit(1.0 - self._alpha * e_val)
+            self._prune_above()
+        elif self._u_count == 0 or (self._alpha * e_val - 1.0) >= self._current_deficit():
+            heapq.heappush(self._above, (e_val, idx))
 
         res = OnlineStepResult(
             step=self._step,
@@ -905,20 +1068,11 @@ class OnlineEController:
 
     def closure_rejected_indices(self) -> tuple[int, ...]:
         """Return exact closed-testing rejected 0-based indices across observed e-values in
-        ``O(log t + |R|)`` time using the maintained below-threshold pool and sorted tail."""
+        amortized ``O(log t)`` per step using the maintained deficit and min-heap."""
+        self._prune_above()
         if not self._above:
             return ()
-        u_sum = self._u_sum + self._u_comp
-        u_cnt = self._u_count
-        # Exact necessary and sufficient condition for e_i >= 1/alpha:
-        # (e_i + u_sum) / (u_cnt + 1) >= 1 / alpha
-        approx_cut = max(self._inv_alpha, (u_cnt + 1) / self._alpha - u_sum)
-        lo = bisect.bisect_left(self._above, (approx_cut - 1e-12 * max(1.0, approx_cut), -1))
-        out = [
-            idx for val, idx in self._above[lo:] if (val + u_sum) / (u_cnt + 1) >= self._inv_alpha
-        ]
-        out.sort()
-        return tuple(out)
+        return tuple(sorted(idx for _, idx in self._above))
 
     @property
     def alpha(self) -> float:
@@ -929,8 +1083,14 @@ class OnlineEController:
         return self._w0
 
     @property
-    def method(self) -> Literal["e-lord", "e-gai"]:
+    def method(self) -> Literal["e-gai", "e-lond", "e-lord"]:
         return self._method
+
+    @property
+    def dependence(self) -> Literal["arbitrary_sequential", "independent_or_prds_mfdr"]:
+        if self._method == "e-lord":
+            return "independent_or_prds_mfdr"
+        return "arbitrary_sequential"
 
     @property
     def wealth(self) -> float:
@@ -949,6 +1109,10 @@ class OnlineEController:
         return (self._total_alpha_spent + self._spent_comp) + 0.0
 
     @property
+    def harmonic_alpha_spent(self) -> float:
+        return (self._harmonic_spent + self._harmonic_comp) + 0.0
+
+    @property
     def rejected_indices(self) -> tuple[int, ...]:
         return tuple(self._rejected_indices)
 
@@ -958,14 +1122,23 @@ class OnlineEController:
 
     @property
     def invariant_holds(self) -> bool:
+        if self._wealth < -1e-15:
+            return False
+        if self._method == "e-lord":
+            return (
+                self.total_alpha_spent + self._wealth
+                <= self._alpha * max(1, self._n_rejections) + 1e-12
+            )
         return (
-            self._wealth >= -1e-15
-            and self.total_alpha_spent <= self._alpha * (1 + self._n_rejections) + 1e-12
+            self.harmonic_alpha_spent + self._wealth <= self._w0 + 1e-12
+            and self.harmonic_alpha_spent <= self._alpha + 1e-12
         )
 
     def to_json(self) -> dict[str, Any]:
         return {
             "alpha": self._alpha,
+            "dependence": self.dependence,
+            "harmonic_alpha_spent": self.harmonic_alpha_spent,
             "invariant_holds": self.invariant_holds,
             "method": self._method,
             "n_rejections": self._n_rejections,
@@ -1165,7 +1338,8 @@ def multifidelity_cv_gate(
     r_crit = (rho_sq / ((1.0 + s) * (1.0 + s))) + 0.0
     beats = cost_ratio < r_crit
 
-    vrf = ((s + math.sqrt(cost_ratio * rho_sq)) ** 2) + 0.0
+    root_vrf = s + math.sqrt(cost_ratio * rho_sq)
+    vrf = (root_vrf * root_vrf) + 0.0
     if r == 0.0:
         n2_over_n1 = 0.0
     elif one_minus_rho_sq == 0.0:
@@ -1232,6 +1406,29 @@ class CensoringDiagnostic:
         }
 
 
+def _scaled_mean(xs: Sequence[float]) -> float:
+    max_abs = max(abs(x) for x in xs)
+    if max_abs == 0.0:
+        return 0.0
+    scale = _pow2_scale(max_abs)
+    return (math.fsum(x / scale for x in xs) / len(xs)) * scale
+
+
+def _scaled_variance(xs: Sequence[float], mean_x: float) -> float:
+    max_abs = max(max(abs(x) for x in xs), abs(mean_x))
+    if max_abs == 0.0:
+        return 0.0
+    s = _pow2_scale(max_abs)
+    mean_s = mean_x / s
+    devs = [x / s - mean_s for x in xs]
+    max_dev = max(abs(d) for d in devs)
+    if max_dev == 0.0:
+        return 0.0
+    unit_var = math.fsum((d / max_dev) ** 2 for d in devs) / len(xs)
+    dev_scale = max_dev * s
+    return (unit_var * dev_scale) * dev_scale
+
+
 def right_censoring_diagnostic(values: Sequence[float], cap: float) -> CensoringDiagnostic:
     """Compute exact right-censoring bias ``E[(Y - cap)_+]`` and variance contraction.
 
@@ -1242,12 +1439,31 @@ def right_censoring_diagnostic(values: Sequence[float], cap: float) -> Censoring
     n = len(vals)
 
     censored = [min(y, c) for y in vals]
-    mu = math.fsum(vals) / n
-    mu_c = math.fsum(censored) / n
-    bias = math.fsum(max(y - c, 0.0) for y in vals) / n
-    var_y = math.fsum((y - mu) ** 2 for y in vals) / n
-    var_yc = math.fsum((yc - mu_c) ** 2 for yc in censored) / n
-    contraction = max(0.0, var_y - var_yc)
+    mu = _scaled_mean(vals)
+    mu_c = _scaled_mean(censored)
+
+    max_b = max(max(abs(y) for y in vals), abs(c))
+    if max_b == 0.0:
+        bias = 0.0
+    else:
+        sb = _pow2_scale(max_b)
+        cs = c / sb
+        bias = (math.fsum(max(y / sb - cs, 0.0) for y in vals) / n) * sb
+
+    var_y = _scaled_variance(vals, mu)
+    var_yc = _scaled_variance(censored, mu_c)
+    if math.isfinite(var_y) and math.isfinite(var_yc):
+        contraction = max(0.0, var_y - var_yc)
+    elif max_b == 0.0:
+        contraction = 0.0
+    else:
+        s = _pow2_scale(max_b)
+        mu_s = mu / s
+        mu_cs = mu_c / s
+        vy_s = math.fsum((y / s - mu_s) ** 2 for y in vals) / n
+        vyc_s = math.fsum((yc / s - mu_cs) ** 2 for yc in censored) / n
+        diff_s = max(0.0, vy_s - vyc_s)
+        contraction = 0.0 if diff_s == 0.0 else (diff_s * s) * s
     censored_count = sum(1 for y in vals if y > c)
 
     return CensoringDiagnostic(
@@ -1307,15 +1523,37 @@ def voi_stopping_bound(
     delta = _nonneg_float(gap_delta, "gap_delta")
     cost = _nonneg_float(eval_cost, "eval_cost")
 
-    sig_sq = sig * sig
-    tau_sq = tau * tau
-    denom = sig_sq + tau_sq
-    post_sq = (sig_sq * tau_sq) / denom
-    tilde_sq = (sig_sq * sig_sq) / denom
-    tilde = math.sqrt(tilde_sq)
+    r = math.hypot(sig, tau)
+    if math.isfinite(r):
+        s_r = sig / r
+        t_r = tau / r
+    else:
+        m_st = max(sig, tau)
+        sig_s = sig / m_st
+        tau_s = tau / m_st
+        r_s = math.hypot(sig_s, tau_s)
+        s_r = sig_s / r_s
+        t_r = tau_s / r_s
+
+    tilde = sig * s_r
+    tilde_sq = tilde * tilde
+    post_sigma = sig * t_r
+    post_sq = post_sigma * post_sigma
+
     # Rationalized form avoids catastrophic cancellation when gap_delta >> tilde
+    # and avoids overflow/underflow of tilde_sq across extreme scales
     hyp = math.hypot(delta, tilde)
-    voi_upper = (tilde_sq / (2.0 * (hyp + delta))) + 0.0
+    denom_voi = hyp + delta
+    if tilde == 0.0 or denom_voi == 0.0:
+        voi_upper = 0.0
+    elif math.isfinite(denom_voi):
+        voi_upper = ((tilde / 2.0) * (tilde / denom_voi)) + 0.0
+    else:
+        m_dt = max(delta, tilde)
+        d_s = delta / m_dt
+        t_s = tilde / m_dt
+        ratio = t_s / (math.hypot(d_s, t_s) + d_s)
+        voi_upper = ((tilde / 2.0) * ratio) + 0.0
     univ = (tilde / 2.0) + 0.0
 
     return VoIStoppingResult(
@@ -1335,7 +1573,7 @@ def voi_stopping_bound(
 
 
 def _binary_kl(p1: float, p2: float) -> float:
-    return p1 * math.log(p1 / p2) + (1.0 - p1) * math.log((1.0 - p1) / (1.0 - p2))
+    return p1 * math.log(p1 / p2) + (1.0 - p1) * math.log1p((p2 - p1) / (1.0 - p2))
 
 
 @dataclass(frozen=True)
@@ -1382,31 +1620,58 @@ def certification_sample_size(alpha: float, delta: float) -> CertificationPower:
     a = _open_unit_float(alpha, "alpha")
     d = _open_unit_float(delta, "delta")
 
-    raw = math.log(d) / math.log1p(-a)
+    log_d = math.log(d)
+    log_1ma = math.log1p(-a)
+    raw = log_d / log_1ma
+    if not math.isfinite(raw):
+        raise _invalid(
+            f"certification sample size overflows float precision for alpha={a!r}, delta={d!r}",
+        )
     n_min = max(1, math.ceil(raw))
-    # Guard against 1-ULP rounding at exact integer log ratios so minimality holds strictly
-    while n_min > 1 and (1.0 - a) ** (n_min - 1) <= d:
-        n_min -= 1
-    while (1.0 - a) ** n_min > d:
-        n_min += 1
+    # Guard against 1-ULP rounding in log space; only run integer ±1 loop below 2^52
+    if n_min < (1 << 52):
+        while n_min > 1 and (n_min - 1) * log_1ma <= log_d:
+            n_min -= 1
+        while n_min * log_1ma > log_d:
+            n_min += 1
+    else:
+        n_f = float(n_min)
+        while math.isfinite(n_f) and n_f * log_1ma > log_d:
+            n_f = math.nextafter(n_f, math.inf)
+        if not math.isfinite(n_f):
+            raise _invalid(
+                f"certification sample size overflows float precision for alpha={a!r}, delta={d!r}",
+            )
+        n_min = int(n_f)
 
-    achieved = ((1.0 - a) ** n_min) + 0.0
+    achieved = math.exp(n_min * log_1ma) + 0.0
     pinsker_kl = (2.0 * (1.0 - 2.0 * d) ** 2) + 0.0 if d <= 0.5 else 0.0
-    bh_kl = math.log(1.0 / (4.0 * d * (1.0 - d))) + 0.0 if d < 0.5 else 0.0
+    bh_kl = (-math.log(4.0) - log_d - math.log1p(-d)) + 0.0 if d < 0.5 else 0.0
 
     doubled_tail: float | None = None
     rate_sep: bool | None = None
     pinsker_n: int | None = None
     bh_n: int | None = None
     if 2.0 * a < 1.0:
-        doubled_tail = ((1.0 - 2.0 * a) ** n_min) + 0.0
-        rate_sep = doubled_tail < d * d
+        log_1m2a = math.log1p(-2.0 * a)
+        doubled_tail = math.exp(n_min * log_1m2a) + 0.0
+        # Exact log-space rate separation: n_min * log(1 - 2a) < 2 * log(d), using the exact
+        # algebraic excess log((1 - 2a)/(1 - a)^2) = log1p(-(a/(1-a))^2) when 2a^2 < ULP(2a)
+        log_excess = math.log1p(-((a / (1.0 - a)) ** 2))
+        rate_sep = (n_min * log_1m2a) < (2.0 * log_d) or (
+            n_min * log_1ma <= log_d
+            and (2.0 * (n_min * log_1ma - log_d) + n_min * log_excess) < 0.0
+        )
         kl_double = _binary_kl(a, 2.0 * a)
         if d < 0.5 and kl_double > 0.0:
-            pinsker_n = math.ceil(pinsker_kl / kl_double)
-            bh_n = math.ceil(bh_kl / kl_double)
+            p_ratio = pinsker_kl / kl_double
+            b_ratio = bh_kl / kl_double
+            if math.isfinite(p_ratio):
+                pinsker_n = math.ceil(p_ratio)
+            if math.isfinite(b_ratio):
+                bh_n = math.ceil(b_ratio)
 
-    halved_tail: float | None = ((1.0 - a / 2.0) ** n_min) + 0.0 if a <= 0.5 else None
+    halved_tail: float | None = math.exp(n_min * math.log1p(-a / 2.0)) + 0.0 if a <= 0.5 else None
 
     statement = (
         f"Zero-violation certification of rate <= {a:g} at confidence >= {1.0 - d:g} "

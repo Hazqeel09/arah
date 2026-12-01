@@ -386,11 +386,13 @@ class TestBatchAndOnlineFDR:
         assert 0 in res.rejected_indices
         assert len(res.closed_e_values) == 2000
 
-    @pytest.mark.parametrize("method", ["e-lord", "e-gai"])
+    @pytest.mark.parametrize("method", ["e-gai", "e-lond", "e-lord"])
     def test_online_e_controller_invariants_and_online_closure(self, method: str) -> None:
         rng = np.random.default_rng(2025)
         alpha = 0.10
         ctrl = OnlineEController(alpha=alpha, method=method)
+        expected_dep = "independent_or_prds_mfdr" if method == "e-lord" else "arbitrary_sequential"
+        assert ctrl.dependence == expected_dep
         observed: list[float] = []
 
         for t in range(1, 201):
@@ -403,8 +405,16 @@ class TestBatchAndOnlineFDR:
             assert ctrl.wealth >= 0.0
             assert ctrl.invariant_holds is True
             assert ctrl.total_alpha_spent <= alpha * (1 + ctrl.n_rejections) + 1e-12
+            if method == "e-lord":
+                assert (
+                    ctrl.total_alpha_spent + ctrl.wealth
+                    <= alpha * max(1, ctrl.n_rejections) + 1e-12
+                )
+            else:
+                assert ctrl.harmonic_alpha_spent + ctrl.wealth <= ctrl.w0 + 1e-12
+                assert ctrl.harmonic_alpha_spent <= alpha + 1e-12
 
-            # Online O(log t) e-closure matches exact batch e-closure at every step!
+            # Online amortized O(log t) e-closure matches exact batch e-closure at every step!
             if t <= 40 or t % 25 == 0:
                 batch_clos = e_closure(observed, alpha=alpha)
                 assert ctrl.closure_rejected_indices() == batch_clos.rejected_indices
@@ -414,9 +424,10 @@ class TestBatchAndOnlineFDR:
         assert len(ctrl.closure_rejected_indices()) > 0
         _roundtrip_canonical(ctrl)
 
-    @pytest.mark.parametrize("method", ["e-lord", "e-gai"])
+    @pytest.mark.parametrize("method", ["e-gai", "e-lond", "e-lord"])
     def test_online_e_controller_global_null_fdr(self, method: str) -> None:
-        rng = np.random.default_rng(31415 if method == "e-lord" else 27182)
+        seed = {"e-gai": 27182, "e-lond": 16180, "e-lord": 31415}[method]
+        rng = np.random.default_rng(seed)
         alpha = 0.05
         n_runs = 200
         any_rejections = 0
@@ -744,9 +755,10 @@ class TestCertificationAndStabilityGate:
 
 
 class TestAdditionalEdgeCasesAndValidation:
-    @pytest.mark.parametrize("method", ["e-lord", "e-gai"])
+    @pytest.mark.parametrize("method", ["e-gai", "e-lond", "e-lord"])
     def test_online_controller_mixed_stream_fdr_control(self, method: str) -> None:
-        rng = np.random.default_rng(777 if method == "e-lord" else 888)
+        seed = {"e-gai": 888, "e-lond": 999, "e-lord": 777}[method]
+        rng = np.random.default_rng(seed)
         alpha = 0.10
         n_runs = 150
         fdps: list[float] = []
@@ -875,3 +887,283 @@ class TestAdditionalEdgeCasesAndValidation:
         with pytest.raises(EvalError) as exc:
             stability_gate(0.5, 0.1, power_statement=123)  # type: ignore[arg-type]
         assert exc.value.code == "eval.invalid"
+
+
+# ----------------------------------------------------------------- Adversarial Regression Suite
+
+
+class TestAdversarialRegressions:
+    def test_certification_sample_size_extreme_log_space_exactness(self) -> None:
+        # alpha=1e-17, delta=0.05: no infinite loop above 2^52, log-space minimality & rate sep
+        c_tiny_a = certification_sample_size(1e-17, 0.05)
+        assert c_tiny_a.n_min >= (1 << 52)
+        assert c_tiny_a.n_min * math.log1p(-1e-17) <= math.log(0.05)
+        assert c_tiny_a.rate_separation_holds is True
+        assert math.isfinite(c_tiny_a.bretagnolle_huber_kl_floor)
+        _roundtrip_canonical(c_tiny_a)
+
+        # alpha=1e-12, delta=0.05: exact 60-digit ceil(ln(0.05)/ln(1-1e-12)) == 2995732273553
+        # (since (1-1e-12)^2995732273552 = 0.0500000000000246... > 0.05 >= (1-1e-12)^2995732273553)
+        c_e12 = certification_sample_size(1e-12, 0.05)
+        assert c_e12.n_min == 2_995_732_273_553
+        assert c_e12.n_min * math.log1p(-1e-12) <= math.log(0.05)
+        assert (c_e12.n_min - 1) * math.log1p(-1e-12) > math.log(0.05)
+        assert c_e12.rate_separation_holds is True
+        _roundtrip_canonical(c_e12)
+
+        # alpha=0.05, delta=1e-300: log-space rate_separation_holds is True despite d^2 underflow
+        c_d300 = certification_sample_size(0.05, 1e-300)
+        assert c_d300.n_min * math.log1p(-0.05) <= math.log(1e-300)
+        assert (c_d300.n_min - 1) * math.log1p(-0.05) > math.log(1e-300)
+        assert c_d300.rate_separation_holds is True
+        assert math.isfinite(c_d300.bretagnolle_huber_kl_floor)
+        _roundtrip_canonical(c_d300)
+
+        # alpha=0.05, delta=1e-320: log-space Bretagnolle-Huber KL avoids 1/(4*d*(1-d)) overflow
+        c_d320 = certification_sample_size(0.05, 1e-320)
+        assert c_d320.rate_separation_holds is True
+        assert math.isfinite(c_d320.bretagnolle_huber_kl_floor)
+        assert c_d320.bretagnolle_huber_kl_floor > 700.0
+        _roundtrip_canonical(c_d320)
+
+        # Overflowing raw = log(d) / log1p(-a) raises EvalError("eval.invalid")
+        with pytest.raises(EvalError) as exc:
+            certification_sample_size(1e-320, 0.05)
+        assert exc.value.code == "eval.invalid"
+
+    def test_online_controller_default_is_arbitrary_dependence_egai(self) -> None:
+        ctrl = OnlineEController(alpha=0.05)
+        assert ctrl.method == "e-gai"
+        assert ctrl.dependence == "arbitrary_sequential"
+        assert ctrl.w0 == 0.05
+        _roundtrip_canonical(ctrl)
+
+    @pytest.mark.parametrize("method", ["e-gai", "e-lond"])
+    def test_online_controller_adversarial_adaptive_dependence_sharp_null_fdr(
+        self, method: str
+    ) -> None:
+        """Exact adversarial adaptive-dependence repro (4,000 trials x 100 cycles):
+        sharp null E_t = (1/alpha_t) * 1{U_t < alpha_t} paired with adaptive non-null
+        E_t = 1e9 if no prior null rejected else 0. Provably controls FDR <= alpha."""
+        rng = np.random.default_rng(202601 if method == "e-gai" else 202602)
+        alpha = 0.05
+        n_trials = 4000
+        fdp_sum = 0.0
+
+        for _ in range(n_trials):
+            ctrl = OnlineEController(alpha=alpha, method=method)
+            assert ctrl.dependence == "arbitrary_sequential"
+            false_discoveries = 0
+            for _cycle in range(100):
+                a_t = ctrl.next_alpha()
+                e_null = (1.0 / a_t) if (a_t > 0.0 and rng.random() < a_t) else 0.0
+                res_null = ctrl.step(e_null)
+                assert res_null.alpha_t == a_t
+                if res_null.rejected:
+                    false_discoveries += 1
+                # Adaptive non-null conditioned on whether any null was rejected so far
+                e_alt = 1e9 if false_discoveries == 0 else 0.0
+                ctrl.step(e_alt)
+            assert ctrl.invariant_holds is True
+            assert ctrl.harmonic_alpha_spent <= alpha + 1e-12
+            if ctrl.n_rejections > 0:
+                fdp_sum += false_discoveries / ctrl.n_rejections
+
+        empirical_fdr = fdp_sum / n_trials
+        assert empirical_fdr <= alpha
+
+    @pytest.mark.parametrize("alpha", [0.7, 0.8, 0.9])
+    def test_online_controller_elord_strict_independence_sharp_null_fdr(self, alpha: float) -> None:
+        """Strict-independence sharp-null repro for e-LORD with w0=alpha: verifies
+        sum alpha_i + W_t <= alpha * max(1, R_t) (zero first-rejection over-payout)
+        and FDR <= alpha."""
+        rng = np.random.default_rng(int(alpha * 10_000))
+        n_trials = 2000
+        fdp_sum = 0.0
+
+        for _ in range(n_trials):
+            ctrl = OnlineEController(alpha=alpha, w0=alpha, method="e-lord")
+            assert ctrl.dependence == "independent_or_prds_mfdr"
+            false_discoveries = 0
+            for t in range(1, 26):
+                a_t = ctrl.next_alpha()
+                if t in (1, 5, 10):
+                    is_null = False
+                    e_val = 1e9
+                else:
+                    is_null = True
+                    e_val = (1.0 / a_t) if (a_t > 0.0 and rng.random() < a_t) else 0.0
+                res = ctrl.step(e_val)
+                assert res.alpha_t == a_t
+                assert (
+                    ctrl.total_alpha_spent + ctrl.wealth
+                    <= alpha * max(1, ctrl.n_rejections) + 1e-12
+                )
+                if res.rejected and is_null:
+                    false_discoveries += 1
+            assert ctrl.invariant_holds is True
+            if ctrl.n_rejections > 0:
+                fdp_sum += false_discoveries / ctrl.n_rejections
+
+        empirical_fdr = fdp_sum / n_trials
+        assert empirical_fdr <= alpha
+
+    def test_e_closure_and_online_closure_overflow_protection(self) -> None:
+        res = e_closure([1e308, 1e308, 1e308], alpha=0.05)
+        assert res.rejected_indices == (0, 1, 2)
+        assert all(math.isfinite(v) for v in res.closed_e_values)
+        assert math.isfinite(res.threshold)
+        _roundtrip_canonical(res)
+
+        res_zero = e_closure([0.0, 0.0], alpha=0.05)
+        assert res_zero.rejected_indices == ()
+        assert res_zero.closed_e_values == (0.0, 0.0)
+        _roundtrip_canonical(res_zero)
+
+        # Online controller incremental e-closure at 1e308 and tiny alpha=1e-308
+        ctrl_big = OnlineEController(alpha=0.05)
+        ctrl_big.update_many([1e308, 1e308, 1e308])
+        assert ctrl_big.closure_rejected_indices() == (0, 1, 2)
+        _roundtrip_canonical(ctrl_big)
+
+        es_tiny_a = [0.5e308, 0.5e308, 0.5e308, 1e308]
+        ctrl_tiny_a = OnlineEController(alpha=1e-308)
+        ctrl_tiny_a.update_many(es_tiny_a)
+        assert (
+            ctrl_tiny_a.closure_rejected_indices()
+            == e_closure(es_tiny_a, alpha=1e-308).rejected_indices
+        )
+
+    def test_online_controller_min_heap_closure_matches_batch_and_scales(self) -> None:
+        rng = np.random.default_rng(4242)
+        for alpha in (0.02, 0.05, 0.25):
+            ctrl = OnlineEController(alpha=alpha)
+            obs: list[float] = []
+            for _ in range(60):
+                e_val = float(
+                    rng.choice(
+                        [
+                            0.0,
+                            0.5 / alpha,
+                            1.0 / alpha,
+                            3.0 / alpha,
+                            float(rng.exponential(2.0 / alpha)),
+                        ]
+                    )
+                )
+                obs.append(e_val)
+                ctrl.step(e_val)
+                assert (
+                    ctrl.closure_rejected_indices() == e_closure(obs, alpha=alpha).rejected_indices
+                )
+
+        # Large-stream amortized O(log t) check: pruned items are dropped from the min-heap
+        ctrl_large = OnlineEController(alpha=0.05)
+        for t in range(1, 5001):
+            ctrl_large.step(25.0 if t <= 100 else 0.0)
+        assert ctrl_large.closure_rejected_indices() == ()
+        assert len(ctrl_large._above) == 0
+
+    def test_eprocess_boundary_ieee754_safety_and_log_wealth(self) -> None:
+        # 1. Span overflow: low=-1e308, high=1e308
+        with pytest.raises(EvalError) as exc:
+            EProcess(low=-1e308, high=1e308, mu0=0.0)
+        assert exc.value.code == "eval.invalid"
+
+        # 2. Underflowed m0 == 0.0: low=0, high=1e308, mu0=1e-50
+        with pytest.raises(EvalError) as exc:
+            EProcess(low=0.0, high=1e308, mu0=1e-50)
+        assert exc.value.code == "eval.invalid"
+
+        # 3. Rounded m0 == 1.0: low=-1e16, high=1, mu0=0.999999999
+        with pytest.raises(EvalError) as exc:
+            EProcess(low=-1e16, high=1.0, mu0=0.999999999)
+        assert exc.value.code == "eval.invalid"
+
+        # 4. c = nextafter(1, 0), mu0 = 0.7: lam_cap * m0 < 1 strictly in IEEE-754
+        res = grapa_eprocess(
+            [1.0, 1.0, -1.0, 1.0],
+            c=math.nextafter(1.0, 0.0),
+            mu0=0.7,
+            low=-1.0,
+            high=1.0,
+        )
+        assert math.isfinite(res.log_e_value)
+        assert math.isfinite(res.max_log_e_value)
+        assert res.e_value > 0.0
+        _roundtrip_canonical(res)
+
+        # Finite log_e_value and max_log_e_value preserved even when e_value overflows to inf
+        for fn in (grapa_eprocess, paired_eb_eprocess):
+            big = fn([1.0] * 3000, alpha=0.05, record_history=False)
+            assert math.isinf(big.e_value)
+            assert math.isfinite(big.log_e_value)
+            assert math.isfinite(big.max_log_e_value)
+            assert big.log_e_value > 709.0
+            assert big.max_log_e_value >= big.log_e_value
+            assert big.rejected is True
+            _roundtrip_canonical(big)
+
+    def test_voi_stopping_bound_extreme_scaling(self) -> None:
+        r_big = voi_stopping_bound(1e200, 1e200, 1.0, 1.0)
+        assert math.isfinite(r_big.voi_upper)
+        assert r_big.voi_upper == pytest.approx(1e200 / (2.0 * math.sqrt(2.0)), rel=1e-12)
+        assert r_big.should_stop is False
+        _roundtrip_canonical(r_big)
+
+        r_small = voi_stopping_bound(1e-200, 1e-200, 1.0, 1.0)
+        assert r_small.voi_upper == 0.0
+        assert r_small.universal_ceiling > 0.0
+        assert r_small.should_stop is True
+        _roundtrip_canonical(r_small)
+
+        r_zero_cost = voi_stopping_bound(1.0, 1e200, 0.0, 0.0)
+        assert math.isfinite(r_zero_cost.voi_upper)
+        assert r_zero_cost.voi_upper == pytest.approx(5e-201, rel=1e-12)
+        assert r_zero_cost.voi_upper <= r_zero_cost.universal_ceiling
+        _roundtrip_canonical(r_zero_cost)
+
+        r_underflow_tilde = voi_stopping_bound(1e-200, 1e200, 0.0, 0.0)
+        assert r_underflow_tilde.voi_upper == 0.0
+        assert r_underflow_tilde.should_stop is True
+        _roundtrip_canonical(r_underflow_tilde)
+
+    def test_low_precision_overflow_and_ndarray_guards(self) -> None:
+        from arah.eval.sequential import _psi_e
+
+        # LOW #1: _psi_e Taylor accuracy for tiny lam without cancellation to 0
+        assert _psi_e(1e-10) == pytest.approx(5e-21, rel=1e-12)
+        assert _psi_e(1e-4 - 1e-12) == pytest.approx(_psi_e(1e-4), rel=1e-7)
+
+        # LOW #2: combine_evalues_mixture & right_censoring_diagnostic overflow safety
+        assert combine_evalues_mixture([1e308, 1e308, 1e308]) == pytest.approx(1e308, rel=1e-12)
+        assert combine_evalues_mixture([1e308, 1e308], weights=[0.25, 0.75]) == pytest.approx(
+            1e308, rel=1e-12
+        )
+
+        diag_huge = right_censoring_diagnostic([1e200, 2e200, 3e200], cap=2.5e200)
+        assert math.isfinite(diag_huge.uncensored_mean)
+        assert math.isfinite(diag_huge.censored_mean)
+        assert math.isfinite(diag_huge.bias)
+        assert not math.isnan(diag_huge.variance_contraction)
+        _roundtrip_canonical(diag_huge)
+
+        diag_var_finite = right_censoring_diagnostic([0.0, 2e154] * 10, cap=2e154)
+        assert math.isfinite(diag_var_finite.uncensored_variance)
+        assert diag_var_finite.uncensored_variance == pytest.approx(1e308, rel=1e-12)
+        assert diag_var_finite.variance_contraction == 0.0
+        _roundtrip_canonical(diag_var_finite)
+
+        # LOW #3: Reject 0-d and 2-d ndarrays cleanly with EvalError("eval.invalid")
+        for bad_arr in (np.array(1.0), np.ones((2, 2))):
+            for call in (
+                lambda a: grapa_eprocess(a),  # type: ignore[arg-type]
+                lambda a: e_bh(a),  # type: ignore[arg-type]
+                lambda a: e_closure(a),  # type: ignore[arg-type]
+                lambda a: combine_evalues_mixture(a),  # type: ignore[arg-type]
+                lambda a: right_censoring_diagnostic(a, cap=1.0),  # type: ignore[arg-type]
+                lambda a: fixed_horizon_bootstrap_ci(a),  # type: ignore[arg-type]
+            ):
+                with pytest.raises(EvalError) as exc:
+                    call(bad_arr)
+                assert exc.value.code == "eval.invalid"
