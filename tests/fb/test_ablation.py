@@ -644,6 +644,51 @@ def test_tied_parameter_alias_resolution_and_reach_status() -> None:
         )
     assert exc_tied.value.code == "fb.invalid"
 
+    # Tied aliases among non-chosen candidate_params (b1.weight, b2.weight) are deduplicated
+    # by id(p) preserving order so the same tensor is never evaluated twice as two random locations.
+    class _TiedSiblingsNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a = nn.Linear(2, 2, bias=False)
+            self.b1 = nn.Linear(2, 2, bias=False)
+            self.b2 = nn.Linear(2, 2, bias=False)
+            self.b2.weight = self.b1.weight  # tied sibling alias
+            self.c = nn.Linear(2, 2, bias=False)
+
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            return self.a(inp) + self.b1(inp) + self.c(inp)
+
+    sib_net = _TiedSiblingsNet()
+    sib_before = _raw_state_bytes(sib_net)
+    inp_2 = torch.tensor([[1.0, -0.5]], dtype=torch.float32)
+
+    dec_sib1 = decompose_location_construction(
+        sib_net,
+        lambda m: float(m(inp_2).sum().item()),
+        chosen_param="a.weight",
+        construction_delta=torch.eye(2, dtype=torch.float32),
+        candidate_params=["a.weight", "b1.weight", "b2.weight"],
+        seed=0,
+        n_random_locations=4,
+    )
+    assert dec_sib1.random_locations_tested == ("b1.weight",)
+    assert len(dec_sib1.random_location_construction_scores) == 1
+    assert _raw_state_bytes(sib_net) == sib_before
+
+    dec_sib2 = decompose_location_construction(
+        sib_net,
+        lambda m: float(m(inp_2).sum().item()),
+        chosen_param="a.weight",
+        construction_delta=torch.eye(2, dtype=torch.float32),
+        candidate_params=["a.weight", "b1.weight", "b2.weight", "c.weight"],
+        seed=0,
+        n_random_locations=4,
+    )
+    assert len(dec_sib2.random_locations_tested) == 2
+    assert set(dec_sib2.random_locations_tested) == {"b1.weight", "c.weight"}
+    assert "b2.weight" not in dec_sib2.random_locations_tested
+    assert _raw_state_bytes(sib_net) == sib_before
+
 
 def test_external_forward_meter_prespent_budget_accounting() -> None:
     # MEDIUM #11: meter with count == 3 and limit == 5 allows at most 2 additional evaluations

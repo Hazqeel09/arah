@@ -317,6 +317,26 @@ def test_correlated_portfolio_bounds_o1_uniform_overflow_and_psd() -> None:
         correlated_portfolio_bounds([0.2, 0.2, 0.2], non_psd, total_budget_k=3)
     assert exc_psd.value.code == "fb.invalid"
 
+    # 5. Extreme underflow guard (factoring out p_bar / s1): no ZeroDivisionError or 0 collapse
+    res_tiny_huge = correlated_portfolio_bounds([1e-200], 0.0, total_budget_k=10**200)
+    assert res_tiny_huge.chung_erdos_lower == pytest.approx(0.5, rel=1e-12)
+    assert res_tiny_huge.dawson_sankoff_lower == pytest.approx(0.5, rel=1e-12)
+    assert res_tiny_huge.independent_ceiling == pytest.approx(1.0 - math.exp(-1.0), rel=1e-12)
+    assert res_tiny_huge.exchangeable_lower == pytest.approx(1.0 - math.exp(-1.0), rel=1e-12)
+    assert res_tiny_huge.exchangeable_upper == pytest.approx(1.0 - math.exp(-1.0), rel=1e-12)
+    assert res_tiny_huge.hunter_worsley_upper == pytest.approx(1.0, rel=1e-12)
+    assert canonical_dumps(res_tiny_huge.to_json())
+
+    res_tiny_k10 = correlated_portfolio_bounds([1e-200, 1e-200], 0.0, total_budget_k=10)
+    assert res_tiny_k10.chung_erdos_lower == pytest.approx(1e-199, rel=1e-12)
+    assert res_tiny_k10.dawson_sankoff_lower == pytest.approx(1e-199, rel=1e-12)
+    assert res_tiny_k10.hunter_worsley_upper == pytest.approx(1e-199, rel=1e-12)
+
+    res_tiny_k2 = correlated_portfolio_bounds([1e-200, 1e-200], 0.0, total_budget_k=2)
+    assert res_tiny_k2.chung_erdos_lower == pytest.approx(2e-200, rel=1e-12)
+    assert res_tiny_k2.dawson_sankoff_lower == pytest.approx(2e-200, rel=1e-12)
+    assert res_tiny_k2.hunter_worsley_upper == pytest.approx(2e-200, rel=1e-12)
+
 
 def test_walsh_hadamard_epistasis_extreme_scales_and_scale_invariant_tolerance() -> None:
     # 1. 1e308 constant landscape: butterfly scaling avoids overflow -> exact (1e308, 0, 0, 0)

@@ -4,6 +4,7 @@ AlphaEdit null_space_fit, and exact rational exact_rational_ridge_fit (src/arah/
 from __future__ import annotations
 
 import math
+import warnings
 from fractions import Fraction
 
 import numpy as np
@@ -518,3 +519,127 @@ def test_null_space_fit_extreme_scale_auto_loo_nan_guard_and_zero_col_preserve()
             assert res_uncon.preserve_drift_max == 0.0
             assert res_uncon.edit_relative_residual < 1e-6
             assert canonical_dumps(res_uncon.to_json())
+
+
+def test_ridge_fit_auto_loo_scale_invariance_and_zero_warnings() -> None:
+    rng = np.random.default_rng(2027)
+    x = rng.normal(size=(32, 8))
+    w_true = np.array([1.2, -0.8, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    y = x @ w_true + 0.6 * rng.normal(size=(32,))
+
+    for fit_intercept in (False, True):
+        ref = ridge_fit(x, y, auto_loo=True, fit_intercept=fit_intercept)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res_tiny = ridge_fit(x * 1e-200, y * 1e-200, auto_loo=True, fit_intercept=fit_intercept)
+            res_mid = ridge_fit(x * 1e100, y * 1e100, auto_loo=True, fit_intercept=fit_intercept)
+            with pytest.raises(FeedbackError) as exc_ovf:
+                ridge_fit(x * 1e200, y * 1e200, auto_loo=True, fit_intercept=fit_intercept)
+            assert exc_ovf.value.code == "fb.overflow"
+            # Zero target at 1e200 X succeeds cleanly with zero warnings
+            res_z = ridge_fit(
+                x * 1e200, np.zeros_like(y), auto_loo=True, fit_intercept=fit_intercept
+            )
+            assert torch.all(res_z.weights == 0.0)
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warns == [], f"Unexpected RuntimeWarnings: {runtime_warns}"
+        np.testing.assert_allclose(
+            res_tiny.weights.numpy(), ref.weights.numpy(), rtol=1e-10, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            res_mid.weights.numpy(), ref.weights.numpy(), rtol=1e-10, atol=1e-12
+        )
+
+
+def test_null_space_fit_all_1e200_and_tikhonov_jacobi_up_basis_large_lam() -> None:
+    rng = np.random.default_rng(2028)
+
+    # 1. K_e, R_t, K_p ALL at 1e200 with auto_loo=False and auto_loo=True
+    #    on both rank-deficient (exact-null) and full-rank (Tikhonov) K_p: zero warnings!
+    k_e = rng.normal(size=(6, 3))
+    r_t = rng.normal(size=(2, 3))
+    k_p_null = rng.normal(size=(6, 2))
+    k_p_full = rng.normal(size=(6, 10))
+
+    # Reference solutions on unscaled matrices with eps=1e-300 (since 1e-8 / 1e400 == 0)
+    ref_null = null_space_fit(k_e, r_t, k_p_null, lam=1.0, eps=1e-300, auto_loo=False)
+    gram_full = k_e @ k_e.T + 1.0 * (k_p_full @ k_p_full.T)
+    ref_full_dw = (r_t @ k_e.T) @ np.linalg.inv(gram_full)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for auto_loo in (False, True):
+            res_null = null_space_fit(
+                k_e * 1e200, r_t * 1e200, k_p_null * 1e200, lam=1.0, eps=1e-8, auto_loo=auto_loo
+            )
+            assert res_null.used_exact_null_projection is True
+            assert torch.isfinite(res_null.delta_w).all()
+            assert math.isfinite(res_null.edit_residual_fro)
+            assert math.isfinite(res_null.edit_relative_residual)
+            assert math.isfinite(res_null.preserve_drift_fro)
+            assert res_null.preserve_drift_fro / (1e200 * float(np.linalg.norm(k_p_null))) < 1e-12
+            if not auto_loo:
+                np.testing.assert_allclose(
+                    res_null.delta_w.numpy(), ref_null.delta_w.numpy(), rtol=1e-10, atol=1e-12
+                )
+            assert canonical_dumps(res_null.to_json())
+
+            res_full = null_space_fit(
+                k_e * 1e200, r_t * 1e200, k_p_full * 1e200, lam=1.0, eps=1e-8, auto_loo=auto_loo
+            )
+            assert res_full.used_exact_null_projection is False
+            assert torch.isfinite(res_full.delta_w).all()
+            assert math.isfinite(res_full.edit_residual_fro)
+            assert math.isfinite(res_full.preserve_drift_fro)
+            if not auto_loo:
+                np.testing.assert_allclose(
+                    res_full.delta_w.numpy(), ref_full_dw, rtol=1e-10, atol=1e-12
+                )
+            assert canonical_dumps(res_full.to_json())
+
+        # 2. Exact reproducer for Tikhonov exact_null=False at lam=1e307: no null-space truncation!
+        k_e_rep = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]], dtype=np.float64)
+        r_t_rep = np.array([[2.0, 3.0]], dtype=np.float64)
+        k_p_rep = np.array([[0.0], [0.0], [1.0]], dtype=np.float64)
+        eps_rep = 1e-8
+        res_rep = null_space_fit(
+            k_e_rep,
+            r_t_rep,
+            k_p_rep,
+            lam=1e307,
+            eps=eps_rep,
+            exact_null=False,
+            auto_loo=False,
+        )
+        expected_rep = np.array([[2.0 / (1.0 + eps_rep), 3.0 / (1.0 + eps_rep), 0.0]])
+        np.testing.assert_allclose(res_rep.delta_w.numpy(), expected_rep, rtol=1e-12, atol=1e-12)
+        assert res_rep.preserve_drift_fro == 0.0
+
+        # 3. Non-orthogonal K_e / K_p at lam=1e35 and lam=1e307 with exact_null=False
+        ref_exact = null_space_fit(k_e, r_t, k_p_null, lam=1.0, eps=1e-8, exact_null=True)
+        for big_lam in (1e35, 1e307):
+            res_nonorth = null_space_fit(
+                k_e, r_t, k_p_null, lam=big_lam, eps=1e-8, exact_null=False, auto_loo=False
+            )
+            assert res_nonorth.used_exact_null_projection is False
+            np.testing.assert_allclose(
+                res_nonorth.delta_w.numpy(), ref_exact.delta_w.numpy(), rtol=1e-10, atol=1e-10
+            )
+            assert res_nonorth.preserve_drift_fro < 1e-12
+
+        # 4. In-range K_e at lam=1e35 retains exact 2 / (1 + lam + eps) amplitude
+        res_inrange = null_space_fit(
+            np.array([[0.0], [0.0], [1.0]], dtype=np.float64),
+            np.array([[2.0]], dtype=np.float64),
+            k_p_rep,
+            lam=1e35,
+            eps=1e-8,
+            exact_null=False,
+            auto_loo=False,
+        )
+        assert float(res_inrange.delta_w[0, 2].item()) == pytest.approx(
+            2.0 / (1.0 + 1e35 + 1e-8), rel=1e-12
+        )
+
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warns == [], f"Unexpected RuntimeWarnings: {runtime_warns}"

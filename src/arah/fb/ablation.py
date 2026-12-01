@@ -904,11 +904,14 @@ def decompose_location_construction(
 
     resolved_cands = _resolve_params(mod, candidate_params)
     chosen_id = id(chosen_tensor)
-    eligible = [
-        (name, p)
-        for name, p in resolved_cands
-        if id(p) != chosen_id and tuple(p.shape) == tuple(chosen_tensor.shape)
-    ]
+    seen_cand_ids: set[int] = {chosen_id}
+    eligible: list[tuple[str, nn.Parameter]] = []
+    for name, p in resolved_cands:
+        pid = id(p)
+        if pid in seen_cand_ids or tuple(p.shape) != tuple(chosen_tensor.shape):
+            continue
+        seen_cand_ids.add(pid)
+        eligible.append((name, p))
     if not eligible:
         raise FeedbackError(
             f"candidate_params must include at least one parameter other than {chosen_param!r} "

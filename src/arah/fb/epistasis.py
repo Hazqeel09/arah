@@ -41,20 +41,6 @@ _F64_EPS = 2.220446049250313e-16
 _LOG_MAX_F64 = math.log(sys.float_info.max)
 
 
-def _safe_unit_pow(base: float, exp_int: int) -> float:
-    """Compute ``base ** exp_int`` for ``base in [0, 1]`` and ``exp_int >= 0`` safely via log."""
-    if exp_int == 0:
-        return 1.0
-    if base <= 0.0:
-        return 0.0
-    if base >= 1.0:
-        return 1.0
-    log_val = float(exp_int) * math.log(base)
-    if log_val < -745.0:
-        return 0.0
-    return math.exp(log_val)
-
-
 # --------------------------------------------------------------------------- Validation helpers
 
 
@@ -931,17 +917,17 @@ def correlated_portfolio_bounds(
     elif p_bar == 1.0:
         exch_lo, exch_hi = 1.0, 1.0
     else:
-        # Upper: 1 - (1 - p) * (1 - p * (1 - rho))^(k - 1)
-        x1 = 1.0 - p_bar * (1.0 - rho_bar)
-        exch_hi = _canonical_zero(
-            min(1.0, max(0.0, 1.0 - (1.0 - p_bar) * _safe_unit_pow(x1, k - 1)))
-        )
+        # Upper: 1 - (1 - p) * (1 - p * (1 - rho))^(k - 1) computed in log1p/expm1 form
+        log_miss_hi = math.log1p(-p_bar) + km1_f * math.log1p(-p_bar * (1.0 - rho_bar))
+        exch_hi = _canonical_zero(min(1.0, max(0.0, -math.expm1(log_miss_hi))))
         # Lower: (p / (p + rho * (1 - p))) * (1 - ((1 - p) * (1 - rho))^k)
         denom = p_bar + rho_bar * (1.0 - p_bar)
-        x0 = (1.0 - p_bar) * (1.0 - rho_bar)
-        exch_lo = _canonical_zero(
-            min(exch_hi, max(0.0, (p_bar / denom) * (1.0 - _safe_unit_pow(x0, k))))
-        )
+        if rho_bar == 1.0:
+            one_minus_x0k = 1.0
+        else:
+            log_x0 = math.log1p(-p_bar) + math.log1p(-rho_bar)
+            one_minus_x0k = -math.expm1(k_f * log_x0)
+        exch_lo = _canonical_zero(min(exch_hi, max(0.0, (p_bar / denom) * one_minus_x0k)))
 
     # Pairwise-correlation bounds (Dawson-Sankoff, Chung-Erdos, Hunter-Worsley).
     if k == m:
@@ -966,7 +952,8 @@ def correlated_portfolio_bounds(
             dawson_sankoff = 0.0
             hunter_worsley = 0.0
         else:
-            chung_erdos = _canonical_zero(min(1.0, max(0.0, (s1 * s1) / (s1 + two_s2))))
+            # Factor out s1: s1^2 / (s1 + two_s2) = s1 / (1 + two_s2 / s1) avoids s1^2 underflow
+            chung_erdos = _canonical_zero(min(1.0, max(0.0, s1 / (1.0 + two_s2 / s1))))
             # Optimal integer m* >= 1 for Dawson-Sankoff: floor(two_s2 / s1) + 1
             m_star = max(1, math.floor(two_s2 / s1) + 1)
             ds_best = 0.0
@@ -984,23 +971,29 @@ def correlated_portfolio_bounds(
             dawson_sankoff = 0.0
             hunter_worsley = 0.0
         else:
-            p_12 = p_bar * p_bar + rho_bar * p_bar * (1.0 - p_bar)
-            p_12 = min(p_bar, max(max(0.0, 2.0 * p_bar - 1.0), p_12))
-            # Chung-Erdos: (k*p)^2 / (k*p + k*(k-1)*p_12) = p^2 / (p/k + ((k-1)/k)*p_12)
-            ce_denom = (p_bar / k_f) + (km1_f / k_f) * p_12
-            chung_erdos = _canonical_zero(min(1.0, max(0.0, (p_bar * p_bar) / ce_denom)))
+            # Factor out p_bar so p_12 / p_bar never underflows when p_bar ~ 1e-200
+            p12_over_p = min(
+                1.0,
+                max(
+                    max(0.0, 2.0 - 1.0 / p_bar) if p_bar > 0.5 else 0.0,
+                    p_bar + rho_bar * (1.0 - p_bar),
+                ),
+            )
+            # Chung-Erdos: (k*p)^2 / (k*p + k*(k-1)*p_12) = p / (1/k + ((k-1)/k)*(p_12/p))
+            ce_denom = (1.0 / k_f) + (km1_f / k_f) * p12_over_p
+            chung_erdos = _canonical_zero(min(1.0, max(0.0, p_bar / ce_denom)))
             # Dawson-Sankoff: ratio = two_s2 / s1 = (k - 1) * (p_12 / p_bar)
-            ratio = km1_f * (p_12 / p_bar)
+            ratio = km1_f * p12_over_p
             m_star = max(1, math.floor(ratio) + 1)
             ds_best = 0.0
             for m_cand in (max(1, m_star - 1), m_star, m_star + 1):
                 mc_f = float(m_cand)
-                val = (k_f / (mc_f + 1.0)) * (2.0 * p_bar - (km1_f / mc_f) * p_12)
+                val = ((k_f * p_bar) / (mc_f + 1.0)) * (2.0 - ratio / mc_f)
                 if val > ds_best:
                     ds_best = val
             dawson_sankoff = _canonical_zero(min(1.0, max(0.0, ds_best)))
-            # Hunter-Worsley: s1 - (k - 1) * p_12 = p_bar + (k - 1) * (p_bar - p_12)
-            hw_raw = p_bar + km1_f * max(0.0, p_bar - p_12)
+            # Hunter-Worsley: s1 - (k - 1) * p_12 = p_bar + (k - 1) * p_bar * (1 - p_12 / p_bar)
+            hw_raw = p_bar + (km1_f * p_bar) * max(0.0, 1.0 - p12_over_p)
             hunter_worsley = _canonical_zero(min(1.0, max(0.0, hw_raw)))
 
     corr_discount = _canonical_zero(max(0.0, indep_ceiling - exch_hi))
