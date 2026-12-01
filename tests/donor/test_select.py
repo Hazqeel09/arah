@@ -411,6 +411,121 @@ class TestSelectDonorUnits:
                 e_process_high=1.0,
             )
 
+    def test_selection_record_enforces_epistemic_and_uniqueness_invariants(self) -> None:
+        cands = tuple(_make_candidates())
+        controls = SelectionControls(0.40, 0.60, 0.65)
+        base_kwargs = {
+            "donor_digest": _HEX_A,
+            "unit_grammar": "head",
+            "candidates": cands,
+            "picked_ids": ("u0", "u1"),
+            "picked_outcome": 0.80,
+            "oracle_outcome": 0.875,
+            "capture_fraction": 0.84,
+            "rule_source_hash": _HEX_C,
+            "calibration_digest": _HEX_B,
+            "forward_passes": 1,
+            "backward_passes": 0,
+            "seed": 0,
+            "replacement_operator": "zero",
+            "controls": controls,
+            "alpha": 0.05,
+        }
+
+        # Valid checked record succeeds
+        valid = SelectionRecord(**base_kwargs, status="checked", e_value=20.0)
+        assert valid.status == "checked"
+
+        # Forging status="checked" with e_value=None MUST fail!
+        with pytest.raises(DonorError) as exc:
+            SelectionRecord(**base_kwargs, status="checked", e_value=None)
+        assert exc.value.code == "donor.select_invalid"
+
+        # Forging status="checked" with insufficient e_value MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(**base_kwargs, status="checked", e_value=19.99)
+
+        # Forging status="checked" with non-empty missing_controls MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **base_kwargs,
+                status="checked",
+                e_value=25.0,
+                missing_controls=("blinded_permuted_outcome",),
+            )
+
+        # Forging status="checked" with llm_reading missing blinded_permuted_outcome MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **base_kwargs,
+                status="checked",
+                justified_by="llm_reading",
+                e_value=25.0,
+            )
+
+        # Forging status="checked" with sae missing sae_random_init_outcome MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **base_kwargs,
+                status="checked",
+                justified_by="sae",
+                e_value=25.0,
+            )
+
+        # Forging status="checked" when picked_outcome does not strictly beat controls MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **{**base_kwargs, "picked_outcome": 0.65},
+                status="checked",
+                e_value=25.0,
+            )
+
+        # Duplicate candidate unit_ids MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **{**base_kwargs, "candidates": (cands[0], cands[0])},
+                status="heuristic",
+            )
+
+        # Duplicate picked_ids MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **{**base_kwargs, "picked_ids": ("u0", "u0")},
+                status="heuristic",
+            )
+
+        # Invalid missing_controls / status_reason strings MUST fail!
+        with pytest.raises(DonorError):
+            SelectionRecord(**base_kwargs, status="heuristic", missing_controls=("",))
+        with pytest.raises(DonorError):
+            SelectionRecord(
+                **base_kwargs,
+                status="heuristic",
+                missing_controls=("blinded_permuted_outcome", "blinded_permuted_outcome"),
+            )
+        with pytest.raises(DonorError):
+            SelectionRecord(**base_kwargs, status="heuristic", status_reason="   ")
+        with pytest.raises(DonorError):
+            SelectionRecord(**base_kwargs, status="heuristic", status_reason="bad\ud800")
+
+    def test_rejects_lone_utf16_surrogates_in_select_strings(self) -> None:
+        cands = _make_candidates()
+        controls = SelectionControls(0.40, 0.60, 0.65)
+        with pytest.raises(DonorError):
+            select_donor_units(
+                cands,
+                donor_digest=_HEX_A,
+                unit_grammar="head",
+                k=1,
+                rule_source="rule\ud800",
+                calibration_digest=_HEX_B,
+                controls=controls,
+            )
+        with pytest.raises(DonorError):
+            CandidateOutcome("u\ud800", "layer.0", 0.5, 0.5)
+        with pytest.raises(DonorError):
+            Rationale(author="llm", text="reason\ud800", inputs=(_HEX_A,))
+
 
 class TestSpearmanBrownReplicates:
     def test_exact_boundary_values(self) -> None:

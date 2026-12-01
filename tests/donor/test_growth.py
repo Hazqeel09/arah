@@ -99,6 +99,24 @@ class TestWidenReplicate:
         with pytest.raises(DonorError):
             widen_replicate(torch.ones(2, 3), torch.ones(4, 5), split_factor=2, axis=0)
 
+    @pytest.mark.parametrize("huge_split", [1 << 21, 1 << 30, 1 << 63])
+    def test_huge_power_of_two_split_factor_raises_donor_error(self, huge_split: int) -> None:
+        w = torch.ones(2, 2, dtype=torch.float32)
+        for role in ("in", "out"):
+            with pytest.raises(DonorError) as exc:
+                widen_replicate(w, role, split_factor=huge_split, axis=0)  # type: ignore[arg-type]
+            assert exc.value.code == "donor.growth_invalid"
+        with pytest.raises(DonorError) as exc_pair:
+            widen_replicate(w, torch.ones(2, 2, dtype=torch.float32), split_factor=huge_split)
+        assert exc_pair.value.code == "donor.growth_invalid"
+
+    def test_huge_widened_element_count_rejected_before_allocation(self) -> None:
+        # 256 * 256 = 65536 elements; * (1 << 11) = 134,217,728 > _MAX_WIDENED_ELEMENTS (1 << 26)
+        w = torch.ones(256, 256, dtype=torch.float32)
+        with pytest.raises(DonorError) as exc:
+            widen_replicate(w, "out", split_factor=1 << 11, axis=0)
+        assert exc.value.code == "donor.growth_invalid"
+
 
 class TestInsertIdentityBlock:
     def test_identity_block_preconditions_and_finite_probes(self) -> None:
@@ -155,6 +173,68 @@ class TestInsertIdentityBlock:
             insert_identity_block(4, dtype=torch.int64)
         with pytest.raises(DonorError):
             verify_on_probes(insert_identity_block(2).block, [])
+
+    def test_verify_on_probes_rejects_empty_and_mismatched_shape_or_dtype(self) -> None:
+        res = insert_identity_block(4, dtype=torch.float32)
+        # Empty probe tensors must raise DonorError(code="donor.growth_invalid")
+        for empty_probe in (torch.empty(0, 4), torch.empty(2, 0), torch.empty(0)):
+            with pytest.raises(DonorError) as exc:
+                verify_on_probes(res.block, [empty_probe])
+            assert exc.value.code == "donor.growth_invalid"
+
+        # Wrong feature dimension / 0-D scalar / wrong dtype must raise DonorError, not RuntimeError
+        for bad_probe in (
+            torch.randn(2, 5, dtype=torch.float32),
+            torch.tensor(1.0, dtype=torch.float32),
+            torch.randn(2, 4, dtype=torch.float64),
+        ):
+            with pytest.raises(DonorError) as exc:
+                verify_on_probes(res.block, [bad_probe])
+            assert exc.value.code == "donor.growth_invalid"
+
+        # Arbitrary nn.Module raising RuntimeError during forward is also wrapped cleanly
+        class _BoomMod(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                raise RuntimeError("shape mismatch in custom module")
+
+        with pytest.raises(DonorError) as exc_boom:
+            verify_on_probes(_BoomMod(), [torch.randn(2, 4)])
+        assert exc_boom.value.code == "donor.growth_invalid"
+
+    def test_identity_block_result_enforces_invariants_and_utf8(self) -> None:
+        block = IdentityBlock(4, dtype=torch.float32)
+        with pytest.raises(DonorError) as exc1:
+            IdentityBlockResult(
+                block=block,
+                dim=4,
+                hidden_dim=4,
+                dtype="float32",
+                value_exact=False,  # type: ignore[arg-type]
+            )
+        assert exc1.value.code == "donor.growth_invalid"
+
+        with pytest.raises(DonorError) as exc2:
+            IdentityBlockResult(
+                block=block,
+                dim=4,
+                hidden_dim=4,
+                dtype="float32",
+                bit_exact=True,  # type: ignore[arg-type]
+            )
+        assert exc2.value.code == "donor.growth_invalid"
+
+        with pytest.raises(DonorError) as exc3:
+            IdentityBlockResult(
+                block=block,
+                dim=4,
+                hidden_dim=4,
+                dtype="float32",
+                requires_finite_activations=False,  # type: ignore[arg-type]
+            )
+        assert exc3.value.code == "donor.growth_invalid"
+
+        with pytest.raises(DonorError):
+            IdentityBlockResult(block=block, dim=4, hidden_dim=4, dtype="float32\ud800")
 
 
 class TestPermuteUnits:

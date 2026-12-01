@@ -12,11 +12,12 @@ import hashlib
 import json
 import math
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -43,7 +44,8 @@ __all__ = [
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _PKG_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
 _MERGE_FLOAT_DTYPES = frozenset({torch.float64, torch.float32, torch.float16, torch.bfloat16})
-_POW2_THRESHOLD = math.ldexp(1.0, 512)
+_POW2_THRESHOLD = math.ldexp(1.0, 480)
+_POW2_LOWER_THRESHOLD = math.ldexp(1.0, -480)
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -51,6 +53,16 @@ _POW2_THRESHOLD = math.ldexp(1.0, 512)
 
 def _canonical_zero(x: float) -> float:
     return 0.0 if x == 0.0 else x
+
+
+def _req_nonempty_str(value: object, name: str, *, code: str = "donor.merge_invalid") -> str:
+    if type(value) is not str or not value.strip():
+        raise DonorError(f"{name} must be a non-empty str, got {value!r}", code=code)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DonorError(f"{name} must be valid UTF-8 (no lone surrogates)", code=code) from exc
+    return value
 
 
 def _req_hex64(value: object, name: str, *, code: str = "donor.merge_invalid") -> str:
@@ -126,6 +138,16 @@ def _float_seq_1d(values: object, name: str, *, code: str = "donor.merge_invalid
     return out
 
 
+def _safe_fsum(values: Iterable[float], label: str) -> float:
+    try:
+        out = math.fsum(values)
+    except OverflowError as exc:
+        raise DonorError(f"{label} overflowed float64", code="donor.merge_invalid") from exc
+    if not math.isfinite(out):
+        raise DonorError(f"{label} overflowed float64", code="donor.merge_invalid")
+    return out
+
+
 def _mse(a: Sequence[float], b: Sequence[float]) -> float:
     n = len(a)
     diffs: list[float] = []
@@ -140,13 +162,13 @@ def _mse(a: Sequence[float], b: Sequence[float]) -> float:
             max_abs = ad
     if max_abs == 0.0:
         return 0.0
-    if max_abs > _POW2_THRESHOLD or max_abs < math.ldexp(1.0, -512):
+    if max_abs > _POW2_THRESHOLD or max_abs < _POW2_LOWER_THRESHOLD:
         _, exp = math.frexp(max_abs)
         scale = math.ldexp(1.0, exp - 1)
-        s = math.fsum((d / scale) ** 2 for d in diffs) / n
+        s = _safe_fsum(((d / scale) ** 2 for d in diffs), "mean squared error") / n
         out = (s * scale) * scale
     else:
-        out = math.fsum(d * d for d in diffs) / n
+        out = _safe_fsum((d * d for d in diffs), "mean squared error") / n
     if not math.isfinite(out):
         raise DonorError("mean squared error overflowed float64", code="donor.merge_invalid")
     return _canonical_zero(out)
@@ -263,23 +285,31 @@ def krogh_vedelsby_check(
 
     f_bar: list[float] = []
     for j in range(n):
-        val = math.fsum(ws[i] * preds[i][j] for i in range(m))
-        if not math.isfinite(val):
-            raise DonorError("ensemble prediction overflowed float64", code="donor.merge_invalid")
+        val = _safe_fsum((ws[i] * preds[i][j] for i in range(m)), "ensemble prediction")
         f_bar.append(_canonical_zero(val))
 
     parent_errs = tuple(_mse(preds[i], ys) for i in range(m))
     parent_ambs = tuple(_mse(preds[i], f_bar) for i in range(m))
     e_ens = _mse(f_bar, ys)
-    weighted_err = _canonical_zero(math.fsum(ws[i] * parent_errs[i] for i in range(m)))
-    ambiguity = _canonical_zero(math.fsum(ws[i] * parent_ambs[i] for i in range(m)))
+    weighted_err = _canonical_zero(
+        _safe_fsum((ws[i] * parent_errs[i] for i in range(m)), "weighted parent error")
+    )
+    ambiguity = _canonical_zero(
+        _safe_fsum((ws[i] * parent_ambs[i] for i in range(m)), "ensemble ambiguity")
+    )
 
     residual = _canonical_zero(abs(e_ens - (weighted_err - ambiguity)))
+    if not math.isfinite(residual):
+        raise DonorError("identity residual overflowed float64", code="donor.merge_invalid")
     scale = max(1.0, abs(weighted_err), abs(ambiguity))
     verified = residual <= t_val * scale
     best_parent = min(parent_errs)
     can_beat = e_ens < best_parent
     improvement = _canonical_zero(best_parent - e_ens)
+    if not math.isfinite(improvement):
+        raise DonorError(
+            "improvement_over_best_parent overflowed float64", code="donor.merge_invalid"
+        )
 
     return KroghVedelsbyResult(
         n_parents=m,
@@ -427,11 +457,7 @@ def merge_parent_weights(
     # Verify identical key sets, shapes, and finite real float tensors across all parents
     ref_keys = set(parent_state_dicts[0].keys())
     for k in ref_keys:
-        if type(k) is not str or not k:
-            raise DonorError(
-                f"state_dict keys must be non-empty str, got {k!r}",
-                code="donor.merge_invalid",
-            )
+        _req_nonempty_str(k, "state_dict key", code="donor.merge_invalid")
     for i in range(1, m):
         if set(parent_state_dicts[i].keys()) != ref_keys:
             raise DonorError(
@@ -552,12 +578,13 @@ class ParameterAccounting:
             )
         unacc: list[str] = []
         for idx, name in enumerate(self.unaccounted_params):
-            if type(name) is not str or not name.strip():
-                raise DonorError(
-                    f"ParameterAccounting.unaccounted_params[{idx}] must be non-empty str",
+            unacc.append(
+                _req_nonempty_str(
+                    name,
+                    f"ParameterAccounting.unaccounted_params[{idx}]",
                     code="donor.accounting_invalid",
                 )
-            unacc.append(name)
+            )
         object.__setattr__(self, "owned_inference_params", owned)
         object.__setattr__(self, "train_only_aux_params", aux)
         object.__setattr__(self, "external_runtime_params", ext)
@@ -617,68 +644,145 @@ class StandaloneCertResult:
 
 
 _SUBPROCESS_HARNESS = r"""
-import importlib.abc as _iabc
-import json as _json
-import sys as _sys
-import traceback as _tb
+def _run_standalone_cert():
+    import importlib.abc as _iabc
+    import json as _json
+    import os as _os
+    import sys as _sys
+    import traceback as _tb
 
-_cfg_path = _sys.argv[1]
-_report_path = _sys.argv[2]
+    _cfg_path = _sys.argv[1]
+    _report_path = _sys.argv[2]
+    _sys.argv = ["<standalone_cert>"]
 
-with open(_cfg_path, "r", encoding="utf-8") as _fh:
-    _cfg = _json.load(_fh)
+    with open(_cfg_path, "r", encoding="utf-8") as _fh:
+        _cfg = _json.load(_fh)
+    try:
+        _os.unlink(_cfg_path)
+    except OSError:
+        pass
 
-_blocked = tuple(_cfg["blocked_packages"])
-_code = _cfg["code"]
-_attempted = []
+    _blocked = tuple(_cfg["blocked_packages"])
+    _code = _cfg["code"]
+    _nonce = _cfg["nonce"]
+    del _cfg
+    _attempted = []
 
-class _BlockedImportFinder(_iabc.MetaPathFinder):
-    def find_spec(self, fullname, path, target=None):
+    def _matches_blocked(_name):
         for _pkg in _blocked:
-            if fullname == _pkg or fullname.startswith(_pkg + "."):
+            if _name == _pkg or _name.startswith(_pkg + "."):
+                return _pkg
+        return None
+
+    class _BlockedImportFinder(_iabc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            _pkg = _matches_blocked(fullname)
+            if _pkg is not None:
                 _attempted.append(fullname)
                 raise ImportError(
                     f"blocked standalone dependency import: {fullname!r} (matched {_pkg!r})"
                 )
-        return None
+            return None
 
-_blocker = _BlockedImportFinder()
+    _blocker = _BlockedImportFinder()
+    _meta_path_tampered = False
 
-# Purge any matching modules already imported before user code runs
-for _mod_name in list(_sys.modules):
-    for _pkg in _blocked:
-        if _mod_name == _pkg or _mod_name.startswith(_pkg + "."):
+    class _GuardedMetaPath(list):
+        def _check(self):
+            nonlocal _meta_path_tampered
+            if len(self) == 0 or self[0] is not _blocker:
+                _meta_path_tampered = True
+
+        def pop(self, index=-1):
+            _res = super().pop(index)
+            self._check()
+            return _res
+
+        def remove(self, value):
+            super().remove(value)
+            self._check()
+
+        def clear(self):
+            super().clear()
+            self._check()
+
+        def insert(self, index, obj):
+            super().insert(index, obj)
+            self._check()
+
+        def reverse(self):
+            super().reverse()
+            self._check()
+
+        def sort(self, *args, **kwargs):
+            super().sort(*args, **kwargs)
+            self._check()
+
+        def __delitem__(self, index):
+            super().__delitem__(index)
+            self._check()
+
+        def __setitem__(self, index, value):
+            super().__setitem__(index, value)
+            self._check()
+
+    # Purge any matching modules already imported before user code runs
+    for _mod_name in list(_sys.modules):
+        if _matches_blocked(_mod_name) is not None:
             _sys.modules.pop(_mod_name, None)
-            break
 
-_sys.meta_path.insert(0, _blocker)
+    _orig_meta_path = _GuardedMetaPath([_blocker, *_sys.meta_path])
+    _sys.meta_path = _orig_meta_path
 
-_error = None
-_passed = True
-try:
-    _ns = {"__name__": "__main__"}
-    exec(compile(_code, "<standalone_cert>", "exec"), _ns, _ns)
-except SystemExit as _se:
-    if _se.code not in (None, 0):
+    _error = None
+    _passed = True
+    try:
+        _ns = {"__name__": "__main__"}
+        exec(compile(_code, "<standalone_cert>", "exec"), _ns, _ns)
+    except SystemExit as _se:
+        if _se.code not in (None, 0):
+            _passed = False
+            _error = f"SystemExit({_se.code!r})"
+    except BaseException as _exc:
         _passed = False
-        _error = f"SystemExit({_se.code!r})"
-except BaseException as _exc:
-    _passed = False
-    _error = "".join(_tb.format_exception(type(_exc), _exc, _exc.__traceback__)).strip()
+        _error = "".join(_tb.format_exception(type(_exc), _exc, _exc.__traceback__)).strip()
 
-if _passed and _blocker not in _sys.meta_path:
-    _passed = False
-    _error = "standalone script tampered with sys.meta_path import blocker"
-
-with open(_report_path, "w", encoding="utf-8") as _out:
-    _json.dump(
-        {
-            "passed": _passed,
-            "attempted": _attempted,
-            "error": _error,
-        },
-        _out,
+    _tampered = (
+        _meta_path_tampered
+        or _sys.meta_path is not _orig_meta_path
+        or len(_sys.meta_path) == 0
+        or _sys.meta_path[0] is not _blocker
     )
+    if _tampered:
+        _passed = False
+        if _error is None:
+            _error = "standalone script tampered with sys.meta_path import blocker"
+
+    _leaked = sorted(
+        _mod_name
+        for _mod_name, _mod_obj in list(_sys.modules.items())
+        if _mod_obj is not None and _matches_blocked(_mod_name) is not None
+    )
+    if _leaked:
+        for _mod_name in _leaked:
+            if _mod_name not in _attempted:
+                _attempted.append(_mod_name)
+        _passed = False
+        if _error is None:
+            _error = "blocked standalone package(s) loaded in sys.modules: " + ", ".join(_leaked)
+
+    with open(_report_path, "w", encoding="utf-8") as _out:
+        _json.dump(
+            {
+                "nonce": _nonce,
+                "passed": _passed,
+                "attempted": _attempted,
+                "error": _error,
+            },
+            _out,
+        )
+
+_run_standalone_cert()
 """
 
 
@@ -695,11 +799,9 @@ def certify_standalone_subprocess(
     Verifies that the script completes cleanly without depending on blocked donor packages
     and without tampering with ``sys.meta_path``. Off-POSIX safe (no ``fcntl``).
     """
-    if type(run_script_code) is not str or not run_script_code.strip():
-        raise DonorError(
-            "run_script_code must be a non-empty Python source string",
-            code="donor.standalone_invalid",
-        )
+    code_str = _req_nonempty_str(
+        run_script_code, "run_script_code", code="donor.standalone_invalid"
+    )
     if isinstance(blocked_packages, str | bytes) or not isinstance(blocked_packages, Sequence):
         raise DonorError(
             "blocked_packages must be a non-empty sequence of package name strings",
@@ -723,13 +825,20 @@ def certify_standalone_subprocess(
             pkgs.append(pkg)
     blocked_tuple = tuple(pkgs)
     timeout = _req_pos_float(timeout_s, "timeout_s", code="donor.standalone_invalid")
+    nonce = secrets.token_hex(32)
 
     with tempfile.TemporaryDirectory(prefix="arah_standalone_") as tmpdir:
         tmp_path = Path(tmpdir)
         cfg_path = tmp_path / "config.json"
         report_path = tmp_path / "report.json"
         cfg_path.write_text(
-            json.dumps({"blocked_packages": list(blocked_tuple), "code": run_script_code}),
+            json.dumps(
+                {
+                    "blocked_packages": list(blocked_tuple),
+                    "code": code_str,
+                    "nonce": nonce,
+                }
+            ),
             encoding="utf-8",
         )
 
@@ -759,9 +868,49 @@ def certify_standalone_subprocess(
         stdout_dig = hashlib.sha256(stdout_bytes).hexdigest()
 
         if report_path.exists():
-            rep = json.loads(report_path.read_text(encoding="utf-8"))
-            attempted = tuple(str(x) for x in rep.get("attempted", []))
-            passed = bool(rep.get("passed", False)) and proc.returncode == 0
+            try:
+                rep = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                return StandaloneCertResult(
+                    passed=False,
+                    blocked_packages=blocked_tuple,
+                    attempted_blocked_imports=(),
+                    wall_seconds=wall,
+                    stdout_digest=stdout_dig,
+                    error=f"malformed standalone certification report: {exc}",
+                )
+            if not isinstance(rep, dict):
+                return StandaloneCertResult(
+                    passed=False,
+                    blocked_packages=blocked_tuple,
+                    attempted_blocked_imports=(),
+                    wall_seconds=wall,
+                    stdout_digest=stdout_dig,
+                    error="malformed standalone certification report: expected JSON object",
+                )
+            rep_nonce = rep.get("nonce")
+            if type(rep_nonce) is not str or not secrets.compare_digest(rep_nonce, nonce):
+                return StandaloneCertResult(
+                    passed=False,
+                    blocked_packages=blocked_tuple,
+                    attempted_blocked_imports=(),
+                    wall_seconds=wall,
+                    stdout_digest=stdout_dig,
+                    error="standalone certification report failed nonce authentication",
+                )
+            raw_attempted = rep.get("attempted")
+            raw_passed = rep.get("passed")
+            if not isinstance(raw_attempted, list) or type(raw_passed) is not bool:
+                return StandaloneCertResult(
+                    passed=False,
+                    blocked_packages=blocked_tuple,
+                    attempted_blocked_imports=(),
+                    wall_seconds=wall,
+                    stdout_digest=stdout_dig,
+                    error="malformed standalone certification report fields",
+                )
+            attempted = tuple(str(x) for x in raw_attempted)
+            passed = raw_passed and proc.returncode == 0
             err = rep.get("error")
             if not passed and err is None:
                 stderr_txt = proc.stderr.decode("utf-8", errors="replace").strip()

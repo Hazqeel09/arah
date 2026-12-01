@@ -49,6 +49,8 @@ __all__ = [
 _IN_ROLES = frozenset({"in", "in_dim", "outgoing"})
 _OUT_ROLES = frozenset({"out", "out_dim", "incoming"})
 _GROWTH_FLOAT_DTYPES = frozenset({torch.float64, torch.float32, torch.float16, torch.bfloat16})
+_MAX_SPLIT_FACTOR = 1 << 20
+_MAX_WIDENED_ELEMENTS = 1 << 26
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -56,6 +58,16 @@ _GROWTH_FLOAT_DTYPES = frozenset({torch.float64, torch.float32, torch.float16, t
 
 def _canonical_zero(x: float) -> float:
     return 0.0 if x == 0.0 else x
+
+
+def _req_nonempty_str(value: object, name: str, *, code: str = "donor.growth_invalid") -> str:
+    if type(value) is not str or not value.strip():
+        raise DonorError(f"{name} must be a non-empty str, got {value!r}", code=code)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DonorError(f"{name} must be valid UTF-8 (no lone surrogates)", code=code) from exc
+    return value
 
 
 def _check_real_float_tensor(
@@ -100,15 +112,30 @@ def _check_dyadic_split_factor(split_factor: object) -> int:
             code="donor.growth_non_dyadic",
             hint="choose a power-of-2 split_factor (e.g. 2, 4, 8)",
         )
+    if k > _MAX_SPLIT_FACTOR:
+        raise DonorError(
+            f"split_factor={k} exceeds safe upper bound {_MAX_SPLIT_FACTOR}",
+            code="donor.growth_invalid",
+        )
     try:
         kf = float(k)
     except OverflowError as exc:
         raise DonorError(
-            f"split_factor={k} overflows float64", code="donor.growth_non_dyadic"
+            f"split_factor={k} overflows float64", code="donor.growth_invalid"
         ) from exc
     if not math.isfinite(kf):
-        raise DonorError(f"split_factor={k} overflows float64", code="donor.growth_non_dyadic")
+        raise DonorError(f"split_factor={k} overflows float64", code="donor.growth_invalid")
     return k
+
+
+def _check_widened_numel(tensor: torch.Tensor, split_factor: int, name: str) -> None:
+    widened_numel = tensor.numel() * split_factor
+    if widened_numel > _MAX_WIDENED_ELEMENTS:
+        raise DonorError(
+            f"widening {name} with shape {tuple(tensor.shape)} by split_factor={split_factor} "
+            f"would allocate {widened_numel} elements, exceeding limit {_MAX_WIDENED_ELEMENTS}",
+            code="donor.growth_invalid",
+        )
 
 
 def _check_axis(axis: object, ndim: int, name: str = "axis") -> int:
@@ -256,6 +283,8 @@ def widen_replicate(
                 f"paired_weight.shape[{out_ax}]={w_out.shape[out_ax]}",
                 code="donor.growth_invalid",
             )
+        _check_widened_numel(w, k, "weight")
+        _check_widened_numel(w_out, k, "out_or_in_dim")
         scaled_out, gap, underflowed = _scale_and_verify_dyadic(
             w_out, k, allow_subnormal_loss=allow_subnormal_loss
         )
@@ -281,6 +310,7 @@ def widen_replicate(
         )
 
     if out_or_in_dim in _IN_ROLES:
+        _check_widened_numel(w, k, "weight")
         scaled, gap, underflowed = _scale_and_verify_dyadic(
             w, k, allow_subnormal_loss=allow_subnormal_loss
         )
@@ -298,6 +328,7 @@ def widen_replicate(
         )
 
     if out_or_in_dim in _OUT_ROLES:
+        _check_widened_numel(w, k, "weight")
         widened = w.repeat_interleave(k, dim=ax).clone()
         # Verify replica matches original tensor exactly
         replica0 = widened.index_select(
@@ -397,6 +428,62 @@ class IdentityBlockResult:
         "bit_exact=False because IEEE-754 (-0.0) + (+0.0) == +0.0 flips negative-zero sign bits",
         "requires_finite_activations=True because IEEE-754 0.0 * inf == nan",
     )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.block, IdentityBlock):
+            raise DonorError(
+                f"IdentityBlockResult.block must be an IdentityBlock, "
+                f"got {type(self.block).__name__}",
+                code="donor.growth_invalid",
+            )
+        if isinstance(self.dim, bool | np.bool_) or not isinstance(self.dim, int | np.integer):
+            raise DonorError(
+                f"IdentityBlockResult.dim must be a positive int, got {self.dim!r}",
+                code="donor.growth_invalid",
+            )
+        if int(self.dim) < 1:
+            raise DonorError(
+                f"IdentityBlockResult.dim must be >= 1, got {self.dim!r}",
+                code="donor.growth_invalid",
+            )
+        if isinstance(self.hidden_dim, bool | np.bool_) or not isinstance(
+            self.hidden_dim, int | np.integer
+        ):
+            raise DonorError(
+                f"IdentityBlockResult.hidden_dim must be a positive int, got {self.hidden_dim!r}",
+                code="donor.growth_invalid",
+            )
+        if int(self.hidden_dim) < 1:
+            raise DonorError(
+                f"IdentityBlockResult.hidden_dim must be >= 1, got {self.hidden_dim!r}",
+                code="donor.growth_invalid",
+            )
+        _req_nonempty_str(self.dtype, "IdentityBlockResult.dtype")
+        if self.value_exact is not True:
+            raise DonorError(
+                f"IdentityBlockResult.value_exact must be True, got {self.value_exact!r}",
+                code="donor.growth_invalid",
+            )
+        if self.bit_exact is not False:
+            raise DonorError(
+                f"IdentityBlockResult.bit_exact must be False, got {self.bit_exact!r}",
+                code="donor.growth_invalid",
+            )
+        if self.requires_finite_activations is not True:
+            raise DonorError(
+                "IdentityBlockResult.requires_finite_activations must be True, "
+                f"got {self.requires_finite_activations!r}",
+                code="donor.growth_invalid",
+            )
+        if not isinstance(self.preconditions, tuple):
+            raise DonorError(
+                "IdentityBlockResult.preconditions must be a tuple of non-empty strings",
+                code="donor.growth_invalid",
+            )
+        for idx, item in enumerate(self.preconditions):
+            _req_nonempty_str(item, f"IdentityBlockResult.preconditions[{idx}]")
+        object.__setattr__(self, "dim", int(self.dim))
+        object.__setattr__(self, "hidden_dim", int(self.hidden_dim))
 
     def verify_on_probes(
         self, probes: torch.Tensor | Sequence[torch.Tensor]
@@ -506,6 +593,11 @@ def verify_on_probes(
                     f"probes[{idx}] must be a real floating-point tensor, got {p.dtype}",
                     code="donor.growth_invalid",
                 )
+            if p.numel() == 0:
+                raise DonorError(
+                    f"probes[{idx}] must be non-empty, got shape {tuple(p.shape)}",
+                    code="donor.growth_invalid",
+                )
             p_det = p.detach()
             if not bool(torch.isfinite(p_det).all().item()):
                 raise DonorError(
@@ -513,7 +605,27 @@ def verify_on_probes(
                     "identity residual block requires finite activations because 0.0 * inf == nan",
                     code="donor.growth_nonfinite_activation",
                 )
-            out = mod(p_det)
+            if isinstance(mod, IdentityBlock):
+                if p_det.ndim < 1 or int(p_det.shape[-1]) != mod.dim:
+                    raise DonorError(
+                        f"probes[{idx}] last dimension must equal IdentityBlock dim={mod.dim}, "
+                        f"got shape {tuple(p_det.shape)}",
+                        code="donor.growth_invalid",
+                    )
+                if p_det.dtype != mod.fc1.weight.dtype:
+                    raise DonorError(
+                        f"probes[{idx}] dtype {p_det.dtype} does not match IdentityBlock dtype "
+                        f"{mod.fc1.weight.dtype}",
+                        code="donor.growth_invalid",
+                    )
+            try:
+                out = mod(p_det)
+            except RuntimeError as exc:
+                raise DonorError(
+                    f"block(probes[{idx}]) failed for shape {tuple(p_det.shape)} and "
+                    f"dtype {p_det.dtype}: {exc}",
+                    code="donor.growth_invalid",
+                ) from exc
             if not isinstance(out, torch.Tensor):
                 raise DonorError(
                     f"block(probes[{idx}]) must return a torch.Tensor, got {type(out).__name__}",

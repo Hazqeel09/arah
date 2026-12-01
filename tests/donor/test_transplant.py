@@ -148,6 +148,16 @@ class TestTransplantPlanAndLocalEquivalence:
             )
         assert exc.value.code == "donor.transplant_nonfinite"
 
+        # Float64 difference overflow maps distinctly to donor.transplant_overflow
+        with pytest.raises(DonorError) as exc_ov:
+            check_local_equivalence(
+                lambda x: torch.tensor([1e308], dtype=torch.float64),
+                lambda x: torch.tensor([-1e308], dtype=torch.float64),
+                [torch.tensor([0.0], dtype=torch.float64)],
+                plan=plan,
+            )
+        assert exc_ov.value.code == "donor.transplant_overflow"
+
         # Empty probes rejected
         with pytest.raises(DonorError):
             check_local_equivalence(lambda x: x, lambda x: x, [], plan=plan)
@@ -217,6 +227,87 @@ class TestSurgicalCompilationLadder:
         assert res.cliff_detected is True
         assert res.cliff_detected_at_rung == "over_pruned"
         assert res.best_safe_rung == "pruned"
+
+    def test_zero_error_perfection_and_negative_metrics_and_overflow(self) -> None:
+        # (a) higher_is_better=False: base_q=1.0 -> rung_q=0.0 is perfection, NOT a cliff!
+        res_zero = evaluate_surgical_ladder(
+            [
+                SurgicalLadderRung("full", 1000, 1.0, 10.0, 4096),
+                SurgicalLadderRung("perfect", 500, 0.0, 5.0, 2048),
+            ],
+            cliff_drop_threshold=0.05,
+            min_retention_ratio=0.95,
+            higher_is_better=False,
+        )
+        assert res_zero.cliff_detected is False
+        assert res_zero.rungs[1].is_cliff is False
+        assert res_zero.rungs[1].quality_retention_ratio is None
+        assert res_zero.best_safe_rung == "perfect"
+
+        # (b) Negative metrics: higher_is_better=True (-1.0 -> -2.0 worsens; -2.0 -> -1.0 improves)
+        res_neg_worse = evaluate_surgical_ladder(
+            [
+                SurgicalLadderRung("base", 1000, -1.0, 10.0, 4096),
+                SurgicalLadderRung("worse", 500, -2.0, 5.0, 2048),
+            ],
+            cliff_drop_threshold=0.05,
+            min_retention_ratio=0.9,
+            higher_is_better=True,
+        )
+        assert res_neg_worse.rungs[0].quality_retention_ratio is None
+        assert res_neg_worse.rungs[1].quality_retention_ratio is None
+        assert res_neg_worse.rungs[1].step_quality_drop == pytest.approx(1.0)
+        assert res_neg_worse.cliff_detected is True
+        assert res_neg_worse.cliff_detected_at_rung == "worse"
+
+        res_neg_better = evaluate_surgical_ladder(
+            [
+                SurgicalLadderRung("base", 1000, -2.0, 10.0, 4096),
+                SurgicalLadderRung("better", 500, -1.0, 5.0, 2048),
+            ],
+            cliff_drop_threshold=0.05,
+            min_retention_ratio=0.9,
+            higher_is_better=True,
+        )
+        assert res_neg_better.rungs[1].quality_retention_ratio is None
+        assert res_neg_better.rungs[1].step_quality_drop == pytest.approx(-1.0)
+        assert res_neg_better.cliff_detected is False
+        assert res_neg_better.best_safe_rung == "better"
+
+        # higher_is_better=False with negative metrics (-10.0 -> -5.0 worsens by +5.0)
+        res_neg_lib = evaluate_surgical_ladder(
+            [
+                SurgicalLadderRung("base", 1000, -10.0, 10.0, 4096),
+                SurgicalLadderRung("worse", 500, -5.0, 5.0, 2048),
+            ],
+            cliff_drop_threshold=0.10,
+            min_retention_ratio=0.9,
+            higher_is_better=False,
+        )
+        assert res_neg_lib.rungs[0].quality_retention_ratio is None
+        assert res_neg_lib.rungs[1].quality_retention_ratio is None
+        assert res_neg_lib.rungs[1].step_quality_drop == pytest.approx(5.0)
+        assert res_neg_lib.cliff_detected is True
+        assert res_neg_lib.cliff_detected_at_rung == "worse"
+
+        # (c) Extreme 1e308 vs -1e308 overflow rejection (and latency speedup overflow)
+        with pytest.raises(DonorError) as exc_ov:
+            evaluate_surgical_ladder(
+                [
+                    SurgicalLadderRung("base", 1000, 1e308, 10.0, 4096),
+                    SurgicalLadderRung("extreme", 500, -1e308, 5.0, 2048),
+                ]
+            )
+        assert exc_ov.value.code == "donor.transplant_overflow"
+
+        with pytest.raises(DonorError) as exc_sp:
+            evaluate_surgical_ladder(
+                [
+                    SurgicalLadderRung("base", 1000, 1.0, 1e308, 4096),
+                    SurgicalLadderRung("fast", 500, 1.0, 1e-308, 2048),
+                ]
+            )
+        assert exc_sp.value.code == "donor.transplant_overflow"
 
     def test_rejects_empty_duplicate_or_invalid_rungs(self) -> None:
         with pytest.raises(DonorError):
@@ -369,3 +460,89 @@ class TestTeacherSignalAuditAndThreeArmAblation:
         )
         assert math.copysign(1.0, res.ground_truth_only_mean) == 1.0
         assert res.filtering_verdict == "neutral"
+
+    def test_three_arm_ablation_lower_is_better_loss_metrics(self) -> None:
+        # Loss/MSE: lower is better (soft_weighted=0.15 < gt=0.40 < unfiltered=0.50)
+        gt = [0.40] * 40
+        unfiltered = [0.50] * 40
+        soft = [0.15] * 40
+        res = evaluate_three_arm_teacher_ablation(
+            gt,
+            unfiltered,
+            soft,
+            teacher_digest=_HEX_A,
+            student_init_digest=_HEX_B,
+            data_digest=_HEX_C,
+            teacher_cache_digest=_HEX_D,
+            higher_is_better=False,
+        )
+        assert res.higher_is_better is False
+        assert res.unfiltered_beats_ground_truth is False
+        assert res.soft_weighted_beats_ground_truth is True
+        assert res.soft_weighted_beats_unfiltered is True
+        assert res.teacher_beats_ground_truth is True
+        assert res.filtering_verdict == "helped"
+        assert res.winner == "soft_weighted_teacher"
+        assert res.unfiltered_vs_gt_significant is False
+        assert res.soft_vs_gt_significant is True
+        assert res.soft_vs_unfiltered_significant is True
+        assert canonical_loads(canonical_dumps(res.to_json())) == res.to_json()
+
+        # Filtering hurt when soft loss > unfiltered loss
+        res_hurt = evaluate_three_arm_teacher_ablation(
+            0.40,
+            0.20,
+            0.30,
+            teacher_digest=_HEX_A,
+            student_init_digest=_HEX_B,
+            data_digest=_HEX_C,
+            teacher_cache_digest=_HEX_D,
+            higher_is_better=False,
+        )
+        assert res_hurt.filtering_verdict == "hurt"
+        assert res_hurt.winner == "unfiltered_teacher"
+
+        # Exact tie still prefers ground_truth_only
+        res_tie = evaluate_three_arm_teacher_ablation(
+            0.25,
+            0.25,
+            0.25,
+            teacher_digest=_HEX_A,
+            student_init_digest=_HEX_B,
+            data_digest=_HEX_C,
+            teacher_cache_digest=_HEX_D,
+            higher_is_better=False,
+        )
+        assert res_tie.filtering_verdict == "neutral"
+        assert res_tie.winner == "ground_truth_only"
+
+        # Strict bool validation on higher_is_better
+        with pytest.raises(DonorError) as exc:
+            evaluate_three_arm_teacher_ablation(
+                0.4,
+                0.3,
+                0.2,
+                teacher_digest=_HEX_A,
+                student_init_digest=_HEX_B,
+                data_digest=_HEX_C,
+                teacher_cache_digest=_HEX_D,
+                higher_is_better=0,  # type: ignore[arg-type]
+            )
+        assert exc.value.code == "donor.ablation_invalid"
+
+    def test_rejects_lone_surrogates_in_transplant_strings(self) -> None:
+        with pytest.raises(DonorError):
+            TransplantPlan(_HEX_A, "bad\ud800", "identity", _HEX_B, _HEX_C)
+        with pytest.raises(DonorError):
+            SurgicalLadderRung("rung\ud800", 100, 0.9, 1.0, 100)
+        with pytest.raises(DonorError):
+            evaluate_three_arm_teacher_ablation(
+                0.5,
+                0.6,
+                0.7,
+                teacher_digest=_HEX_A,
+                student_init_digest=_HEX_B,
+                data_digest=_HEX_C,
+                teacher_cache_digest=_HEX_D,
+                trainable_regions=("layer\ud800",),
+            )

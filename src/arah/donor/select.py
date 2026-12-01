@@ -58,6 +58,10 @@ def _canonical_zero(x: float) -> float:
 def _req_nonempty_str(value: object, name: str, *, code: str = "donor.select_invalid") -> str:
     if type(value) is not str or not value.strip():
         raise DonorError(f"{name} must be a non-empty str, got {value!r}", code=code)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DonorError(f"{name} must be valid UTF-8 (no lone surrogates)", code=code) from exc
     return value
 
 
@@ -315,7 +319,7 @@ class SelectionRecord:
     e_value: float | None = None
     alpha: float = 0.05
     missing_controls: tuple[str, ...] = ()
-    status_reason: str = ""
+    status_reason: str = "unspecified"
 
     def __post_init__(self) -> None:
         _req_hex64(self.donor_digest, "SelectionRecord.donor_digest")
@@ -325,22 +329,37 @@ class SelectionRecord:
                 "SelectionRecord.candidates must be a non-empty tuple of CandidateOutcome",
                 code="donor.select_invalid",
             )
-        if not all(isinstance(c, CandidateOutcome) for c in self.candidates):
-            raise DonorError(
-                "SelectionRecord.candidates elements must be CandidateOutcome instances",
-                code="donor.select_invalid",
-            )
+        cand_ids: set[str] = set()
+        for c in self.candidates:
+            if not isinstance(c, CandidateOutcome):
+                raise DonorError(
+                    "SelectionRecord.candidates elements must be CandidateOutcome instances",
+                    code="donor.select_invalid",
+                )
+            if c.unit_id in cand_ids:
+                raise DonorError(
+                    f"SelectionRecord.candidates contains duplicate unit_id {c.unit_id!r}",
+                    code="donor.select_invalid",
+                )
+            cand_ids.add(c.unit_id)
         if not isinstance(self.picked_ids, tuple) or len(self.picked_ids) == 0:
             raise DonorError(
                 "SelectionRecord.picked_ids must be a non-empty tuple of unit IDs",
                 code="donor.select_invalid",
             )
-        cand_ids = {c.unit_id for c in self.candidates}
-        if any(pid not in cand_ids for pid in self.picked_ids):
-            raise DonorError(
-                "SelectionRecord.picked_ids must be a subset of candidate unit_ids",
-                code="donor.select_invalid",
-            )
+        seen_picked: set[str] = set()
+        for pid in self.picked_ids:
+            if type(pid) is not str or pid not in cand_ids:
+                raise DonorError(
+                    "SelectionRecord.picked_ids must be a subset of candidate unit_ids",
+                    code="donor.select_invalid",
+                )
+            if pid in seen_picked:
+                raise DonorError(
+                    f"SelectionRecord.picked_ids contains duplicate unit_id {pid!r}",
+                    code="donor.select_invalid",
+                )
+            seen_picked.add(pid)
         picked = _req_finite_float(self.picked_outcome, "SelectionRecord.picked_outcome")
         oracle = _req_finite_float(self.oracle_outcome, "SelectionRecord.oracle_outcome")
         cap = (
@@ -381,6 +400,65 @@ class SelectionRecord:
             else _req_nonneg_float(self.e_value, "SelectionRecord.e_value")
         )
         a = _req_open_unit_float(self.alpha, "SelectionRecord.alpha")
+        if not isinstance(self.missing_controls, tuple):
+            raise DonorError(
+                "SelectionRecord.missing_controls must be a tuple of non-empty strings",
+                code="donor.select_invalid",
+            )
+        seen_missing: set[str] = set()
+        for idx, mc in enumerate(self.missing_controls):
+            mc_str = _req_nonempty_str(mc, f"SelectionRecord.missing_controls[{idx}]")
+            if mc_str in seen_missing:
+                raise DonorError(
+                    f"SelectionRecord.missing_controls contains duplicate entry {mc_str!r}",
+                    code="donor.select_invalid",
+                )
+            seen_missing.add(mc_str)
+        _req_nonempty_str(self.status_reason, "SelectionRecord.status_reason")
+
+        if self.status == "checked":
+            if self.missing_controls:
+                raise DonorError(
+                    "SelectionRecord with status='checked' cannot have missing_controls",
+                    code="donor.select_invalid",
+                )
+            if (
+                self.justified_by == "llm_reading"
+                and self.controls.blinded_permuted_outcome is None
+            ):
+                raise DonorError(
+                    "SelectionRecord with status='checked' and justified_by='llm_reading' "
+                    "requires controls.blinded_permuted_outcome",
+                    code="donor.select_invalid",
+                )
+            if self.justified_by == "sae" and self.controls.sae_random_init_outcome is None:
+                raise DonorError(
+                    "SelectionRecord with status='checked' and justified_by='sae' "
+                    "requires controls.sae_random_init_outcome",
+                    code="donor.select_invalid",
+                )
+            control_values = [
+                self.controls.random_matched_outcome,
+                self.controls.magnitude_only_outcome,
+                self.controls.calibration_swap_outcome,
+            ]
+            if self.controls.blinded_permuted_outcome is not None:
+                control_values.append(self.controls.blinded_permuted_outcome)
+            if self.controls.sae_random_init_outcome is not None:
+                control_values.append(self.controls.sae_random_init_outcome)
+            if not all(picked > cv for cv in control_values):
+                raise DonorError(
+                    "SelectionRecord with status='checked' requires picked_outcome to strictly "
+                    "beat all mandatory controls",
+                    code="donor.select_invalid",
+                )
+            if ev is None or Fraction(ev) * Fraction(a) < 1:
+                raise DonorError(
+                    "SelectionRecord with status='checked' requires a passing e_value "
+                    "(e_value * alpha >= 1)",
+                    code="donor.select_invalid",
+                )
+
         object.__setattr__(self, "picked_outcome", picked)
         object.__setattr__(self, "oracle_outcome", oracle)
         object.__setattr__(self, "capture_fraction", cap)
@@ -571,7 +649,7 @@ def select_donor_units(
         resolved_e = (
             eproc.max_e_value if math.isfinite(eproc.max_e_value) else math.ldexp(1.0, 1023)
         )
-        e_passes = eproc.rejected
+        e_passes = eproc.rejected and (Fraction(resolved_e) * Fraction(a) >= 1)
     elif e_value is not None:
         resolved_e = _req_nonneg_float(e_value, "e_value")
         # Exact threshold comparison: e >= 1 / alpha <=> e * alpha >= 1 (Fraction exact)

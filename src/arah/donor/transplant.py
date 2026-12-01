@@ -67,6 +67,10 @@ def _canonical_zero(x: float) -> float:
 def _req_nonempty_str(value: object, name: str, *, code: str = "donor.transplant_invalid") -> str:
     if type(value) is not str or not value.strip():
         raise DonorError(f"{name} must be a non-empty str, got {value!r}", code=code)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DonorError(f"{name} must be valid UTF-8 (no lone surrogates)", code=code) from exc
     return value
 
 
@@ -271,6 +275,7 @@ class LocalEquivalenceResult:
                 f"got {self.claim_kind!r}",
                 code="donor.transplant_invalid",
             )
+        _req_nonempty_str(self.scope_note, "LocalEquivalenceResult.scope_note")
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -375,7 +380,12 @@ def check_local_equivalence(
             try:
                 norms = exact_diff_norms(y_d, y_t)
             except CompressionError as exc:
-                raise DonorError(str(exc), code="donor.transplant_nonfinite") from exc
+                err_code = (
+                    "donor.transplant_overflow"
+                    if exc.code == "compress.overflow"
+                    else "donor.transplant_nonfinite"
+                )
+                raise DonorError(str(exc), code=err_code) from exc
 
             probe_max_abs = _canonical_zero(norms.max_abs.round_up())
             if probe_max_abs > max_abs:
@@ -599,6 +609,17 @@ def evaluate_surgical_ladder(
             code="donor.ladder_invalid",
         )
 
+    def _safe_ratio(num: int | float, den: int | float, label: str) -> float:
+        try:
+            ratio = num / den
+        except OverflowError as exc:
+            raise DonorError(
+                f"{label} overflowed float64", code="donor.transplant_overflow"
+            ) from exc
+        if not math.isfinite(ratio):
+            raise DonorError(f"{label} overflowed float64", code="donor.transplant_overflow")
+        return _canonical_zero(ratio)
+
     base_q = base.quality_metric
     base_scale = abs(base_q)
     reports: list[SurgicalLadderRungReport] = []
@@ -609,39 +630,56 @@ def evaluate_surgical_ladder(
         if idx > 0 and r.retained_params > rung_list[idx - 1].retained_params:
             monotone = False
 
-        param_ratio = _canonical_zero(r.retained_params / base.retained_params)
+        param_ratio = _safe_ratio(r.retained_params, base.retained_params, "param_retention_ratio")
 
         if higher_is_better:
             q_ret: float | None = (
-                _canonical_zero(r.quality_metric / base_q) if base_q != 0.0 else None
+                _safe_ratio(r.quality_metric, base_q, "quality_retention_ratio")
+                if base_q > 0.0
+                else None
             )
-            step_drop = (
-                0.0
-                if idx == 0
-                else _canonical_zero(rung_list[idx - 1].quality_metric - r.quality_metric)
+            raw_step_drop = (
+                0.0 if idx == 0 else rung_list[idx - 1].quality_metric - r.quality_metric
             )
-            cum_drop = _canonical_zero(base_q - r.quality_metric)
+            raw_cum_drop = base_q - r.quality_metric
         else:
             q_ret = (
-                _canonical_zero(base_q / r.quality_metric)
-                if r.quality_metric != 0.0
-                else (1.0 if base_q == 0.0 else 0.0)
+                _safe_ratio(base_q, r.quality_metric, "quality_retention_ratio")
+                if (base_q > 0.0 and r.quality_metric > 0.0)
+                else None
             )
-            step_drop = (
-                0.0
-                if idx == 0
-                else _canonical_zero(r.quality_metric - rung_list[idx - 1].quality_metric)
+            raw_step_drop = (
+                0.0 if idx == 0 else r.quality_metric - rung_list[idx - 1].quality_metric
             )
-            cum_drop = _canonical_zero(r.quality_metric - base_q)
+            raw_cum_drop = r.quality_metric - base_q
 
-        rel_step_drop = _canonical_zero(step_drop / base_scale) if base_scale > 0.0 else step_drop
+        if not math.isfinite(raw_step_drop):
+            raise DonorError(
+                f"step_quality_drop overflowed float64 at rung {r.name!r}",
+                code="donor.transplant_overflow",
+            )
+        if not math.isfinite(raw_cum_drop):
+            raise DonorError(
+                f"cumulative_quality_drop overflowed float64 at rung {r.name!r}",
+                code="donor.transplant_overflow",
+            )
+        step_drop = _canonical_zero(raw_step_drop)
+        cum_drop = _canonical_zero(raw_cum_drop)
+
+        rel_step_drop = (
+            _safe_ratio(step_drop, base_scale, "relative_step_drop")
+            if base_scale > 0.0
+            else step_drop
+        )
         speedup = (
-            _canonical_zero(base.latency_ms / r.latency_ms)
+            _safe_ratio(base.latency_ms, r.latency_ms, "speedup_vs_baseline")
             if (r.latency_ms > 0.0 and base.latency_ms > 0.0)
             else None
         )
         vram_ratio = (
-            _canonical_zero(r.vram_bytes / base.vram_bytes) if base.vram_bytes > 0 else None
+            _safe_ratio(r.vram_bytes, base.vram_bytes, "vram_retention_ratio")
+            if base.vram_bytes > 0
+            else None
         )
 
         is_cliff = False
@@ -842,6 +880,7 @@ class ThreeArmTeacherAblationResult:
     trainable_regions: tuple[str, ...] = ()
     seed: int = 0
     alpha: float = 0.05
+    higher_is_better: bool = True
 
     def __post_init__(self) -> None:
         if self.pathway != "trained":
@@ -850,6 +889,11 @@ class ThreeArmTeacherAblationResult:
                 f"got {self.pathway!r}; a distilled model can NEVER be presented as written",
                 code="donor.distill_not_written",
             )
+        if type(self.higher_is_better) is not bool:
+            raise DonorError(
+                f"higher_is_better must be a bool, got {type(self.higher_is_better).__name__}",
+                code="donor.ablation_invalid",
+            )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -857,6 +901,7 @@ class ThreeArmTeacherAblationResult:
             "data_digest": self.data_digest,
             "filtering_verdict": self.filtering_verdict,
             "ground_truth_only_mean": self.ground_truth_only_mean,
+            "higher_is_better": self.higher_is_better,
             "n_items": self.n_items,
             "pathway": self.pathway,
             "seed": self.seed,
@@ -934,17 +979,25 @@ def evaluate_three_arm_teacher_ablation(
     high: float = 1.0,
     teacher_audit: TeacherSignalAudit | None = None,
     pathway: Literal["trained"] = "trained",
+    higher_is_better: bool = True,
 ) -> ThreeArmTeacherAblationResult:
     """Enforce the mandatory 3-arm teacher ablation (``ground_truth_only``,
     ``unfiltered_teacher``, ``soft_weighted_teacher``) on ``pathway='trained'`` (INH.12).
 
     Refuses ``pathway != 'trained'`` with ``DonorError(code='donor.distill_not_written')``.
+    When ``higher_is_better=False`` (e.g., loss/MSE metrics), paired-difference signs and
+    winner/verdict comparisons are inverted so lower values are better.
     """
     if pathway != "trained":
         raise DonorError(
             f"teacher distillation ablation must use pathway='trained', got {pathway!r}; "
             "a distilled model can NEVER be presented as written",
             code="donor.distill_not_written",
+        )
+    if type(higher_is_better) is not bool:
+        raise DonorError(
+            f"higher_is_better must be a bool, got {type(higher_is_better).__name__}",
+            code="donor.ablation_invalid",
         )
     t_dig = _req_hex64(teacher_digest, "teacher_digest", code="donor.ablation_invalid")
     s_dig = _req_hex64(student_init_digest, "student_init_digest", code="donor.ablation_invalid")
@@ -1017,22 +1070,31 @@ def evaluate_three_arm_teacher_ablation(
             return out
 
         try:
+            if higher_is_better:
+                un_vs_gt_deltas = _paired(un_vals, gt_vals, "unfiltered - ground_truth")
+                sw_vs_gt_deltas = _paired(sw_vals, gt_vals, "soft_weighted - ground_truth")
+                sw_vs_un_deltas = _paired(sw_vals, un_vals, "soft_weighted - unfiltered")
+            else:
+                un_vs_gt_deltas = _paired(gt_vals, un_vals, "ground_truth - unfiltered")
+                sw_vs_gt_deltas = _paired(gt_vals, sw_vals, "ground_truth - soft_weighted")
+                sw_vs_un_deltas = _paired(un_vals, sw_vals, "unfiltered - soft_weighted")
+
             un_vs_gt_ep = grapa_eprocess(
-                _paired(un_vals, gt_vals, "unfiltered - ground_truth"),
+                un_vs_gt_deltas,
                 alpha=a,
                 mu0=0.0,
                 low=lo,
                 high=hi,
             )
             sw_vs_gt_ep = grapa_eprocess(
-                _paired(sw_vals, gt_vals, "soft_weighted - ground_truth"),
+                sw_vs_gt_deltas,
                 alpha=a,
                 mu0=0.0,
                 low=lo,
                 high=hi,
             )
             sw_vs_un_ep = grapa_eprocess(
-                _paired(sw_vals, un_vals, "soft_weighted - unfiltered"),
+                sw_vs_un_deltas,
                 alpha=a,
                 mu0=0.0,
                 low=lo,
@@ -1048,14 +1110,21 @@ def evaluate_three_arm_teacher_ablation(
         sw_vs_gt_sig = sw_vs_gt_ep.rejected
         sw_vs_un_sig = sw_vs_un_ep.rejected
 
-    un_beats_gt = un_mean > gt_mean
-    sw_beats_gt = sw_mean > gt_mean
-    sw_beats_un = sw_mean > un_mean
+    if higher_is_better:
+        un_beats_gt = un_mean > gt_mean
+        sw_beats_gt = sw_mean > gt_mean
+        sw_beats_un = sw_mean > un_mean
+        sw_worse_than_un = sw_mean < un_mean
+    else:
+        un_beats_gt = un_mean < gt_mean
+        sw_beats_gt = sw_mean < gt_mean
+        sw_beats_un = sw_mean < un_mean
+        sw_worse_than_un = sw_mean > un_mean
     teacher_beats_gt = un_beats_gt or sw_beats_gt
 
-    if sw_mean > un_mean:
+    if sw_beats_un:
         filtering_verdict: Literal["helped", "hurt", "neutral"] = "helped"
-    elif sw_mean < un_mean:
+    elif sw_worse_than_un:
         filtering_verdict = "hurt"
     else:
         filtering_verdict = "neutral"
@@ -1066,9 +1135,9 @@ def evaluate_three_arm_teacher_ablation(
             float, int, Literal["ground_truth_only", "unfiltered_teacher", "soft_weighted_teacher"]
         ]
     ] = [
-        (gt_mean, 2, "ground_truth_only"),
-        (un_mean, 1, "unfiltered_teacher"),
-        (sw_mean, 0, "soft_weighted_teacher"),
+        (gt_mean if higher_is_better else -gt_mean, 2, "ground_truth_only"),
+        (un_mean if higher_is_better else -un_mean, 1, "unfiltered_teacher"),
+        (sw_mean if higher_is_better else -sw_mean, 0, "soft_weighted_teacher"),
     ]
     winner = max(arms, key=lambda item: (item[0], item[1]))[2]
 
@@ -1098,4 +1167,5 @@ def evaluate_three_arm_teacher_ablation(
         trainable_regions=regions,
         seed=sd,
         alpha=a,
+        higher_is_better=higher_is_better,
     )

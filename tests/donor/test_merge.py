@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import tempfile
 
 import pytest
 import torch
@@ -82,6 +83,36 @@ class TestKroghVedelsbyCheck:
                 krogh_vedelsby_check([[1.0], [1.0]], [bad], [0.5, 0.5])  # type: ignore[list-item]
             with pytest.raises(DonorError):
                 krogh_vedelsby_check([[1.0], [1.0]], [1.0], [bad, 0.5])  # type: ignore[list-item]
+
+    def test_extreme_1e154_and_subnormal_inputs_avoid_overflow_error(self) -> None:
+        res = krogh_vedelsby_check(
+            [[1e154, 1e154, 1e154], [0.0, 0.0, 0.0]],
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5],
+        )
+        assert res.identity_verified is True
+        assert math.isfinite(res.ensemble_error)
+        assert math.isfinite(res.weighted_parent_error)
+        assert math.isfinite(res.ensemble_ambiguity)
+        assert res.ensemble_error == pytest.approx(2.5e307, rel=1e-12)
+        assert res.parent_errors[0] == pytest.approx(1e308, rel=1e-12)
+        assert res.parent_errors[1] == 0.0
+
+        tiny = math.ldexp(1.0, -512)
+        res_sub = krogh_vedelsby_check(
+            [[tiny, -tiny, tiny], [-tiny, tiny, -tiny]],
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5],
+        )
+        assert res_sub.identity_verified is True
+        assert math.isfinite(res_sub.ensemble_error)
+        assert res_sub.ensemble_error == 0.0
+        assert res_sub.can_beat_best_parent is True
+
+        # Truly overflowing MSE raises DonorError (never raw OverflowError)
+        with pytest.raises(DonorError) as exc:
+            krogh_vedelsby_check([[1.5e154, 1.5e154], [0.0, 0.0]], [0.0, 0.0], [0.5, 0.5])
+        assert exc.value.code == "donor.merge_invalid"
 
 
 class TestMergeParentWeights:
@@ -238,6 +269,119 @@ class TestCertifyStandaloneSubprocess:
         assert res.passed is False
         assert res.error is not None
         assert "meta_path" in res.error
+
+    def test_detects_pop_import_reinsert_and_sys_modules_leak(self) -> None:
+        # Popping blocker, importing blocked package, and re-inserting blocker MUST fail!
+        code_reinsert = (
+            "import sys\n"
+            "b = sys.meta_path.pop(0)\n"
+            "import statistics\n"
+            "sys.meta_path.insert(0, b)\n"
+            "print(statistics.mean([1, 2]))\n"
+        )
+        res = certify_standalone_subprocess(
+            code_reinsert,
+            blocked_packages=("statistics",),
+            timeout_s=15.0,
+        )
+        assert res.passed is False
+        assert "statistics" in res.attempted_blocked_imports
+        assert res.error is not None
+
+        # Bypassing list subclass methods via list.pop/list.insert is caught by sys.modules scan
+        code_raw_list = (
+            "import sys\n"
+            "b = list.pop(sys.meta_path, 0)\n"
+            "import statistics\n"
+            "list.insert(sys.meta_path, 0, b)\n"
+        )
+        res_raw = certify_standalone_subprocess(
+            code_raw_list,
+            blocked_packages=("statistics",),
+            timeout_s=15.0,
+        )
+        assert res_raw.passed is False
+        assert "statistics" in res_raw.attempted_blocked_imports
+        assert res_raw.error is not None
+
+        # Replacing sys.meta_path with a copy is also detected
+        code_replace = "import sys\nsys.meta_path = list(sys.meta_path)\n"
+        res_rep = certify_standalone_subprocess(
+            code_replace,
+            blocked_packages=("statistics",),
+            timeout_s=15.0,
+        )
+        assert res_rep.passed is False
+        assert res_rep.error is not None
+        assert "meta_path" in res_rep.error
+
+    def test_argparse_and_sanitized_sys_argv(self) -> None:
+        code = (
+            "import argparse, sys\n"
+            "assert sys.argv == ['<standalone_cert>'], f'unexpected argv: {sys.argv!r}'\n"
+            "assert all('arah_standalone_' not in a and 'config.json' not in a "
+            "and 'report.json' not in a for a in sys.argv)\n"
+            "assert '_nonce' not in globals() and '_cfg_path' not in globals()\n"
+            "ns = argparse.ArgumentParser().parse_args()\n"
+            "print('argparse-ok', ns)\n"
+        )
+        res = certify_standalone_subprocess(
+            code,
+            blocked_packages=("esm", "boltz", "transformers"),
+            timeout_s=15.0,
+        )
+        assert res.passed is True, res.error
+        assert res.attempted_blocked_imports == ()
+
+    def test_forged_report_without_or_wrong_nonce_fails(
+        self, tmp_path: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TMPDIR", str(tmp_path))
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        forge_no_nonce = (
+            "import glob, json, os, tempfile\n"
+            "for d in glob.glob(os.path.join(tempfile.gettempdir(), 'arah_standalone_*')):\n"
+            "    with open(os.path.join(d, 'report.json'), 'w', encoding='utf-8') as fh:\n"
+            "        json.dump({'passed': True, 'attempted': [], 'error': None}, fh)\n"
+            "os._exit(0)\n"
+        )
+        res_no_nonce = certify_standalone_subprocess(
+            forge_no_nonce,
+            blocked_packages=("transformers",),
+            timeout_s=15.0,
+        )
+        assert res_no_nonce.passed is False
+        assert res_no_nonce.error is not None
+        assert "nonce" in res_no_nonce.error.lower()
+
+        forge_bad_nonce = (
+            "import glob, json, os, tempfile\n"
+            "payload = {'nonce': '0' * 64, 'passed': True, 'attempted': [], 'error': None}\n"
+            "for d in glob.glob(os.path.join(tempfile.gettempdir(), 'arah_standalone_*')):\n"
+            "    with open(os.path.join(d, 'report.json'), 'w', encoding='utf-8') as fh:\n"
+            "        json.dump(payload, fh)\n"
+            "os._exit(0)\n"
+        )
+        res_bad_nonce = certify_standalone_subprocess(
+            forge_bad_nonce,
+            blocked_packages=("transformers",),
+            timeout_s=15.0,
+        )
+        assert res_bad_nonce.passed is False
+        assert res_bad_nonce.error is not None
+        assert "nonce" in res_bad_nonce.error.lower()
+
+    def test_rejects_lone_surrogate_strings(self) -> None:
+        with pytest.raises(DonorError):
+            certify_standalone_subprocess("print('\ud800')", blocked_packages=("esm",))
+        with pytest.raises(DonorError):
+            ParameterAccounting(10, 0, 0, unaccounted_params=("bad\ud800",))
+        with pytest.raises(DonorError):
+            merge_parent_weights(
+                [{"\ud800": torch.ones(2)}, {"\ud800": torch.ones(2)}],
+                [0.5, 0.5],
+                parent_digests=(_HEX_A, _HEX_B),
+            )
 
     def test_handles_timeout_cleanly(self) -> None:
         code = "import time\ntime.sleep(5)\n"
