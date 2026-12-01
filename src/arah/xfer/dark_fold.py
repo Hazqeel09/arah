@@ -46,7 +46,6 @@ from arah.xfer.geometry import (
     _pow2_scale,
     _safe_fro_norm_log,
     _safe_matmul,
-    _safe_scale,
     _to_f64_array,
 )
 from arah.xfer.procrustes import ProcrustesMap
@@ -74,8 +73,26 @@ _NULL_SPACE_EPS = 1e-12
 # --------------------------------------------------------------------------- Helpers
 
 
+def _check_extended_float_overflow(values: object, name: str) -> None:
+    """Reject extended-precision floats (e.g. ``np.longdouble``) that overflow float64 cleanly."""
+    if (
+        isinstance(values, np.ndarray)
+        and values.dtype.kind == "f"
+        and values.dtype.itemsize > 8
+        and values.size > 0
+    ):
+        if not bool(np.all(np.isfinite(values))):
+            raise XferError(
+                f"{name} contains non-finite values (NaN or Inf)",
+                code="xfer.nonfinite",
+            )
+        if bool(np.any(np.abs(values) > np.longdouble(sys.float_info.max))):
+            raise XferError(f"{name} overflows float64", code="xfer.overflow")
+
+
 def _to_1d_f64(values: object, name: str) -> NDArray[np.float64]:
     """Validate and copy a 1-D non-empty finite real vector (rejecting bool/complex)."""
+    _check_extended_float_overflow(values, name)
     arr = _to_f64_array(values, name)
     if arr.ndim != 1 or arr.shape[0] < 1:
         raise XferError(
@@ -83,6 +100,25 @@ def _to_1d_f64(values: object, name: str) -> NDArray[np.float64]:
             code="xfer.invalid",
         )
     return arr
+
+
+def _to_2d_f64(
+    values: object,
+    name: str,
+    *,
+    min_rows: int = 1,
+    min_cols: int = 1,
+    allow_zero_cols: bool = False,
+) -> NDArray[np.float64]:
+    """Validate and copy a 2-D finite real matrix with clean extended-precision overflow checks."""
+    _check_extended_float_overflow(values, name)
+    return _as_2d_matrix(
+        values,
+        name,
+        min_rows=min_rows,
+        min_cols=min_cols,
+        allow_zero_cols=allow_zero_cols,
+    )
 
 
 def _parse_binary_labels(labels: object, name: str = "labels") -> NDArray[np.int8]:
@@ -304,16 +340,116 @@ def _safe_scalar_sub(a: float, b: float, what: str) -> float:
     return _canonical_zero(val)
 
 
+def _checked_matmul(
+    a: NDArray[np.float64],
+    b: NDArray[np.float64],
+    what: str,
+) -> NDArray[np.float64]:
+    """Run ``_safe_matmul`` under ``np.errstate(over='ignore')`` and assert finite output."""
+    with np.errstate(over="ignore", under="ignore"):
+        try:
+            out = _safe_matmul(a, b)
+        except OverflowError:
+            raise XferError(f"{what} overflowed float64", code="xfer.overflow") from None
+    if not bool(np.all(np.isfinite(out))):
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    return np.ascontiguousarray(np.where(out == 0.0, 0.0, out), dtype=np.float64)
+
+
+def _scaled_gamma_wt_u(
+    w_f64: NDArray[np.float64],
+    u_hat: NDArray[np.float64],
+    gamma_f: float,
+) -> NDArray[np.float64]:
+    """Compute ``gamma * (W^T @ u_hat)`` via joint binary-exponent scaling.
+
+    Avoids premature subnormal ``gamma`` underflow (e.g. ``gamma=5e-324`` with ``W ~ 1e200``)
+    and intermediate ``W^T @ u_hat`` overflow before multiplying by ``gamma``.
+    """
+    d_in = int(w_f64.shape[1])
+    if gamma_f == 0.0:
+        return np.zeros(d_in, dtype=np.float64)
+
+    nz_rows = u_hat != 0.0
+    w_active = w_f64[nz_rows]
+    u_active = u_hat[nz_rows]
+    w_max = float(np.max(np.abs(w_active)))
+    if w_max == 0.0:
+        return np.zeros(d_in, dtype=np.float64)
+
+    abs_g = abs(gamma_f)
+    if 1e-100 <= w_max <= 1e100 and 1e-100 <= abs_g <= 1e100:
+        with np.errstate(over="ignore", under="ignore"):
+            v_eff = (w_active.T @ u_active.reshape(-1, 1)).reshape(d_in) * gamma_f
+        if not bool(np.all(np.isfinite(v_eff))):
+            raise XferError("folded weight projection overflowed float64", code="xfer.overflow")
+        return np.ascontiguousarray(np.where(v_eff == 0.0, 0.0, v_eff), dtype=np.float64)
+
+    col_max = np.max(np.abs(w_active), axis=0)
+    nz_cols = col_max > 0.0
+    if not bool(np.any(nz_cols)):
+        return np.zeros(d_in, dtype=np.float64)
+
+    _, ew_arr = np.frexp(col_max[nz_cols])
+    neg_ew = -ew_arr
+    e1 = neg_ew // 2
+    e2 = neg_ew - e1
+    w_nz = w_active[:, nz_cols]
+    w_u = np.ldexp(np.ldexp(w_nz, e1[None, :]), e2[None, :])
+
+    v_u = (w_u.T @ u_active.reshape(-1, 1)).reshape(-1)
+    v_eff = np.zeros(d_in, dtype=np.float64)
+
+    nz_v = v_u != 0.0
+    if not bool(np.any(nz_v)):
+        return v_eff
+
+    v_u_nz = v_u[nz_v]
+    ew_nz = ew_arr[nz_v]
+    v_norm, ev_arr = np.frexp(v_u_nz)
+    g_mant, eg = math.frexp(gamma_f)
+
+    v_mant = v_norm * g_mant
+    v_unit, em_arr = np.frexp(v_mant)
+    total_exp = ew_nz + ev_arr + eg + em_arr
+
+    if bool(np.any(total_exp > 1024)):
+        raise XferError("folded weight projection overflowed float64", code="xfer.overflow")
+
+    keep = total_exp >= -1075
+    vals = np.zeros(v_u_nz.shape, dtype=np.float64)
+    if bool(np.any(keep)):
+        exp_k = total_exp[keep]
+        h1 = exp_k // 2
+        h2 = exp_k - h1
+        with np.errstate(over="ignore", under="ignore"):
+            scaled_k = np.ldexp(np.ldexp(v_unit[keep], h1), h2)
+        if not bool(np.all(np.isfinite(scaled_k))):
+            raise XferError("folded weight projection overflowed float64", code="xfer.overflow")
+        vals[keep] = scaled_k
+
+    nz_col_indices = np.flatnonzero(nz_cols)
+    v_eff[nz_col_indices[nz_v]] = vals
+    return np.ascontiguousarray(np.where(v_eff == 0.0, 0.0, v_eff), dtype=np.float64)
+
+
 def _safe_scalar_mul(a: float, b: float, what: str) -> float:
     if a == 0.0 or b == 0.0:
         return 0.0
-    log_prod = math.log(abs(a)) + math.log(abs(b))
-    if log_prod > _LOG_MAX_F64:
+    if 1e-150 <= abs(a) <= 1e150 and 1e-150 <= abs(b) <= 1e150:
+        return _canonical_zero(a * b)
+    ma, ea = math.frexp(a)
+    mb, eb = math.frexp(b)
+    m = ma * mb
+    mm, em = math.frexp(m)
+    exp = ea + eb + em
+    if exp > 1024:
         raise XferError(f"{what} overflowed float64", code="xfer.overflow")
-    if log_prod < -745.0:
+    if exp < -1075:
         return 0.0
-    sgn = 1.0 if (a > 0.0) == (b > 0.0) else -1.0
-    val = math.copysign(math.exp(log_prod), sgn)
+    h1 = exp // 2
+    h2 = exp - h1
+    val = math.ldexp(math.ldexp(mm, h1), h2)
     if not math.isfinite(val):
         raise XferError(f"{what} overflowed float64", code="xfer.overflow")
     return _canonical_zero(val)
@@ -322,8 +458,10 @@ def _safe_scalar_mul(a: float, b: float, what: str) -> float:
 def _canonicalize_nested_floats(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_canonicalize_nested_floats(x) for x in obj]
-    if isinstance(obj, float):
-        return _canonical_zero(obj)
+    if isinstance(obj, float | np.floating):
+        return _canonical_zero(float(obj))
+    if isinstance(obj, np.integer):
+        return int(obj)
     return obj
 
 
@@ -334,6 +472,8 @@ def _array_or_tensor_to_json(val: Any) -> Any:
     if torch_mod is not None and isinstance(val, torch_mod.Tensor):
         return _canonicalize_nested_floats(val.detach().cpu().tolist())
     if isinstance(val, np.ndarray):
+        if val.dtype.kind == "f":
+            return _canonicalize_nested_floats(val.astype(np.float64).tolist())
         return _canonicalize_nested_floats(val.tolist())
     return _canonicalize_nested_floats(val)
 
@@ -495,11 +635,12 @@ def diagnose_readout_vs_reasoning(
     inf_lift = None if inf_auc is None else _canonical_zero(inf_auc - out_auc)
 
     native_recovers = (nat_auc >= probe_t) and (nat_lift >= min_lift)
-    xfer_aligned: bool | None = (
-        None
-        if xfer_auc is None or xfer_lift is None
-        else bool((xfer_auc >= probe_t) and (xfer_lift >= min_lift))
-    )
+    if xfer_auc is None or xfer_lift is None:
+        xfer_aligned: bool | None = None
+    elif out_auc >= solved_t:
+        xfer_aligned = bool(xfer_auc >= probe_t)
+    else:
+        xfer_aligned = bool((xfer_auc >= probe_t) and (xfer_lift >= min_lift))
     inf_recovers = (
         False
         if inf_auc is None or inf_lift is None
@@ -543,6 +684,19 @@ def diagnose_readout_vs_reasoning(
                     "fold_native_probe: signal is linearly represented internally; apply "
                     "fold_self_gated_amplification"
                 )
+    elif xfer_aligned is True:
+        verdict = ReadoutVerdict.READOUT_FAILURE_RECOVERABLE
+        if inf_recovers:
+            action = (
+                "try_inference_or_prompt_fix_first: inference-only intervention recovers "
+                "output AUROC before editing weights; otherwise fold transferred probe direction"
+            )
+        else:
+            action = (
+                "fold_transferred_probe: transferred probe recovers signal linearly despite "
+                "weak native probe; apply fold_self_gated_amplification with the transferred "
+                "probe direction"
+            )
     else:
         verdict = ReadoutVerdict.REASONING_ABSENCE
         if inf_recovers:
@@ -660,10 +814,11 @@ def transfer_linear_probe(
         )
     source_norm = _log_norm_to_float(src_u, src_log, "source_direction norm")
 
-    raw_b = _safe_matmul(w_a.reshape(1, -1), procrustes_map.matrix_m).reshape(
-        procrustes_map.target_dim
-    )
-    raw_b = np.ascontiguousarray(np.where(raw_b == 0.0, 0.0, raw_b), dtype=np.float64)
+    raw_b = _checked_matmul(
+        w_a.reshape(1, -1),
+        procrustes_map.matrix_m,
+        "transferred probe direction",
+    ).reshape(procrustes_map.target_dim)
 
     tgt_u, tgt_log = _safe_fro_norm_log(raw_b)
     if tgt_u == 0.0:
@@ -879,7 +1034,7 @@ def fold_self_gated_amplification(
     w_torch_device = weight.device if w_is_torch else None
     w_np_dtype = weight.dtype if isinstance(weight, np.ndarray) else np.dtype(np.float64)
 
-    w_f64 = _as_2d_matrix(weight, "weight", min_rows=1, min_cols=1)
+    w_f64 = _to_2d_f64(weight, "weight", min_rows=1, min_cols=1)
     d_out, d_in = int(w_f64.shape[0]), int(w_f64.shape[1])
 
     u_raw = _to_1d_f64(direction_u, "direction_u")
@@ -907,13 +1062,16 @@ def fold_self_gated_amplification(
                 code="xfer.shape_mismatch",
             )
 
-    # Exact rank-1 unconstrained fold: delta_W = (gamma * u) @ (W^T @ u)^T
-    v_raw = _safe_matmul(w_f64.T, u_hat.reshape(-1, 1)).reshape(d_in)
-    v_raw = np.where(v_raw == 0.0, 0.0, v_raw)
-    u_scaled = _safe_scale(u_hat, gamma_f)
-    u_scaled = np.where(u_scaled == 0.0, 0.0, u_scaled)
-    delta_w_ideal = _safe_matmul(u_scaled.reshape(-1, 1), v_raw.reshape(1, -1))
-    delta_w_ideal = np.where(delta_w_ideal == 0.0, 0.0, delta_w_ideal)
+    # Exact rank-1 unconstrained fold: delta_W = outer(u_hat, gamma * (W^T @ u_hat))
+    v_eff = _scaled_gamma_wt_u(w_f64, u_hat, gamma_f)
+    with np.errstate(over="ignore", under="ignore"):
+        delta_w_ideal = u_hat[:, None] * v_eff[None, :]
+    if not bool(np.all(np.isfinite(delta_w_ideal))):
+        raise XferError("folded weight delta overflowed float64", code="xfer.overflow")
+    delta_w_ideal = np.ascontiguousarray(
+        np.where(delta_w_ideal == 0.0, 0.0, delta_w_ideal),
+        dtype=np.float64,
+    )
 
     used_ns = False
     used_exact_ns: bool | None = None
@@ -926,7 +1084,7 @@ def fold_self_gated_amplification(
     if preserve_keys is not None:
         from arah.fb.solvers import null_space_fit
 
-        k_pres = _as_2d_matrix(preserve_keys, "preserve_keys", min_rows=1, allow_zero_cols=True)
+        k_pres = _to_2d_f64(preserve_keys, "preserve_keys", min_rows=1, allow_zero_cols=True)
         if int(k_pres.shape[0]) != d_in:
             raise XferError(
                 f"preserve_keys rows ({k_pres.shape[0]}) must match weight cols d_in ({d_in})",
@@ -967,27 +1125,30 @@ def fold_self_gated_amplification(
         pres_drift_fro = ns_res.preserve_drift_fro
         pres_drift_max = ns_res.preserve_drift_max
 
-        # Every column of delta_w_f64 lies strictly along u_hat -> extract exact rank-1 factor v.
-        row_vec = _safe_matmul(u_hat.reshape(1, -1), delta_w_f64).reshape(d_in)
-        row_vec = np.where(row_vec == 0.0, 0.0, row_vec)
+        # Every column of delta_w_f64 lies along u_hat -> delta_w_f64 = outer(u_hat, row_vec).
+        row_vec = _checked_matmul(
+            u_hat.reshape(1, -1),
+            delta_w_f64,
+            "null-space rank-1 factor",
+        ).reshape(d_in)
         if gamma_f == 0.0:
             op_u = np.zeros(d_out, dtype=np.float64)
             op_v = np.zeros(d_in, dtype=np.float64)
-        elif abs(gamma_f) >= 1e-300:
-            op_u = u_scaled
-            op_v = _safe_scale(row_vec, 1.0 / gamma_f)
-            op_v = np.where(op_v == 0.0, 0.0, op_v)
         else:
             op_u = u_hat
             op_v = row_vec
     else:
         delta_w_f64 = delta_w_ideal
-        op_u = u_scaled
-        op_v = v_raw
+        if gamma_f == 0.0:
+            op_u = np.zeros(d_out, dtype=np.float64)
+            op_v = np.zeros(d_in, dtype=np.float64)
+        else:
+            op_u = u_hat
+            op_v = v_eff
 
     w_new_f64 = _safe_add(w_f64, delta_w_f64, "folded weight")
 
-    # Rebuildable Rank1UpdateOp(param_name, u=gamma*u, v=v_eff)
+    # Rebuildable Rank1UpdateOp(param_name, u=op_u, v=op_v, alpha=1.0)
     try:
         rank1_op = Rank1UpdateOp(
             param_name=p_name,
@@ -1003,14 +1164,24 @@ def fold_self_gated_amplification(
     delta_bias_out: Any | None = None
     if b_f64 is not None or tau_f != 0.0:
         if b_f64 is not None:
-            ut_b_mat = _safe_matmul(u_hat.reshape(1, -1), b_f64.reshape(-1, 1))
+            ut_b_mat = _checked_matmul(
+                u_hat.reshape(1, -1),
+                b_f64.reshape(-1, 1),
+                "bias projection u^T b",
+            )
             ut_b = _canonical_zero(float(ut_b_mat[0, 0]))
         else:
             ut_b = 0.0
         inner = _safe_scalar_sub(ut_b, tau_f, "bias projection (u^T b - tau)")
         bias_coeff = _safe_scalar_mul(gamma_f, inner, "bias fold scale gamma * (u^T b - tau)")
-        delta_b_f64 = _safe_scale(u_hat, bias_coeff)
-        delta_b_f64 = np.where(delta_b_f64 == 0.0, 0.0, delta_b_f64)
+        with np.errstate(over="ignore", under="ignore"):
+            delta_b_f64 = u_hat * bias_coeff
+        if not bool(np.all(np.isfinite(delta_b_f64))):
+            raise XferError("delta bias overflowed float64", code="xfer.overflow")
+        delta_b_f64 = np.ascontiguousarray(
+            np.where(delta_b_f64 == 0.0, 0.0, delta_b_f64),
+            dtype=np.float64,
+        )
         b_new_f64 = (
             _safe_add(b_f64, delta_b_f64, "folded bias") if b_f64 is not None else delta_b_f64
         )

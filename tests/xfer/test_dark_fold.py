@@ -23,6 +23,7 @@ from arah.xfer.dark_fold import (
     ReadoutDiagnosis,
     ReadoutVerdict,
     TransferredProbeResult,
+    _safe_scalar_mul,
     compute_auroc,
     diagnose_readout_vs_reasoning,
     fold_self_gated_amplification,
@@ -78,6 +79,24 @@ def test_compute_auroc_exact_tie_handling_matches_pairwise_definition() -> None:
     # Torch tensor inputs and bool binary labels work cleanly
     assert compute_auroc(torch.tensor([0.1, 0.9, 0.2, 0.8]), torch.tensor([0, 1, 0, 1])) == 1.0
     assert compute_auroc([0.1, 0.9, 0.2, 0.8], [False, True, False, True]) == 1.0
+
+
+def test_compute_auroc_n2_and_signed_zero_ties() -> None:
+    # Minimal N=2 cases (1 positive, 1 negative)
+    assert compute_auroc([0.0, 1.0], [0, 1]) == 1.0
+    assert compute_auroc([1.0, 0.0], [0, 1]) == 0.0
+    assert compute_auroc([0.5, 0.5], [0, 1]) == 0.5
+
+    # Signed zero (-0.0 vs +0.0) must be treated as exact ties
+    assert compute_auroc([-0.0, 0.0], [0, 1]) == 0.5
+    assert compute_auroc([0.0, -0.0], [0, 1]) == 0.5
+    assert compute_auroc([-0.0, 0.0, -0.0, 0.0], [0, 1, 1, 0]) == 0.5
+    mixed_scores = [-1.0, -0.0, 0.0, 1.0]
+    mixed_labels = [0, 1, 0, 1]
+    assert compute_auroc(mixed_scores, mixed_labels) == pytest.approx(
+        _brute_force_auroc(mixed_scores, mixed_labels),
+        abs=1e-15,
+    )
 
 
 @pytest.mark.parametrize("scale", [1e-308, 1e-200, 1e200, 1e308])
@@ -204,6 +223,75 @@ def test_diagnose_readout_vs_reasoning_all_four_verdicts() -> None:
     assert d_nolift.output_auroc == pytest.approx(0.80)
     assert d_nolift.native_probe_auroc == pytest.approx(0.80)
     assert d_nolift.verdict is ReadoutVerdict.REASONING_ABSENCE
+
+
+def test_diagnose_regression_small_lift_transferred_only_and_already_solved() -> None:
+    # 1. output_auroc=0.72, native_probe_auroc=0.74 (both >= probe_threshold=0.70,
+    #    but lift=0.02 < min_probe_lift=0.05) -> REASONING_ABSENCE
+    labels_15 = [0] * 10 + [1] * 5  # 50 pairs
+    neg_scores = [float(i) for i in range(10)]
+    out_72 = [*neg_scores, 10.5, 10.6, 10.7, 4.5, 0.5]  # 10+10+10+5+1 = 36/50 = 0.72
+    nat_74 = [*neg_scores, 10.5, 10.6, 10.7, 5.5, 0.5]  # 10+10+10+6+1 = 37/50 = 0.74
+    d_small_lift = diagnose_readout_vs_reasoning(out_72, nat_74, labels_15)
+    assert d_small_lift.output_auroc == pytest.approx(0.72, abs=1e-15)
+    assert d_small_lift.native_probe_auroc == pytest.approx(0.74, abs=1e-15)
+    assert d_small_lift.native_probe_lift == pytest.approx(0.02, abs=1e-15)
+    assert d_small_lift.verdict is ReadoutVerdict.REASONING_ABSENCE
+
+    # 2. Transferred probe recovers even when native probe fails (out=0.5, nat=0.5, xfer=1.0)
+    labels_8 = [0, 0, 0, 0, 1, 1, 1, 1]
+    weak = [0.5] * 8
+    strong = [0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9]
+    d_xfer_only = diagnose_readout_vs_reasoning(
+        weak,
+        weak,
+        labels_8,
+        transferred_probe_scores=strong,
+    )
+    assert d_xfer_only.output_auroc == 0.5
+    assert d_xfer_only.native_probe_auroc == 0.5
+    assert d_xfer_only.transferred_probe_auroc == 1.0
+    assert d_xfer_only.cross_model_transfer_aligned is True
+    assert d_xfer_only.verdict is ReadoutVerdict.READOUT_FAILURE_RECOVERABLE
+    assert "transferred" in d_xfer_only.recommended_action
+    assert "fold" in d_xfer_only.recommended_action
+
+    # Same case with inference-only recovery recommends trying inference/prompt first
+    d_xfer_inf = diagnose_readout_vs_reasoning(
+        weak,
+        weak,
+        labels_8,
+        transferred_probe_scores=strong,
+        inference_only_scores=strong,
+    )
+    assert d_xfer_inf.verdict is ReadoutVerdict.READOUT_FAILURE_RECOVERABLE
+    assert d_xfer_inf.inference_only_recovers is True
+    assert "inference" in d_xfer_inf.recommended_action
+    assert "transferred" in d_xfer_inf.recommended_action
+
+    # 3. ALREADY_SOLVED with strong transferred probe marks cross_model_transfer_aligned=True
+    #    without requiring min_probe_lift when output AUROC is already near 1.0
+    d_solved_aligned = diagnose_readout_vs_reasoning(
+        strong,
+        strong,
+        labels_8,
+        transferred_probe_scores=strong,
+    )
+    assert d_solved_aligned.verdict is ReadoutVerdict.ALREADY_SOLVED
+    assert d_solved_aligned.output_auroc == 1.0
+    assert d_solved_aligned.transferred_probe_auroc == 1.0
+    assert d_solved_aligned.transferred_probe_lift == 0.0
+    assert d_solved_aligned.cross_model_transfer_aligned is True
+
+    # ALREADY_SOLVED with weak transferred probe marks cross_model_transfer_aligned=False
+    d_solved_unaligned = diagnose_readout_vs_reasoning(
+        strong,
+        strong,
+        labels_8,
+        transferred_probe_scores=weak,
+    )
+    assert d_solved_unaligned.verdict is ReadoutVerdict.ALREADY_SOLVED
+    assert d_solved_unaligned.cross_model_transfer_aligned is False
 
 
 def test_diagnose_inference_only_recovery_flag_and_validation() -> None:
@@ -335,6 +423,41 @@ def test_transfer_linear_probe_extreme_scales_and_errors(vec_scale: float) -> No
         transfer_linear_probe(np.ones(6), "not-a-map")  # type: ignore[arg-type]
     with pytest.raises(XferError):
         transfer_linear_probe([True] * 6, pmap)
+
+
+def test_transfer_linear_probe_shrinking_dim_and_rank_deficient_orthogonal() -> None:
+    rng = np.random.default_rng(511)
+    # 1. d_A > d_B (12 -> 6)
+    n, d_src, d_tgt = 40, 12, 6
+    x_src = rng.normal(size=(n, d_src)) + 1.0
+    proj = _rand_orth(rng, d_src)[:, :d_tgt]  # (12, 6)
+    y_tgt = (x_src - x_src.mean(axis=0)) @ (1.7 * proj) - 0.4
+    pmap = fit_procrustes_map(x_src, y_tgt)
+
+    h_pos = rng.normal(size=(d_src,)) + 0.5
+    h_neg = rng.normal(size=(d_src,)) - 0.5
+    res = transfer_linear_probe(h_pos - h_neg, pmap)
+    expected_raw = apply_procrustes_map(h_pos, pmap) - apply_procrustes_map(h_neg, pmap)
+    assert res.source_dim == d_src
+    assert res.target_dim == d_tgt
+    assert np.allclose(res.raw_direction, expected_raw, atol=1e-12, rtol=1e-12)
+    assert np.linalg.norm(res.unit_direction_u) == pytest.approx(1.0, abs=1e-14)
+    assert json.dumps(res.to_json(), allow_nan=False)
+
+    # 2. Exact orthogonal vector in the null space of a rank-deficient ProcrustesMap
+    #    Columns 3..5 of x_rd are zero with d_tgt=3, so rows 3..5 of matrix_m are identically zero.
+    x_rd = np.zeros((24, 6), dtype=np.float64)
+    x_rd[:, :3] = rng.normal(size=(24, 3))
+    y_rd = x_rd[:, :3] @ _rand_orth(rng, 3)
+    pmap_rd = fit_procrustes_map(x_rd, y_rd)
+    assert np.all(pmap_rd.matrix_m[3:, :] == 0.0)
+    # Non-null direction transfers cleanly
+    res_active = transfer_linear_probe([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], pmap_rd)
+    assert np.linalg.norm(res_active.unit_direction_u) == pytest.approx(1.0, abs=1e-14)
+    # Exact orthogonal direction in null space raises xfer.dark_zero_direction
+    with pytest.raises(XferError) as e_orth:
+        transfer_linear_probe([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], pmap_rd)
+    assert e_orth.value.code == "xfer.dark_zero_direction"
 
 
 # --------------------------------------------------------------------------- 4. Permanent folding
@@ -644,6 +767,106 @@ def test_fold_extreme_scales_and_strict_validation() -> None:
         fold_self_gated_amplification(np.eye(4), np.ones(4), lam=-1.0)
     with pytest.raises(XferError):
         fold_self_gated_amplification(np.eye(4), np.ones(4), param_name="   ")
+
+
+def test_fold_regression_overflow_extreme_preserve_subnormal_and_longdouble() -> None:
+    # 1. Exact normal-range scalar multiplication (no log/exp ULP drift)
+    assert _safe_scalar_mul(10.0, 0.1, "exact") == 1.0
+    assert _safe_scalar_mul(-0.0, 5.0, "zero") == 0.0
+    assert math.copysign(1.0, _safe_scalar_mul(-0.0, 5.0, "zero")) == 1.0
+
+    # 2. Float64 overflow at 1e200 and 1e308 raises xfer.overflow cleanly (zero warnings)
+    with pytest.raises(XferError) as e_ovf_200:
+        fold_self_gated_amplification(np.full((3, 3), 1e200), [1.0, 1.0, 1.0], gamma=1e200)
+    assert e_ovf_200.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as e_ovf_308:
+        fold_self_gated_amplification(np.full((3, 3), 1e308), [1.0, 1.0, 1.0], gamma=1.0)
+    assert e_ovf_308.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as e_ovf_308b:
+        fold_self_gated_amplification(np.full((3, 3), 1.5e308), [1.0, 1.0, 1.0], gamma=0.5)
+    assert e_ovf_308b.value.code == "xfer.overflow"
+
+    # 3. Extreme-scale preserve_keys (1e200 and 1e-200)
+    rng = np.random.default_rng(512)
+    w_norm = rng.normal(scale=0.5, size=(4, 5))
+    u_norm = rng.normal(size=(4,))
+    k_base = rng.normal(size=(5, 2))
+    for k_scale in (1e200, 1e-200):
+        res_k = fold_self_gated_amplification(
+            w_norm,
+            u_norm,
+            gamma=0.3,
+            preserve_keys=k_base * k_scale,
+        )
+        assert res_k.used_null_space_projection is True
+        assert res_k.used_exact_null_projection is True
+        assert np.all(np.isfinite(res_k.new_weight))
+        # Relative drift on k_base is near zero
+        assert np.linalg.norm(res_k.delta_weight @ k_base, ord="fro") < 1e-10
+        w_rebuilt = apply_edit_op(torch.from_numpy(w_norm), res_k.rank1_op).numpy()
+        assert np.allclose(w_rebuilt, res_k.new_weight, atol=1e-12, rtol=1e-12)
+        assert json.dumps(res_k.to_json(), allow_nan=False)
+
+    # 4. preserve_keys + tiny gamma + huge weight (no spurious overflow in Rank1UpdateOp extraction)
+    w_huge = np.array([[1.5e308, 1.5e308, 1.5e308], [0.0, 0.0, 0.0]], dtype=np.float64)
+    k_skew = np.array([[1.0], [-0.5], [0.5]], dtype=np.float64)
+    res_small_g = fold_self_gated_amplification(
+        w_huge,
+        [1.0, 0.0],
+        gamma=1e-250,
+        preserve_keys=k_skew,
+    )
+    assert np.all(np.isfinite(res_small_g.delta_weight))
+    assert np.all(np.isfinite(res_small_g.new_weight))
+    op_delta = np.outer(np.asarray(res_small_g.rank1_op.u), np.asarray(res_small_g.rank1_op.v))
+    assert np.allclose(op_delta, res_small_g.delta_weight, rtol=1e-12, atol=0.0)
+    assert Rank1UpdateOp.from_json(res_small_g.rank1_op.to_json()) == res_small_g.rank1_op
+    assert json.dumps(res_small_g.to_json(), allow_nan=False)
+    assert canonical_dumps(res_small_g.to_json())
+
+    # 5. Subnormal gamma=5e-324 * W=1e200 recovers ~1e-124 instead of premature underflow to 0
+    w_200 = np.eye(3, dtype=np.float64) * 1e200
+    subnormal_g = 5e-324  # smallest positive float64 subnormal (2**-1074)
+    res_sub_axis = fold_self_gated_amplification(w_200, [1.0, 0.0, 0.0], gamma=subnormal_g)
+    expected_prod = math.ldexp(1e200, -1074)  # exact 2**-1074 * 1e200 ~ 4.9406564584124654e-124
+    assert res_sub_axis.delta_weight[0, 0] == pytest.approx(expected_prod, rel=1e-14)
+    assert res_sub_axis.delta_weight[0, 0] > 0.0
+
+    res_sub_diag = fold_self_gated_amplification(w_200, [1.0, 1.0, 1.0], gamma=subnormal_g)
+    assert np.allclose(res_sub_diag.delta_weight, expected_prod / 3.0, rtol=1e-14, atol=0.0)
+    op_delta_sub = np.outer(
+        np.asarray(res_sub_diag.rank1_op.u),
+        np.asarray(res_sub_diag.rank1_op.v),
+    )
+    assert np.allclose(op_delta_sub, res_sub_diag.delta_weight, rtol=1e-14, atol=0.0)
+    assert json.dumps(res_sub_diag.to_json(), allow_nan=False)
+
+    # 6. np.longdouble handling: succeeds cleanly, passes JSON + canonical JSON without crash
+    w_ld = np.eye(3, dtype=np.longdouble)
+    b_ld = np.zeros(3, dtype=np.longdouble)
+    res_ld = fold_self_gated_amplification(
+        w_ld,
+        [1.0, 0.0, 0.0],
+        bias=b_ld,
+        anchor_mean_tau=0.5,
+        gamma=0.2,
+    )
+    assert isinstance(res_ld.new_weight, np.ndarray)
+    assert res_ld.new_weight.dtype == np.dtype(np.longdouble)
+    assert isinstance(res_ld.new_bias, np.ndarray)
+    assert res_ld.new_bias.dtype == np.dtype(np.longdouble)
+    assert json.dumps(res_ld.to_json(), allow_nan=False)
+    assert canonical_dumps(res_ld.to_json())
+    assert len(res_ld.digest()) == 64
+
+    # np.longdouble value exceeding float64 range raises clean xfer.overflow (no RuntimeWarning)
+    if np.finfo(np.longdouble).max > np.finfo(np.float64).max:
+        w_ld_huge = np.array([[np.longdouble("1e400")]], dtype=np.longdouble)
+        with pytest.raises(XferError) as e_ld_ovf:
+            fold_self_gated_amplification(w_ld_huge, [1.0], gamma=0.1)
+        assert e_ld_ovf.value.code == "xfer.overflow"
 
 
 # --------------------------------------------------------------------------- 5. Off-POSIX check
