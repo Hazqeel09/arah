@@ -70,7 +70,19 @@ def _snapshot_digests(model: nn.Module) -> dict[str, str]:
 
 
 def test_oracles_no_eager_store_or_leftover_hooks() -> None:
-    assert "arah.store" not in sys.modules
+    import subprocess
+
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import arah.eval.oracles; "
+        "from torch.overrides import _get_current_function_mode_stack; "
+        "from torch.utils._python_dispatch import _get_current_dispatch_mode_stack; "
+        "assert 'arah.store' not in sys.modules; "
+        "assert len(_get_current_dispatch_mode_stack()) == 0; "
+        "assert len(_get_current_function_mode_stack()) == 0"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
     from torch.overrides import _get_current_function_mode_stack
     from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 

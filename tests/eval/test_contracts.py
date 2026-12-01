@@ -33,8 +33,19 @@ from arah.eval.contracts import (
 
 def test_no_eager_store_import_or_global_hooks() -> None:
     """Importing arah.eval.contracts must not eagerly load arah.store or install hooks."""
-    assert "arah.store" not in sys.modules
-    # No active TorchDispatchMode or TorchFunctionMode left behind at import time
+    import subprocess
+
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import arah.eval.contracts; "
+        "from torch.overrides import _get_current_function_mode_stack; "
+        "from torch.utils._python_dispatch import _get_current_dispatch_mode_stack; "
+        "assert 'arah.store' not in sys.modules; "
+        "assert len(_get_current_dispatch_mode_stack()) == 0; "
+        "assert len(_get_current_function_mode_stack()) == 0"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
     from torch.overrides import _get_current_function_mode_stack
     from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 
