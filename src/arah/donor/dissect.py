@@ -328,20 +328,6 @@ def _ldexp_or_none(val: float, exp: int) -> float | None:
     return _canonical_zero(scaled)
 
 
-def _ldexp_or_inf(val: float, exp: int) -> float:
-    if val == 0.0:
-        return 0.0
-    if not math.isfinite(val):
-        return math.inf
-    try:
-        scaled = math.ldexp(val, exp)
-    except OverflowError:
-        return math.inf
-    if not math.isfinite(scaled):
-        return math.inf
-    return _canonical_zero(scaled)
-
-
 def _safe_mean(
     arr: NDArray[np.float64],
     *,
@@ -390,21 +376,21 @@ def _safe_mean_sq(arr: NDArray[np.float64]) -> float:
     return _canonical_zero((max_abs * ms_scaled) * max_abs)
 
 
-def _safe_centered_mean_sq(arr: NDArray[np.float64], *, axis: int) -> float:
-    """Compute ``mean((arr - mean(arr, axis=axis))**2)`` without overflow warnings."""
+def _safe_centered_mean_sq_scaled(arr: NDArray[np.float64], *, axis: int) -> tuple[float, int]:
+    """Return ``(ms_scaled, exp2)`` where centered mean-square equals ``ms_scaled * 2**exp2``."""
     if arr.size == 0:
-        return 0.0
+        return (0.0, 0)
     max_abs = float(np.max(np.abs(arr)))
-    if not math.isfinite(max_abs):
-        return math.inf
-    if max_abs == 0.0:
-        return 0.0
+    if max_abs == 0.0 or not math.isfinite(max_abs):
+        return (0.0, 0)
     exp_s = _power2_exp(max_abs)
-    s = math.ldexp(1.0, exp_s)
+    s = math.ldexp(1.0, exp_s) if exp_s != 0 else 1.0
     scaled = arr / s if exp_s != 0 else arr
     centered = scaled - np.mean(scaled, axis=axis, keepdims=True)
     ms_scaled = _safe_mean_sq(centered)
-    return _ldexp_or_inf(ms_scaled, 2 * exp_s)
+    if ms_scaled == 0.0:
+        return (0.0, 0)
+    return (ms_scaled, 2 * exp_s)
 
 
 def _safe_fro_norm(arr: NDArray[np.float64]) -> float:
@@ -1228,24 +1214,40 @@ def _dissect_moe_geometry(donor: Donor, spec: MoEGeometrySpec) -> MoEGeometryRep
     if spec.router_name is not None:
         r_mat = _stream_donor_matrix_f64(donor, spec.router_name)
         n_rows = int(r_mat.shape[0])
-        r_max = float(np.max(np.abs(r_mat)))
-        if r_max > 0.0:
-            r_scale = _power2_scale(r_max)
-            r_scaled = r_mat / r_scale if r_scale != 1.0 else r_mat
-        else:
-            r_scaled = r_mat
-        norms = np.linalg.norm(r_scaled, axis=1)
-        pos_norms = norms[norms > 0.0]
-        med_norm = float(np.median(pos_norms)) if pos_norms.size > 0 else 0.0
-        dead_thresh = spec.dead_norm_ratio * med_norm
+        row_log_norms: list[float | None] = []
+        row_unit_vecs: dict[int, NDArray[np.float64]] = {}
+        for idx in range(n_rows):
+            row = r_mat[idx]
+            row_max = float(np.max(np.abs(row)))
+            if row_max == 0.0:
+                row_log_norms.append(None)
+                continue
+            exp_r = _power2_exp(row_max)
+            s_r = math.ldexp(1.0, exp_r) if exp_r != 0 else 1.0
+            row_s = row / s_r if exp_r != 0 else row
+            norm_s = math.sqrt(math.fsum((row_s * row_s).tolist()))
+            if norm_s == 0.0:
+                row_log_norms.append(None)
+                continue
+            row_log_norms.append(math.log(norm_s) + float(exp_r) * math.log(2.0))
+            row_unit_vecs[idx] = row_s / norm_s
+
+        pos_r_logs = [ln for ln in row_log_norms if ln is not None]
+        med_r_log = float(np.median(pos_r_logs)) if pos_r_logs else None
+        log_dead_ratio = math.log(spec.dead_norm_ratio) if spec.dead_norm_ratio > 0.0 else None
         alive_rows: list[int] = []
         for idx in range(n_rows):
-            if float(norms[idx]) <= dead_thresh:
+            ln = row_log_norms[idx]
+            if ln is None or (
+                med_r_log is not None
+                and log_dead_ratio is not None
+                and ln <= med_r_log + log_dead_ratio
+            ):
                 dead_router.append(idx)
             else:
                 alive_rows.append(idx)
         if len(alive_rows) >= 2:
-            unit = r_scaled[alive_rows] / norms[alive_rows, None]
+            unit = np.stack([row_unit_vecs[idx] for idx in alive_rows], axis=0)
             gram = np.clip(unit @ unit.T, -1.0, 1.0)
             off_vals: list[float] = []
             for a_i in range(len(alive_rows)):
@@ -1257,21 +1259,24 @@ def _dissect_moe_geometry(donor: Donor, spec: MoEGeometrySpec) -> MoEGeometryRep
             mean_cos = _canonical_zero(math.fsum(off_vals) / float(len(off_vals)))
             max_cos = _canonical_zero(max(off_vals))
 
-    # Stream one expert tensor at a time -> scaled Frobenius norm + compact orthonormal subspace.
+    # Stream one expert tensor at a time -> log Frobenius norm + compact orthonormal subspace.
     expert_ids = sorted(spec.expert_tensors)
-    expert_scaled_fro: dict[int, tuple[float, int]] = {}
+    expert_log_fro: dict[int, float | None] = {}
     expert_bases: dict[int, NDArray[np.float64]] = {}
     for eid in expert_ids:
         mat = _stream_donor_matrix_f64(donor, spec.expert_tensors[eid])
         max_e = float(np.max(np.abs(mat)))
         if max_e == 0.0:
-            expert_scaled_fro[eid] = (0.0, 0)
+            expert_log_fro[eid] = None
             continue
         exp_e = _power2_exp(max_e)
         s = math.ldexp(1.0, exp_e) if exp_e != 0 else 1.0
         mat_s = mat / s if exp_e != 0 else mat
         fro_s = math.sqrt(math.fsum((mat_s * mat_s).ravel().tolist()))
-        expert_scaled_fro[eid] = (fro_s, exp_e)
+        if fro_s == 0.0:
+            expert_log_fro[eid] = None
+            continue
+        expert_log_fro[eid] = math.log(fro_s) + float(exp_e) * math.log(2.0)
         u, sv, _ = np.linalg.svd(mat_s, full_matrices=False)
         if sv.size > 0 and float(sv[0]) > 0.0:
             tol = max(mat.shape) * _F64_EPS * float(sv[0])
@@ -1279,16 +1284,19 @@ def _dissect_moe_geometry(donor: Donor, spec: MoEGeometrySpec) -> MoEGeometryRep
             if eff_r > 0:
                 expert_bases[eid] = np.ascontiguousarray(u[:, :eff_r], dtype=np.float64)
 
-    pos_exps = [exp_e for fro_s, exp_e in expert_scaled_fro.values() if fro_s > 0.0]
-    ref_exp = max(pos_exps) if pos_exps else 0
-    rel_norms = {
-        eid: (0.0 if fro_s == 0.0 else math.ldexp(fro_s, exp_e - ref_exp))
-        for eid, (fro_s, exp_e) in expert_scaled_fro.items()
-    }
-    pos_e_norms = [v for v in rel_norms.values() if v > 0.0]
-    med_e_norm = float(np.median(pos_e_norms)) if pos_e_norms else 0.0
-    e_dead_thresh = spec.dead_norm_ratio * med_e_norm
-    dead_experts = tuple(eid for eid in expert_ids if rel_norms[eid] <= e_dead_thresh)
+    pos_e_logs = [ln for ln in expert_log_fro.values() if ln is not None]
+    med_e_log = float(np.median(pos_e_logs)) if pos_e_logs else None
+    e_log_dead_ratio = math.log(spec.dead_norm_ratio) if spec.dead_norm_ratio > 0.0 else None
+    dead_expert_list: list[int] = []
+    for eid in expert_ids:
+        ln = expert_log_fro[eid]
+        if ln is None or (
+            med_e_log is not None
+            and e_log_dead_ratio is not None
+            and ln <= med_e_log + e_log_dead_ratio
+        ):
+            dead_expert_list.append(eid)
+    dead_experts = tuple(dead_expert_list)
     dead_set = set(dead_experts)
     alive_experts = [eid for eid in expert_ids if eid not in dead_set and eid in expert_bases]
 
@@ -1542,7 +1550,7 @@ class GroundingReport:
     best_layer: str | None
     n_samples: int
     n_targets: int
-    target_variance: float
+    target_variance: float | None
     rankings: tuple[GroundingEntry, ...]
     epistemic_tag: Literal["local-slice-activated"] = "local-slice-activated"
 
@@ -1554,7 +1562,9 @@ class GroundingReport:
             "n_samples": self.n_samples,
             "n_targets": self.n_targets,
             "rankings": [r.to_json() for r in self.rankings],
-            "target_variance": _canonical_zero(self.target_variance),
+            "target_variance": (
+                None if self.target_variance is None else _canonical_zero(self.target_variance)
+            ),
             "verdict": self.verdict,
         }
 
@@ -1563,10 +1573,18 @@ class GroundingReport:
         return canonical_digest(self.to_json())
 
 
-def _safe_r2(mse: float, denom: float) -> float:
-    if denom <= 0.0:
+def _safe_r2(mse: float, denom_scaled: tuple[float, int]) -> float:
+    var_s, var_exp = denom_scaled
+    if var_s <= 0.0:
         return 1.0 if mse == 0.0 else 0.0
-    return _canonical_zero(1.0 - (mse / denom))
+    if mse == 0.0:
+        return 1.0
+    m_mse, e_mse = math.frexp(mse)
+    m_var, e_var = math.frexp(var_s)
+    ratio = _ldexp_or_none(m_mse / m_var, e_mse - (e_var + var_exp))
+    if ratio is None:
+        return -sys.float_info.max
+    return _canonical_zero(1.0 - ratio)
 
 
 def ground_donors(
@@ -1611,7 +1629,9 @@ def ground_donors(
             code="donor.invalid",
         )
 
-    target_var = _safe_centered_mean_sq(y_arr, axis=0)
+    target_var_scaled = _safe_centered_mean_sq_scaled(y_arr, axis=0)
+    target_var_s, target_var_exp = target_var_scaled
+    target_var: float | None = _ldexp_or_none(target_var_s, target_var_exp)
 
     # Validate all donor/layer matrices before running fits.
     parsed: list[tuple[str, str, NDArray[np.float64]]] = []
@@ -1665,16 +1685,16 @@ def ground_donors(
 
         real_loo_mse = _canonical_zero(real_fit.loo_mse)
         ctrl_loo_mse = _canonical_zero(ctrl_fit.loo_mse)
-        real_loo_r2 = _safe_r2(real_loo_mse, target_var)
-        ctrl_loo_r2 = _safe_r2(ctrl_loo_mse, target_var)
-        real_train_r2 = _safe_r2(real_fit.train_mse, target_var)
+        real_loo_r2 = _safe_r2(real_loo_mse, target_var_scaled)
+        ctrl_loo_r2 = _safe_r2(ctrl_loo_mse, target_var_scaled)
+        real_train_r2 = _safe_r2(real_fit.train_mse, target_var_scaled)
         mse_imp = _canonical_zero(ctrl_loo_mse - real_loo_mse)
         r2_imp = _canonical_zero(real_loo_r2 - ctrl_loo_r2)
 
         null_floor = _canonical_zero(real_fit.null_r2_floor)
 
         beats = (
-            target_var > 0.0
+            target_var_s > 0.0
             and r2_imp > min_imp
             and mse_imp > 0.0
             and real_loo_r2 > 0.0
@@ -1864,8 +1884,16 @@ class CrossTokenizerAlignment:
                 out_a[k] = _safe_mean(sl_a, axis=0)
                 out_b[k] = _safe_mean(sl_b, axis=0)
             elif mode == "sum":
-                out_a[k] = np.sum(sl_a, axis=0)
-                out_b[k] = np.sum(sl_b, axis=0)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    sum_a = np.sum(sl_a, axis=0)
+                    sum_b = np.sum(sl_b, axis=0)
+                if not (bool(np.all(np.isfinite(sum_a))) and bool(np.all(np.isfinite(sum_b)))):
+                    raise DonorError(
+                        f"sum pooling overflowed float64 at anchor {k}",
+                        code="donor.overflow",
+                    )
+                out_a[k] = sum_a
+                out_b[k] = sum_b
             else:
                 out_a[k] = sl_a[-1]
                 out_b[k] = sl_b[-1]
@@ -2106,12 +2134,12 @@ class PairwiseDonorComparison:
     donor_b: str
     debiased_cka: float
     principal_angles: tuple[float, ...]
-    direct_transfer_mse: float
+    direct_transfer_mse: float | None
     direct_transfer_rel_error: float
-    procrustes_residual_mse: float
+    procrustes_residual_mse: float | None
     procrustes_rel_error: float
-    scaled_procrustes_scale: float
-    scaled_procrustes_mse: float
+    scaled_procrustes_scale: float | None
+    scaled_procrustes_mse: float | None
     scaled_procrustes_rel_error: float
     cka_direct_transfer_decoupling_warning: bool
     decoupling_note: str | None
@@ -2121,16 +2149,32 @@ class PairwiseDonorComparison:
             "cka_direct_transfer_decoupling_warning": self.cka_direct_transfer_decoupling_warning,
             "debiased_cka": _canonical_zero(self.debiased_cka),
             "decoupling_note": self.decoupling_note,
-            "direct_transfer_mse": _canonical_zero(self.direct_transfer_mse),
+            "direct_transfer_mse": (
+                None
+                if self.direct_transfer_mse is None
+                else _canonical_zero(self.direct_transfer_mse)
+            ),
             "direct_transfer_rel_error": _canonical_zero(self.direct_transfer_rel_error),
             "donor_a": self.donor_a,
             "donor_b": self.donor_b,
             "principal_angles": [_canonical_zero(a) for a in self.principal_angles],
             "procrustes_rel_error": _canonical_zero(self.procrustes_rel_error),
-            "procrustes_residual_mse": _canonical_zero(self.procrustes_residual_mse),
-            "scaled_procrustes_mse": _canonical_zero(self.scaled_procrustes_mse),
+            "procrustes_residual_mse": (
+                None
+                if self.procrustes_residual_mse is None
+                else _canonical_zero(self.procrustes_residual_mse)
+            ),
+            "scaled_procrustes_mse": (
+                None
+                if self.scaled_procrustes_mse is None
+                else _canonical_zero(self.scaled_procrustes_mse)
+            ),
             "scaled_procrustes_rel_error": _canonical_zero(self.scaled_procrustes_rel_error),
-            "scaled_procrustes_scale": _canonical_zero(self.scaled_procrustes_scale),
+            "scaled_procrustes_scale": (
+                None
+                if self.scaled_procrustes_scale is None
+                else _canonical_zero(self.scaled_procrustes_scale)
+            ),
         }
 
 
@@ -2140,22 +2184,30 @@ class CapabilityComparison:
 
     name: str
     classification: CapabilityClassification
-    bayes_conflict_floor: float
-    normalized_bayes_conflict: float
+    bayes_conflict_floor: float | None
+    normalized_bayes_conflict: float | None
     solo_loo_r2: Mapping[str, float]
     joint_loo_r2: float
     marginal_info_gain: Mapping[str, float]
 
     def to_json(self) -> dict[str, Any]:
         return {
-            "bayes_conflict_floor": _canonical_zero(self.bayes_conflict_floor),
+            "bayes_conflict_floor": (
+                None
+                if self.bayes_conflict_floor is None
+                else _canonical_zero(self.bayes_conflict_floor)
+            ),
             "classification": self.classification,
             "joint_loo_r2": _canonical_zero(self.joint_loo_r2),
             "marginal_info_gain": {
                 k: _canonical_zero(v) for k, v in sorted(self.marginal_info_gain.items())
             },
             "name": self.name,
-            "normalized_bayes_conflict": _canonical_zero(self.normalized_bayes_conflict),
+            "normalized_bayes_conflict": (
+                None
+                if self.normalized_bayes_conflict is None
+                else _canonical_zero(self.normalized_bayes_conflict)
+            ),
             "solo_loo_r2": {k: _canonical_zero(v) for k, v in sorted(self.solo_loo_r2.items())},
         }
 
@@ -2186,6 +2238,9 @@ class ComparativeDissectionReport:
         return canonical_digest(self.to_json())
 
     def to_markdown(self, *, max_chars: int = 20_000) -> str:
+        def _fmt_opt(v: float | None) -> str:
+            return "overflow" if v is None else f"{v:.4g}"
+
         donors_s = ",".join(_sanitize_md_cell(d) for d in self.donor_names)
         lines = [
             (
@@ -2211,7 +2266,7 @@ class ComparativeDissectionReport:
                 lines.append(
                     f"| {pair_s} | {p.debiased_cka:.4f} | {p.direct_transfer_rel_error:.4g} | "
                     f"{p.procrustes_rel_error:.4g} | {p.scaled_procrustes_rel_error:.4g} | "
-                    f"{p.scaled_procrustes_scale:.4g} | "
+                    f"{_fmt_opt(p.scaled_procrustes_scale)} | "
                     f"{p.cka_direct_transfer_decoupling_warning} |"
                 )
         if self.capabilities:
@@ -2230,7 +2285,7 @@ class ComparativeDissectionReport:
                 )
                 lines.append(
                     f"| {_sanitize_md_cell(c.name)} | {c.classification} | "
-                    f"{c.bayes_conflict_floor:.4g} | {c.joint_loo_r2:.4f} | {gains} |"
+                    f"{_fmt_opt(c.bayes_conflict_floor)} | {c.joint_loo_r2:.4f} | {gains} |"
                 )
         if self.warnings:
             lines.extend(["", "## Warnings"])
@@ -2240,7 +2295,9 @@ class ComparativeDissectionReport:
 
 
 def _ridge_predict_and_loo_r2(
-    x: NDArray[np.float64], y: NDArray[np.float64], target_var: float
+    x: NDArray[np.float64],
+    y: NDArray[np.float64],
+    target_var_scaled: tuple[float, int],
 ) -> tuple[float, NDArray[np.float64]]:
     try:
         fit = ridge_fit(x, y, auto_loo=True, fit_intercept=True)
@@ -2259,7 +2316,7 @@ def _ridge_predict_and_loo_r2(
     if fit.intercept is not None:
         b = fit.intercept.detach().cpu().numpy()
         y_hat = y_hat + b.reshape(1, -1)
-    return _safe_r2(fit.loo_mse, target_var), y_hat
+    return _safe_r2(fit.loo_mse, target_var_scaled), y_hat
 
 
 def compare_donors(
@@ -2434,6 +2491,10 @@ def compare_donors(
             a_s_fro = _safe_fro_norm(a_s)
             b_s_fro = _safe_fro_norm(b_s)
 
+            direct_mse: float | None
+            proc_mse: float | None
+            s_star: float | None
+            sproc_mse: float | None
             if max_a == 0.0 and max_b == 0.0:
                 direct_mse = 0.0
                 direct_rel = 0.0
@@ -2459,14 +2520,14 @@ def compare_donors(
                 denom_ref = max(a_ref_fro, b_ref_fro)
 
                 direct_diff_ref = a_ref - b_ref
-                direct_mse = _ldexp_or_inf(_safe_mean_sq(direct_diff_ref), 2 * exp_ref)
+                direct_mse = _ldexp_or_none(_safe_mean_sq(direct_diff_ref), 2 * exp_ref)
                 direct_rel = _canonical_zero(_safe_fro_norm(direct_diff_ref) / denom_ref)
 
                 # Orthogonal Procrustes: min_{Q^T Q = I} ||A Q - B||_F via SVD(A^T B) = U S V^T
                 u_p, sv_p, vt_p = np.linalg.svd(a_s.T @ b_s, full_matrices=False)
                 q_opt = u_p @ vt_p
                 proc_diff_ref = (a_ref @ q_opt) - b_ref
-                proc_mse = _ldexp_or_inf(_safe_mean_sq(proc_diff_ref), 2 * exp_ref)
+                proc_mse = _ldexp_or_none(_safe_mean_sq(proc_diff_ref), 2 * exp_ref)
                 proc_rel = _canonical_zero(_safe_fro_norm(proc_diff_ref) / denom_ref)
 
                 # Exact Scaled Procrustes global optimal scale (orthogonal-gauge-transfer Thm 2):
@@ -2474,9 +2535,9 @@ def compare_donors(
                 if a_s_fro > 0.0:
                     if max_b > 0.0:
                         s_ratio = float(math.fsum(sv_p.tolist())) / (a_s_fro * a_s_fro)
-                        s_star = _ldexp_or_inf(s_ratio, exp_b - exp_a)
+                        s_star = _ldexp_or_none(s_ratio, exp_b - exp_a)
                         sdiff_b = s_ratio * (a_s @ q_opt) - b_s
-                        sproc_mse = _ldexp_or_inf(_safe_mean_sq(sdiff_b), 2 * exp_b)
+                        sproc_mse = _ldexp_or_none(_safe_mean_sq(sdiff_b), 2 * exp_b)
                         sproc_num_ref = math.ldexp(_safe_fro_norm(sdiff_b), exp_b - exp_ref)
                         sproc_rel = _canonical_zero(sproc_num_ref / denom_ref)
                     else:
@@ -2485,18 +2546,19 @@ def compare_donors(
                         sproc_rel = 0.0
                 else:
                     s_star = 1.0
-                    sproc_mse = _ldexp_or_inf(_safe_mean_sq(b_s), 2 * exp_b)
+                    sproc_mse = _ldexp_or_none(_safe_mean_sq(b_s), 2 * exp_b)
                     sproc_rel = _canonical_zero(b_ref_fro / denom_ref)
 
             decouple_warn = (cka >= cka_hi) and (direct_rel >= dir_warn)
             note: str | None = None
             if decouple_warn:
+                s_star_fmt = "overflow" if s_star is None else f"{s_star:.4g}"
                 note = (
                     f"CKA-vs-direct-transfer decoupling ({da} vs {db}): "
                     f"debiased_cka={cka:.4f} is high yet "
                     f"direct_transfer_rel_error={direct_rel:.4g} "
                     f"(procrustes_rel={proc_rel:.4g}, scaled_procrustes_rel={sproc_rel:.4g}, "
-                    f"optimal_scale={s_star:.4g}); apply orthogonal+scale gauge transport "
+                    f"optimal_scale={s_star_fmt}); apply orthogonal+scale gauge transport "
                     "before grafting"
                 )
                 warnings_list.append(note)
@@ -2525,6 +2587,8 @@ def compare_donors(
         joint_x = np.concatenate([reps[d] for d in donor_names], axis=1)
 
         for cap_name, raw_target in cap_items:
+            conflict_floor: float | None
+            norm_conflict: float | None
             if isinstance(raw_target, Mapping):
                 # Explicit per-donor competing targets {donor_name: y_m} on the same probe set!
                 if set(raw_target.keys()) != set(donor_names):
@@ -2552,11 +2616,13 @@ def compare_donors(
                     per_d_targets[d_name] = yt
 
                 stacked_3d = np.stack([per_d_targets[d] for d in donor_names], axis=0)
-                stacked = stacked_3d.reshape(m_donors, -1)
+                max_st = float(np.max(np.abs(stacked_3d)))
+                exp_s = _power2_exp(max_st)
+                scale_s = math.ldexp(1.0, exp_s) if exp_s != 0 else 1.0
+                stacked_3d_s = stacked_3d / scale_s if exp_s != 0 else stacked_3d
+                stacked_s = stacked_3d_s.reshape(m_donors, -1)
                 try:
-                    conflict_floor = _canonical_zero(
-                        multi_target_bayes_conflict(pi_weights, stacked)
-                    )
+                    conflict_s = _canonical_zero(multi_target_bayes_conflict(pi_weights, stacked_s))
                 except EvalError as exc:
                     raise DonorError(
                         f"Bayes-conflict computation failed for {cap_name!r}: {exc}",
@@ -2564,30 +2630,34 @@ def compare_donors(
                         path=cap_name,
                     ) from exc
 
-                pooled_var = _safe_centered_mean_sq(stacked_3d, axis=1)
-                norm_conflict = (
-                    _canonical_zero(conflict_floor / pooled_var)
-                    if pooled_var > 0.0
-                    else (0.0 if conflict_floor == 0.0 else 1.0)
-                )
+                conflict_floor = _ldexp_or_none(conflict_s, 2 * exp_s)
+                pvar_s, pvar_exp = _safe_centered_mean_sq_scaled(stacked_3d_s, axis=1)
+                if pvar_s > 0.0:
+                    if conflict_s == 0.0:
+                        norm_conflict = 0.0
+                    else:
+                        m_c, e_c = math.frexp(conflict_s)
+                        m_v, e_v = math.frexp(pvar_s)
+                        norm_conflict = _ldexp_or_none(m_c / m_v, e_c - (e_v + pvar_exp))
+                else:
+                    norm_conflict = 0.0 if conflict_s == 0.0 else 1.0
 
-                # Evaluate against weighted consensus target y_bar = sum pi_m y_m.
-                y_bar = sum(
-                    float(pi_norm[idx]) * per_d_targets[d] for idx, d in enumerate(donor_names)
-                )
-                assert isinstance(y_bar, np.ndarray)
-                y_bar_var = _safe_centered_mean_sq(y_bar, axis=0)
-                joint_r2, _ = _ridge_predict_and_loo_r2(joint_x, y_bar, y_bar_var)
+                # Scaled consensus target y_bar_s = sum pi_m y_m / 2**exp_s.
+                # R^2 is strictly scale-invariant in y, so power-of-2 scaling avoids ridge overflow.
+                y_bar_s = sum(float(pi_norm[idx]) * stacked_3d_s[idx] for idx in range(m_donors))
+                assert isinstance(y_bar_s, np.ndarray)
+                y_bar_var_scaled = _safe_centered_mean_sq_scaled(y_bar_s, axis=0)
+                joint_r2, _ = _ridge_predict_and_loo_r2(joint_x, y_bar_s, y_bar_var_scaled)
                 solo_r2: dict[str, float] = {}
                 marg_gain: dict[str, float] = {}
                 for d_name in donor_names:
-                    sr2, _ = _ridge_predict_and_loo_r2(reps[d_name], y_bar, y_bar_var)
+                    sr2, _ = _ridge_predict_and_loo_r2(reps[d_name], y_bar_s, y_bar_var_scaled)
                     solo_r2[d_name] = sr2
                     others = np.concatenate([reps[o] for o in donor_names if o != d_name], axis=1)
-                    wo_r2, _ = _ridge_predict_and_loo_r2(others, y_bar, y_bar_var)
+                    wo_r2, _ = _ridge_predict_and_loo_r2(others, y_bar_s, y_bar_var_scaled)
                     marg_gain[d_name] = _canonical_zero(joint_r2 - wo_r2)
 
-                if norm_conflict > conf_thresh:
+                if norm_conflict is None or norm_conflict > conf_thresh:
                     cls_label: CapabilityClassification = "conflicting_route_via_moe_or_branch"
                 elif joint_r2 > max(solo_r2.values()) + comp_thresh:
                     cls_label = "complementary_safe_to_graft"
@@ -2595,18 +2665,25 @@ def compare_donors(
                     cls_label = "redundant"
             else:
                 y_arr = _as_targets_2d(raw_target, f"probe_targets[{cap_name!r}]", n_samples)
-                y_var = _safe_centered_mean_sq(y_arr, axis=0)
-                joint_r2, _ = _ridge_predict_and_loo_r2(joint_x, y_arr, y_var)
+                y_var_s, y_var_exp = _safe_centered_mean_sq_scaled(y_arr, axis=0)
+                max_y = float(np.max(np.abs(y_arr)))
+                exp_y_fit = _power2_exp(max_y)
+                scale_y_fit = math.ldexp(1.0, exp_y_fit) if exp_y_fit != 0 else 1.0
+                y_fit = y_arr / scale_y_fit if exp_y_fit != 0 else y_arr
+                y_fit_var_scaled = _safe_centered_mean_sq_scaled(y_fit, axis=0)
+                joint_r2, _ = _ridge_predict_and_loo_r2(joint_x, y_fit, y_fit_var_scaled)
 
                 solo_r2 = {}
                 marg_gain = {}
-                readouts: dict[str, NDArray[np.float64]] = {}
+                readouts_fit: dict[str, NDArray[np.float64]] = {}
                 for d_name in donor_names:
-                    sr2, y_hat = _ridge_predict_and_loo_r2(reps[d_name], y_arr, y_var)
+                    sr2, y_hat_fit = _ridge_predict_and_loo_r2(
+                        reps[d_name], y_fit, y_fit_var_scaled
+                    )
                     solo_r2[d_name] = sr2
-                    readouts[d_name] = y_hat
+                    readouts_fit[d_name] = y_hat_fit
                     others = np.concatenate([reps[o] for o in donor_names if o != d_name], axis=1)
-                    wo_r2, _ = _ridge_predict_and_loo_r2(others, y_arr, y_var)
+                    wo_r2, _ = _ridge_predict_and_loo_r2(others, y_fit, y_fit_var_scaled)
                     marg_gain[d_name] = _canonical_zero(joint_r2 - wo_r2)
 
                 explicit_preds = (
@@ -2628,32 +2705,46 @@ def compare_donors(
                                 path=f"{cap_name}.{d}",
                             )
                         pred_vecs.append(p_arr.reshape(-1))
-                    stacked = np.stack(pred_vecs, axis=0)
+                    stacked_raw = np.stack(pred_vecs, axis=0)
+                    exp_p_base = 0
                 else:
-                    stacked = np.stack([readouts[d].reshape(-1) for d in donor_names], axis=0)
+                    stacked_raw = np.stack(
+                        [readouts_fit[d].reshape(-1) for d in donor_names], axis=0
+                    )
+                    exp_p_base = exp_y_fit
+
+                max_p = float(np.max(np.abs(stacked_raw)))
+                exp_p_local = _power2_exp(max_p)
+                scale_p = math.ldexp(1.0, exp_p_local) if exp_p_local != 0 else 1.0
+                stacked_s = stacked_raw / scale_p if exp_p_local != 0 else stacked_raw
+                exp_p_total = exp_p_base + exp_p_local
 
                 try:
-                    conflict_floor = _canonical_zero(
-                        multi_target_bayes_conflict(pi_weights, stacked)
-                    )
+                    conflict_s = _canonical_zero(multi_target_bayes_conflict(pi_weights, stacked_s))
                 except EvalError as exc:
                     raise DonorError(
                         f"Bayes-conflict computation failed for {cap_name!r}: {exc}",
                         code="donor.compare_failed",
                         path=cap_name,
                     ) from exc
-                norm_conflict = (
-                    _canonical_zero(conflict_floor / y_var)
-                    if y_var > 0.0
-                    else (0.0 if conflict_floor == 0.0 else 1.0)
-                )
+                conflict_floor = _ldexp_or_none(conflict_s, 2 * exp_p_total)
+                if y_var_s > 0.0:
+                    if conflict_s == 0.0:
+                        norm_conflict = 0.0
+                    else:
+                        m_c, e_c = math.frexp(conflict_s)
+                        m_y, e_y = math.frexp(y_var_s)
+                        norm_conflict = _ldexp_or_none(
+                            m_c / m_y, (e_c + 2 * exp_p_total) - (e_y + y_var_exp)
+                        )
+                else:
+                    norm_conflict = 0.0 if conflict_s == 0.0 else 1.0
 
                 max_solo = max(solo_r2.values())
                 is_complementary = joint_r2 > max_solo + comp_thresh
+                conflict_exceeds = norm_conflict is None or norm_conflict > conf_thresh
                 if (
-                    explicit_preds is not None
-                    and norm_conflict > conf_thresh
-                    and not is_complementary
+                    explicit_preds is not None and conflict_exceeds and not is_complementary
                 ) or joint_r2 < max_solo - conf_thresh:
                     cls_label = "conflicting_route_via_moe_or_branch"
                 elif is_complementary:

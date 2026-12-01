@@ -1042,3 +1042,198 @@ class TestDissectRegressions:
             AlignedAnchor(byte_span=(5, 2), donor_a_indices=(0,), donor_b_indices=(0,))
         with pytest.raises(DonorError):
             AlignedAnchor(byte_span=(0, 4), donor_a_indices=(), donor_b_indices=(0,))
+
+
+class TestRound2OverflowAndGeometryRegressions:
+    def test_compare_donors_pairwise_extreme_scales_strict_json_and_markdown(self) -> None:
+        """Round 2 HIGH 1: pairwise metrics use _ldexp_or_none, never emit inf."""
+        rng = np.random.default_rng(2028)
+        base = rng.standard_normal((24, 4))
+        cases = [
+            ("tiny_vs_huge", base * 1e-200, base * 1e200),
+            ("huge_vs_tiny", base * 1e200, base * 1e-200),
+            ("huge_vs_10x_huge", base * 1e200, base * 1e201),
+            ("zero_vs_huge", np.zeros_like(base), base * 1e200),
+        ]
+        for label, xa, xb in cases:
+            rep = compare_donors({"a": xa, "b": xb})
+            pw = rep.pairwise[0]
+            raw_json = json.dumps(rep.to_json(), allow_nan=False)
+            assert json.loads(raw_json)["pairwise"][0]["donor_a"] == "a"
+            assert canonical_dumps(rep.to_json())
+            md = rep.to_markdown()
+            assert "# Cross-Family Comparative Dissection" in md
+
+            assert pw.direct_transfer_mse is None, label
+            assert pw.procrustes_residual_mse is None, label
+            assert math.isfinite(pw.direct_transfer_rel_error), label
+            assert math.isfinite(pw.procrustes_rel_error), label
+            assert math.isfinite(pw.scaled_procrustes_rel_error), label
+
+            if label == "tiny_vs_huge":
+                assert pw.scaled_procrustes_scale is None
+                assert pw.cka_direct_transfer_decoupling_warning is True
+                assert pw.decoupling_note is not None
+                assert "optimal_scale=overflow" in pw.decoupling_note
+                assert "overflow" in md
+                assert pw.scaled_procrustes_rel_error < 1e-12
+            elif label == "huge_vs_tiny":
+                assert pw.scaled_procrustes_scale == 0.0
+                assert pw.scaled_procrustes_mse == 0.0
+                assert pw.scaled_procrustes_rel_error < 1e-12
+            elif label == "huge_vs_10x_huge":
+                assert pw.scaled_procrustes_scale is not None
+                assert math.isclose(pw.scaled_procrustes_scale, 10.0, rel_tol=1e-10)
+                assert pw.scaled_procrustes_rel_error < 1e-12
+                assert pw.cka_direct_transfer_decoupling_warning is True
+            elif label == "zero_vs_huge":
+                assert pw.scaled_procrustes_scale == 1.0
+                assert pw.scaled_procrustes_mse is None
+                assert math.isclose(pw.direct_transfer_rel_error, 1.0, rel_tol=1e-12)
+                assert math.isclose(pw.scaled_procrustes_rel_error, 1.0, rel_tol=1e-12)
+
+    def test_compare_donors_bayes_conflict_extreme_scales_strict_json(self) -> None:
+        """Round 2 HIGH 2: power-of-2 rescaled Bayes conflict stays warning-free and strict-JSON."""
+        rng = np.random.default_rng(2029)
+        n = 40
+        x = rng.standard_normal((n, 5))
+        sig = x[:, 0] - float(np.mean(x[:, 0]))
+
+        # 1. Opposing +-1e200 per-donor targets (equal weights AND unequal weights)
+        for weights in (None, [0.7, 0.3]):
+            rep = compare_donors(
+                {"a": x, "b": x},
+                probe_targets={"opposing_huge": {"a": sig * 1e200, "b": -sig * 1e200}},
+                conflict_weights=weights,
+            )
+            cap = rep.capabilities[0]
+            assert cap.classification == "conflicting_route_via_moe_or_branch"
+            assert cap.bayes_conflict_floor is None
+            assert cap.normalized_bayes_conflict is not None
+            assert math.isfinite(cap.normalized_bayes_conflict)
+            assert cap.normalized_bayes_conflict > 0.8
+            raw = json.dumps(rep.to_json(), allow_nan=False)
+            parsed = json.loads(raw)
+            assert parsed["capabilities"][0]["bayes_conflict_floor"] is None
+            assert canonical_dumps(rep.to_json())
+            md = rep.to_markdown()
+            assert "overflow" in md
+
+        # 2. Shared O(1) target with +-1e200 explicit donor_predictions
+        rep_shared = compare_donors(
+            {"a": x, "b": x},
+            probe_targets={"shared_o1": sig},
+            donor_predictions={"shared_o1": {"a": sig * 1e200, "b": -sig * 1e200}},
+        )
+        cap_s = rep_shared.capabilities[0]
+        assert cap_s.classification == "conflicting_route_via_moe_or_branch"
+        assert cap_s.bayes_conflict_floor is None
+        assert cap_s.normalized_bayes_conflict is None
+        raw_s = json.dumps(rep_shared.to_json(), allow_nan=False)
+        parsed_s = json.loads(raw_s)
+        assert parsed_s["capabilities"][0]["bayes_conflict_floor"] is None
+        assert parsed_s["capabilities"][0]["normalized_bayes_conflict"] is None
+        assert canonical_dumps(rep_shared.to_json())
+        assert "overflow" in rep_shared.to_markdown()
+
+    def test_moe_geometry_outlier_1e200_vs_four_1e_200_log_norm_and_cosines(
+        self, tmp_path: Path
+    ) -> None:
+        """Round 2 MEDIUM 3: 1 outlier at 1e200 + 4 at 1e-200 stay alive with valid cosines."""
+        # 5 orthonormal basis directions in R^6: row 0 scaled by 1e200, rows 1..4 scaled by 1e-200.
+        eye5 = torch.eye(5, 6, dtype=torch.float64)
+        router = eye5.clone()
+        router[0] *= 1e200
+        router[1:] *= 1e-200
+        # Make rows 3 and 4 parallel (cosine == 1.0) at 1e-200 scale to verify cosine accuracy!
+        router[4] = router[3].clone()
+
+        tensors: dict[str, torch.Tensor] = {"moe.router": router}
+        for eid in range(5):
+            scale = 1e200 if eid == 0 else 1e-200
+            mat = torch.zeros((6, 4), dtype=torch.float64)
+            mat[eid, 0] = scale
+            mat[(eid + 1) % 6, 1] = scale
+            tensors[f"moe.e{eid}"] = mat
+
+        p = _write_st(tmp_path / "moe_outlier.safetensors", tensors)
+        with donor_mod.open(p, budget_bytes=1024 * 1024) as donor:
+            rep = dissect_static_circuits(
+                donor,
+                schur_tensors=(),
+                moe_specs=(
+                    MoEGeometrySpec(
+                        name="moe_outlier",
+                        router_name="moe.router",
+                        expert_tensors={eid: f"moe.e{eid}" for eid in range(5)},
+                        duplicate_cosine_threshold=0.98,
+                        dead_norm_ratio=1e-3,
+                    ),
+                ),
+            )
+            assert donor.resident_bytes() == 0
+
+        moe = rep.moe_geometry[0]
+        assert moe.dead_experts == ()
+        assert moe.dead_router_rows == ()
+        assert moe.near_duplicate_router_pairs == ((3, 4),)
+        assert moe.max_off_diag_router_cosine is not None
+        assert math.isclose(moe.max_off_diag_router_cosine, 1.0, rel_tol=1e-12)
+        assert moe.mean_off_diag_router_cosine is not None
+        # 10 off-diagonal pairs: (3, 4) has cosine 1.0, the other 9 are orthogonal (0.0) -> mean 0.1
+        assert math.isclose(moe.mean_off_diag_router_cosine, 0.1, abs_tol=1e-12)
+        assert len(moe.expert_pair_angles) == 10
+        assert json.dumps(rep.to_json(), allow_nan=False)
+        assert rep.to_markdown()
+
+    def test_cross_tokenizer_sum_pooling_overflow_raises_donor_error(self) -> None:
+        """Round 2 LOW 4: pooling='sum' on 1e308 tokens raises DonorError(donor.overflow)."""
+        ra = np.full((2, 3), 1e308, dtype=np.float64)
+        rb = np.full((1, 3), 1.0, dtype=np.float64)
+        with pytest.raises(DonorError) as exc_pos:
+            align_cross_tokenizer_anchors(
+                [(0, 4), (4, 8)],
+                [(0, 8)],
+                donor_a_reprs=ra,
+                donor_b_reprs=rb,
+                pooling="sum",
+            )
+        assert exc_pos.value.code == "donor.overflow"
+
+        # Mixed signs that hit inf - inf -> nan must also raise cleanly without RuntimeWarning
+        ra_mix = np.array(
+            [[1e308, 1.0], [1e308, 1.0], [-1e308, 1.0], [-1e308, 1.0]], dtype=np.float64
+        )
+        rb_mix = np.ones((1, 2), dtype=np.float64)
+        with pytest.raises(DonorError) as exc_mix:
+            align_cross_tokenizer_anchors(
+                [(0, 1), (1, 2), (2, 3), (3, 4)],
+                [(0, 4)],
+                donor_a_reprs=ra_mix,
+                donor_b_reprs=rb_mix,
+                pooling="sum",
+            )
+        assert exc_mix.value.code == "donor.overflow"
+
+    def test_ground_donors_overflowed_target_variance_is_none_and_strict_json(self) -> None:
+        """Audit check: GroundingReport never emits inf on overflowed variance or 1e155 targets."""
+        rng = np.random.default_rng(2030)
+        x = rng.standard_normal((24, 3))
+        y_huge = (x[:, 0] * 2.0 - x[:, 1]) * 1e155
+        with pytest.raises(DonorError) as exc:
+            ground_donors({"d0": {"l0": x}}, y_huge, lambdas=[1e-6])
+        assert exc.value.code == "donor.ground_failed"
+
+        # If target_variance overflows while fits stay finite, None preserves strict JSON.
+        rep = GroundingReport(
+            verdict="no_donor_carries_signal",
+            best_donor=None,
+            best_layer=None,
+            n_samples=24,
+            n_targets=1,
+            target_variance=None,
+            rankings=(),
+        )
+        raw = json.dumps(rep.to_json(), allow_nan=False)
+        assert json.loads(raw)["target_variance"] is None
+        assert canonical_dumps(rep.to_json())
