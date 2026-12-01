@@ -189,7 +189,7 @@ def rotate_residual_block(
         Square orthogonal gauge matrix ``Q`` of shape ``(d_model, d_model)`` satisfying
         ``||Q^T Q - I||_F <= max_orthogonality_defect``.
     eps:
-        RMSNorm epsilon (finite ``>= 0.0``; default ``1e-6``).
+        RMSNorm epsilon (finite ``> 0.0``; default ``1e-6``).
     verify_probes:
         Optional 1-D ``(d_model,)`` or 2-D ``(N, d_model)`` probe inputs on which to verify
         exact output equivalence ``Q^T (Q W_out) f((W_in Q^T) RMSNorm(Q x)) ==
@@ -203,7 +203,7 @@ def rotate_residual_block(
         Maximum allowed ``||Q^T Q - I||_F`` before refusing with
         :class:`~arah.errors.XferError` (code ``xfer.non_orthogonal``).
     """
-    eps_f = _check_nonneg_float(eps, "eps")
+    eps_f = _check_pos_float(eps, "eps")
     max_def = _check_pos_float(max_orthogonality_defect, "max_orthogonality_defect")
     rtol_f = _check_nonneg_float(probe_rtol, "probe_rtol")
     atol_f = _check_nonneg_float(probe_atol, "probe_atol")

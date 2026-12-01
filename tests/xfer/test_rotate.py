@@ -153,6 +153,9 @@ def test_rotate_residual_block_torch_inputs_and_strict_validation() -> None:
         rotate_residual_block(w_in, w_out, np.eye(3))
     assert exc_s2.value.code == "xfer.shape_mismatch"
 
+    with pytest.raises(XferError) as exc_eps0:
+        rotate_residual_block(w_in, w_out, q, eps=0.0)
+    assert exc_eps0.value.code == "xfer.invalid"
     with pytest.raises(XferError):
         rotate_residual_block(w_in, w_out, q, eps=-1e-6)
     with pytest.raises(XferError):

@@ -302,3 +302,43 @@ def test_geometry_strict_validation() -> None:
         audit_geometric_cleanliness(valid, sink_pr_threshold=True)  # type: ignore[arg-type]
     with pytest.raises(XferError):
         audit_geometric_cleanliness(valid, cka_high_threshold=1.5)
+
+
+def test_geometry_mixed_scale_row_and_column_no_underflow() -> None:
+    # 1. Mixed O(1) and 1e-200 rows: e1, -e1, 1e-200*e2, -1e-200*e2 -> exact interference == 4/12
+    x_mixed = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1e-200, 0.0],
+            [0.0, -1e-200, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    rep_rows = audit_geometric_cleanliness(x_mixed)
+    assert rep_rows.entity_interference == pytest.approx(4.0 / 12.0, abs=1e-12)
+
+    # 2. Mixed O(1) uniform column + 1e-200 highly selective spike column
+    n = 20
+    col_uniform = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(n)], dtype=np.float64)
+    col_spike = np.zeros(n, dtype=np.float64)
+    col_spike[0] = 1.0
+    # Centering col_spike leaves peak = (n-1)/n and remaining n-1 entries = -1/n:
+    # exact centered peak/rms = sqrt(n - 1)
+    k_unit_ref = np.column_stack([col_uniform, col_spike])
+    k_mixed = np.column_stack([col_uniform, col_spike * 1e-200])
+
+    x_dummy = np.eye(n, 4, dtype=np.float64)
+    rep_ref = audit_geometric_cleanliness(x_dummy, mlp_keys=k_unit_ref)
+    rep_mix = audit_geometric_cleanliness(x_dummy, mlp_keys=k_mixed)
+
+    assert rep_ref.mlp_neuron_peak_to_rms_max == pytest.approx(math.sqrt(n - 1), rel=1e-12)
+    assert rep_mix.mlp_neuron_peak_to_rms_max == pytest.approx(
+        rep_ref.mlp_neuron_peak_to_rms_max, rel=1e-12
+    )
+    assert rep_mix.mlp_neuron_peak_to_rms_mean == pytest.approx(
+        rep_ref.mlp_neuron_peak_to_rms_mean, rel=1e-12
+    )
+    assert rep_mix.mlp_top5pct_energy_concentration == pytest.approx(
+        rep_ref.mlp_top5pct_energy_concentration, rel=1e-12
+    )

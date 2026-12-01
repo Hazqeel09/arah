@@ -24,6 +24,7 @@ import torch
 from numpy.typing import NDArray
 
 from arah._canonical import canonical_digest
+from arah._util import HEX64_RE
 from arah.claim.two_layer import WeightGapCertificate, verify_weight_gap
 from arah.errors import ClaimError, EvalError, FeedbackError, XferError
 from arah.eval.sequential import grapa_eprocess
@@ -80,6 +81,48 @@ def _translate_fb_error(exc: FeedbackError) -> XferError:
         "fb.singular": "xfer.singular",
     }
     return XferError(str(exc), code=code_map.get(exc.code or "", "xfer.invalid"), hint=exc.hint)
+
+
+def _check_hex64(value: object, name: str) -> str:
+    s = _check_str(value, name)
+    if HEX64_RE.fullmatch(s) is None:
+        raise XferError(
+            f"{name} must be a 64-character lowercase hex digest, got {s!r}",
+            code="xfer.invalid",
+        )
+    return s
+
+
+def _validate_eval_fn_scores(raw: object, label: str) -> list[float]:
+    if isinstance(raw, str | bytes):
+        raise XferError(
+            f"{label} must return a sequence or 1-D array/tensor of scores, "
+            f"got {type(raw).__name__}",
+            code="xfer.invalid",
+        )
+    if isinstance(raw, np.ndarray):
+        if raw.ndim != 1:
+            raise XferError(
+                f"{label} must return a 1-D array of scores, got shape {raw.shape}",
+                code="xfer.shape_mismatch",
+            )
+        items: Sequence[object] = raw.tolist()
+    elif isinstance(raw, torch.Tensor):
+        if raw.ndim != 1:
+            raise XferError(
+                f"{label} must return a 1-D tensor of scores, got shape {tuple(raw.shape)}",
+                code="xfer.shape_mismatch",
+            )
+        items = raw.detach().cpu().tolist()
+    elif isinstance(raw, Sequence):
+        items = raw
+    else:
+        raise XferError(
+            f"{label} must return a sequence or 1-D array/tensor of scores, "
+            f"got {type(raw).__name__}",
+            code="xfer.invalid",
+        )
+    return [_check_unit_float(v, f"{label}[{i}]") for i, v in enumerate(items)]
 
 
 def _numerical_rank(mat: NDArray[np.float64]) -> int:
@@ -519,19 +562,31 @@ def _run_sequential_imprint(
             w_gap = _call_verify_weight_gap(w_orig, w_new)
 
             # Compute exact null-space capacity consumption after imprinting K_edit
+            # without amplifying O(eps) projection roundoff into spurious full rank.
             q_bg = _orthonormal_col_basis(k_bg)
             protected_rank = d_in - ns.null_projection_rank
-            if q_bg.shape[1] > 0:
+            if q_bg.shape[1] >= d_in or ns.null_projection_rank == 0:
+                edit_rank_consumed = 0
+            elif q_bg.shape[1] > 0:
                 k_e_max = float(np.max(np.abs(k_edit)))
                 if k_e_max > 0.0:
                     sc_e = _pow2_scale(k_e_max)
                     ke_u = k_edit / sc_e
+                    s_ke = np.linalg.svd(ke_u, compute_uv=False)
+                    s_ke_max = float(s_ke[0]) if s_ke.size > 0 else 0.0
                     k_perp = ke_u - q_bg @ (q_bg.T @ ke_u)
-                    edit_rank_consumed = _numerical_rank(k_perp)
+                    s_perp = np.linalg.svd(k_perp, compute_uv=False)
+                    tol = (
+                        max(d_in, int(k_edit.shape[1]), int(k_bg.shape[1]))
+                        * 16.0
+                        * _F64_EPS
+                        * s_ke_max
+                    )
+                    edit_rank_consumed = min(ns.null_projection_rank, int(np.sum(s_perp > tol)))
                 else:
                     edit_rank_consumed = 0
             else:
-                edit_rank_consumed = _numerical_rank(k_edit)
+                edit_rank_consumed = min(ns.null_projection_rank, _numerical_rank(k_edit))
 
             remaining_null_dim = max(0, ns.null_projection_rank - edit_rank_consumed)
             cap_frac = _canonical_zero(float(d_in - remaining_null_dim) / float(d_in))
@@ -568,20 +623,12 @@ def _run_sequential_imprint(
                 elif isinstance(orig_obj, np.ndarray) and orig_obj.flags.writeable:
                     orig_obj[...] = updated.numpy().astype(orig_obj.dtype, copy=False)
 
-    total_edit_res = _canonical_zero(
-        math.sqrt(math.fsum(r.edit_residual_fro * r.edit_residual_fro for r in records))
-    )
-    total_pres_drift = _canonical_zero(
-        math.sqrt(math.fsum(r.preserve_drift_fro * r.preserve_drift_fro for r in records))
-    )
+    edit_arr = np.asarray([r.edit_residual_fro for r in records], dtype=np.float64)
+    pres_arr = np.asarray([r.preserve_drift_fro for r in records], dtype=np.float64)
+    total_edit_res = _safe_fro_norm(edit_arr)
+    total_pres_drift = _safe_fro_norm(pres_arr)
     if not (math.isfinite(total_edit_res) and math.isfinite(total_pres_drift)):
-        # Fall back to scale-safe norm aggregation without squaring overflow
-        edit_arr = np.asarray([r.edit_residual_fro for r in records], dtype=np.float64)
-        pres_arr = np.asarray([r.preserve_drift_fro for r in records], dtype=np.float64)
-        total_edit_res = _safe_fro_norm(edit_arr)
-        total_pres_drift = _safe_fro_norm(pres_arr)
-        if not (math.isfinite(total_edit_res) and math.isfinite(total_pres_drift)):
-            raise XferError("imprint aggregate norm overflowed float64", code="xfer.overflow")
+        raise XferError("imprint aggregate norm overflowed float64", code="xfer.overflow")
 
     min_rem_null = min(r.remaining_null_dim for r in records)
     max_cap_frac = max(r.capacity_consumed_fraction for r in records)
@@ -630,7 +677,7 @@ def imprint_trajectory_into_layers(
     update via :func:`arah.fb.solvers.null_space_fit`, and certifying every layer's exact
     dyadic perturbation via :func:`arah.claim.two_layer.verify_weight_gap`.
     """
-    _check_int(seed, "seed")
+    _check_int(seed, "seed", min_value=0)
     return _run_sequential_imprint(
         recipient_layers,
         layer_keys_fn,
@@ -801,18 +848,15 @@ def run_shuffled_imprint_control(
     )
 
     if eval_fn is not None:
-        base_scores = [
-            _check_unit_float(v, f"eval_fn(base)[{i}]")
-            for i, v in enumerate(eval_fn(tuple(w.clone() for w in base_tensors)))
-        ]
-        imp_scores = [
-            _check_unit_float(v, f"eval_fn(imprinted)[{i}]")
-            for i, v in enumerate(eval_fn(tuple(w.clone() for w in true_res.updated_layers)))
-        ]
-        shuf_scores = [
-            _check_unit_float(v, f"eval_fn(shuffled)[{i}]")
-            for i, v in enumerate(eval_fn(tuple(w.clone() for w in shuf_res.updated_layers)))
-        ]
+        base_scores = _validate_eval_fn_scores(
+            eval_fn(tuple(w.clone() for w in base_tensors)), "eval_fn(base)"
+        )
+        imp_scores = _validate_eval_fn_scores(
+            eval_fn(tuple(w.clone() for w in true_res.updated_layers)), "eval_fn(imprinted)"
+        )
+        shuf_scores = _validate_eval_fn_scores(
+            eval_fn(tuple(w.clone() for w in shuf_res.updated_layers)), "eval_fn(shuffled)"
+        )
         if not (len(base_scores) == len(imp_scores) == len(shuf_scores)) or not base_scores:
             raise XferError(
                 "eval_fn must return matching non-empty score sequences for "
@@ -1158,7 +1202,7 @@ class FreshFactSpec:
         _check_str(self.entity_key, "FreshFactSpec.entity_key")
         _check_str(self.relation, "FreshFactSpec.relation")
         _check_str(self.target_value, "FreshFactSpec.target_value")
-        _check_str(self.recipient_checkpoint_digest, "FreshFactSpec.recipient_checkpoint_digest")
+        _check_hex64(self.recipient_checkpoint_digest, "FreshFactSpec.recipient_checkpoint_digest")
         _check_str(self.post_freeze_nonce, "FreshFactSpec.post_freeze_nonce")
         _check_str(self.fact_digest, "FreshFactSpec.fact_digest")
         object.__setattr__(self, "key_vector", _freeze_array(self.key_vector))
@@ -1192,7 +1236,7 @@ def generate_post_freeze_facts(
     Because the nonce is revealed strictly *after* sealing the recipient checkpoint digest,
     pre-freeze leakage into the recipient is cryptographically excluded.
     """
-    ckpt_dig = _check_str(recipient_checkpoint_digest, "recipient_checkpoint_digest")
+    ckpt_dig = _check_hex64(recipient_checkpoint_digest, "recipient_checkpoint_digest")
     nonce = _check_str(post_freeze_nonce, "post_freeze_nonce")
     nf = _check_int(n_facts, "n_facts", min_value=1)
     kd = _check_int(key_dim, "key_dim", min_value=1)
@@ -1339,7 +1383,7 @@ def verify_strict_absence_transfer(
       ``dark_memory_threshold`` above pre-imprint baseline without specific imprinted gain;
     * ``"transfer_failed"``: neither strict-absence imprinting nor dark-memory elicitation.
     """
-    ckpt_dig = _check_str(recipient_checkpoint_digest, "recipient_checkpoint_digest")
+    ckpt_dig = _check_hex64(recipient_checkpoint_digest, "recipient_checkpoint_digest")
     nonce = _check_str(post_freeze_nonce, "post_freeze_nonce")
     _check_bool(donor_unplugged, "donor_unplugged")
     _check_bool(require_eprocess, "require_eprocess")
@@ -1539,16 +1583,24 @@ class MultiDonorImprintResult:
 def _safe_bayes_conflict(
     weights: NDArray[np.float64],
     target_mat: NDArray[np.float64],
+    *,
+    d_out: int = 1,
 ) -> float:
-    """Call :func:`arah.eval.shift.multi_target_bayes_conflict` with power-of-2 scale safety."""
+    """Call :func:`arah.eval.shift.multi_target_bayes_conflict` scaled by ``d_out`` safely."""
     max_abs = float(np.max(np.abs(target_mat))) if target_mat.size > 0 else 0.0
     if max_abs == 0.0:
         return 0.0
     if 1e-100 <= max_abs <= 1e100:
         try:
-            return _canonical_zero(multi_target_bayes_conflict(weights, target_mat))
+            c_raw = multi_target_bayes_conflict(weights, target_mat)
         except EvalError as exc:
             raise XferError(str(exc), code="xfer.invalid") from None
+        out = float(d_out) * c_raw
+        if not math.isfinite(out):
+            raise XferError(
+                "multi-target Bayes conflict floor overflowed float64", code="xfer.overflow"
+            )
+        return _canonical_zero(out)
     sc = _pow2_scale(max_abs)
     try:
         c_unit = multi_target_bayes_conflict(weights, target_mat / sc)
@@ -1556,14 +1608,19 @@ def _safe_bayes_conflict(
         raise XferError(str(exc), code="xfer.invalid") from None
     if c_unit == 0.0:
         return 0.0
-    log_c = math.log(c_unit) + 2.0 * math.log(sc)
+    log_c = math.log(c_unit) + 2.0 * math.log(sc) + math.log(float(d_out))
     if log_c > _LOG_MAX_F64:
         raise XferError(
             "multi-target Bayes conflict floor overflowed float64", code="xfer.overflow"
         )
     if log_c < -745.0:
         return 0.0
-    return _canonical_zero(math.exp(log_c))
+    out = math.exp(log_c)
+    if not math.isfinite(out):
+        raise XferError(
+            "multi-target Bayes conflict floor overflowed float64", code="xfer.overflow"
+        )
+    return _canonical_zero(out)
 
 
 def _compute_donor_conflict_floor(
@@ -1594,6 +1651,7 @@ def _compute_donor_conflict_floor(
         )
         indiv_deltas.append(ns.delta_w.numpy())
 
+    d_out = int(specs[0].r_target.shape[0])
     if shared_probe_keys is not None:
         # Evaluate every donor's proposed output on caller-supplied shared probe keys
         rows: list[NDArray[np.float64]] = []
@@ -1601,12 +1659,12 @@ def _compute_donor_conflict_floor(
             y_s = _safe_matmul(dw, shared_probe_keys)
             rows.append(y_s.ravel())
         target_mat = np.vstack(rows)
-        d_out = int(specs[0].r_target.shape[0])
-        return _canonical_zero(float(d_out) * _safe_bayes_conflict(donor_weights, target_mat))
+        return _safe_bayes_conflict(donor_weights, target_mat, d_out=d_out)
 
-    # Automatic overlap detection via principal angles between donor key subspaces:
-    # donors acting on mutually orthogonal key spaces have zero conflict; overlapping subspaces
-    # are scored via multi_target_bayes_conflict on their shared principal directions.
+    # Automatic conflict detection on genuine subspace intersections col(K_a) \cap col(K_b):
+    # principal cosines s_ab >= 1 - 1e-6 identify shared directions where both donors constrain
+    # the exact same key subspace; linearly independent subspaces have empty intersection and
+    # zero conflict (can be imprinted jointly without forgetting).
     bases = [_orthonormal_col_basis(sp.k_edit) for sp in specs]
     max_pair_conflict = 0.0
     for a in range(n_donors):
@@ -1616,16 +1674,26 @@ def _compute_donor_conflict_floor(
             if bases[b].shape[1] == 0:
                 continue
             cross = bases[a].T @ bases[b]
-            u_ab, s_ab, _ = np.linalg.svd(cross, full_matrices=False)
-            overlap_mask = s_ab > 1e-8
+            u_ab, s_ab, vt_ab = np.linalg.svd(cross, full_matrices=False)
+            overlap_mask = s_ab >= 1.0 - 1e-6
             if not bool(np.any(overlap_mask)):
                 continue
-            # Shared overlap directions scaled by overlap cosine and donor key RMS scale
-            p_dirs = bases[a] @ u_ab[:, overlap_mask]
+            # Symmetric intersection basis: p_a[:, i]^T p_b[:, i] = s_ab[i] > 0, so p_a + p_b
+            # is strictly invariant under swapping donors a and b.
+            p_a = bases[a] @ u_ab[:, overlap_mask]
+            p_b = bases[b] @ vt_ab[overlap_mask, :].T
+            p_dirs = _orthonormal_col_basis(p_a + p_b)
+            if p_dirs.shape[1] == 0:
+                continue
             # Weight by donor key norms projected onto p_dirs so conflict matches target scale
             k_a_proj = _safe_matmul(p_dirs.T, specs[a].k_edit)
             k_b_proj = _safe_matmul(p_dirs.T, specs[b].k_edit)
             amp = max(_safe_fro_norm(k_a_proj), _safe_fro_norm(k_b_proj))
+            if not math.isfinite(amp):
+                raise XferError(
+                    "multi-target Bayes conflict probe amplitude overflowed float64",
+                    code="xfer.overflow",
+                )
             if amp == 0.0:
                 continue
             probes = _safe_scale(p_dirs, amp / math.sqrt(float(p_dirs.shape[1])))
@@ -1634,8 +1702,7 @@ def _compute_donor_conflict_floor(
             pair_w = np.asarray([donor_weights[a], donor_weights[b]], dtype=np.float64)
             w_sum = float(pair_w[0] + pair_w[1])
             pair_w = pair_w / w_sum if w_sum > 0.0 else np.asarray([0.5, 0.5], dtype=np.float64)
-            d_out = int(specs[0].r_target.shape[0])
-            c_ab = float(d_out) * _safe_bayes_conflict(pair_w, np.vstack([y_a, y_b]))
+            c_ab = _safe_bayes_conflict(pair_w, np.vstack([y_a, y_b]), d_out=d_out)
             if c_ab > max_pair_conflict:
                 max_pair_conflict = c_ab
 

@@ -328,7 +328,10 @@ def _safe_scale(arr: NDArray[np.float64], factor: float) -> NDArray[np.float64]:
     if log_total < -745.0:
         return np.zeros_like(arr)
     scale_eff = math.copysign(math.exp(log_total), factor)
-    return arr_u * scale_eff
+    out = arr_u * scale_eff
+    if not bool(np.all(np.isfinite(out))):
+        raise XferError("array scaling overflowed float64", code="xfer.overflow")
+    return out
 
 
 def _safe_matmul(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -387,12 +390,14 @@ def _entity_interference_from_unit(x_unit: NDArray[np.float64]) -> float:
     n = int(x_unit.shape[0])
     if n < 2 or float(np.max(np.abs(x_unit))) == 0.0:
         return 0.0
-    row_norms = np.linalg.norm(x_unit, axis=1)
-    unit_rows = np.zeros_like(x_unit)
-    nonzero = row_norms > 0.0
+    row_max = np.max(np.abs(x_unit), axis=1)
+    nonzero = row_max > 0.0
     if not bool(np.any(nonzero)):
         return 0.0
-    unit_rows[nonzero] = x_unit[nonzero] / row_norms[nonzero, None]
+    unit_rows = np.zeros_like(x_unit)
+    scaled_rows = x_unit[nonzero] / row_max[nonzero, None]
+    row_norms = np.sqrt(np.sum(scaled_rows * scaled_rows, axis=1))
+    unit_rows[nonzero] = scaled_rows / row_norms[:, None]
     gram = np.abs(unit_rows @ unit_rows.T)
     np.fill_diagonal(gram, 0.0)
     off_diag_sum = math.fsum(gram.ravel().tolist())
@@ -504,25 +509,24 @@ def _mlp_selectivity_from_unit(k_unit: NDArray[np.float64]) -> tuple[float, floa
     if n == 0 or d_ff == 0 or float(np.max(np.abs(k_unit))) == 0.0:
         return 0.0, 0.0, 0.0
 
-    k_sq = k_unit * k_unit
-    col_energy = np.sum(k_sq, axis=0)
-    col_rms = np.sqrt(col_energy / float(n))
     col_peak = np.max(np.abs(k_unit), axis=0)
-
-    active = col_rms > 0.0
+    active = col_peak > 0.0
     if not bool(np.any(active)):
         return 0.0, 0.0, 0.0
 
-    ratios = np.zeros(d_ff, dtype=np.float64)
-    ratios[active] = col_peak[active] / col_rms[active]
-    peak_to_rms_mean = _canonical_zero(float(np.mean(ratios[active])))
-    peak_to_rms_max = _canonical_zero(float(np.max(ratios[active])))
+    k_norm = k_unit[:, active] / col_peak[None, active]
+    k_sq = k_norm * k_norm
+    col_energy = np.sum(k_sq, axis=0)
+    col_rms = np.sqrt(col_energy / float(n))
+    ratios = 1.0 / col_rms
+    peak_to_rms_mean = _canonical_zero(float(np.mean(ratios)))
+    peak_to_rms_max = _canonical_zero(float(np.max(ratios)))
 
     # Top-5% sample energy concentration per active neuron, averaged across active neurons
     top_k = max(1, math.ceil(0.05 * n))
-    sorted_sq = np.sort(k_sq[:, active], axis=0)
+    sorted_sq = np.sort(k_sq, axis=0)
     top_energy = np.sum(sorted_sq[n - top_k :, :], axis=0)
-    conc = top_energy / col_energy[active]
+    conc = top_energy / col_energy
     top5_conc = _canonical_zero(min(1.0, max(0.0, float(np.mean(conc)))))
     return peak_to_rms_mean, peak_to_rms_max, top5_conc
 

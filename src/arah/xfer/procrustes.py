@@ -22,6 +22,7 @@ Off-POSIX safe (zero eager imports of ``arah.store``, ``fcntl``, or ``torch``).
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -47,6 +48,7 @@ from arah.xfer.geometry import (
     _freeze_array,
     _pow2_scale,
     _safe_fro_norm,
+    _safe_fro_norm_log,
     _safe_matmul,
     _safe_scale,
     _to_f64_array,
@@ -72,6 +74,73 @@ __all__ = [
 
 _PORTABILITY_SCOPE = "recipe-slot-refittable-not-baked-universal"
 _SCALE_MODES = frozenset({"pythagorean", "frobenius", "unit"})
+_LOG_MIN_F64 = math.log(sys.float_info.min)
+_LOG_GAMMA_INF_RATIO = math.log(1e30)
+
+
+def _log_damped_s2(s_arr: NDArray[np.float64], log_gamma_eff: float) -> NDArray[np.float64]:
+    """Compute ``log(s^2 + exp(log_gamma_eff))`` stably in log-space without underflow/overflow."""
+    out = np.full(s_arr.shape, log_gamma_eff, dtype=np.float64)
+    pos = s_arr > 0.0
+    if bool(np.any(pos)):
+        out[pos] = np.logaddexp(2.0 * np.log(s_arr[pos]), log_gamma_eff)
+    return out
+
+
+def _safe_diff_fro_norm_log(
+    a: NDArray[np.float64],
+    b: NDArray[np.float64],
+) -> tuple[float, float]:
+    """Return ``(norm_unit, log_scale)`` with ``||a - b||_F = norm_unit * exp(log_scale)``."""
+    if a.size == 0:
+        return 0.0, 0.0
+    a_max = float(np.max(np.abs(a)))
+    b_max = float(np.max(np.abs(b)))
+    m_max = max(a_max, b_max)
+    if m_max == 0.0:
+        return 0.0, 0.0
+    sc = _pow2_scale(m_max)
+    diff_s = (a / sc) - (b / sc)
+    norm_u, log_u = _safe_fro_norm_log(diff_s)
+    if norm_u == 0.0:
+        return 0.0, 0.0
+    return norm_u, log_u + math.log(sc)
+
+
+def _log_norm_to_float(norm_u: float, log_s: float, what: str) -> float:
+    """Materialize ``norm_u * exp(log_s)`` or raise ``XferError(code='xfer.overflow')``."""
+    if norm_u == 0.0:
+        return 0.0
+    log_val = math.log(norm_u) + log_s
+    if log_val > _LOG_MAX_F64:
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    if log_val < -745.0:
+        return 0.0
+    val = math.exp(log_val)
+    if not math.isfinite(val):
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    return _canonical_zero(val)
+
+
+def _log_norm_ratio(
+    num_u: float,
+    num_log: float,
+    den_u: float,
+    den_log: float,
+    what: str,
+) -> float:
+    """Compute ``(num_u * exp(num_log)) / (den_u * exp(den_log))`` cleanly in log-space."""
+    if num_u == 0.0:
+        return 0.0
+    log_r = (math.log(num_u) + num_log) - (math.log(den_u) + den_log)
+    if log_r > _LOG_MAX_F64:
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    if log_r < -745.0:
+        return 0.0
+    val = math.exp(log_r)
+    if not math.isfinite(val):
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    return _canonical_zero(val)
 
 
 def _deep_freeze_metadata(obj: object) -> Any:
@@ -295,7 +364,7 @@ def fit_procrustes_map(
         if alpha == 0.0:
             x_tilde = u_a_r * s_a[None, :]
             y_tilde = u_b_r * s_b[None, :]
-            c_tilde = x_tilde.T @ y_tilde
+            c_tilde = _safe_matmul(x_tilde.T, y_tilde)
             u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
             r_mat = u_r @ vt_r
             orth_defect = _orthogonality_defect(r_mat)
@@ -305,27 +374,73 @@ def fit_procrustes_map(
             s_b2 = s_b * s_b
             mean_sa2 = math.fsum(s_a2.tolist()) / float(used_rank)
             mean_sb2 = math.fsum(s_b2.tolist()) / float(used_rank)
-            gamma_a = gamma * mean_sa2 if mean_sa2 > 0.0 else gamma
-            gamma_b = gamma * mean_sb2 if mean_sb2 > 0.0 else gamma
+            s_a_max = float(s_a[0]) if s_a.size > 0 else 0.0
+            s_b_max = float(s_b[0]) if s_b.size > 0 else 0.0
+            log_gamma = math.log(gamma)
+            log_ga = log_gamma + math.log(mean_sa2) if mean_sa2 > 0.0 else log_gamma
+            log_gb = log_gamma + math.log(mean_sb2) if mean_sb2 > 0.0 else log_gamma
+            log_ratio_a = log_ga - 2.0 * math.log(s_a_max) if s_a_max > 0.0 else math.inf
+            log_ratio_b = log_gb - 2.0 * math.log(s_b_max) if s_b_max > 0.0 else math.inf
 
-            w_a_inv = np.power(s_a2 + gamma_a, -0.5 * alpha)
-            w_b_inv = np.power(s_b2 + gamma_b, -0.5 * alpha)
-            w_b_pos = np.power(s_b2 + gamma_b, 0.5 * alpha)
+            if (
+                log_ga > _LOG_MAX_F64
+                or log_gb > _LOG_MAX_F64
+                or (log_ratio_a > _LOG_GAMMA_INF_RATIO and log_ratio_b > _LOG_GAMMA_INF_RATIO)
+            ):
+                # Exact gamma -> inf unwhitened limit: avoids 0 * inf = NaN and overflow
+                x_tilde = u_a_r * s_a[None, :]
+                y_tilde = u_b_r * s_b[None, :]
+                c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                r_mat = u_r @ vt_r
+                orth_defect = _orthogonality_defect(r_mat)
+                m_unit = v_a @ r_mat @ v_b.T
+            else:
+                # Floor underflowing gamma_a/gamma_b to sys.float_info.min and evaluate in log-space
+                log_ga_eff = max(log_ga, _LOG_MIN_F64)
+                log_gb_eff = max(log_gb, _LOG_MIN_F64)
+                log_da = _log_damped_s2(s_a, log_ga_eff)
+                log_db = _log_damped_s2(s_b, log_gb_eff)
 
-            x_tilde = u_a_r * (s_a * w_a_inv)[None, :]
-            y_tilde = u_b_r * (s_b * w_b_inv)[None, :]
-            c_tilde = x_tilde.T @ y_tilde
-            u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
-            r_mat = u_r @ vt_r
-            orth_defect = _orthogonality_defect(r_mat)
+                w_a_inv = np.exp(-0.5 * alpha * log_da)
+                w_b_pos = np.exp(0.5 * alpha * log_db)
 
-            m_unit = (v_a * w_a_inv[None, :]) @ r_mat @ (w_b_pos[:, None] * v_b.T)
-        z_unit = x_unit @ m_unit
+                s_w_a = np.zeros_like(s_a)
+                pos_a = s_a > 0.0
+                if bool(np.any(pos_a)):
+                    s_w_a[pos_a] = np.exp(np.log(s_a[pos_a]) - 0.5 * alpha * log_da[pos_a])
+
+                s_w_b = np.zeros_like(s_b)
+                pos_b = s_b > 0.0
+                if bool(np.any(pos_b)):
+                    s_w_b[pos_b] = np.exp(np.log(s_b[pos_b]) - 0.5 * alpha * log_db[pos_b])
+
+                x_tilde = u_a_r * s_w_a[None, :]
+                y_tilde = u_b_r * s_w_b[None, :]
+                c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                r_mat = u_r @ vt_r
+                orth_defect = _orthogonality_defect(r_mat)
+
+                m_unit = _safe_matmul(
+                    _safe_matmul(v_a * w_a_inv[None, :], r_mat),
+                    w_b_pos[:, None] * v_b.T,
+                )
+        z_unit = _safe_matmul(x_unit, m_unit)
 
     # Solve optimal scalar s in unit coordinates then lift by exact log_ratio
-    z_norm_sq = math.fsum((z_unit * z_unit).ravel().tolist())
     y_norm_sq = math.fsum((y_unit * y_unit).ravel().tolist())
     x_norm_sq = math.fsum((x_unit * x_unit).ravel().tolist())
+    y_norm_u = math.sqrt(y_norm_sq)
+    z_max = float(np.max(np.abs(z_unit))) if z_unit.size > 0 else 0.0
+    if z_max == 0.0:
+        sz = 1.0
+        z_s = z_unit
+        z_norm_s_sq = 0.0
+    else:
+        sz = _pow2_scale(z_max)
+        z_s = z_unit / sz
+        z_norm_s_sq = math.fsum((z_s * z_s).ravel().tolist())
 
     if optimal_scale_mode == "unit":
         # M = (y_scale / x_scale)^alpha * M_unit, scale_s = 1.0
@@ -336,18 +451,23 @@ def fit_procrustes_map(
         log_pred_factor = -(1.0 - alpha) * log_ratio
         sgn_pred = 1.0
     elif optimal_scale_mode == "frobenius":
-        if alpha == 0.0 and eff_rank_req is None:
-            s_u = math.sqrt(y_norm_sq / x_norm_sq) if x_norm_sq > 0.0 else 0.0
-        else:
-            s_u = math.sqrt(y_norm_sq / z_norm_sq) if z_norm_sq > 0.0 else 0.0
         sgn_m = 1.0
         sgn_pred = 1.0
-        if s_u == 0.0:
+        if alpha == 0.0 and eff_rank_req is None:
+            has_s = x_norm_sq > 0.0 and y_norm_sq > 0.0
+            log_su = 0.5 * (math.log(y_norm_sq) - math.log(x_norm_sq)) if has_s else -math.inf
+        else:
+            has_s = z_norm_s_sq > 0.0 and y_norm_sq > 0.0
+            log_su = (
+                0.5 * (math.log(y_norm_sq) - math.log(z_norm_s_sq)) - math.log(sz)
+                if has_s
+                else -math.inf
+            )
+        if not math.isfinite(log_su):
             scale_s = 0.0
             log_m_factor = -math.inf
             log_pred_factor = -math.inf
         else:
-            log_su = math.log(s_u)
             log_scale_s = (1.0 - alpha) * log_ratio + log_su
             if log_scale_s > _LOG_MAX_F64:
                 raise XferError("Procrustes scale_s overflowed float64", code="xfer.overflow")
@@ -356,17 +476,17 @@ def fit_procrustes_map(
             log_pred_factor = log_su
     else:
         # "pythagorean": exact global minimizer s* = <X_c M_raw, Y_c> / ||X_c M_raw||_F^2
-        inner = math.fsum((z_unit * y_unit).ravel().tolist())
-        s_u = (inner / z_norm_sq) if z_norm_sq > 0.0 else 0.0
-        sgn_m = 1.0 if s_u >= 0.0 else -1.0
+        inner_s = math.fsum((z_s * y_unit).ravel().tolist()) if z_norm_s_sq > 0.0 else 0.0
+        s_u_scaled = (inner_s / z_norm_s_sq) if z_norm_s_sq > 0.0 else 0.0
+        sgn_m = 1.0 if s_u_scaled >= 0.0 else -1.0
         sgn_pred = sgn_m
-        abs_su = abs(s_u)
-        if abs_su == 0.0:
+        abs_su_scaled = abs(s_u_scaled)
+        if abs_su_scaled == 0.0:
             scale_s = 0.0
             log_m_factor = -math.inf
             log_pred_factor = -math.inf
         else:
-            log_su = math.log(abs_su)
+            log_su = math.log(abs_su_scaled) - math.log(sz)
             log_scale_s = (1.0 - alpha) * log_ratio + log_su
             if log_scale_s > _LOG_MAX_F64:
                 raise XferError("Procrustes scale_s overflowed float64", code="xfer.overflow")
@@ -396,27 +516,28 @@ def fit_procrustes_map(
                 m_mat = (m_unit / sm) * math.copysign(math.exp(log_m_factor + math.log(sm)), sgn_m)
 
     # Compute fit residual metrics strictly in unit-scaled target coordinates (zero 1e200 overflow!)
-    if not math.isfinite(log_pred_factor):
-        diff_norm_u = math.sqrt(y_norm_sq)
-        rel_mse = 1.0
-    elif log_pred_factor > 350.0:
-        z_norm_u = math.sqrt(z_norm_sq)
-        log_rel = 2.0 * (log_pred_factor + math.log(z_norm_u) - 0.5 * math.log(y_norm_sq))
-        if log_rel > _LOG_MAX_F64:
-            raise XferError("Procrustes relative MSE overflowed float64", code="xfer.overflow")
-        rel_mse = math.exp(log_rel)
-        diff_norm_u = math.sqrt(rel_mse * y_norm_sq)
-    elif log_pred_factor < -350.0:
-        diff_norm_u = math.sqrt(y_norm_sq)
+    if not math.isfinite(log_pred_factor) or z_norm_s_sq == 0.0:
+        diff_norm_u = y_norm_u
         rel_mse = 1.0
     else:
-        pred_factor = math.copysign(math.exp(log_pred_factor), sgn_pred)
-        common = max(1.0, abs(pred_factor))
-        diff_scaled = z_unit * (pred_factor / common) - y_unit / common
-        diff_norm_scaled = _safe_fro_norm(diff_scaled)
-        diff_norm_u = diff_norm_scaled * common
-        y_norm_u = math.sqrt(y_norm_sq)
-        rel_mse = (diff_norm_u / y_norm_u) ** 2 if y_norm_u > 0.0 else 0.0
+        log_pred_s = log_pred_factor + math.log(sz)
+        if log_pred_s > 350.0:
+            z_norm_s = math.sqrt(z_norm_s_sq)
+            log_rel = 2.0 * (log_pred_s + math.log(z_norm_s) - math.log(y_norm_u))
+            if log_rel > _LOG_MAX_F64:
+                raise XferError("Procrustes relative MSE overflowed float64", code="xfer.overflow")
+            rel_mse = math.exp(log_rel)
+            diff_norm_u = math.sqrt(rel_mse * y_norm_sq)
+        elif log_pred_s < -350.0:
+            diff_norm_u = y_norm_u
+            rel_mse = 1.0
+        else:
+            pred_s = math.copysign(math.exp(log_pred_s), sgn_pred)
+            common = max(1.0, abs(pred_s))
+            diff_scaled = z_s * (pred_s / common) - y_unit / common
+            diff_norm_scaled = _safe_fro_norm(diff_scaled)
+            diff_norm_u = diff_norm_scaled * common
+            rel_mse = (diff_norm_u / y_norm_u) ** 2 if y_norm_u > 0.0 else 0.0
 
     fit_rel_mse = _canonical_zero(rel_mse)
     fit_r2 = _canonical_zero(1.0 - fit_rel_mse)
@@ -772,9 +893,9 @@ def check_n_model_cycle_consistency(
       ``||T_{a->b} T_{b->c} - T_{a->c}||_F <=
       ||Omega_a||_2 ||Omega_b^T Omega_b - I||_F ||Omega_c||_2``.
     """
-    if not isinstance(canonical_maps, Mapping) or len(canonical_maps) == 0:
+    if not isinstance(canonical_maps, Mapping) or len(canonical_maps) < 2:
         raise XferError(
-            "canonical_maps must be a non-empty mapping of model_name -> square matrix",
+            "canonical_maps must be a mapping of at least 2 model_name -> square matrix entries",
             code="xfer.invalid",
         )
     tol_f = _check_pos_float(tol, "tol")
@@ -1086,21 +1207,33 @@ def _evaluate_intervention_propagation(
 ) -> tuple[float, float]:
     """Perturb canonical coordinates and measure ``(invariance_defect, sensitivity_score)``."""
     n, d_canon = int(z_base.shape[0]), int(z_base.shape[1])
+    z_max = float(np.max(np.abs(z_base))) if z_base.size > 0 else 0.0
     z_unit, _, z_scale = _center_scaled(z_base)
+    max_safe_step = 0.25 * sys.float_info.max
     if z_scale > 0.0:
         rms_u = math.sqrt(math.fsum((z_unit * z_unit).ravel().tolist()) / float(n * d_canon))
-        step = max(intervention_scale * z_scale * max(rms_u, 1e-6), 1e-12)
+        log_step = math.log(intervention_scale) + math.log(z_scale) + math.log(max(rms_u, 1e-6))
+        if log_step > math.log(max_safe_step):
+            step = max_safe_step
+        elif log_step < math.log(1e-12):
+            step = 1e-12
+        else:
+            step = math.exp(log_step)
     else:
-        step = intervention_scale
+        step = min(intervention_scale, max_safe_step)
+    # Keep z_base + delta_z strictly inside float64 range even when z_base is at 1e308
+    use_inward_sign = z_max > 0.5 * sys.float_info.max or (z_max + step) > 0.9 * sys.float_info.max
+    if use_inward_sign and z_max > 0.0:
+        step = min(step, 0.25 * z_max)
 
     h_base = apply_procrustes_map(z_base, interface.canonical_to_recipient)
     z_rt_base = apply_procrustes_map(h_base, interface.recipient_to_canonical)
 
     y_base: NDArray[np.float64] | None = None
-    y_base_norm = 0.0
+    y_base_u, y_base_log = 0.0, 0.0
     if recipient_readout is not None:
         y_base = _to_f64_array(recipient_readout(h_base.copy()), "recipient_readout(h_base)")
-        y_base_norm = _safe_fro_norm(y_base)
+        y_base_u, y_base_log = _safe_fro_norm_log(y_base)
 
     # Probe every canonical coordinate (cap at 32 evenly spaced directions for huge dims)
     n_dirs = min(d_canon, 32)
@@ -1112,17 +1245,43 @@ def _evaluate_intervention_propagation(
 
     max_defect = 0.0
     sens_scores: list[float] = []
-    expected_delta_norm = step * math.sqrt(float(n))
+    log_expected_delta = math.log(step) + 0.5 * math.log(float(n)) if step > 0.0 else -math.inf
+    log_base_ref = 0.0 if y_base_u == 0.0 else max(0.0, math.log(y_base_u) + y_base_log)
+    log_active_tol = math.log(1e-12) + log_base_ref
 
     for k in dir_indices:
         delta_z = np.zeros_like(z_base)
-        delta_z[:, k] = step
+        if use_inward_sign:
+            delta_z[:, k] = np.where(z_base[:, k] >= 0.0, -step, step)
+        else:
+            delta_z[:, k] = step
         z_pert = z_base + delta_z
         h_pert = apply_procrustes_map(z_pert, interface.canonical_to_recipient)
         z_rt_pert = apply_procrustes_map(h_pert, interface.recipient_to_canonical)
-        recovered_delta = z_rt_pert - z_rt_base
-        err_norm = _safe_fro_norm(recovered_delta - delta_z)
-        defect_k = err_norm / expected_delta_norm if expected_delta_norm > 0.0 else 0.0
+
+        m_scale = max(
+            float(np.max(np.abs(z_rt_pert))),
+            float(np.max(np.abs(z_rt_base))),
+            float(np.max(np.abs(delta_z))),
+        )
+        if m_scale == 0.0:
+            err_u, err_log = 0.0, 0.0
+        else:
+            sc_m = _pow2_scale(m_scale)
+            err_s = ((z_rt_pert / sc_m) - (z_rt_base / sc_m)) - (delta_z / sc_m)
+            eu, el = _safe_fro_norm_log(err_s)
+            err_u, err_log = (0.0, 0.0) if eu == 0.0 else (eu, el + math.log(sc_m))
+
+        if err_u == 0.0 or not math.isfinite(log_expected_delta):
+            defect_k = 0.0
+        else:
+            log_defect_k = (math.log(err_u) + err_log) - log_expected_delta
+            if log_defect_k > _LOG_MAX_F64:
+                raise XferError(
+                    "CausalInterface invariance_defect overflowed float64",
+                    code="xfer.overflow",
+                )
+            defect_k = 0.0 if log_defect_k < -745.0 else math.exp(log_defect_k)
         if defect_k > max_defect:
             max_defect = defect_k
         fidelity_k = max(0.0, 1.0 - min(1.0, defect_k))
@@ -1134,9 +1293,9 @@ def _evaluate_intervention_propagation(
                     f"recipient_readout output shape {y_pert.shape} != baseline {y_base.shape}",
                     code="xfer.shape_mismatch",
                 )
-            y_shift = _safe_fro_norm(y_pert - y_base)
-            active_tol = 1e-12 * max(1.0, y_base_norm)
-            sens_scores.append(fidelity_k if y_shift > active_tol else 0.0)
+            y_shift_u, y_shift_log = _safe_diff_fro_norm_log(y_pert, y_base)
+            is_active = y_shift_u > 0.0 and (math.log(y_shift_u) + y_shift_log) > log_active_tol
+            sens_scores.append(fidelity_k if is_active else 0.0)
         else:
             sens_scores.append(fidelity_k)
 
@@ -1191,22 +1350,39 @@ def fit_causal_interface(
     z_mapped = apply_procrustes_map(h_rec, r2c)
     h_rt = apply_procrustes_map(z_mapped, c2r)
 
-    # Round-trip MSE & R^2 in scale-safe coordinates
+    # Round-trip MSE & R^2 in scale-safe log coordinates
     h_unit, _, h_scale = _center_scaled(h_rec)
     if h_scale == 0.0:
         rt_mse: float | None = 0.0
         rt_r2 = 1.0
     else:
-        diff_rt = h_rt - h_rec
-        diff_norm = _safe_fro_norm(diff_rt)
-        h_c_norm = h_scale * _safe_fro_norm(h_unit)
-        rt_rel = (diff_norm / h_c_norm) ** 2 if h_c_norm > 0.0 else 0.0
-        rt_r2 = _canonical_zero(1.0 - rt_rel)
-        if diff_norm == 0.0:
+        d_u, d_log = _safe_diff_fro_norm_log(h_rt, h_rec)
+        hc_u, hc_log_u = _safe_fro_norm_log(h_unit)
+        hc_log = hc_log_u + math.log(h_scale)
+        if d_u == 0.0:
+            rt_rel = 0.0
             rt_mse = 0.0
         else:
-            log_mse = 2.0 * math.log(diff_norm) - math.log(float(h_rec.size))
-            rt_mse = None if log_mse > _LOG_MAX_F64 else _canonical_zero(math.exp(log_mse))
+            log_d = math.log(d_u) + d_log
+            if hc_u > 0.0:
+                log_hc = math.log(hc_u) + hc_log
+                log_rt_rel = 2.0 * (log_d - log_hc)
+                if log_rt_rel > _LOG_MAX_F64:
+                    raise XferError(
+                        "CausalInterface roundtrip_r2 overflowed float64",
+                        code="xfer.overflow",
+                    )
+                rt_rel = 0.0 if log_rt_rel < -745.0 else math.exp(log_rt_rel)
+            else:
+                rt_rel = 0.0
+            log_mse = 2.0 * log_d - math.log(float(h_rec.size))
+            if log_mse > _LOG_MAX_F64:
+                rt_mse = None
+            elif log_mse < -745.0:
+                rt_mse = 0.0
+            else:
+                rt_mse = _canonical_zero(math.exp(log_mse))
+        rt_r2 = _canonical_zero(1.0 - rt_rel)
 
     provisional = CausalInterface(
         interface_id=iface_id,
@@ -1245,11 +1421,11 @@ def _normalized_error(pred: NDArray[np.float64], target: NDArray[np.float64]) ->
             f"prediction shape {pred.shape} does not match target shape {target.shape}",
             code="xfer.shape_mismatch",
         )
-    t_norm = _safe_fro_norm(target)
-    d_norm = _safe_fro_norm(pred - target)
-    if t_norm == 0.0:
-        return _canonical_zero(d_norm)
-    return _canonical_zero(d_norm / t_norm)
+    t_u, t_log = _safe_fro_norm_log(target)
+    d_u, d_log = _safe_diff_fro_norm_log(pred, target)
+    if t_u == 0.0:
+        return _log_norm_to_float(d_u, d_log, "normalized error")
+    return _log_norm_ratio(d_u, d_log, t_u, t_log, "normalized error")
 
 
 def compose_via_causal_interface(
@@ -1328,7 +1504,10 @@ def compose_via_causal_interface(
                 f"capability {cap.name!r} returned shape {z_next.shape}, expected {z_curr.shape}",
                 code="xfer.shape_mismatch",
             )
-        step_deltas.append(_canonical_zero(_safe_fro_norm(z_next - z_curr)))
+        d_u, d_log = _safe_diff_fro_norm_log(z_next, z_curr)
+        step_deltas.append(
+            _log_norm_to_float(d_u, d_log, f"step delta for capability {cap.name!r}")
+        )
         z_curr = z_next
 
     h_composed = apply_procrustes_map(z_curr, interface.canonical_to_recipient)

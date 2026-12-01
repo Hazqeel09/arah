@@ -4,6 +4,7 @@ Post-Freeze Strict-Absence Protocol & Multi-Donor Joint-Null-Space Imprinting.""
 from __future__ import annotations
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from arah._canonical import canonical_digest, canonical_dumps
 from arah.errors import XferError
 from arah.xfer.imprint import (
     DonorImprintSpec,
+    FreshFactSpec,
     generate_post_freeze_facts,
     imprint_multi_donor_joint_null_space,
     imprint_trajectory_into_layers,
@@ -499,12 +501,44 @@ def test_imprint_extreme_scales_zero_warnings(scale: float) -> None:
 
 
 def test_imprint_strict_validation_surrogates_bools_and_nonfinite() -> None:
+    valid_hex = "a" * 64
     with pytest.raises(XferError):
         generate_post_freeze_facts("bad\ud800digest", "nonce")
     with pytest.raises(XferError):
-        generate_post_freeze_facts("digest", "bad\ud800nonce")
+        generate_post_freeze_facts(valid_hex, "bad\ud800nonce")
     with pytest.raises(XferError):
-        generate_post_freeze_facts("digest", "nonce", n_facts=True)  # type: ignore[arg-type]
+        generate_post_freeze_facts(valid_hex, "nonce", n_facts=True)  # type: ignore[arg-type]
+    with pytest.raises(XferError) as exc_hex1:
+        generate_post_freeze_facts("not-a-64-hex-digest", "nonce")
+    assert exc_hex1.value.code == "xfer.invalid"
+    with pytest.raises(XferError) as exc_hex2:
+        generate_post_freeze_facts("A" * 64, "nonce")
+    assert exc_hex2.value.code == "xfer.invalid"
+    with pytest.raises(XferError) as exc_hex3:
+        FreshFactSpec(
+            fact_id="f1",
+            entity_key="e1",
+            relation="r1",
+            target_value="v1",
+            key_vector=np.ones(2, dtype=np.float64),
+            target_vector=np.ones(2, dtype=np.float64),
+            recipient_checkpoint_digest="not-a-64-hex-digest",
+            post_freeze_nonce="n1",
+            fact_digest=valid_hex,
+        )
+    assert exc_hex3.value.code == "xfer.invalid"
+    valid_facts = generate_post_freeze_facts(valid_hex, "nonce", n_facts=2, key_dim=4, value_dim=4)
+    with pytest.raises(XferError) as exc_hex4:
+        verify_strict_absence_transfer(
+            "not-a-64-hex-digest",
+            "nonce",
+            valid_facts,
+            pre_imprint_scores=[0.0, 0.0],
+            donor_scores=[1.0, 1.0],
+            imprinted_scores=[1.0, 1.0],
+            shuffled_control_scores=[0.0, 0.0],
+        )
+    assert exc_hex4.value.code == "xfer.invalid"
     with pytest.raises(XferError):
         preservation_plasticity_curve(
             np.array([[1.0, float("nan")]]),
@@ -517,3 +551,210 @@ def test_imprint_strict_validation_surrogates_bools_and_nonfinite() -> None:
             [("bad\ud800", np.ones((3, 1)), np.ones((3, 1)))],
             np.zeros((3, 0)),
         )
+
+
+def test_multi_donor_conflict_dout_overflow_raises_xfer_overflow() -> None:
+    d_in, d_out = 4, 8
+    k_shared = np.eye(d_in, 1, dtype=np.float64)
+    k_bg = np.zeros((d_in, 0), dtype=np.float64)
+    r_big = np.full((d_out, 1), 1e154, dtype=np.float64)
+    base_w = np.zeros((d_out, d_in), dtype=np.float64)
+
+    # Automatic subspace-intersection conflict path at d_out=8, 1e154
+    with pytest.raises(XferError) as exc_auto:
+        imprint_multi_donor_joint_null_space(
+            base_w,
+            [("pos", k_shared, r_big), ("neg", k_shared, -r_big)],
+            k_bg,
+            eps=1e-8,
+        )
+    assert exc_auto.value.code == "xfer.overflow"
+
+    # Explicit shared_probe_keys conflict path at d_out=8, 1e154
+    with pytest.raises(XferError) as exc_probe:
+        imprint_multi_donor_joint_null_space(
+            base_w,
+            [("pos", k_shared, r_big), ("neg", k_shared, -r_big)],
+            k_bg,
+            shared_probe_keys=k_shared,
+            eps=1e-8,
+        )
+    assert exc_probe.value.code == "xfer.overflow"
+
+
+def test_multi_donor_compatible_gaussian_donors_and_conflict_symmetry() -> None:
+    rng = np.random.default_rng(1007)
+    d_in, d_out = 16, 8
+    k_bg = rng.normal(size=(d_in, 4))
+    k_a = rng.normal(size=(d_in, 3))
+    k_b = rng.normal(size=(d_in, 3))
+    r_a = rng.normal(size=(d_out, 3))
+    r_b = rng.normal(size=(d_out, 3))
+    base_w = torch.zeros((d_out, d_in), dtype=torch.float64)
+
+    # (a) Two compatible random Gaussian donors in R^16 (3 keys each + 4 bg keys):
+    # subspaces are linearly independent (non-orthogonal, empty intersection) -> no conflict!
+    res = imprint_multi_donor_joint_null_space(
+        base_w,
+        [("gauss_a", k_a, r_a), ("gauss_b", k_b, r_b)],
+        k_bg,
+        conflict_threshold=0.1,
+        eps=1e-10,
+    )
+    assert res.conflict_detected is False
+    assert res.conflict_floor == 0.0
+    assert res.recommendation == "imprinted_in_joint_null_space"
+    assert res.background_drift_fro < 1e-10
+    assert res.max_earlier_donor_forgetting_fro < 1e-10
+    dw = res.delta_w.numpy()
+    assert float(np.linalg.norm(dw @ k_a - r_a)) < 1e-7
+    assert float(np.linalg.norm(dw @ k_b - r_b)) < 1e-7
+
+    # (b) Swapping donor order yields identical conflict_floor on overlapping conflicting donors
+    q, _ = np.linalg.qr(rng.normal(size=(d_in, 9)))
+    k_bg_ov = q[:, :4]
+    k_shared_dir = q[:, 4:5]
+    # Donor 1 and Donor 2 share k_shared_dir plus distinct private directions
+    k_1 = np.hstack([k_shared_dir, q[:, 5:7]])
+    k_2 = np.hstack([k_shared_dir, q[:, 7:9]])
+    r_1 = rng.normal(size=(d_out, 3))
+    r_2 = rng.normal(size=(d_out, 3))
+    r_2[:, 0] = -r_1[:, 0]
+
+    res_ab = imprint_multi_donor_joint_null_space(
+        base_w,
+        [("d1", k_1, r_1), ("d2", k_2, r_2)],
+        k_bg_ov,
+        donor_weights=[0.3, 0.7],
+        conflict_threshold=1e-6,
+        eps=1e-10,
+    )
+    res_ba = imprint_multi_donor_joint_null_space(
+        base_w,
+        [("d2", k_2, r_2), ("d1", k_1, r_1)],
+        k_bg_ov,
+        donor_weights=[0.7, 0.3],
+        conflict_threshold=1e-6,
+        eps=1e-10,
+    )
+    assert res_ab.conflict_detected is True
+    assert res_ba.conflict_detected is True
+    assert res_ab.conflict_floor == pytest.approx(res_ba.conflict_floor, rel=1e-12, abs=1e-12)
+
+
+def test_sequential_imprint_edit_rank_consumed_roundoff_and_full_rank_bg() -> None:
+    rng = np.random.default_rng(1008)
+    d = 12
+    rank_bg = 4
+    k_bg = rng.normal(size=(d, rank_bg))
+    # (a) K_edit = K_bg @ A is 100% inside col(K_bg) -> edit_rank_consumed == 0
+    a_mix = rng.normal(size=(rank_bg, 3))
+    k_edit_in_bg = k_bg @ a_mix
+    r_tgt = rng.normal(size=(d, 3))
+    w0 = torch.zeros((d, d), dtype=torch.float64)
+
+    def fn_in_bg(_idx: int, layers: tuple[torch.Tensor, ...]) -> tuple[np.ndarray, np.ndarray]:
+        return k_edit_in_bg, layers[0].numpy() @ k_edit_in_bg
+
+    res_in_bg = imprint_trajectory_into_layers(
+        [w0],
+        fn_in_bg,
+        [r_tgt],
+        [k_bg],
+        auto_loo=False,
+        lam=1.0,
+        eps=1e-8,
+    )
+    rec_in = res_in_bg.layer_records[0]
+    assert rec_in.protected_rank == rank_bg
+    assert rec_in.edit_rank_consumed == 0
+    assert rec_in.remaining_null_dim == d - rank_bg
+
+    # (b) Full-rank K_bg -> edit_rank_consumed == 0 and remaining_null_dim == 0
+    k_bg_full = rng.normal(size=(d, d + 2))
+    k_edit_any = rng.normal(size=(d, 3))
+
+    def fn_full(_idx: int, layers: tuple[torch.Tensor, ...]) -> tuple[np.ndarray, np.ndarray]:
+        return k_edit_any, layers[0].numpy() @ k_edit_any
+
+    res_full = imprint_trajectory_into_layers(
+        [w0],
+        fn_full,
+        [r_tgt],
+        [k_bg_full],
+        auto_loo=False,
+        lam=1.0,
+        eps=1e-8,
+    )
+    rec_full = res_full.layer_records[0]
+    assert rec_full.protected_rank == d
+    assert rec_full.edit_rank_consumed == 0
+    assert rec_full.remaining_null_dim == 0
+
+
+def test_imprint_total_norms_no_underflow_at_1e_200() -> None:
+    rng = np.random.default_rng(1009)
+    d = 6
+    scale = 1e-200
+    k_bg_full = np.eye(d, dtype=np.float64)
+    k_edit = np.eye(d, 2, dtype=np.float64)
+    r_tgt = rng.normal(size=(d, 2)) * scale
+    w0 = torch.zeros((d, d), dtype=torch.float64)
+
+    def fn(_idx: int, layers: tuple[torch.Tensor, ...]) -> tuple[np.ndarray, np.ndarray]:
+        return k_edit, layers[_idx].numpy() @ k_edit
+
+    res = imprint_trajectory_into_layers(
+        [w0, w0.clone()],
+        fn,
+        [r_tgt, r_tgt.copy()],
+        [k_bg_full, k_bg_full.copy()],
+        auto_loo=False,
+        lam=1.0,
+        eps=1e-8,
+    )
+    per_edit = [r.edit_residual_fro for r in res.layer_records]
+    per_pres = [r.preserve_drift_fro for r in res.layer_records]
+    assert all(v > 0.0 for v in per_edit)
+    assert all(v > 0.0 for v in per_pres)
+    assert res.total_edit_residual_fro > 0.0
+    assert res.total_preserve_drift_fro > 0.0
+    assert res.total_edit_residual_fro == pytest.approx(math.hypot(*per_edit), rel=1e-12)
+    assert res.total_preserve_drift_fro == pytest.approx(math.hypot(*per_pres), rel=1e-12)
+
+
+def test_imprint_seed_nonneg_and_eval_fn_return_validation() -> None:
+    d = 6
+    k_edit = np.eye(d, 3, dtype=np.float64)
+    k_bg = np.eye(d, dtype=np.float64)[:, 3:5]
+    r_tgt = np.ones((d, 3), dtype=np.float64)
+    w0 = torch.zeros((d, d), dtype=torch.float64)
+
+    def fn(_idx: int, layers: tuple[torch.Tensor, ...]) -> tuple[np.ndarray, np.ndarray]:
+        return k_edit, layers[0].numpy() @ k_edit
+
+    with pytest.raises(XferError) as exc_seed:
+        imprint_trajectory_into_layers([w0], fn, [r_tgt], [k_bg], seed=-1)
+    assert exc_seed.value.code == "xfer.invalid"
+
+    bad_returns: list[object] = [
+        None,
+        42,
+        "0.5",
+        b"0.5",
+        {"a": 0.5},
+        np.ones((2, 2), dtype=np.float64),
+        torch.tensor(0.5, dtype=torch.float64),
+        np.array([True, False, True]),
+    ]
+    for bad_ret in bad_returns:
+        with pytest.raises(XferError):
+            run_shuffled_imprint_control(
+                [w0],
+                fn,
+                [r_tgt],
+                [k_bg],
+                eval_fn=lambda _layers, _r=bad_ret: _r,  # type: ignore[arg-type, return-value]
+                auto_loo=False,
+                seed=0,
+            )

@@ -360,11 +360,148 @@ def test_procrustes_strict_validation() -> None:
         fit_procrustes_map(x, y, rank=10)
     with pytest.raises(XferError):
         check_n_model_cycle_consistency({})
+    with pytest.raises(XferError) as exc_one:
+        check_n_model_cycle_consistency({"only_one": np.eye(3)})
+    assert exc_one.value.code == "xfer.invalid"
     with pytest.raises(XferError):
-        check_n_model_cycle_consistency({"bad\ud800": np.eye(3)})
+        check_n_model_cycle_consistency({"bad\ud800": np.eye(3), "ok": np.eye(3)})
     with pytest.raises(XferError):
         fit_causal_interface(x, y, interface_id="bad\ud800")
     with pytest.raises(XferError):
         CausalCapabilityModule(
             name="ok", canonical_dim=4, transform=lambda z: z, metadata={"k": "\ud800"}
         )
+
+
+@pytest.mark.parametrize("damping_gamma", [5e-324, 1e308])
+@pytest.mark.parametrize("alpha", [0.5, 1.0])
+def test_procrustes_extreme_damping_gamma_on_rank1_input(
+    damping_gamma: float,
+    alpha: float,
+) -> None:
+    rng = np.random.default_rng(141)
+    # Rank-1 source and target with exact zero singular values in null directions
+    u = rng.normal(size=(12, 1))
+    v_x = rng.normal(size=(1, 4))
+    v_y = rng.normal(size=(1, 4))
+    x_rank1 = u @ v_x
+    y_rank1 = u @ v_y
+
+    for mode in ("pythagorean", "frobenius", "unit"):
+        pmap = fit_procrustes_map(
+            x_rank1,
+            y_rank1,
+            whitening_alpha=alpha,
+            damping_gamma=damping_gamma,
+            optimal_scale_mode=mode,  # type: ignore[arg-type]
+        )
+        assert np.all(np.isfinite(pmap.matrix_m))
+        assert math.isfinite(pmap.scale_s)
+        assert math.isfinite(pmap.fit_r2)
+        assert math.isfinite(pmap.fit_rmse)
+        assert pmap.orthogonality_defect < 1e-12
+        assert json.dumps(pmap.to_json(), allow_nan=False)
+
+    # Axis-aligned rank-1 input (exact 0.0 null singular values) against full-rank target
+    x_axis = np.zeros((12, 4), dtype=np.float64)
+    x_axis[:, 0] = rng.normal(size=12)
+    y_full = rng.normal(size=(12, 4))
+    pm_axis = fit_procrustes_map(
+        x_axis,
+        y_full,
+        whitening_alpha=alpha,
+        damping_gamma=damping_gamma,
+    )
+    assert np.all(np.isfinite(pm_axis.matrix_m))
+    assert math.isfinite(pm_axis.fit_r2)
+    assert json.dumps(pm_axis.to_json(), allow_nan=False)
+
+    # At damping_gamma=1e308, whitened map converges to the exact unwhitened limit
+    if damping_gamma == 1e308:
+        p_inf = fit_procrustes_map(
+            x_rank1,
+            y_rank1,
+            whitening_alpha=alpha,
+            damping_gamma=1e308,
+            optimal_scale_mode="pythagorean",
+        )
+        p_unw = fit_procrustes_map(
+            x_rank1,
+            y_rank1,
+            whitening_alpha=0.0,
+            optimal_scale_mode="pythagorean",
+        )
+        assert p_inf.fit_r2 == pytest.approx(p_unw.fit_r2, abs=1e-10)
+        assert np.allclose(
+            apply_procrustes_map(x_rank1, p_inf),
+            apply_procrustes_map(x_rank1, p_unw),
+            atol=1e-10,
+        )
+
+
+def test_causal_interface_extreme_1e308_scale_and_overflow() -> None:
+    rng = np.random.default_rng(142)
+    scale = 1e308
+
+    # 1. Independent random 1e308 matrices must NEVER falsely report roundtrip_r2 == 1.0 or NaN
+    h_rand_unit = np.clip(rng.normal(scale=0.15, size=(16, 4)), -0.4, 0.4)
+    z_rand_unit = np.clip(rng.normal(scale=0.15, size=(16, 4)), -0.4, 0.4)
+    iface_unit = fit_causal_interface(h_rand_unit, z_rand_unit, interface_id="rand-unit")
+    iface_big = fit_causal_interface(
+        h_rand_unit * scale, z_rand_unit * scale, interface_id="rand-1e308"
+    )
+    assert math.isfinite(iface_big.roundtrip_r2)
+    assert iface_big.roundtrip_r2 < 0.99
+    assert iface_big.roundtrip_r2 == pytest.approx(iface_unit.roundtrip_r2, abs=1e-9)
+    assert math.isfinite(iface_big.invariance_defect)
+    assert math.isfinite(iface_big.intervention_sensitivity_score)
+    assert json.dumps(iface_big.to_json(), allow_nan=False)
+
+    # 2. Orthogonal 1e308 states with active readout: exact round-trip, propagation & composition
+    z_orth_unit = np.clip(rng.normal(scale=0.12, size=(12, 4)), -0.3, 0.3)
+    q = _rand_orth(rng, 4)
+    h_orth_unit = z_orth_unit @ q.T
+    iface_orth = fit_causal_interface(
+        h_orth_unit * scale,
+        z_orth_unit * scale,
+        interface_id="orth-1e308",
+        recipient_readout=lambda h: h,
+    )
+    assert iface_orth.roundtrip_r2 == pytest.approx(1.0, abs=1e-9)
+    assert iface_orth.invariance_defect < 1e-9
+    assert iface_orth.intervention_sensitivity_score == pytest.approx(1.0, abs=1e-9)
+    assert json.dumps(iface_orth.to_json(), allow_nan=False)
+
+    # Composition with modest shift at 1e308 stays finite and exact (including sign-flipped target)
+    cap_small = CausalCapabilityModule("tiny_scale", 4, lambda z: z * 0.9)
+    comp_ok = compose_via_causal_interface(
+        iface_orth,
+        h_orth_unit * scale,
+        [cap_small],
+        recipient_readout=lambda h: h,
+        target_outputs=(h_orth_unit * 0.9) * scale,
+    )
+    assert comp_ok.composed_error is not None
+    assert math.isfinite(comp_ok.composed_error)
+    assert comp_ok.composed_error < 1e-9
+    assert all(math.isfinite(d) for d in comp_ok.per_step_canonical_deltas)
+    assert json.dumps(comp_ok.to_json(), allow_nan=False)
+
+    # Opposite-sign 1e308 target exercises scaled subtraction without inf/inf = NaN
+    comp_opp = compose_via_causal_interface(
+        iface_orth,
+        h_orth_unit * scale,
+        [cap_small],
+        target_states=-(h_orth_unit * 0.9) * scale,
+    )
+    assert comp_opp.composed_error is not None
+    assert math.isfinite(comp_opp.composed_error)
+    assert comp_opp.composed_error == pytest.approx(2.0, rel=1e-9)
+
+    # 3. Genuine float64 overflow in step delta (||2*z||_F > float_info.max) -> xfer.overflow
+    z_huge = np.full((16, 4), 0.5, dtype=np.float64) * scale
+    h_huge = z_huge @ q.T
+    cap_flip = CausalCapabilityModule("flip_sign", 4, lambda z: -z)
+    with pytest.raises(XferError) as exc_ovf:
+        compose_via_causal_interface(iface_orth, h_huge, [cap_flip])
+    assert exc_ovf.value.code == "xfer.overflow"
