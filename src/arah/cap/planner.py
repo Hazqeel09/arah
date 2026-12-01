@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -314,10 +315,11 @@ def _smith_order_for_experiments(exps: Sequence[DiagnosticExperiment]) -> tuple[
     min_elim = min(1.0 - e.pass_rate for e in exps)
     _, exp_elim = math.frexp(min_elim)
 
-    # Shift costs by a common power of 2 so max_cost lands in [1, 2) without rounding mantissas.
+    # Shift costs by a common power of 2 so max_cost lands in [1, 2) while keeping all
+    # rescaled costs >= 2**-1022 (strictly normal float64, zero subnormal mantissa rounding).
     k_target = exp_max - 1
     k_min = exp_max - exp_elim + len(exps).bit_length() - 1022
-    k_max = exp_min + 1073
+    k_max = exp_min + 1021
 
     if k_min <= k_max:
         k = min(k_target, k_max)
@@ -336,10 +338,10 @@ def _smith_order_for_experiments(exps: Sequence[DiagnosticExperiment]) -> tuple[
             raise _invalid(f"failed to compute Smith cascade order: {exc}") from exc
         return tuple(stage.name for stage in cascade_plan.stages)
 
-    # Fallback only if cost span + (1 - pass_rate) span exceeds the entire float64 exponent range.
+    # Fallback only if cost span + (1 - pass_rate) span exceeds normal float64 exponent range.
     ordered = sorted(
         exps,
-        key=lambda e: math.log(e.cost) - math.log1p(-e.pass_rate),
+        key=lambda e: Fraction(e.cost) / (Fraction(1) - Fraction(e.pass_rate)),
     )
     return tuple(e.name for e in ordered)
 

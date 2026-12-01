@@ -370,6 +370,31 @@ class TestPlannerValidation:
         rec_mixed = plan_diagnostic_experiment(hyps, [hi_pass, lo_pass, tiny])
         assert rec_mixed.smith_ordered_cascade == ("tiny", "lo_pass", "hi_pass")
 
+    def test_smith_cascade_order_preserves_mantissa_precision_under_extreme_span(self) -> None:
+        hyps = [Hypothesis("h1", 0.5), Hypothesis("h2", 0.5)]
+        lik = {"h1": 0.9, "h2": 0.1}
+
+        # Reproducer A: shifting to subnormal would round 1.4e-305 and 1.0e-305 to the same float
+        s1_a = DiagnosticExperiment("s1_40pct_more_expensive", 1.4e-305, 0.5, lik)
+        s2_a = DiagnosticExperiment("s2_cheaper", 1.0e-305, 0.5, lik)
+        big_a = DiagnosticExperiment("big", 1e308, 0.5, lik)
+        rec_a = plan_diagnostic_experiment(hyps, [s1_a, s2_a, big_a])
+        assert rec_a.smith_ordered_cascade == ("s2_cheaper", "s1_40pct_more_expensive", "big")
+
+        # Reproducer B: shifting 1e-10 into subnormal range would erase a 1e-6 relative difference
+        s1_b = DiagnosticExperiment("s1_more_exp", 1e-10 * (1.0 + 1e-6), 0.5, lik)
+        s2_b = DiagnosticExperiment("s2_cheaper", 1e-10, 0.5, lik)
+        big_b = DiagnosticExperiment("big", 1e308, 0.5, lik)
+        rec_b = plan_diagnostic_experiment(hyps, [s1_b, s2_b, big_b])
+        assert rec_b.smith_ordered_cascade == ("s2_cheaper", "s1_more_exp", "big")
+
+        # Full-span fallback (k_min > k_max): exact rational ordering down to 1 ULP
+        tiny = DiagnosticExperiment("tiny", 5e-324, 0.5, lik)
+        u_hi = DiagnosticExperiment("u_hi", math.nextafter(1.0, math.inf), 0.5, lik)
+        u_lo = DiagnosticExperiment("u_lo", 1.0, 0.5, lik)
+        rec_ulp = plan_diagnostic_experiment(hyps, [big_a, u_hi, u_lo, tiny])
+        assert rec_ulp.smith_ordered_cascade == ("tiny", "u_lo", "u_hi", "big")
+
     def test_rejects_lone_utf16_surrogates(self) -> None:
         surrogate = "bad\ud800str"
         with pytest.raises(CapacityError):
