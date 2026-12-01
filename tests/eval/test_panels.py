@@ -1,0 +1,487 @@
+"""Tests for arah.eval.panels: honest panel statistics, solvability/capture, and calibration."""
+
+from __future__ import annotations
+
+import math
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from arah._canonical import canonical_dumps
+from arah.errors import EvalError
+from arah.eval.panels import (
+    BestOfKSampleSandwich,
+    CalibrationClaimSummary,
+    CalibrationPanelResult,
+    PanelSummary,
+    SolvabilityCaptureSummary,
+    best_of_k_diminishing_returns_ceiling,
+    best_of_k_sample_sandwich,
+    summarize_calibration,
+    summarize_panel,
+    summarize_solvability_and_capture,
+)
+from arah.eval.sequential import certification_sample_size
+from arah.meter import DatasetRef, ExposureLedger, item_digest
+
+
+class TestSummarizePanel:
+    def test_basic_powered_improvement(self) -> None:
+        n = 65
+        base = [0.5] * n
+        cand = [0.7] * n
+        summary = summarize_panel(base, cand, alpha=0.05, delta=0.05)
+
+        assert isinstance(summary, PanelSummary)
+        assert summary.n_items == n
+        assert summary.mean_baseline == pytest.approx(0.5)
+        assert summary.mean_candidate == pytest.approx(0.7)
+        assert summary.mean_delta == pytest.approx(0.2)
+        assert summary.median_delta == pytest.approx(0.2)
+        assert summary.n_positive == n
+        assert summary.n_negative == 0
+        assert summary.n_zero == 0
+        assert summary.loo_sign_stable is True
+        assert summary.loo_min_mean == pytest.approx(0.2)
+        assert summary.loo_max_mean == pytest.approx(0.2)
+        assert summary.mean_driven_by is None
+        assert summary.top_contributor_share == pytest.approx(1.0 / n)
+        assert summary.floor is None
+        assert summary.floor_violations == ()
+        assert summary.deflated_mean_delta_dist_free is None
+        assert summary.deflated_mean_delta_subgaussian is None
+        assert summary.can_claim_generalization is True
+        assert summary.verdict == "improved"
+
+        # Canonical JSON serialization must succeed
+        dumped = canonical_dumps(summary.to_json())
+        assert '"verdict":"improved"' in dumped
+
+    def test_single_item_82pct_driver_detected(self) -> None:
+        base = [0.0] * 10
+        cand = [0.82] + [0.02] * 9
+        ids = [f"case_{i}" for i in range(10)]
+        summary = summarize_panel(base, cand, item_ids=ids, min_power_n=5)
+
+        assert summary.top_contributor_share == pytest.approx(0.82)
+        assert summary.mean_driven_by == "case_0"
+        assert summary.loo_sign_stable is True
+        assert summary.loo_min_mean == pytest.approx(0.02)
+        assert summary.verdict == "improved"
+
+    def test_loo_sign_instability_blocks_improved_verdict(self) -> None:
+        base = [0.5] * 10
+        cand = [1.5] + [0.45] * 9
+        ids = [f"p{i}" for i in range(10)]
+        summary = summarize_panel(base, cand, item_ids=ids, min_power_n=5)
+
+        assert summary.mean_delta > 0.0
+        assert summary.n_positive == 1
+        assert summary.n_negative == 9
+        assert summary.mean_driven_by == "p0"
+        assert summary.top_contributor_share > 1.0
+        assert summary.loo_sign_stable is False
+        assert summary.loo_min_mean < 0.0
+        assert summary.verdict == "inconclusive"
+
+    def test_floor_violation_overrides_apparent_mean_gain(self) -> None:
+        base = [0.6] * 60
+        cand = [0.0, 0.0] + [0.85] * 58
+        ids = [f"item_{i}" for i in range(60)]
+        summary = summarize_panel(base, cand, item_ids=ids, floor=0.5, min_power_n=10)
+
+        assert summary.mean_delta > 0.0
+        assert summary.floor == 0.5
+        assert summary.floor_violations == ("item_0", "item_1")
+        assert summary.verdict == "floor_violated"
+
+    def test_underpowered_default_uses_certification_sample_size(self) -> None:
+        n_min = certification_sample_size(0.05, 0.05).n_min
+        assert n_min == 59
+        base = [0.1] * (n_min - 1)
+        cand = [0.9] * (n_min - 1)
+        summary = summarize_panel(base, cand, alpha=0.05, delta=0.05)
+
+        assert summary.verdict == "underpowered"
+
+        base_ok = [0.1] * n_min
+        cand_ok = [0.9] * n_min
+        summary_ok = summarize_panel(base_ok, cand_ok, alpha=0.05, delta=0.05)
+        assert summary_ok.verdict == "improved"
+
+    def test_regressed_and_no_effect_verdicts(self) -> None:
+        reg = summarize_panel([0.8] * 20, [0.4] * 20, min_power_n=10)
+        assert reg.verdict == "regressed"
+        assert reg.loo_sign_stable is True
+        assert reg.mean_driven_by is None
+        assert reg.top_contributor_share == 0.0
+
+        zero = summarize_panel([0.5] * 20, [0.5] * 20, min_power_n=10)
+        assert zero.verdict == "no_effect"
+        assert zero.n_zero == 20
+
+    def test_selection_deflation_formulas_exact(self) -> None:
+        base = [0.5] * 20
+        cand = [0.6] * 20
+        k = 10
+        sigma = 0.02
+        summary = summarize_panel(
+            base,
+            cand,
+            min_power_n=10,
+            selection_k=k,
+            noise_sigma=sigma,
+        )
+        expected_df = 0.1 - sigma * math.sqrt(k - 1)
+        expected_sg = 0.1 - sigma * math.sqrt(2.0 * math.log(k))
+        assert summary.deflated_mean_delta_dist_free == pytest.approx(expected_df)
+        assert summary.deflated_mean_delta_subgaussian == pytest.approx(expected_sg)
+        assert summary.can_claim_generalization is False
+
+        # When deflated subgaussian gain collapses below 0, verdict cannot be "improved"
+        collapsed = summarize_panel(
+            base,
+            [0.53] * 20,
+            min_power_n=10,
+            selection_k=20,
+            noise_sigma=0.02,
+        )
+        assert collapsed.deflated_mean_delta_subgaussian is not None
+        assert collapsed.deflated_mean_delta_subgaussian <= 0.0
+        assert collapsed.verdict == "inconclusive"
+
+    def test_exposure_ledger_blocks_generalization_and_deflates(self) -> None:
+        digests = [item_digest(f"doc-{i}".encode()) for i in range(15)]
+        ref = DatasetRef.of("eval_panel", "evaluation", digests)
+        ledger = ExposureLedger()
+        ledger.register(ref, digests)
+
+        base = [0.2] * 15
+        cand = [0.5] * 15
+        clean = summarize_panel(
+            base,
+            cand,
+            item_ids=digests,
+            min_power_n=10,
+            exposure_ledger=ledger,
+        )
+        assert clean.can_claim_generalization is True
+        assert clean.exposure_label == "session-unverified"
+        assert clean.deflated_mean_delta_dist_free is None
+
+        # Expose items via a selection decision with 8 candidates
+        ledger.query(
+            ref,
+            "select-v1",
+            len(digests),
+            kind="selection",
+            unseal="audit-test",
+            candidates=8,
+        )
+        exposed = summarize_panel(
+            base,
+            cand,
+            item_ids=digests,
+            min_power_n=10,
+            exposure_ledger=ledger,
+            noise_sigma=0.05,
+        )
+        assert exposed.can_claim_generalization is False
+        assert exposed.exposure_label == "reused-tainted"
+        assert exposed.deflated_mean_delta_dist_free == pytest.approx(0.3 - 0.05 * math.sqrt(7))
+        assert exposed.deflated_mean_delta_subgaussian == pytest.approx(
+            0.3 - 0.05 * math.sqrt(2.0 * math.log(8))
+        )
+
+    def test_noise_sigma_stability_gate_blocks_sub_noise_gain(self) -> None:
+        summary = summarize_panel(
+            [0.5] * 60,
+            [0.505] * 60,
+            min_power_n=10,
+            noise_sigma=0.01,
+        )
+        assert summary.verdict == "inconclusive"
+
+    def test_canonicalizes_negative_zero_and_validates_strictly(self) -> None:
+        summary = summarize_panel([-0.0] * 10, [-0.0] * 10, min_power_n=5)
+        assert math.copysign(1.0, summary.mean_baseline) == 1.0
+        assert math.copysign(1.0, summary.mean_delta) == 1.0
+        assert all(math.copysign(1.0, d) == 1.0 for d in summary.deltas)
+
+        with pytest.raises(EvalError):
+            summarize_panel([True, False], [1.0, 2.0])  # type: ignore[list-item]
+        with pytest.raises(EvalError):
+            summarize_panel([math.nan], [1.0])
+        with pytest.raises(EvalError):
+            summarize_panel([math.inf], [1.0])
+        with pytest.raises(EvalError):
+            summarize_panel([1 + 2j], [1.0])  # type: ignore[list-item]
+        with pytest.raises(EvalError):
+            summarize_panel([10**400], [1.0])
+        with pytest.raises(EvalError):
+            summarize_panel(np.array(1.0), np.array(2.0))  # type: ignore[arg-type]
+        with pytest.raises(EvalError):
+            summarize_panel([1.0, 2.0], [1.0])
+        with pytest.raises(EvalError):
+            summarize_panel([1.0], [2.0], exposure_ledger=ExposureLedger())
+
+    def test_extreme_scale_no_overflow_and_empirical_se_deflation(self) -> None:
+        base = [0.0] * 10
+        cand = [1e308] * 10
+        s = summarize_panel(base, cand, min_power_n=5)
+        assert s.top_contributor_share == pytest.approx(0.1)
+        assert s.loo_sign_stable is True
+        assert s.loo_min_mean == pytest.approx(1e308)
+
+        # Deflation without explicit noise_sigma falls back to empirical SE
+        s2 = summarize_panel(
+            [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            [0.3, 0.5, 0.5, 0.7, 0.8, 1.0],
+            min_power_n=5,
+            selection_k=8,
+        )
+        assert s2.deflated_mean_delta_dist_free is not None
+        assert s2.deflated_mean_delta_subgaussian is not None
+        assert s2.deflated_mean_delta_dist_free < s2.deflated_mean_delta_subgaussian
+
+        # DatasetRef mismatch refused
+        digests = [item_digest(f"x-{i}".encode()) for i in range(4)]
+        other = [item_digest(f"y-{i}".encode()) for i in range(4)]
+        ref = DatasetRef.of("p", "evaluation", digests)
+        led = ExposureLedger()
+        led.register(ref, digests)
+        with pytest.raises(EvalError):
+            summarize_panel(
+                [0.1] * 4, [0.2] * 4, item_ids=other, exposure_ledger=led, dataset_ref=ref
+            )
+
+
+class TestSolvabilityAndBestOfK:
+    def test_exact_decomposition_and_selector_bottleneck(self) -> None:
+        oracle = [1.0, 0.9, 0.8, 0.9]
+        selected = [0.3, 0.3, 0.3, 0.3]
+        random = [0.2, 0.2, 0.2, 0.2]
+        res = summarize_solvability_and_capture(
+            oracle,
+            selected,
+            random,
+            threshold=0.8,
+            max_score=1.0,
+            scorer_eps=0.1,
+        )
+        assert isinstance(res, SolvabilityCaptureSummary)
+        assert res.solvability_rate == pytest.approx(1.0)
+        assert res.total_shortfall == pytest.approx(res.generator_ceiling_gap + res.selector_regret)
+        assert res.generator_ceiling_gap == pytest.approx(0.1)
+        assert res.selector_regret == pytest.approx(0.6)
+        assert res.generator_spread == pytest.approx(0.7)
+        assert res.selector_lift <= res.generator_spread + 1e-12
+        assert res.noisy_scorer_regret_ceiling == pytest.approx(0.2)
+        assert res.strict_identification_margin == pytest.approx(0.2)
+        assert res.conditional_capture_pooled == pytest.approx(0.1 / 0.7)
+        assert res.diagnosis == "selector_bottlenecked"
+        canonical_dumps(res.to_json())
+
+    def test_generator_bottlenecked_and_saturated_and_no_solvable(self) -> None:
+        gen_bn = summarize_solvability_and_capture(
+            [0.9, 0.1, 0.1, 0.1],
+            [0.88, 0.1, 0.1, 0.1],
+            [0.2, 0.05, 0.05, 0.05],
+            threshold=0.8,
+        )
+        assert gen_bn.solvability_rate == pytest.approx(0.25)
+        assert gen_bn.diagnosis == "generator_bottlenecked"
+
+        sat = summarize_solvability_and_capture(
+            [1.0, 1.0, 1.0, 1.0],
+            [0.98, 0.97, 0.99, 0.98],
+            [0.2, 0.2, 0.2, 0.2],
+            threshold=0.8,
+        )
+        assert sat.diagnosis == "selector_saturated"
+
+        none_solv = summarize_solvability_and_capture(
+            [0.3, 0.4, 0.5],
+            [0.2, 0.3, 0.4],
+            [0.1, 0.1, 0.1],
+            threshold=0.8,
+        )
+        assert none_solv.solvability_rate == 0.0
+        assert none_solv.conditional_capture_mean is None
+        assert none_solv.conditional_capture_pooled is None
+        assert none_solv.diagnosis == "no_solvable_cases"
+
+    def test_best_of_k_sandwich_and_diminishing_returns(self) -> None:
+        sw = best_of_k_sample_sandwich(0.1, 0.05)
+        assert isinstance(sw, BestOfKSampleSandwich)
+        assert sw.lower <= sw.k_star <= sw.upper
+        assert sw.lower == pytest.approx((0.9 / 0.1) * math.log(20.0))
+        assert sw.upper == pytest.approx((1.0 / 0.1) * math.log(20.0))
+        assert sw.k_min == math.ceil(sw.k_star)
+        assert (1.0 - 0.1) ** sw.k_min <= 0.05
+        assert (1.0 - 0.1) ** (sw.k_min - 1) > 0.05
+        canonical_dumps(sw.to_json())
+
+        assert best_of_k_diminishing_returns_ceiling(0) == pytest.approx(1.0)
+        assert best_of_k_diminishing_returns_ceiling(3, 0.8) == pytest.approx(0.2)
+        assert best_of_k_diminishing_returns_ceiling(9, 1.0) == pytest.approx(0.1)
+
+        with pytest.raises(EvalError):
+            best_of_k_sample_sandwich(0.0, 0.05)
+        with pytest.raises(EvalError):
+            best_of_k_sample_sandwich(1.0, 0.05)
+        with pytest.raises(EvalError):
+            best_of_k_sample_sandwich(True, 0.05)  # type: ignore[arg-type]
+        with pytest.raises(EvalError):
+            best_of_k_diminishing_returns_ceiling(-1)
+        with pytest.raises(EvalError):
+            best_of_k_diminishing_returns_ceiling(10**400)
+
+    def test_solvability_rejects_inconsistent_oracle(self) -> None:
+        with pytest.raises(EvalError):
+            summarize_solvability_and_capture([0.5], [0.8], [0.2], threshold=0.4)
+        with pytest.raises(EvalError):
+            summarize_solvability_and_capture([1.2], [0.8], [0.2], threshold=0.4, max_score=1.0)
+
+    def test_worse_than_random_selector_reports_negative_capture(self) -> None:
+        res = summarize_solvability_and_capture(
+            [0.9, 0.9, 0.9],
+            [0.1, 0.1, 0.1],
+            [0.5, 0.5, 0.5],
+            threshold=0.8,
+        )
+        assert res.conditional_capture_mean == pytest.approx(-1.0)
+        assert res.conditional_capture_pooled == pytest.approx(-1.0)
+        assert res.selector_lift == pytest.approx(-0.4)
+        assert res.selector_lift <= res.generator_spread
+        assert res.diagnosis == "selector_bottlenecked"
+
+    @given(
+        p=st.floats(min_value=1e-4, max_value=1.0 - 1e-4, allow_nan=False, allow_infinity=False),
+        delta=st.floats(
+            min_value=1e-6, max_value=1.0 - 1e-4, allow_nan=False, allow_infinity=False
+        ),
+    )
+    def test_best_of_k_sandwich_property(self, p: float, delta: float) -> None:
+        sw = best_of_k_sample_sandwich(p, delta)
+        assert sw.lower <= sw.k_star <= sw.upper
+        assert sw.k_min >= 1
+        assert sw.k_min * math.log1p(-p) <= math.log(delta) + 1e-12
+        if sw.k_min > 1:
+            assert (sw.k_min - 1) * math.log1p(-p) >= math.log(delta) - 1e-12
+
+    @given(
+        n=st.integers(min_value=2, max_value=25),
+        data=st.data(),
+    )
+    def test_auroc_matches_exact_pairwise_mann_whitney(self, n: int, data: st.DataObject) -> None:
+        confs = data.draw(
+            st.lists(
+                st.sampled_from([0.0, 0.2, 0.5, 0.5, 0.8, 1.0]),
+                min_size=n,
+                max_size=n,
+            )
+        )
+        outs = data.draw(st.lists(st.sampled_from([0, 1]), min_size=n, max_size=n))
+        res = summarize_calibration({"p": {"confidences": confs, "outcomes": outs}})
+        auroc = res.panels["p"].auroc
+        pos = [c for c, y in zip(confs, outs, strict=True) if y == 1]
+        neg = [c for c, y in zip(confs, outs, strict=True) if y == 0]
+        if not pos or not neg:
+            assert auroc is None
+        else:
+            wins = sum(1.0 if cp > cn else (0.5 if cp == cn else 0.0) for cp in pos for cn in neg)
+            assert auroc == pytest.approx(wins / (len(pos) * len(neg)))
+
+
+class TestSummarizeCalibration:
+    def test_multi_panel_metrics_exact(self) -> None:
+        panels = {
+            "panel_a": {
+                "confidences": [0.9, 0.8, 0.2, 0.1],
+                "outcomes": [1, 1, 0, 0],
+                "nuisances": {"length": [10, 20, 30, 40]},
+            },
+            "panel_b": {
+                "confidences": [0.5, 0.5, 0.5, 0.5],
+                "outcomes": [1, 0, 1, 0],
+                "nuisances": {"length": [1, 2, 3, 4]},
+            },
+        }
+        res = summarize_calibration(panels, n_bins=5, method="empirical")
+        assert isinstance(res, CalibrationClaimSummary)
+        assert res.n_panels == 2
+        assert res.panel_names == ("panel_a", "panel_b")
+
+        pa = res.panels["panel_a"]
+        assert isinstance(pa, CalibrationPanelResult)
+        assert pa.auroc == pytest.approx(1.0)
+        assert pa.mae == pytest.approx(0.15)
+        assert pa.ece == pytest.approx(0.15)
+        assert pa.spearman is not None
+        assert pa.spearman > 0.8
+        assert pa.nuisance_spearman["length"] == pytest.approx(-1.0)
+
+        pb = res.panels["panel_b"]
+        assert pb.auroc == pytest.approx(0.5)
+        assert pb.ece == pytest.approx(0.0)
+        assert pb.spearman is None
+        assert pb.nuisance_spearman["length"] is None
+
+        assert res.worst_ece == pytest.approx(0.15)
+        assert res.min_auroc == pytest.approx(0.5)
+        assert res.nuisance_confounded is True
+        canonical_dumps(res.to_json())
+
+    def test_conformal_refuses_small_or_unverified(self) -> None:
+        tiny = {
+            "p": {
+                "confidences": [0.2, 0.8],
+                "outcomes": [0, 1],
+            }
+        }
+        with pytest.raises(EvalError) as exc_info:
+            summarize_calibration(tiny, method="conformal")
+        assert exc_info.value.code == "eval.calibration_invalid"
+
+        with pytest.raises(EvalError) as exc_info2:
+            summarize_calibration(tiny, method="conformal", conformal_verified=True)
+        assert exc_info2.value.code == "eval.calibration_invalid"
+
+        large = {
+            "p": {
+                "confidences": [0.1] * 6 + [0.9] * 6,
+                "outcomes": [0] * 6 + [1] * 6,
+            }
+        }
+        with pytest.raises(EvalError) as exc_info3:
+            summarize_calibration(large, method="conformal")
+        assert exc_info3.value.code == "eval.calibration_invalid"
+
+        ok = summarize_calibration(large, method="conformal", conformal_verified=True)
+        assert ok.method == "conformal"
+
+    def test_calibration_strict_validation(self) -> None:
+        with pytest.raises(EvalError):
+            summarize_calibration({})
+        with pytest.raises(EvalError):
+            summarize_calibration({"p": {"confidences": [1.5, 0.5], "outcomes": [1, 0]}})
+        with pytest.raises(EvalError):
+            summarize_calibration({"p": {"confidences": [True, False], "outcomes": [1, 0]}})
+        with pytest.raises(EvalError):
+            summarize_calibration({"p": {"confidences": [0.5, 0.5], "outcomes": [True, False]}})
+
+
+def test_panels_off_posix_import() -> None:
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import arah.eval.panels as p; "
+        "assert 'fcntl' not in sys.modules or sys.modules['fcntl'] is None; "
+        "assert 'arah.store' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
