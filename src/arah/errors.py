@@ -122,7 +122,82 @@ class TransactionError(ArahError):
     default_code = "edit.error"
 
 
+class ReachError(ArahError):
+    """Reach tracing was refused or its result cannot be trusted (codes ``reach.invalid``
+    (a bad argument), ``reach.unsupported``, ``reach.unsupported_state``, ``reach.mutated``,
+    ``reach.nondeterministic``, ``reach.drift``, ``reach.budget``, ``reach.blind_spot``;
+    default ``reach.invalid``)."""
+
+    default_code = "reach.invalid"
+
+
 class RollbackError(TransactionError):
     """A failed transaction could not be rolled back (default code ``edit.rollback``)."""
 
     default_code = "edit.rollback"
+
+
+class CertificationError(ArahError):
+    """:func:`arah.training_free.certify_training_free` was called wrongly (default code
+    ``training_free.invalid``)."""
+
+    default_code = "training_free.invalid"
+
+
+# --- Donor compiler (INH 7a): donor reading, compression, forward budgets, dataset roles ---
+
+
+class DonorError(ArahError):
+    """A donor checkpoint cannot be read, trusted or imported (codes ``donor.*``)."""
+
+    default_code = "donor.error"
+
+
+class UnsafeFormatError(DonorError):
+    """A donor file is in a format arah refuses to parse because reading it could run code
+    or hide data (legacy tar or raw pickle checkpoints, unknown pickle opcodes, compressed
+    zip entries); code ``donor.unsafe_format``. Convert it in a sandbox with a trusted
+    reader, then import the converted file."""
+
+    default_code = "donor.unsafe_format"
+
+
+class DonorDigestError(DonorError):
+    """A donor tensor's bytes do not match the recorded digest (code ``donor.digest``)."""
+
+    default_code = "donor.digest"
+
+
+class ResidentBudgetError(DonorError, BudgetError):
+    """Importing donor tensors would exceed the resident-memory budget (code
+    ``donor.resident_budget``). It is both a :class:`DonorError` and a :class:`BudgetError`,
+    so either handler catches it."""
+
+    default_code = "donor.resident_budget"
+
+
+class CompressionError(ArahError):
+    """A compression plan, format or exact error computation failed (codes ``compress.*``)."""
+
+    default_code = "compress.error"
+
+
+class CertificateError(CompressionError):
+    """A compression certificate does not account for every donor parameter, or does not
+    verify (code ``compress.certificate``)."""
+
+    default_code = "compress.certificate"
+
+
+class ForwardBudgetError(BudgetError):
+    """A model was asked for more forward passes than its forward budget allows (code
+    ``budget.forward``); raised before the forward that would exceed it."""
+
+    default_code = "budget.forward"
+
+
+class RoleError(ArahError):
+    """A dataset was used in a role it was not registered for, or its role is unknown
+    (codes ``role.*``)."""
+
+    default_code = "role.error"

@@ -17,8 +17,9 @@ import torch
 from hypothesis import given
 from hypothesis import strategies as st
 
-from arah import tensor_id
+from arah import _exact, tensor_id
 from arah._canonical import canonical_loads
+from arah._exact import Dyadic
 from arah.edit import stats as stats_mod
 from arah.edit.stats import (
     AlarmPolicy,
@@ -642,9 +643,6 @@ def test_rms_correctly_rounded() -> None:
         torch.tensor([3.0, 4.0, 12.0], dtype=torch.float32),
     ):
         exact = sum(Fraction(v) ** 2 for v in x.tolist()) / x.numel()
-        if x.dtype == torch.float64 and x.numel() > 2:
-            # float64 squares are rounded once each, as documented
-            exact = sum(Fraction(v * v) for v in x.tolist()) / x.numel()
         assert delta_stats(x, x).old_rms == _sqrt_fraction(exact)
 
 
@@ -849,13 +847,13 @@ def test_adversarial_survivors_linear_and_pinned(monkeypatch: pytest.MonkeyPatch
     survives the filter: the exact pass is linear in them, and fast per survivor."""
     n = 20_000
     seen: list[int] = []
-    real = stats_mod._exact_max_sq
+    real = _exact._exact_max_sq  # the exact decision moved to arah._exact (Task 1b)
 
-    def spy(*cols: np.ndarray) -> int:
+    def spy(*cols: torch.Tensor) -> Dyadic:
         seen.append(len(cols[0]))
         return real(*cols)
 
-    monkeypatch.setattr(stats_mod, "_exact_max_sq", spy)
+    monkeypatch.setattr(_exact, "_exact_max_sq", spy)
     e = (torch.arange(n, dtype=torch.float64) + 1) * 2.0**-120
     old = torch.complex(-e, torch.zeros(n, dtype=torch.float64))
     new = torch.ones(n, dtype=torch.complex128)
@@ -865,3 +863,137 @@ def test_adversarial_survivors_linear_and_pinned(monkeypatch: pytest.MonkeyPatch
     assert sum(seen) == n  # every element survives (pinned: the filter cannot separate them)
     assert s.max_abs_delta == _ref_complex_max(old[-5:], new[-5:])
     assert elapsed < 2.0, elapsed  # measured about 0.03 s; generous for a loaded host
+
+
+# --------------------------------------------------------------------------- one exact module
+
+_FORBIDDEN_CALLS = {
+    "isqrt",  # integer square roots: arah._exact.sqrt_ratio / Dyadic.sqrt
+    "frexp",  # exponent bucketing: arah._exact.ExactSumSq
+    "ldexp",
+    "bincount",
+    "fsum",
+    "scatter_add_",
+    "as_integer_ratio",
+}
+_FORBIDDEN_NAMES = {"Fraction", "Decimal", "decimal", "fractions"}
+_HELPER_WORDS = (
+    "sum_sq",
+    "squares",
+    "sqrt",
+    "two_sum",
+    "two_diff",
+    "two_product",
+    "max_sq",
+    "magnitude",
+    "abs_diff",
+    "limb",
+    "exact",
+    "splitter",
+    "dyadic",
+)
+
+
+def test_stats_uses_exact_module() -> None:
+    """arah._exact is arah's only exact-arithmetic implementation: stats delegates every
+    exact sum, maximum and square root to it and defines no helpers of its own."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(stats_mod))
+    problems: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            low = node.name.lower()
+            if any(word in low for word in _HELPER_WORDS):
+                problems.append(f"defines {node.name}")
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_CALLS:
+            problems.append(f"uses .{node.attr}")
+        elif isinstance(node, ast.Name) and (node.id in _FORBIDDEN_CALLS | _FORBIDDEN_NAMES):
+            problems.append(f"uses {node.id}")
+        elif isinstance(node, ast.ImportFrom) and node.module in ("fractions", "decimal"):
+            problems.append(f"imports {node.module}")
+        elif isinstance(node, ast.Import) and any(
+            a.name in ("fractions", "decimal") for a in node.names
+        ):
+            problems.append("imports fractions/decimal")
+    for stmt in tree.body:  # module constants of an exact method (splitters, bounds)
+        if isinstance(stmt, ast.Assign | ast.AnnAssign):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and any(w in t.id.lower() for w in _HELPER_WORDS):
+                    problems.append(f"defines constant {t.id}")
+    assert not problems, problems
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "arah._exact"
+        for alias in node.names
+    }
+    assert {"ExactSumSq", "ExactMaxAbsDiff", "sqrt_ratio"} <= imported, imported
+
+
+def test_f64_rms_exact_against_fraction() -> None:
+    """float64 squares are no longer rounded: old_rms is the correctly rounded root of the
+    exact mean of the exact squares."""
+    g = torch.Generator().manual_seed(31)
+    cases = [
+        torch.randn(1001, generator=g, dtype=torch.float64),
+        torch.randn(500, generator=g, dtype=torch.float64)
+        * torch.ldexp(
+            torch.ones(500, dtype=torch.float64), torch.randint(-900, 900, (500,), generator=g)
+        ),
+        torch.tensor([1e-310, 3e-311], dtype=torch.float64),
+        torch.tensor([1.7e308, -1.7e308, 1e-320, 0.0], dtype=torch.float64),
+        torch.tensor([1.0 + 2.0**-52, 3.0, float("nan"), -math.inf], dtype=torch.float64),
+        torch.tensor([0.1, 0.2, 0.3], dtype=torch.float64),
+    ]
+    differs = 0
+    for x in cases:
+        finite = [v for v in x.tolist() if math.isfinite(v)]
+        exact = sum((Fraction(v) ** 2 for v in finite), Fraction(0)) / len(finite)
+        s = delta_stats(x, x)
+        assert s.old_rms == _sqrt_fraction(exact)
+        if all(math.isfinite(v * v) for v in finite):  # what per-square rounding gave
+            rounded_once = sum((Fraction(v * v) for v in finite), Fraction(0)) / len(finite)
+            differs += _sqrt_fraction(rounded_once) != s.old_rms
+    # the change is observable: per-square rounding gave a different root on some inputs
+    assert differs >= 1
+    z = torch.complex(cases[0][:500], cases[1])
+    zs = sum((Fraction(v.real) ** 2 + Fraction(v.imag) ** 2 for v in z.tolist()), Fraction(0))
+    assert delta_stats(z, z).old_rms == _sqrt_fraction(zs / 500)
+
+
+@pytest.mark.cuda
+def test_cpu_cuda_stats_identical(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    g = torch.Generator().manual_seed(32)
+    cases = []
+    for dtype in (
+        torch.float64,
+        torch.float32,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.complex128,
+        torch.complex64,
+    ):
+        old = (torch.randn(257, 129, generator=g, dtype=torch.float64) * 2.0**40).to(dtype)
+        new = old.clone()
+        new[::3, ::2] = (
+            new[::3, ::2].to(torch.complex128 if dtype.is_complex else torch.float64) * 1.25
+        ).to(dtype)
+        if dtype.is_floating_point or dtype.is_complex:
+            new[4, 4] = float("inf")
+            old[5, 5] = float("nan")
+        cases.append((old, new))
+    ints = torch.randint(-(2**63), 2**63 - 1, (300, 70), generator=g, dtype=torch.int64)
+    cases.append((ints, ints.flip(0)))
+    cases.append((ints > 0, ints.flip(0) > 0))
+    for chunk in (tensor_id.CHUNK_BYTES, 4096):
+        monkeypatch.setattr(tensor_id, "CHUNK_BYTES", chunk)
+        for old, new in cases:
+            ref = delta_stats(old, new)
+            assert delta_stats(old.cuda(), new.cuda()) == ref, old.dtype
+            assert delta_stats(old.cuda().t(), new.cuda().t()) == delta_stats(old.t(), new.t())
+            assert delta_stats(old, new.cuda()) == ref

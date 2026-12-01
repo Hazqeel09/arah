@@ -112,3 +112,12 @@ __all__ = [
     "weight_function",
     "zeros",
 ]
+
+# Register built-in external/compression construction kinds (`imported_lazy`,
+# `quant_rtn`, `dequant`, `low_rank`) without eagerly importing POSIX-specific donor
+# handle modules, `arah.store`, or `fcntl`.
+import importlib as _importlib
+
+_importlib.import_module("arah.donor.lazy")
+_importlib.import_module("arah.compress.formats")
+del _importlib

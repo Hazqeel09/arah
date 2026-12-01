@@ -76,7 +76,14 @@ _SWAP_TLS = threading.local()
 
 
 def _is_imported(recipe: Recipe) -> bool:
-    return any(isinstance(node, Imported) for node in recipe.nodes())
+    lazy_mod = sys.modules.get("arah.donor.lazy")
+    lazy_cls = getattr(lazy_mod, "ImportedLazy", None) if lazy_mod is not None else None
+    for node in recipe.nodes():
+        if isinstance(node, Imported):
+            return True
+        if isinstance(lazy_cls, type) and isinstance(node, lazy_cls):
+            return True
+    return False
 
 
 def origin_of(recipe: Recipe) -> Origin:
@@ -1700,22 +1707,29 @@ def _has_non_finite(t: torch.Tensor) -> bool:
 _MODULE_INTERNALS = frozenset({"_parameters", "_buffers", "_modules", _RECORDS})
 
 
-def _loose_tensors(prefix: str, mod: nn.Module) -> Iterator[str]:
-    """Plain tensor attributes of ``mod``, and tensors one level inside list/tuple/dict ones."""
+def _loose_tensor_items(prefix: str, mod: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    """``(name, tensor)`` for the plain tensor attributes of ``mod``, and the tensors one
+    level inside list/tuple/dict ones (audit's ``unchecked_state`` discovery)."""
     for k, v in vars(mod).items():
         if k in _MODULE_INTERNALS:
             continue
         name = _qual(prefix, k)
         if isinstance(v, torch.Tensor):
-            yield name
+            yield name, v
         elif isinstance(v, list | tuple):
             for i, item in enumerate(v):
                 if isinstance(item, torch.Tensor):
-                    yield f"{name}[{i}]"
+                    yield f"{name}[{i}]", item
         elif isinstance(v, dict):
             for key, item in v.items():
                 if isinstance(item, torch.Tensor):
-                    yield f"{name}[{key!r}]"
+                    yield f"{name}[{key!r}]", item
+
+
+def _loose_tensors(prefix: str, mod: nn.Module) -> Iterator[str]:
+    """Plain tensor attributes of ``mod``, and tensors one level inside list/tuple/dict ones."""
+    for name, _t in _loose_tensor_items(prefix, mod):
+        yield name
 
 
 def audit(model: nn.Module) -> AuditReport:

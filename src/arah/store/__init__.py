@@ -3,9 +3,11 @@
 from arah.store.fsck import FsckIssue, FsckReport, fsck
 from arah.store.objects import (
     EMPTY_TREE_OID,
+    EXPOSURE_FORMAT,
     Changes,
     CheckResults,
     Commit,
+    ExposureObject,
     GradientInfo,
     Harness,
     RecordObject,
@@ -22,9 +24,11 @@ from arah.store.repo import BRANCH_RE, Head, RefLogEntry, Store
 __all__ = [
     "BRANCH_RE",
     "EMPTY_TREE_OID",
+    "EXPOSURE_FORMAT",
     "Changes",
     "CheckResults",
     "Commit",
+    "ExposureObject",
     "FsckIssue",
     "FsckReport",
     "GradientInfo",

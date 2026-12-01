@@ -1341,3 +1341,39 @@ def test_swap_mode_submodule_conversion_under_tracked_parent(tmp_path: Path) -> 
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert out.returncode == 0, out.stderr
+
+
+def test_swap_mode_cross_model_frozen_tied_param(tmp_path: Path) -> None:
+    """Converting an untracked arah.Module that shares a frozen (requires_grad=False)
+    parameter with a separately tracked model succeeds under swap_module_params_on_conversion."""
+    from arah.edit.tracking import track
+    from arah.store.repo import Store
+
+    class Holder(arah.Module):
+        def __init__(self, shared: nn.Parameter | None = None) -> None:
+            super().__init__()
+            if shared is None:
+                self.w = weight(full(2.0, [2, 2]), why="frozen shared w", author="a")
+                self.w.requires_grad_(False)
+            else:
+                self.w = shared
+
+    old_flag = torch.__future__.get_swap_module_params_on_conversion()
+    torch.__future__.set_swap_module_params_on_conversion(True)
+    try:
+        proj = tmp_path / "proj_frozen_tie"
+        proj.mkdir()
+        with Store.init(proj) as s:
+            model_a = Holder()
+            t = track(model_a, s)
+            assert t.hooked == 0  # frozen param is not hooked, only weakly held in _seen
+            model_b = Holder(shared=model_a.w)
+            assert model_b.w is model_a.w
+
+            model_b.to(torch.float64)
+            assert model_b.w.dtype == torch.float64
+            assert model_a.w is model_b.w
+            assert model_a.w.dtype == torch.float64
+            assert t.hooked == 0
+    finally:
+        torch.__future__.set_swap_module_params_on_conversion(old_flag)

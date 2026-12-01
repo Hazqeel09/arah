@@ -1,9 +1,9 @@
 """arah: weights that are written, not trained.
 
 The public surface is exactly ``arah.__all__``. Importing arah has no side effects: it
-registers no global torch hooks and changes no process-wide state. Store, edit and history
-exports are loaded lazily on first attribute access so ``import arah`` does not import
-POSIX-only store modules at import time.
+registers no global torch hooks and changes no process-wide state. Store, edit, history,
+donor, compression, metering, reach, and certification exports are loaded lazily on first
+attribute access so ``import arah`` does not import POSIX-only modules at import time.
 
 * authoring: :class:`Module`, :func:`weight`, :func:`buffer`, :func:`author`
 * inspection: :func:`records`, :func:`aliases`, :func:`audit`, :class:`AuditReport`,
@@ -17,10 +17,15 @@ POSIX-only store modules at import time.
 * history & transactions: :class:`Store`, :class:`Harness`, :class:`AlarmPolicy`,
   :class:`CommitLimits`, :class:`Transaction`, :func:`track`, :func:`untrack`, :func:`edit`,
   :func:`checkout`, :func:`switch`, :func:`revert`
-* subpackages: :mod:`arah.recipe` (construction algebra), :mod:`arah.store` (content-addressed
-  commit DAG and ``fsck``), :mod:`arah.edit` (tracking, diff alarms, commit checks and
-  transactions), :mod:`arah.history` (``log``, ``show``, ``diff``, ``blame``, ``checkout``,
-  ``switch``, ``revert``, ``verify_commit``), and module :mod:`arah.errors`
+* donor compilation & certification: :func:`with_budget`, :func:`trace_reach`,
+  :func:`certify_training_free`
+* subpackages: :mod:`arah.recipe` (construction algebra), :mod:`arah.donor` (lazy,
+  digest-pinned donor handles, layouts, conversion and descriptive inspection),
+  :mod:`arah.compress` (weight compression plans, partition certificates, runtime loading
+  and Pareto format search), :mod:`arah.store` (content-addressed commit DAG and ``fsck``),
+  :mod:`arah.edit` (tracking, diff alarms, commit checks and transactions),
+  :mod:`arah.history` (``log``, ``show``, ``diff``, ``blame``, ``checkout``, ``switch``,
+  ``revert``, ``verify_commit``), and module :mod:`arah.errors`
 """
 
 from __future__ import annotations
@@ -60,13 +65,17 @@ from arah.recipe import EvalBudget, Overlay, Recipe, Region
 from arah.tensor_id import digest
 
 if TYPE_CHECKING:
+    from arah import compress, donor
     from arah.edit.checks import CommitLimits
     from arah.edit.stats import AlarmPolicy
     from arah.edit.tracking import track, untrack
     from arah.edit.transaction import Transaction, edit
     from arah.history.checkout import checkout, revert, switch
+    from arah.meter import with_budget
+    from arah.reach import trace_reach
     from arah.store.objects import Harness
     from arah.store.repo import Store
+    from arah.training_free import certify_training_free
 
 _LAZY: dict[str, tuple[str, str | None]] = {
     "AlarmPolicy": ("arah.edit.stats", "AlarmPolicy"),
@@ -74,12 +83,17 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "Harness": ("arah.store.objects", "Harness"),
     "Store": ("arah.store.repo", "Store"),
     "Transaction": ("arah.edit.transaction", "Transaction"),
+    "certify_training_free": ("arah.training_free", "certify_training_free"),
     "checkout": ("arah.history.checkout", "checkout"),
+    "compress": ("arah.compress", None),
+    "donor": ("arah.donor", None),
     "edit": ("arah.edit", None),
     "revert": ("arah.history.checkout", "revert"),
     "switch": ("arah.history.checkout", "switch"),
+    "trace_reach": ("arah.reach", "trace_reach"),
     "track": ("arah.edit.tracking", "track"),
     "untrack": ("arah.edit.tracking", "untrack"),
+    "with_budget": ("arah.meter", "with_budget"),
 }
 
 __all__ = [
@@ -111,8 +125,11 @@ __all__ = [
     "author",
     "buffer",
     "cast",
+    "certify_training_free",
     "checkout",
+    "compress",
     "digest",
+    "donor",
     "drift",
     "drift_report",
     "edit",
@@ -126,10 +143,12 @@ __all__ = [
     "save",
     "speculative",
     "switch",
+    "trace_reach",
     "track",
     "untrack",
     "verify",
     "weight",
+    "with_budget",
 ]
 
 

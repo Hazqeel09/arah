@@ -8,14 +8,35 @@ their own kinds; ``covered_kinds()`` must equal ``registered_kinds()``.
 
 from __future__ import annotations
 
+import atexit
 import itertools
 import math
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import torch
 from hypothesis import strategies as st
+from safetensors.torch import save_file
 
+from arah.compress.formats import (
+    Cast,
+    CastDtype,
+    ComputeDtype,
+    Dequant,
+    GroupSize,
+    Int4Group,
+    Int8Channel,
+    Int8Group,
+    Keep,
+    LowRankConstruction,
+    QuantRTN,
+    ScaleDtype,
+    pack,
+)
+from arah.donor import Donor, DonorResolver, ImportedLazy, imported_lazy
+from arah.donor import open as open_donor
 from arah.recipe import (
     Add,
     Construction,
@@ -153,6 +174,122 @@ def _imported(draw: Draw, shape: Shape) -> Construction | None:
     return imported(t.to(dtype).reshape(shape), draw(st.sampled_from(["test", "blob:x"])))
 
 
+_STRATEGY_DONOR: Donor | None = None
+_STRATEGY_TMPDIR: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _get_strategy_donor() -> Donor:
+    global _STRATEGY_DONOR, _STRATEGY_TMPDIR
+    if _STRATEGY_DONOR is None:
+        _STRATEGY_TMPDIR = tempfile.TemporaryDirectory(prefix="arah-strat-donor-")
+        path = Path(_STRATEGY_TMPDIR.name) / "bank.safetensors"
+        gen = torch.Generator().manual_seed(20261130)
+        tensors = {
+            "s0_f32": torch.tensor(1.25, dtype=torch.float32),
+            "s1_f32": torch.randn((4,), generator=gen, dtype=torch.float32),
+            "s1_i32": torch.tensor([-7, 0, 19, 42], dtype=torch.int32),
+            "s2_f16": torch.randn((4, 4), generator=gen, dtype=torch.float32).to(torch.float16),
+            "s2_bf16": torch.randn((4, 4), generator=gen, dtype=torch.float32).to(torch.bfloat16),
+            "s2_f64": torch.randn((4, 4), generator=gen, dtype=torch.float64),
+            "s3_f32": torch.randn((4, 4, 4), generator=gen, dtype=torch.float32),
+            "s3_bool": torch.randint(0, 2, (4, 4, 4), generator=gen, dtype=torch.uint8).bool(),
+        }
+        save_file(tensors, str(path))
+        _STRATEGY_DONOR = open_donor(path, digest=None, budget_bytes=16 * 1024 * 1024)
+
+        def _cleanup() -> None:
+            global _STRATEGY_DONOR, _STRATEGY_TMPDIR
+            if _STRATEGY_DONOR is not None:
+                _STRATEGY_DONOR.close()
+                _STRATEGY_DONOR = None
+            if _STRATEGY_TMPDIR is not None:
+                _STRATEGY_TMPDIR.cleanup()
+                _STRATEGY_TMPDIR = None
+
+        atexit.register(_cleanup)
+    return _STRATEGY_DONOR
+
+
+_BANK_BY_RANK: dict[int, tuple[str, ...]] = {
+    0: ("s0_f32",),
+    1: ("s1_f32", "s1_i32"),
+    2: ("s2_f16", "s2_bf16", "s2_f64"),
+    3: ("s3_f32", "s3_bool"),
+}
+
+
+def _imported_lazy(draw: Draw, shape: Shape) -> Construction | None:
+    rank = len(shape)
+    if rank not in _BANK_BY_RANK or any(d > 4 for d in shape):
+        return None
+    donor = _get_strategy_donor()
+    name = draw(st.sampled_from(_BANK_BY_RANK[rank]))
+    full_shape = donor.info(name).shape
+    if shape == full_shape and draw(st.booleans()):
+        return imported_lazy(donor, name)
+    key = tuple(slice(0, d) for d in shape)
+    return imported_lazy(donor, name, key)
+
+
+_BOUNDED_FLOATS = st.floats(-10.0, 10.0, allow_nan=False, allow_infinity=False, width=32)
+_SCALE_DTYPES: tuple[ScaleDtype, ...] = ("float16", "bfloat16", "float32")
+_CAST_DTYPES: tuple[CastDtype, ...] = ("float16", "bfloat16")
+_COMPUTE_DTYPES: tuple[ComputeDtype | None, ...] = (
+    None,
+    "float16",
+    "bfloat16",
+    "float32",
+    "float64",
+)
+_GROUPS: tuple[GroupSize, ...] = (32, 64, 128)
+
+
+def _draw_quant_scheme(draw: Draw, shape: Shape) -> Int8Channel | Int8Group | Int4Group:
+    choice = draw(st.sampled_from(["int8_channel", "int8_group", "int4_group"]))
+    sd = draw(st.sampled_from(_SCALE_DTYPES))
+    cd = draw(st.sampled_from(_COMPUTE_DTYPES))
+    if choice == "int8_channel":
+        axis = draw(st.integers(0, len(shape) - 1))
+        return Int8Channel(axis=axis, scale_dtype=sd, compute_dtype=cd)
+    grp = draw(st.sampled_from(_GROUPS))
+    if choice == "int8_group":
+        return Int8Group(group=grp, scale_dtype=sd, compute_dtype=cd)
+    sym = draw(st.booleans())
+    return Int4Group(group=grp, sym=sym, scale_dtype=sd, compute_dtype=cd)
+
+
+def _dequant(draw: Draw, shape: Shape) -> Construction | None:
+    if len(shape) < 1 or math.prod(shape) > 64:
+        return None
+    n = math.prod(shape)
+    vals = draw(st.lists(_BOUNDED_FLOATS, min_size=n, max_size=n))
+    w = torch.tensor(vals, dtype=torch.float32).reshape(shape)
+    scheme = _draw_quant_scheme(draw, shape)
+    packed = pack(scheme, w)
+    q_imp = imported(packed["q"], "dequant:q")
+    s_imp = imported(packed["scale"], "dequant:scale")
+    zp_imp = imported(packed["zero_point"], "dequant:zp") if "zero_point" in packed else None
+    ts: Shape | None = shape if (isinstance(scheme, Int4Group) and shape[-1] % 2 == 1) else None
+    if ts is None and draw(st.booleans()):
+        ts = shape
+    return Dequant(q_imp, s_imp, scheme, zp_imp, target_shape=ts)
+
+
+def _low_rank(draw: Draw, shape: Shape) -> Construction | None:
+    if len(shape) != 2 or shape[0] < 1 or shape[1] < 1 or math.prod(shape) > 64:
+        return None
+    m, n = shape
+    r = draw(st.integers(1, min(m, n)))
+    ft_name = draw(st.sampled_from(_CAST_DTYPES))
+    ft = torch.float16 if ft_name == "float16" else torch.bfloat16
+    cd = draw(st.sampled_from(_COMPUTE_DTYPES))
+    u_vals = draw(st.lists(_BOUNDED_FLOATS, min_size=m * r, max_size=m * r))
+    v_vals = draw(st.lists(_BOUNDED_FLOATS, min_size=r * n, max_size=r * n))
+    u_t = torch.tensor(u_vals, dtype=torch.float32).to(ft).reshape(m, r)
+    v_t = torch.tensor(v_vals, dtype=torch.float32).to(ft).reshape(r, n)
+    return LowRankConstruction(imported(u_t, "low_rank:u"), imported(v_t, "low_rank:v"), cd)
+
+
 LeafBuilder = Callable[[Draw, Shape], Construction | None]
 NodeBuilder = Callable[[Draw, Shape, int], Construction | None]
 
@@ -168,6 +305,9 @@ LEAF_BUILDERS: dict[str, LeafBuilder] = {
     "dft": _dft,
     "from_function": _from_function,
     "imported": _imported,
+    "imported_lazy": _imported_lazy,
+    "dequant": _dequant,
+    "low_rank": _low_rank,
 }
 
 
@@ -254,6 +394,33 @@ def _kron(draw: Draw, shape: Shape, depth: int) -> Construction | None:
     return kron(_intrinsic(draw, tuple(sa), depth), _intrinsic(draw, tuple(sb), depth))
 
 
+def _quant_rtn(draw: Draw, shape: Shape, depth: int) -> Construction | None:
+    if math.prod(shape) > 64:
+        return None
+    n = math.prod(shape)
+    if draw(st.booleans()):
+        src: Construction = full(draw(_BOUNDED_FLOATS), shape)
+    else:
+        vals = draw(st.lists(_BOUNDED_FLOATS, min_size=n, max_size=n))
+        src = imported(torch.tensor(vals, dtype=torch.float32).reshape(shape), "quant_rtn:src")
+    cd = draw(st.sampled_from(_COMPUTE_DTYPES))
+    if len(shape) == 0:
+        scheme: Keep | Cast | Int8Channel | Int8Group | Int4Group = (
+            Keep(compute_dtype=cd)
+            if draw(st.booleans())
+            else Cast(draw(st.sampled_from(_CAST_DTYPES)), compute_dtype=cd)
+        )
+    else:
+        kind = draw(st.sampled_from(["keep", "cast", "quant"]))
+        if kind == "keep":
+            scheme = Keep(compute_dtype=cd)
+        elif kind == "cast":
+            scheme = Cast(draw(st.sampled_from(_CAST_DTYPES)), compute_dtype=cd)
+        else:
+            scheme = _draw_quant_scheme(draw, shape)
+    return QuantRTN(src, scheme)
+
+
 NODE_BUILDERS: dict[str, NodeBuilder] = {
     "scale": _scale,
     "add": _add,
@@ -261,17 +428,21 @@ NODE_BUILDERS: dict[str, NodeBuilder] = {
     "transpose": _transpose,
     "block": _block,
     "kron": _kron,
+    "quant_rtn": _quant_rtn,
 }
 
 
 def import_resolver(c: Construction) -> Callable[[str], torch.Tensor]:
-    """A ``resolve_import`` serving every ``imported`` tensor in ``c`` (copies, by digest)."""
+    """A ``resolve_import`` serving every ``imported`` and ``imported_lazy`` node in ``c``."""
     store: dict[str, torch.Tensor] = {}
+    donors: dict[str, Donor] = {}
     todo = [c]
     while todo:
         node = todo.pop()
         if isinstance(node, Imported):
             store[node.tensor_digest] = node.tensor.clone()
+        elif isinstance(node, ImportedLazy):
+            donors[node.donor_digest] = node._donor()
         todo.extend(node.children())
 
     def resolve(key: str) -> torch.Tensor:
@@ -279,6 +450,8 @@ def import_resolver(c: Construction) -> Callable[[str], torch.Tensor]:
             raise AssertionError(f"resolver asked for unknown digest {key}")
         return store[key].clone()
 
+    if donors:
+        return DonorResolver(donors, resolver=resolve)
     return resolve
 
 

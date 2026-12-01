@@ -748,4 +748,8 @@ These come from the owner's Lean-verified catalogue, entries 20–39. They bind 
 - **F, Task 11.** `DoFLedger.fitted` accepts a fractional df, i.e. the effective degrees of freedom of a ridge fit, df(λ). Panels expose their selection count K for E's deflation.
 - **G, Task 12.** Ablations are never pooled: reach is too common for pooling to pay off, and pooled zeroing can cancel.
 - **H, 7b note.** `widen_replicate` is value-exact over ℝ, but not bit-exact in floats, even for power-of-two splits. Label it accordingly.
+- **I, Tasks 8, 10 and 14 (sensitivity-aware mixed precision, native BF16 and kernel latency).**
+  - Task 8 adds `Int8Group(group: 32 | 64 | 128, scale_dtype=fp16)` (symmetric group-wise INT8 for high-outlier layers) alongside `Cast(bf16/fp16)`, `Int8Channel`, `Int4Group`, `LowRank`, `Keep`, `Drop` and `AliasOf`.
+  - Task 10 adds native `BF16Linear` / `FP16Linear` and `Int8GroupLinear` alongside `Int8ChannelLinear`, `Int4GroupLinear` and `LowRankLinear`, so deep sequential residual trunks can run at native Tensor Core throughput without unfused dequantization overhead.
+  - Task 14 supports **leave-one-module-restored causal sensitivity** (because per-tensor weight error alone can miss compounding drift in deep sequential trunks), **measured per-layer latency** alongside bytes in the Pareto frontier (because unfused quantization can be slower than native BF16), and reports **generator solvability rate** next to **conditional selector capture** when a solvability threshold is provided.
 - **Test oracle.** The `solved` Python package (pure `Fraction`) is a small-case test oracle for arah's bounds. It is not a runtime dependency.

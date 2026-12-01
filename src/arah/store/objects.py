@@ -56,7 +56,7 @@ from typing import Any, ClassVar, Literal, Protocol, get_args
 import numpy as np
 
 from arah import _io
-from arah._canonical import canonical_dumps, canonical_loads
+from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
 from arah._util import HEX64_RE, MAX_DIM
 from arah.basis import Basis, text_problem
 from arah.claims import Exactness, Status
@@ -71,6 +71,7 @@ __all__ = [
     "COMMIT_FORMAT",
     "DETAILS_MAX_BYTES",
     "EMPTY_TREE_OID",
+    "EXPOSURE_FORMAT",
     "EXTENSIONS_MAX_BYTES",
     "FORMAT_MAX_BYTES",
     "GRAD_PRESENT_MAX",
@@ -83,6 +84,7 @@ __all__ = [
     "Changes",
     "CheckResults",
     "Commit",
+    "ExposureObject",
     "GradientInfo",
     "Harness",
     "RecordObject",
@@ -103,6 +105,7 @@ RECORD_FORMAT = "arah-record-v1"
 TREE_FORMAT = "arah-tree-v1"
 COMMIT_FORMAT = "arah-commit-v1"
 CHANGES_FORMAT = "arah-changes-v1"
+EXPOSURE_FORMAT = "arah-exposure-v1"
 
 UNSUPPORTED_FORMAT = "store.unsupported_format"
 """Error code for an object written by a newer arah (an unknown version or enum value)."""
@@ -114,6 +117,7 @@ FORMAT_MAX_BYTES: Mapping[str, int] = MappingProxyType(
         TREE_FORMAT: 16 * _MIB,
         RECORD_FORMAT: 64 * _MIB,
         CHANGES_FORMAT: 16 * _MIB,
+        EXPOSURE_FORMAT: 16 * _MIB,
     }
 )
 """Largest canonical size of each object type (see the module docstring for why)."""
@@ -176,6 +180,38 @@ _CLAIM_ENUMS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("withdrawn_from", _CLAIM_STATUSES),
     ("exactness", tuple(e.value for e in Exactness)),
 )
+_EXPOSURE_ITEMS_VERSION = "arah-items-v1"
+_EXPOSURE_OPS = ("items", "register", "query", "label", "repair")
+_EXPOSURE_ROLES = ("calibration", "selection", "evaluation", "holdout")
+_EXPOSURE_SEALED_ROLES = ("evaluation", "holdout")
+_EXPOSURE_DECISION_KINDS = ("selection", "tuning", "design", "calibration")
+_EXPOSURE_LABELS = ("held-out", "fresh-to-author", "session-unverified")
+_EXPOSURE_PROVENANCES = ("loaded", "session")
+_EXPOSURE_CANON_KEYS = frozenset({"name", "digest"})
+_EXPOSURE_ITEMS_KEYS = frozenset({"op", "digest", "items"})
+_EXPOSURE_REGISTER_KEYS = frozenset({"op", "ref"})
+_EXPOSURE_REF_KEYS = frozenset({"name", "role", "items_digest", "n", "groups_digest"})
+_EXPOSURE_QUERY_KEYS = frozenset(
+    {"op", "decision", "kind", "panel", "items", "unseal", "candidates"}
+)
+_EXPOSURE_LABEL_KEYS = frozenset(
+    {
+        "op",
+        "panel",
+        "label",
+        "role",
+        "ledger_digest",
+        "queries_total",
+        "exposed_items",
+        "provenance",
+        "anchored",
+        "anchor",
+        "latest",
+        "note",
+    }
+)
+_EXPOSURE_REPAIR_KEYS = frozenset({"op", "dropped_bytes", "dropped_digest"})
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
 # --------------------------------------------------------------------------- errors
@@ -1645,17 +1681,232 @@ class Commit(_Content):
         )
 
 
+# --------------------------------------------------------------------------- exposure
+
+
+def _utf8_str(v: object, where: str, *, empty: bool = False) -> str:
+    """A str of valid UTF-8 (non-empty unless ``empty``). No length cap beyond the object's
+    byte bound: the exposure ledger accepts any non-empty name, and a batch it can write
+    to a file must be writable to the store too."""
+    if not isinstance(v, str) or (not v and not empty):
+        raise _bad(where, f"must be a non-empty str, got {v!r:.80}")
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _bad(where, "contains a lone surrogate; it must be valid UTF-8") from None
+    return str(v)
+
+
+def _exact_entry_keys(v: object, keys: frozenset[str], where: str) -> Mapping[str, Any]:
+    m = _mapping(v, where)
+    got = set(m)
+    if got != keys:
+        raise _bad(where, f"needs exactly the keys {sorted(keys)}, got {sorted(map(str, got))}")
+    return m
+
+
+def _strict_choice(v: object, options: tuple[str, ...], where: str) -> str:
+    if not isinstance(v, str) or v not in options:
+        raise _bad(where, f"must be one of {list(options)}, got {v!r:.80}")
+    return str(v)
+
+
+def _check_exposure_canonicalize(v: object, where: str) -> Mapping[str, str] | None:
+    if v is None:
+        return None
+    m = _exact_entry_keys(v, _EXPOSURE_CANON_KEYS, where)
+    return _frozen(
+        {
+            "name": _utf8_str(m["name"], f"{where}.name"),
+            "digest": _hex64(m["digest"], f"{where}.digest"),
+        }
+    )
+
+
+def _check_exposure_entry(v: object, where: str) -> dict[str, Any]:
+    m = _mapping(v, where)
+    op = _strict_choice(m.get("op"), _EXPOSURE_OPS, f"{where}.op")
+    if op == "items":
+        d = _exact_entry_keys(m, _EXPOSURE_ITEMS_KEYS, where)
+        items = _sorted_unique(
+            tuple(_hex64(x, f"{where}.items") for x in _seq(d["items"], f"{where}.items")),
+            f"{where}.items",
+        )
+        digest = _hex64(d["digest"], f"{where}.digest")
+        expected = canonical_digest([_EXPOSURE_ITEMS_VERSION, list(items)])
+        if digest != expected:
+            raise _bad(f"{where}.digest", f"does not match items digest {expected}")
+        return {"op": "items", "digest": digest, "items": list(items)}
+    if op == "register":
+        d = _exact_entry_keys(m, _EXPOSURE_REGISTER_KEYS, where)
+        r = _exact_entry_keys(d["ref"], _EXPOSURE_REF_KEYS, f"{where}.ref")
+        groups = r["groups_digest"]
+        return {
+            "op": "register",
+            "ref": {
+                "name": _utf8_str(r["name"], f"{where}.ref.name"),
+                "role": _strict_choice(r["role"], _EXPOSURE_ROLES, f"{where}.ref.role"),
+                "items_digest": _hex64(r["items_digest"], f"{where}.ref.items_digest"),
+                "n": _int(r["n"], f"{where}.ref.n", lo=0),
+                "groups_digest": None
+                if groups is None
+                else _hex64(groups, f"{where}.ref.groups_digest"),
+            },
+        }
+    if op == "query":
+        d = _exact_entry_keys(m, _EXPOSURE_QUERY_KEYS, where)
+        raw_items = d["items"]
+        items_val = "all" if raw_items == "all" else _hex64(raw_items, f"{where}.items")
+        unseal = d["unseal"]
+        candidates = d["candidates"]
+        return {
+            "op": "query",
+            "decision": _utf8_str(d["decision"], f"{where}.decision"),
+            "kind": _strict_choice(d["kind"], _EXPOSURE_DECISION_KINDS, f"{where}.kind"),
+            "panel": _utf8_str(d["panel"], f"{where}.panel"),
+            "items": items_val,
+            "unseal": None if unseal is None else _utf8_str(unseal, f"{where}.unseal"),
+            "candidates": None
+            if candidates is None
+            else _int(candidates, f"{where}.candidates", lo=1),
+        }
+    if op == "label":
+        d = _exact_entry_keys(m, _EXPOSURE_LABEL_KEYS, where)
+        panel = _utf8_str(d["panel"], f"{where}.panel")
+        label = _strict_choice(d["label"], _EXPOSURE_LABELS, f"{where}.label")
+        role = _strict_choice(d["role"], _EXPOSURE_SEALED_ROLES, f"{where}.role")
+        ledger_digest = _hex64(d["ledger_digest"], f"{where}.ledger_digest")
+        queries_total = _int(d["queries_total"], f"{where}.queries_total", lo=0)
+        exposed_items = _int(d["exposed_items"], f"{where}.exposed_items", lo=0, hi=0)
+        provenance = _strict_choice(d["provenance"], _EXPOSURE_PROVENANCES, f"{where}.provenance")
+        anchored = _bool(d["anchored"], f"{where}.anchored")
+        anchor = None if d["anchor"] is None else _hex64(d["anchor"], f"{where}.anchor")
+        latest = None if d["latest"] is None else _hex64(d["latest"], f"{where}.latest")
+        note = None if d["note"] is None else _utf8_str(d["note"], f"{where}.note", empty=True)
+        if (label == "session-unverified") != (provenance == "session"):
+            raise _bad(where, "session-unverified label requires provenance 'session'")
+        if label == "held-out" and not anchored:
+            raise _bad(where, "held-out label requires anchored=True")
+        if anchored and (provenance != "loaded" or anchor is None):
+            raise _bad(where, "anchored label requires provenance 'loaded' and an anchor digest")
+        if not anchored and (anchor is not None or latest is not None):
+            raise _bad(where, "unanchored label must not record anchor or latest")
+        return {
+            "op": "label",
+            "panel": panel,
+            "label": label,
+            "role": role,
+            "ledger_digest": ledger_digest,
+            "queries_total": queries_total,
+            "exposed_items": exposed_items,
+            "provenance": provenance,
+            "anchored": anchored,
+            "anchor": anchor,
+            "latest": latest,
+            "note": note,
+        }
+    # op == "repair"
+    d = _exact_entry_keys(m, _EXPOSURE_REPAIR_KEYS, where)
+    dropped_bytes = _int(d["dropped_bytes"], f"{where}.dropped_bytes", lo=0)
+    dropped_digest = _hex64(d["dropped_digest"], f"{where}.dropped_digest")
+    if dropped_bytes == 0 and dropped_digest != _EMPTY_SHA256:
+        raise _bad(f"{where}.dropped_digest", "lossless repair must record sha256 of empty bytes")
+    return {"op": "repair", "dropped_bytes": dropped_bytes, "dropped_digest": dropped_digest}
+
+
+@dataclass(frozen=True, eq=False, init=False)
+class ExposureObject(_Content):
+    """``arah-exposure-v1``: one immutable batch in the append-only exposure log.
+
+    * ``parent``: id of the previous :class:`ExposureObject` (64-hex sha256), or ``None``
+      for the root batch;
+    * ``canonicalize``: the canonicalizer spec ``{"name": ..., "digest": ...}`` or ``None``;
+    * ``entries``: ordered batch of strict exposure ledger events (``items``, ``register``,
+      ``query``, ``label``, ``repair``), held as canonical JSON text so the object is
+      completely immutable and :attr:`entries` returns fresh copies.
+    """
+
+    FORMAT: ClassVar[str] = EXPOSURE_FORMAT
+    _KEYS: ClassVar[frozenset[str]] = frozenset({"format", "parent", "canonicalize", "entries"})
+
+    parent: str | None
+    canonicalize: Mapping[str, str] | None
+    entries_json: tuple[str, ...]
+
+    def __init__(
+        self,
+        parent: str | None,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        canonicalize: Mapping[str, Any] | None = None,
+    ) -> None:
+        set_ = object.__setattr__
+        set_(self, "parent", None if parent is None else _hex64(parent, "parent"))
+        set_(self, "canonicalize", _check_exposure_canonicalize(canonicalize, "canonicalize"))
+        raw = _seq(entries, "entries")
+        checked: list[str] = []
+        for i, item in enumerate(raw):
+            norm = _check_exposure_entry(item, f"entries[{i}]")
+            try:
+                checked.append(canonical_dumps(norm))
+            except ArahError as e:
+                raise _bad(f"entries[{i}]", f"must be canonical-JSON-able: {_message(e)}") from None
+        set_(self, "entries_json", tuple(checked))
+        self._seal()
+
+    @property
+    def entries(self) -> tuple[dict[str, Any], ...]:
+        """The batch entries (fresh copies: changing them never changes this object)."""
+        return tuple(dict(canonical_loads(s)) for s in self.entries_json)
+
+    def to_json(self) -> dict[str, Any]:
+        """The exposure batch as JSON data (a fresh copy)."""
+        return {
+            "format": self.FORMAT,
+            "parent": self.parent,
+            "canonicalize": None if self.canonicalize is None else dict(self.canonicalize),
+            "entries": [dict(canonical_loads(s)) for s in self.entries_json],
+        }
+
+    @classmethod
+    def from_json(cls, d: object, *, where: str = "exposure") -> ExposureObject:
+        """Strict inverse of :meth:`to_json`; raises :class:`~arah.errors.StoreCorruptError`
+        (or ``store.unsupported_format`` for a newer exposure format version)."""
+        _plain(d, where, _corrupt, 6, FORMAT_MAX_BYTES[EXPOSURE_FORMAT])
+        m = _exact(d, cls._KEYS, where)
+        _format(m, cls.FORMAT, where)
+        canon = (
+            None if m["canonicalize"] is None else _dict(m["canonicalize"], f"{where}.canonicalize")
+        )
+        raw_entries = _list(m["entries"], f"{where}.entries")
+        entries: list[dict[str, Any]] = []
+        for i, item in enumerate(raw_entries):
+            ew = f"{where}.entries[{i}]"
+            ed = _dict(item, ew)
+            op = ed.get("op")
+            if op == "items" and "items" in ed:
+                _list(ed["items"], f"{ew}.items")
+            elif op == "register" and "ref" in ed:
+                _dict(ed["ref"], f"{ew}.ref")
+            entries.append(ed)
+        return _load(cls, d, where, lambda: cls(m["parent"], entries, canonicalize=canon))
+
+
 # --------------------------------------------------------------------------- parse
 
 
-StoreObject = RecordObject | TreeObject | Commit | Changes
+StoreObject = RecordObject | TreeObject | Commit | Changes | ExposureObject
 """Any JSON object the store holds."""
 
-_BY_FORMAT: dict[str, type[RecordObject] | type[TreeObject] | type[Commit] | type[Changes]] = {
+_BY_FORMAT: dict[
+    str,
+    type[RecordObject] | type[TreeObject] | type[Commit] | type[Changes] | type[ExposureObject],
+] = {
     RECORD_FORMAT: RecordObject,
     TREE_FORMAT: TreeObject,
     COMMIT_FORMAT: Commit,
     CHANGES_FORMAT: Changes,
+    EXPOSURE_FORMAT: ExposureObject,
 }
 
 

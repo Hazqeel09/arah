@@ -43,6 +43,7 @@ __all__ = [
     "EvalBudget",
     "EvalCost",
     "aggregate_ops_limit",
+    "check_count",
 ]
 
 DEFAULT_PEAK_FACTOR = 4
@@ -65,7 +66,9 @@ AGGREGATE_OPS_FLOOR = 10**11
 _MAX = 2**63 - 1
 
 
-def _check_count(value: object, what: str) -> int:
+def check_count(value: object, what: str) -> int:
+    """Return ``value`` if it is a non-negative int (bool is not an int); otherwise raise
+    :class:`~arah.errors.BudgetError` naming ``what``. Shared by every budget argument."""
     if type(value) is not int or value < 0:
         raise BudgetError(f"{what} must be a non-negative int, got {value!r}")
     return value
@@ -79,8 +82,8 @@ class EvalCost:
     element_ops: int
 
     def __post_init__(self) -> None:
-        _check_count(self.peak_bytes, "EvalCost.peak_bytes")
-        _check_count(self.element_ops, "EvalCost.element_ops")
+        check_count(self.peak_bytes, "EvalCost.peak_bytes")
+        check_count(self.element_ops, "EvalCost.element_ops")
 
     def __str__(self) -> str:
         return f"peak {_mib(self.peak_bytes)} and {self.element_ops:,} element operations"
@@ -110,9 +113,9 @@ class EvalBudget:
 
     def __post_init__(self) -> None:
         if self.peak_bytes is not None:
-            _check_count(self.peak_bytes, "EvalBudget.peak_bytes")
+            check_count(self.peak_bytes, "EvalBudget.peak_bytes")
         if self.element_ops is not None:
-            _check_count(self.element_ops, "EvalBudget.element_ops")
+            check_count(self.element_ops, "EvalBudget.element_ops")
 
     @classmethod
     def unlimited(cls) -> EvalBudget:

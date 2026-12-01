@@ -140,6 +140,7 @@ from arah.store.objects import (
     UNSUPPORTED_FORMAT,
     Changes,
     Commit,
+    ExposureObject,
     RecordObject,
     StoreObject,
     TreeEntry,
@@ -250,9 +251,14 @@ _TIME_PREFIX = re.compile(r"0|[1-9][0-9]{0,19}")
 _DIGITS = re.compile(r"[0-9]*")
 _REFS = ("refs", "heads")
 _LOGS = ("logs", "refs", "heads")
+_EXPOSURE_SEGS = ("arah", "exposure")
+_EXPOSURE_REF = "refs/" + "/".join(_EXPOSURE_SEGS)
+_EXPOSURE_REF_PARTS = ("refs", _EXPOSURE_SEGS[0])
+_EXPOSURE_LOG_PARTS = ("logs", "refs", _EXPOSURE_SEGS[0])
+_EXPOSURE_REF_NAME = _EXPOSURE_SEGS[1]
 _LAYOUT_ERRORS = (IsADirectoryError, NotADirectoryError, FileExistsError)
 
-_T = TypeVar("_T", RecordObject, TreeObject, Commit, Changes)
+_T = TypeVar("_T", RecordObject, TreeObject, Commit, Changes, ExposureObject)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _TMP_REF_RE = re.compile(rf"{_SEGMENT}\.tmp-[0-9a-f]{{16}}")
@@ -1182,7 +1188,7 @@ class Store:
         symlink, is replaced).
         """
         _require_posix("write to the store")
-        if not isinstance(obj, RecordObject | TreeObject | Commit | Changes):
+        if not isinstance(obj, RecordObject | TreeObject | Commit | Changes | ExposureObject):
             raise _invalid(f"put_json takes a store object, got {type(obj).__name__}")
         data = obj.to_bytes()
         oid = obj.oid
@@ -1471,12 +1477,16 @@ class Store:
         self._clear_leftovers(_LOGS, segs, _orphan_reflog)
 
     def _clear_leftovers(
-        self, base: tuple[str, ...], segs: list[str], removable: Callable[[int, str], bool]
+        self,
+        base: tuple[str, ...],
+        segs: list[str],
+        removable: Callable[[int, str], bool],
+        *,
+        target: str = "new branch",
     ) -> None:
-        """Remove crash leftovers on the path of branch ``segs`` under ``base``: a
-        ``removable`` file at a prefix or at the name, and the subtree at the name when it
-        holds only ``removable`` files and directories. Anything else raises
-        ``store.layout``."""
+        """Remove crash leftovers on the path of ``segs`` under ``base``: a ``removable``
+        file at a prefix or at the name, and the subtree at the name when it holds only
+        ``removable`` files and directories. Anything else raises ``store.layout``."""
         with self._at(base, create=False) as fds:
             if fds is None:
                 raise _corrupt(f"{STORE_DIR}/{'/'.join(base)} is missing")
@@ -1494,7 +1504,7 @@ class Store:
                         return
                     if stat.S_ISDIR(mode):
                         if i == len(segs) - 1:
-                            _remove_tree(dfd, seg, where, removable)
+                            _remove_tree(dfd, seg, where, removable, target=target)
                             return
                         sub = _open_dir(dfd, seg, where, create=False)
                         if sub is None:
@@ -1504,7 +1514,7 @@ class Store:
                         continue
                     if stat.S_ISLNK(mode):
                         raise _corrupt(f"{where} is a symlink; arah never follows one")
-                    raise _layout(f"{where} is in the way of the new branch", where)
+                    raise _layout(f"{where} is in the way of the {target}", where)
             finally:
                 for fd in opened:
                     os.close(fd)
@@ -1539,55 +1549,83 @@ class Store:
             current = self._cas(branch, expected)
             if current is None:
                 self._check_new_name(branch)
-            line = (
-                f"{current or _ZERO} {new} {time.time_ns()} {_escape(author)}\t{_escape(message)}\n"
-            ).encode()
             lparts, lname = _loc(_LOGS, branch)
             rparts, rname = _loc(_REFS, branch)
-            with self._at(lparts, create=True) as ld:
-                assert ld is not None
-                log_fd = ld[-1]
-                # The reflog's size before this line, recorded before any byte of it is
-                # written (0: this update creates the reflog), so any failure or interrupt
-                # from here on can take the line back.
-                before: list[int] = []
-                moved = False
+            self._move_ref(
+                (lparts, lname),
+                (rparts, rname),
+                current,
+                new,
+                author=author,
+                message=message,
+                what=f"branch {branch!r}",
+                reread=lambda: self._read_ref(branch),
+            )
 
-                def undo() -> None:
-                    if not before:
-                        return  # nothing was written
-                    if current != new:
-                        try:
-                            now = self._read_ref(branch)
-                        except (StoreError, OSError):
-                            now = None  # unreadable (the failure itself): it did not move
-                        if now == new:
-                            return  # the ref did move (an interrupt right after the rename)
-                    _truncate_at(log_fd, lname, before[0])
+    def _move_ref(
+        self,
+        log: tuple[Sequence[str], str],
+        ref: tuple[Sequence[str], str],
+        current: str | None,
+        new: str,
+        *,
+        author: str,
+        message: str,
+        what: str,
+        reread: Callable[[], str | None],
+    ) -> None:
+        """Move a ref from ``current`` to ``new`` (the caller holds the lock and did the
+        compare-and-swap): append the reflog line at ``log`` (directory parts, file name),
+        then atomically replace the ref file at ``ref``. A failure before the rename takes
+        the reflog line back (``reread`` tells whether the ref did move); one after it
+        raises ``store.durability``."""
+        lparts, lname = log
+        rparts, rname = ref
+        line = (
+            f"{current or _ZERO} {new} {time.time_ns()} {_escape(author)}\t{_escape(message)}\n"
+        ).encode()
+        with self._at(lparts, create=True) as ld:
+            assert ld is not None
+            log_fd = ld[-1]
+            # The reflog's size before this line, recorded before any byte of it is
+            # written (0: this update creates the reflog), so any failure or interrupt
+            # from here on can take the line back.
+            before: list[int] = []
+            moved = False
 
-                try:
-                    if _mode(log_fd, lname) is None:
-                        # The first line (a new branch: the cleanup above proved the path
-                        # free) is written whole into tmp/ and renamed into place, so a
-                        # crash never leaves an empty or torn reflog at its final name.
-                        before.append(0)
-                        with self._at(("tmp",), create=True) as t:
-                            assert t is not None
-                            _create_log(t[-1], log_fd, lname, line)
-                    else:
-                        _append_log(log_fd, lname, line, f"reflog of {branch!r}", before)
-                    with self._at(rparts, create=True) as rd:
-                        assert rd is not None
-                        ref_fd = rd[-1]
-                        _replace_at(ref_fd, rname, f"{new}\n".encode())
-                        moved = True
-                        _after_move(
-                            f"branch {branch!r} DID move to {new}", lambda: _fsync_dir(ref_fd)
-                        )
-                except BaseException as e:
-                    if not moved:
-                        _cleanup(e, [undo])
-                    raise
+            def undo() -> None:
+                if not before:
+                    return  # nothing was written
+                if current != new:
+                    try:
+                        now = reread()
+                    except (StoreError, OSError):
+                        now = None  # unreadable (the failure itself): it did not move
+                    if now == new:
+                        return  # the ref did move (an interrupt right after the rename)
+                _truncate_at(log_fd, lname, before[0])
+
+            try:
+                if _mode(log_fd, lname) is None:
+                    # The first line (a new branch: the cleanup above proved the path
+                    # free) is written whole into tmp/ and renamed into place, so a
+                    # crash never leaves an empty or torn reflog at its final name.
+                    before.append(0)
+                    with self._at(("tmp",), create=True) as t:
+                        assert t is not None
+                        _create_log(t[-1], log_fd, lname, line)
+                else:
+                    _append_log(log_fd, lname, line, f"reflog of {what}", before)
+                with self._at(rparts, create=True) as rd:
+                    assert rd is not None
+                    ref_fd = rd[-1]
+                    _replace_at(ref_fd, rname, f"{new}\n".encode())
+                    moved = True
+                    _after_move(f"{what} DID move to {new}", lambda: _fsync_dir(ref_fd))
+            except BaseException as e:
+                if not moved:
+                    _cleanup(e, [undo])
+                raise
 
     def _cas(self, branch: str, expected: str | None) -> str | None:
         current = self._read_ref(branch)
@@ -1666,10 +1704,15 @@ class Store:
         check_branch(branch)
         if type(limit) is not int or not 1 <= limit <= REFLOG_MAX_LIMIT:
             raise _invalid(f"limit must be an int in [1, {REFLOG_MAX_LIMIT}], got {limit!r:.40}")
-        where = f"reflog of {branch!r}"
         parts, name = _loc(_LOGS, branch)
+        return self._read_reflog(parts, name, limit, f"reflog of {branch!r}", dir_ok=True)
+
+    def _read_reflog(
+        self, parts: Sequence[str], name: str, limit: int, where: str, *, dir_ok: bool = False
+    ) -> list[RefLogEntry]:
+        """The last ``limit`` lines of the reflog ``name`` in ``.arah/parts``, newest first."""
         with self._at(parts, create=False) as fds:
-            fd = None if fds is None else _open_file(fds[-1], name, _READ, where, dir_ok=True)
+            fd = None if fds is None else _open_file(fds[-1], name, _READ, where, dir_ok=dir_ok)
         if fd is None:
             return []
         try:
@@ -1816,6 +1859,119 @@ class Store:
         c = self._get_json(oid, Changes)
         assert isinstance(c, Changes)
         return c
+
+    # ----------------------------------------------------------------- exposure log
+
+    @_operation("write an exposure object")
+    def put_exposure(self, obj: ExposureObject) -> str:
+        """Store ``obj`` (an :class:`~arah.store.objects.ExposureObject`) and return its id."""
+        if not isinstance(obj, ExposureObject):
+            raise _invalid(f"put_exposure takes an ExposureObject, got {type(obj).__name__}")
+        return self.put_json(obj)
+
+    @_operation("read an exposure object")
+    def exposure(self, oid: str) -> ExposureObject:
+        """Exposure object ``oid`` (``store.wrong_type`` if ``oid`` is another object kind)."""
+        e = self._get_json(oid, ExposureObject)
+        assert isinstance(e, ExposureObject)
+        return e
+
+    def _read_exposure_ref(self) -> str | None:
+        data = self._read_at(_EXPOSURE_REF_PARTS, _EXPOSURE_REF_NAME, _SMALL, _EXPOSURE_REF)
+        if data is None:
+            return None
+        text = data.decode("ascii", errors="replace")
+        if not (text.endswith("\n") and HEX64_RE.fullmatch(text[:-1])):
+            raise _corrupt(
+                f"{_EXPOSURE_REF} must hold a 64-hex exposure object id, got {text[:80]!r}",
+                _EXPOSURE_REF,
+            )
+        return text[:-1]
+
+    @_operation("read the exposure ref")
+    def exposure_head(self) -> str | None:
+        """The current ``refs/arah/exposure`` object id, or None if not yet created."""
+        return self._read_exposure_ref()
+
+    @_operation("update the exposure ref")
+    def update_exposure_ref(
+        self,
+        expected_old: str | None,
+        new_oid: str,
+        *,
+        author: str = "arah",
+        message: str = "exposure: update",
+    ) -> None:
+        """Advance ``refs/arah/exposure`` to ``new_oid`` if it is now ``expected_old`` (CAS).
+
+        ``new_oid`` must be a stored :class:`~arah.store.objects.ExposureObject` whose
+        ``parent`` is exactly ``expected_old`` (``store.invalid`` otherwise; a missing
+        parent is ``store.not_found``) and whose canonicalizer matches its parent's, so the
+        ref only ever moves one batch forward along a linear chain. ``expected_old=None``
+        requires the ref not to exist yet. Any other current value raises
+        :class:`~arah.errors.StoreConflictError` (``store.conflict``) and nothing changes.
+        The update is written exactly like :meth:`update_ref`: under the store lock, the
+        reflog line is appended to ``logs/refs/arah/exposure`` and fsynced, then the ref is
+        replaced atomically (temporary file, fsync, rename, directory fsync).
+        """
+        _require_posix("update the exposure ref")
+        _check_oid(new_oid, "new_oid")
+        if expected_old is not None:
+            _check_oid(expected_old, "expected_old")
+        author = _field(author, "author", AUTHOR_MAX)
+        message = _field(message, "message", MESSAGE_MAX)
+        obj = self.exposure(new_oid)
+        if obj.parent is not None:
+            parent = self.exposure(obj.parent)
+            if parent.canonicalize != obj.canonicalize:
+                raise _invalid(
+                    f"exposure object {new_oid} changes the canonicalizer from "
+                    f"{parent.canonicalize!r} to {obj.canonicalize!r}",
+                    new_oid,
+                )
+        if obj.parent != expected_old:
+            raise _invalid(
+                f"exposure object {new_oid} has parent {obj.parent or '(none)'}, so it does "
+                f"not extend {expected_old or 'an empty exposure log'}",
+                new_oid,
+            )
+        with self.locked(), _as_layout_error(_EXPOSURE_REF):
+            current = self._read_exposure_ref()
+            if current != expected_old:
+                raise StoreConflictError(
+                    f"{_EXPOSURE_REF} is at {current or '(none)'}, but the update expected "
+                    f"{expected_old or '(none)'}",
+                    path=_EXPOSURE_REF,
+                    hint="another writer updated the exposure log; reload and retry",
+                )
+            if current is None:
+                # a reflog a crash left without its ref (never anything else) is removed
+                self._clear_leftovers(
+                    _LOGS[:-1],
+                    list(_EXPOSURE_SEGS),
+                    _orphan_reflog,
+                    target="exposure reflog",
+                )
+            self._move_ref(
+                (_EXPOSURE_LOG_PARTS, _EXPOSURE_REF_NAME),
+                (_EXPOSURE_REF_PARTS, _EXPOSURE_REF_NAME),
+                current,
+                new_oid,
+                author=author,
+                message=message,
+                what=repr(_EXPOSURE_REF),
+                reread=self._read_exposure_ref,
+            )
+
+    @_operation("read the exposure reflog")
+    def exposure_reflog(self, limit: int = 50) -> list[RefLogEntry]:
+        """The last ``limit`` (at most :data:`REFLOG_MAX_LIMIT`) updates of
+        ``refs/arah/exposure``, newest first (empty if it has none)."""
+        if type(limit) is not int or not 1 <= limit <= REFLOG_MAX_LIMIT:
+            raise _invalid(f"limit must be an int in [1, {REFLOG_MAX_LIMIT}], got {limit!r:.40}")
+        return self._read_reflog(
+            _EXPOSURE_LOG_PARTS, _EXPOSURE_REF_NAME, limit, f"reflog of {_EXPOSURE_REF!r}"
+        )
 
     @_operation("read a tree")
     def flat_tree(self, tree_oid: str) -> dict[str, TreeEntry]:
@@ -2091,7 +2247,14 @@ def _prune(fds: list[int], parts: Sequence[str], keep: int) -> None:
         _fsync_dir(fds[i])
 
 
-def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[int, str], bool]) -> None:
+def _remove_tree(
+    dfd: int,
+    name: str,
+    where: str,
+    removable: Callable[[int, str], bool],
+    *,
+    target: str = "new branch",
+) -> None:
     """Remove directory ``name`` in ``dfd`` with its subdirectories and ``removable`` files;
     any other entry raises ``store.layout`` (a symlink: corruption)."""
     sub = _open_dir(dfd, name, where, create=False)
@@ -2108,11 +2271,11 @@ def _remove_tree(dfd: int, name: str, where: str, removable: Callable[[int, str]
             if is_link:
                 raise _corrupt(f"{w} is a symlink; arah never follows one")
             if is_dir:
-                _remove_tree(sub, ename, w, removable)
+                _remove_tree(sub, ename, w, removable, target=target)
             elif is_file and removable(sub, ename):
                 _unlink(ename, sub)
             else:
-                raise _layout(f"{w} is in the way of the new branch", w)
+                raise _layout(f"{w} is in the way of the {target}", w)
         _fsync_dir(sub)
     finally:
         os.close(sub)
