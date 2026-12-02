@@ -21,6 +21,7 @@ Off-POSIX safe (zero eager imports of ``arah.store``, ``fcntl``, or ``torch``).
 
 from __future__ import annotations
 
+import hashlib
 import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -32,7 +33,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from arah._canonical import canonical_digest
-from arah.errors import XferError
+from arah.errors import FeedbackError, XferError
 from arah.xfer.geometry import (
     _LOG_MAX_F64,
     GeometricCleanlinessReport,
@@ -42,9 +43,11 @@ from arah.xfer.geometry import (
     _check_bool,
     _check_finite_float,
     _check_int,
+    _check_nonneg_float,
     _check_pos_float,
     _check_str,
     _check_unit_float,
+    _exact_mann_whitney_auroc_arrays,
     _freeze_array,
     _pow2_scale,
     _safe_fro_norm,
@@ -63,19 +66,133 @@ __all__ = [
     "CycleConsistencyReport",
     "LayerAlignmentEntry",
     "ProcrustesMap",
+    "SharedCanonicalProbe",
+    "SharedProbeTransferResult",
     "TrajectoryAlignment",
     "apply_procrustes_map",
     "check_n_model_cycle_consistency",
     "compose_via_causal_interface",
     "fit_causal_interface",
     "fit_procrustes_map",
+    "fit_shared_canonical_probe",
     "fit_trajectory_maps",
 ]
 
 _PORTABILITY_SCOPE = "recipe-slot-refittable-not-baked-universal"
 _SCALE_MODES = frozenset({"pythagorean", "frobenius", "unit"})
+_PROBE_METHODS = frozenset({"rlda", "logistic", "ridge"})
 _LOG_MIN_F64 = math.log(sys.float_info.min)
 _LOG_GAMMA_INF_RATIO = math.log(1e30)
+
+
+def _array_sha256(arr: NDArray[np.float64]) -> str:
+    """Platform-independent SHA-256 digest of a canonical-zero little-endian float64 array."""
+    buf = np.ascontiguousarray(np.where(arr == 0.0, 0.0, arr), dtype="<f8")
+    return hashlib.sha256(buf.tobytes()).hexdigest()
+
+
+def _kabsch_rotation_and_gap(
+    u_c: NDArray[np.float64],
+    s_c: NDArray[np.float64],
+    vt_c: NDArray[np.float64],
+    *,
+    proper_rotation: bool,
+    log_sigma_scale: float | None,
+) -> tuple[NDArray[np.float64], float | None, float | None]:
+    """Build orthogonal or proper SO(d) Kabsch rotation, determinant, and exact 4*sigma_min gap."""
+    is_square = int(u_c.shape[0]) == int(vt_c.shape[1]) and int(u_c.shape[0]) == int(u_c.shape[1])
+    if not is_square:
+        return u_c @ vt_c, None, None
+
+    sign_u, _ = np.linalg.slogdet(u_c)
+    sign_vt, _ = np.linalg.slogdet(vt_c)
+    det_uv = float(sign_u * sign_vt)
+    if det_uv == 0.0:
+        r_raw = u_c @ vt_c
+        s_raw, _ = np.linalg.slogdet(r_raw)
+        det_uv = float(s_raw)
+
+    if proper_rotation:
+        if det_uv < 0.0:
+            u_fix = u_c.copy()
+            u_fix[:, -1] *= -1.0
+            r_mat = u_fix @ vt_c
+            sigma_min_u = float(s_c[-1]) if s_c.size > 0 else 0.0
+            if sigma_min_u <= 0.0:
+                chiral_gap: float | None = 0.0
+            elif log_sigma_scale is None:
+                chiral_gap = None
+            else:
+                log_gap = math.log(4.0) + log_sigma_scale + math.log(sigma_min_u)
+                if log_gap > _LOG_MAX_F64:
+                    chiral_gap = None
+                elif log_gap < -745.0:
+                    chiral_gap = 0.0
+                else:
+                    chiral_gap = _canonical_zero(math.exp(log_gap))
+        else:
+            r_mat = u_c @ vt_c
+            chiral_gap = 0.0
+    else:
+        r_mat = u_c @ vt_c
+        chiral_gap = None
+
+    s_det, log_det = np.linalg.slogdet(r_mat)
+    det_r = _canonical_zero(float(s_det) * math.exp(float(log_det)))
+    return r_mat, det_r, chiral_gap
+
+
+def _haar_random_orthogonal(rng: np.random.Generator, dim: int) -> NDArray[np.float64]:
+    """Exact Mezzadri (2007) Haar-random orthogonal matrix in O(dim)."""
+    g = rng.standard_normal((dim, dim))
+    q, r = np.linalg.qr(g)
+    diag_r = np.diag(r)
+    signs = np.where(diag_r >= 0.0, 1.0, -1.0)
+    return np.ascontiguousarray(q * signs[None, :], dtype=np.float64)
+
+
+def _compute_top_k_right_basis(
+    a_unit: NDArray[np.float64],
+    k: int,
+    *,
+    oversample: int,
+    seed: int,
+) -> NDArray[np.float64]:
+    """Compute top-``k`` right singular orthonormal basis ``V_k`` of shape ``(d, k)``.
+
+    Never forms a ``d x d`` dense matrix: uses Halko--Martinsson--Tropp (2011) randomized
+    range finding with 1 orthogonalized power iteration whenever ``k + oversample < min(n, d)``,
+    and exact thin SVD otherwise.
+    """
+    n, d = int(a_unit.shape[0]), int(a_unit.shape[1])
+    if float(np.max(np.abs(a_unit))) == 0.0:
+        return np.eye(d, k, dtype=np.float64)
+
+    min_nd = min(n, d)
+    sketch_dim = min(k + oversample, min_nd)
+    try:
+        if sketch_dim < min_nd:
+            rng = np.random.default_rng(seed)
+            omega = rng.standard_normal((n, sketch_dim))
+            y_sk = a_unit.T @ omega  # (d, sketch_dim)
+            q_mat, _ = np.linalg.qr(y_sk, mode="reduced")
+            # One orthogonalized subspace power iteration for near-exact spectral accuracy
+            z_sk = a_unit @ q_mat  # (n, sketch_dim)
+            qz_mat, _ = np.linalg.qr(z_sk, mode="reduced")
+            y_sk2 = a_unit.T @ qz_mat  # (d, sketch_dim)
+            q_mat, _ = np.linalg.qr(y_sk2, mode="reduced")
+            b_small = a_unit @ q_mat  # (n, sketch_dim)
+            _, _, vt_small = np.linalg.svd(b_small, full_matrices=False)
+            v_k = q_mat @ vt_small[:k, :].T
+            return np.ascontiguousarray(v_k, dtype=np.float64)
+
+        _, _, vt_full = np.linalg.svd(a_unit, full_matrices=False)
+        return np.ascontiguousarray(vt_full[:k, :].T, dtype=np.float64)
+    except np.linalg.LinAlgError as exc:
+        raise XferError(
+            f"subspace basis decomposition failed: {exc}",
+            code="xfer.linalg",
+        ) from exc
 
 
 def _log_damped_s2(s_arr: NDArray[np.float64], log_gamma_eff: float) -> NDArray[np.float64]:
@@ -194,7 +311,7 @@ def _orthogonality_defect(r_mat: NDArray[np.float64]) -> float:
 
 @dataclass(frozen=True)
 class ProcrustesMap:
-    """Fitted centered or spectrally whitened Procrustes affine map ``h -> mu_t + (h - mu_s) M``."""
+    """Fitted centered, spectrally whitened, proper SO(d), or subspace-factored Procrustes map."""
 
     mu_source: NDArray[np.float64]
     mu_target: NDArray[np.float64]
@@ -214,17 +331,46 @@ class ProcrustesMap:
     n_samples: int
     portability_scope: str = _PORTABILITY_SCOPE
     map_digest: str = ""
+    proper_rotation: bool = False
+    det_r: float | None = None
+    chiral_reflection_gap: float | None = None
+    source_basis: NDArray[np.float64] | None = None
+    target_basis: NDArray[np.float64] | None = None
+    subspace_dim: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mu_source", _freeze_array(self.mu_source))
         object.__setattr__(self, "mu_target", _freeze_array(self.mu_target))
         object.__setattr__(self, "matrix_m", _freeze_array(self.matrix_m))
+        if self.source_basis is not None:
+            object.__setattr__(self, "source_basis", _freeze_array(self.source_basis))
+        if self.target_basis is not None:
+            object.__setattr__(self, "target_basis", _freeze_array(self.target_basis))
+        if (self.source_basis is None) != (self.target_basis is None):
+            raise XferError(
+                "ProcrustesMap source_basis and target_basis must both be set or both be None",
+                code="xfer.invalid",
+            )
         if not self.map_digest:
             digest = canonical_digest(self._digest_payload())
             object.__setattr__(self, "map_digest", digest)
 
+    @property
+    def is_subspace_factored(self) -> bool:
+        """True when map is stored factored as ``source_basis @ matrix_m @ target_basis^T``."""
+        return self.source_basis is not None and self.target_basis is not None
+
+    def dense_matrix(self) -> NDArray[np.float64]:
+        """Materialize the ``(source_dim, target_dim)`` linear map matrix."""
+        if self.source_basis is not None and self.target_basis is not None:
+            return _safe_matmul(
+                _safe_matmul(self.source_basis, self.matrix_m),
+                self.target_basis.T,
+            )
+        return self.matrix_m.copy()
+
     def _digest_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "damping_gamma": self.damping_gamma,
             "fit_mse": self.fit_mse,
             "fit_r2": self.fit_r2,
@@ -243,10 +389,45 @@ class ProcrustesMap:
             "target_dim": self.target_dim,
             "whitening_alpha": self.whitening_alpha,
         }
+        if self.proper_rotation:
+            payload["chiral_reflection_gap"] = self.chiral_reflection_gap
+            payload["det_r"] = self.det_r
+            payload["proper_rotation"] = self.proper_rotation
+        if self.source_basis is not None and self.target_basis is not None:
+            payload["source_basis_sha256"] = _array_sha256(self.source_basis)
+            payload["subspace_dim"] = self.subspace_dim
+            payload["target_basis_sha256"] = _array_sha256(self.target_basis)
+        return payload
 
     def to_json(self) -> dict[str, Any]:
-        out = self._digest_payload()
-        out["map_digest"] = self.map_digest
+        out: dict[str, Any] = {
+            "damping_gamma": self.damping_gamma,
+            "fit_mse": self.fit_mse,
+            "fit_r2": self.fit_r2,
+            "fit_relative_mse": self.fit_relative_mse,
+            "fit_rmse": self.fit_rmse,
+            "map_digest": self.map_digest,
+            "matrix_m": self.matrix_m.tolist(),
+            "mu_source": self.mu_source.tolist(),
+            "mu_target": self.mu_target.tolist(),
+            "n_samples": self.n_samples,
+            "optimal_scale_mode": self.optimal_scale_mode,
+            "orthogonality_defect": self.orthogonality_defect,
+            "portability_scope": self.portability_scope,
+            "rank": self.rank,
+            "scale_s": self.scale_s,
+            "source_dim": self.source_dim,
+            "target_dim": self.target_dim,
+            "whitening_alpha": self.whitening_alpha,
+        }
+        if self.proper_rotation:
+            out["chiral_reflection_gap"] = self.chiral_reflection_gap
+            out["det_r"] = self.det_r
+            out["proper_rotation"] = self.proper_rotation
+        if self.source_basis is not None and self.target_basis is not None:
+            out["source_basis"] = self.source_basis.tolist()
+            out["subspace_dim"] = self.subspace_dim
+            out["target_basis"] = self.target_basis.tolist()
         return out
 
 
@@ -258,8 +439,10 @@ def fit_procrustes_map(
     damping_gamma: float = 1e-3,
     rank: int | None = None,
     optimal_scale_mode: Literal["pythagorean", "frobenius", "unit"] = "pythagorean",
+    proper_rotation: bool = False,
 ) -> ProcrustesMap:
-    """Fit a centered Orthogonal or Spectrally Whitened Procrustes alignment map.
+    """Fit a centered Orthogonal, proper SO(d) Kabsch--Umeyama, or Spectrally Whitened Procrustes
+    alignment map.
 
     When ``whitening_alpha == 0.0``, reduces identically to centered Orthogonal Procrustes
     (``R = U V^T``) with scalar scaling chosen by ``optimal_scale_mode``:
@@ -268,6 +451,11 @@ def fit_procrustes_map(
       ``s* = <X_c R, Y_c> / ||X_c R||_F^2``;
     * ``"frobenius"``: Frobenius radius ratio ``||Y_c||_F / ||X_c||_F``;
     * ``"unit"``: ``s = 1.0``.
+
+    When ``proper_rotation=True`` (requires square ``d_src == d_tgt``), enforces exact
+    ``det(R_+) = +1`` via Kabsch--Umeyama sign correction on the smallest singular mode and
+    records the exact chiral reflection gap ``4 * sigma_min(X_c^T Y_c)`` when ``det(U V^T) < 0``
+    (equal to ``||X_c R_+ - Y_c||_F^2 - ||X_c R_+- - Y_c||_F^2``) or ``0.0`` otherwise.
 
     When ``whitening_alpha in (0, 1]``, computes rank-``r`` thin SVDs with scale-invariant
     damping ``gamma_A = gamma * mean(Sigma_A^2)``, solves ``R = U V^T`` on whitened
@@ -285,7 +473,19 @@ def fit_procrustes_map(
         )
 
     alpha = _check_unit_float(whitening_alpha, "whitening_alpha")
-    gamma = _check_pos_float(damping_gamma, "damping_gamma")
+    gamma = _check_nonneg_float(damping_gamma, "damping_gamma")
+    if alpha > 0.0 and gamma <= 0.0:
+        raise XferError(
+            f"damping_gamma must be > 0 when whitening_alpha > 0, got {gamma!r}",
+            code="xfer.invalid",
+        )
+    proper_rot = _check_bool(proper_rotation, "proper_rotation")
+    if proper_rot and d_src != d_tgt:
+        raise XferError(
+            f"proper_rotation=True requires square dimensions "
+            f"(source_dim={d_src} != target_dim={d_tgt})",
+            code="xfer.shape_mismatch",
+        )
     if type(optimal_scale_mode) is not str or optimal_scale_mode not in _SCALE_MODES:
         raise XferError(
             f"optimal_scale_mode must be one of {sorted(_SCALE_MODES)}, got {optimal_scale_mode!r}",
@@ -335,98 +535,131 @@ def fit_procrustes_map(
             source_dim=d_src,
             target_dim=d_tgt,
             n_samples=n,
+            proper_rotation=proper_rot,
+            det_r=None,
+            chiral_reflection_gap=0.0 if proper_rot else None,
         )
 
     log_ratio = math.log(y_scale) - math.log(x_scale)
+    log_xy_scale = math.log(x_scale) + math.log(y_scale)
+    det_r: float | None = None
+    chiral_gap: float | None = None
 
-    if alpha == 0.0 and eff_rank_req is None:
-        cross = x_unit.T @ y_unit
-        u_c, _, vt_c = np.linalg.svd(cross, full_matrices=False)
-        r_mat = u_c @ vt_c
-        orth_defect = _orthogonality_defect(r_mat)
-        used_rank = min(d_src, d_tgt)
-        m_unit = r_mat
-        z_unit = x_unit @ m_unit
-    else:
-        u_a, s_a_all, vt_a = np.linalg.svd(x_unit, full_matrices=False)
-        u_b, s_b_all, vt_b = np.linalg.svd(y_unit, full_matrices=False)
-        r_avail = min(int(s_a_all.size), int(s_b_all.size))
-        used_rank = r_avail if eff_rank_req is None else min(eff_rank_req, r_avail)
-
-        u_a_r = u_a[:, :used_rank]
-        s_a = s_a_all[:used_rank]
-        v_a = vt_a[:used_rank, :].T  # (d_src, r)
-
-        u_b_r = u_b[:, :used_rank]
-        s_b = s_b_all[:used_rank]
-        v_b = vt_b[:used_rank, :].T  # (d_tgt, r)
-
-        if alpha == 0.0:
-            x_tilde = u_a_r * s_a[None, :]
-            y_tilde = u_b_r * s_b[None, :]
-            c_tilde = _safe_matmul(x_tilde.T, y_tilde)
-            u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
-            r_mat = u_r @ vt_r
+    try:
+        if alpha == 0.0 and eff_rank_req is None:
+            cross = x_unit.T @ y_unit
+            u_c, s_c, vt_c = np.linalg.svd(cross, full_matrices=False)
+            r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                u_c,
+                s_c,
+                vt_c,
+                proper_rotation=proper_rot,
+                log_sigma_scale=log_xy_scale,
+            )
             orth_defect = _orthogonality_defect(r_mat)
-            m_unit = v_a @ r_mat @ v_b.T
+            used_rank = min(d_src, d_tgt)
+            m_unit = r_mat
+            z_unit = x_unit @ m_unit
         else:
-            s_a2 = s_a * s_a
-            s_b2 = s_b * s_b
-            mean_sa2 = math.fsum(s_a2.tolist()) / float(used_rank)
-            mean_sb2 = math.fsum(s_b2.tolist()) / float(used_rank)
-            s_a_max = float(s_a[0]) if s_a.size > 0 else 0.0
-            s_b_max = float(s_b[0]) if s_b.size > 0 else 0.0
-            log_gamma = math.log(gamma)
-            log_ga = log_gamma + math.log(mean_sa2) if mean_sa2 > 0.0 else log_gamma
-            log_gb = log_gamma + math.log(mean_sb2) if mean_sb2 > 0.0 else log_gamma
-            log_ratio_a = log_ga - 2.0 * math.log(s_a_max) if s_a_max > 0.0 else math.inf
-            log_ratio_b = log_gb - 2.0 * math.log(s_b_max) if s_b_max > 0.0 else math.inf
+            u_a, s_a_all, vt_a = np.linalg.svd(x_unit, full_matrices=False)
+            u_b, s_b_all, vt_b = np.linalg.svd(y_unit, full_matrices=False)
+            r_avail = min(int(s_a_all.size), int(s_b_all.size))
+            used_rank = r_avail if eff_rank_req is None else min(eff_rank_req, r_avail)
 
-            if (
-                log_ga > _LOG_MAX_F64
-                or log_gb > _LOG_MAX_F64
-                or (log_ratio_a > _LOG_GAMMA_INF_RATIO and log_ratio_b > _LOG_GAMMA_INF_RATIO)
-            ):
-                # Exact gamma -> inf unwhitened limit: avoids 0 * inf = NaN and overflow
+            u_a_r = u_a[:, :used_rank]
+            s_a = s_a_all[:used_rank]
+            v_a = vt_a[:used_rank, :].T  # (d_src, r)
+
+            u_b_r = u_b[:, :used_rank]
+            s_b = s_b_all[:used_rank]
+            v_b = vt_b[:used_rank, :].T  # (d_tgt, r)
+
+            if alpha == 0.0:
                 x_tilde = u_a_r * s_a[None, :]
                 y_tilde = u_b_r * s_b[None, :]
                 c_tilde = _safe_matmul(x_tilde.T, y_tilde)
-                u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
-                r_mat = u_r @ vt_r
+                u_r, s_r, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                    u_r,
+                    s_r,
+                    vt_r,
+                    proper_rotation=proper_rot,
+                    log_sigma_scale=log_xy_scale,
+                )
                 orth_defect = _orthogonality_defect(r_mat)
                 m_unit = v_a @ r_mat @ v_b.T
             else:
-                # Floor underflowing gamma_a/gamma_b to sys.float_info.min and evaluate in log-space
-                log_ga_eff = max(log_ga, _LOG_MIN_F64)
-                log_gb_eff = max(log_gb, _LOG_MIN_F64)
-                log_da = _log_damped_s2(s_a, log_ga_eff)
-                log_db = _log_damped_s2(s_b, log_gb_eff)
+                s_a2 = s_a * s_a
+                s_b2 = s_b * s_b
+                mean_sa2 = math.fsum(s_a2.tolist()) / float(used_rank)
+                mean_sb2 = math.fsum(s_b2.tolist()) / float(used_rank)
+                s_a_max = float(s_a[0]) if s_a.size > 0 else 0.0
+                s_b_max = float(s_b[0]) if s_b.size > 0 else 0.0
+                log_gamma = math.log(gamma)
+                log_ga = log_gamma + math.log(mean_sa2) if mean_sa2 > 0.0 else log_gamma
+                log_gb = log_gamma + math.log(mean_sb2) if mean_sb2 > 0.0 else log_gamma
+                log_ratio_a = log_ga - 2.0 * math.log(s_a_max) if s_a_max > 0.0 else math.inf
+                log_ratio_b = log_gb - 2.0 * math.log(s_b_max) if s_b_max > 0.0 else math.inf
 
-                w_a_inv = np.exp(-0.5 * alpha * log_da)
-                w_b_pos = np.exp(0.5 * alpha * log_db)
+                if (
+                    log_ga > _LOG_MAX_F64
+                    or log_gb > _LOG_MAX_F64
+                    or (log_ratio_a > _LOG_GAMMA_INF_RATIO and log_ratio_b > _LOG_GAMMA_INF_RATIO)
+                ):
+                    # Exact gamma -> inf unwhitened limit: avoids 0 * inf = NaN and overflow
+                    x_tilde = u_a_r * s_a[None, :]
+                    y_tilde = u_b_r * s_b[None, :]
+                    c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                    u_r, s_r, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                    r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                        u_r,
+                        s_r,
+                        vt_r,
+                        proper_rotation=proper_rot,
+                        log_sigma_scale=log_xy_scale,
+                    )
+                    orth_defect = _orthogonality_defect(r_mat)
+                    m_unit = v_a @ r_mat @ v_b.T
+                else:
+                    # Floor underflowing gamma_a/gamma_b to sys.float_info.min in log-space
+                    log_ga_eff = max(log_ga, _LOG_MIN_F64)
+                    log_gb_eff = max(log_gb, _LOG_MIN_F64)
+                    log_da = _log_damped_s2(s_a, log_ga_eff)
+                    log_db = _log_damped_s2(s_b, log_gb_eff)
 
-                s_w_a = np.zeros_like(s_a)
-                pos_a = s_a > 0.0
-                if bool(np.any(pos_a)):
-                    s_w_a[pos_a] = np.exp(np.log(s_a[pos_a]) - 0.5 * alpha * log_da[pos_a])
+                    w_a_inv = np.exp(-0.5 * alpha * log_da)
+                    w_b_pos = np.exp(0.5 * alpha * log_db)
 
-                s_w_b = np.zeros_like(s_b)
-                pos_b = s_b > 0.0
-                if bool(np.any(pos_b)):
-                    s_w_b[pos_b] = np.exp(np.log(s_b[pos_b]) - 0.5 * alpha * log_db[pos_b])
+                    s_w_a = np.zeros_like(s_a)
+                    pos_a = s_a > 0.0
+                    if bool(np.any(pos_a)):
+                        s_w_a[pos_a] = np.exp(np.log(s_a[pos_a]) - 0.5 * alpha * log_da[pos_a])
 
-                x_tilde = u_a_r * s_w_a[None, :]
-                y_tilde = u_b_r * s_w_b[None, :]
-                c_tilde = _safe_matmul(x_tilde.T, y_tilde)
-                u_r, _, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
-                r_mat = u_r @ vt_r
-                orth_defect = _orthogonality_defect(r_mat)
+                    s_w_b = np.zeros_like(s_b)
+                    pos_b = s_b > 0.0
+                    if bool(np.any(pos_b)):
+                        s_w_b[pos_b] = np.exp(np.log(s_b[pos_b]) - 0.5 * alpha * log_db[pos_b])
 
-                m_unit = _safe_matmul(
-                    _safe_matmul(v_a * w_a_inv[None, :], r_mat),
-                    w_b_pos[:, None] * v_b.T,
-                )
-        z_unit = _safe_matmul(x_unit, m_unit)
+                    x_tilde = u_a_r * s_w_a[None, :]
+                    y_tilde = u_b_r * s_w_b[None, :]
+                    c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                    u_r, s_r, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                    r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                        u_r,
+                        s_r,
+                        vt_r,
+                        proper_rotation=proper_rot,
+                        log_sigma_scale=0.0,
+                    )
+                    orth_defect = _orthogonality_defect(r_mat)
+
+                    m_unit = _safe_matmul(
+                        _safe_matmul(v_a * w_a_inv[None, :], r_mat),
+                        w_b_pos[:, None] * v_b.T,
+                    )
+            z_unit = _safe_matmul(x_unit, m_unit)
+    except np.linalg.LinAlgError as exc:
+        raise XferError(f"Procrustes SVD failed: {exc}", code="xfer.linalg") from exc
 
     # Solve optimal scalar s in unit coordinates then lift by exact log_ratio
     y_norm_sq = math.fsum((y_unit * y_unit).ravel().tolist())
@@ -478,6 +711,8 @@ def fit_procrustes_map(
         # "pythagorean": exact global minimizer s* = <X_c M_raw, Y_c> / ||X_c M_raw||_F^2
         inner_s = math.fsum((z_s * y_unit).ravel().tolist()) if z_norm_s_sq > 0.0 else 0.0
         s_u_scaled = (inner_s / z_norm_s_sq) if z_norm_s_sq > 0.0 else 0.0
+        if proper_rot and d_src == 1 and s_u_scaled < 0.0:
+            s_u_scaled = 0.0
         sgn_m = 1.0 if s_u_scaled >= 0.0 else -1.0
         sgn_pred = sgn_m
         abs_su_scaled = abs(s_u_scaled)
@@ -575,11 +810,396 @@ def fit_procrustes_map(
         source_dim=d_src,
         target_dim=d_tgt,
         n_samples=n,
+        proper_rotation=proper_rot,
+        det_r=det_r,
+        chiral_reflection_gap=chiral_gap,
     )
 
 
+def _fit_subspace_procrustes_map(
+    x_arr: NDArray[np.float64],
+    y_arr: NDArray[np.float64],
+    *,
+    subspace_dim: int,
+    subspace_oversample: int,
+    subspace_seed: int,
+    whitening_alpha: float,
+    damping_gamma: float,
+    rank: int | None,
+    optimal_scale_mode: Literal["pythagorean", "frobenius", "unit"],
+    proper_rotation: bool,
+) -> ProcrustesMap:
+    """Fast subspace Procrustes map in top-k orthonormal bases without dense d x d matrices."""
+    n, d_src = int(x_arr.shape[0]), int(x_arr.shape[1])
+    d_tgt = int(y_arr.shape[1])
+    alpha = _check_unit_float(whitening_alpha, "whitening_alpha")
+    gamma = _check_nonneg_float(damping_gamma, "damping_gamma")
+    if alpha > 0.0 and gamma <= 0.0:
+        raise XferError(
+            f"damping_gamma must be > 0 when whitening_alpha > 0, got {gamma!r}",
+            code="xfer.invalid",
+        )
+    proper_rot = _check_bool(proper_rotation, "proper_rotation")
+    if type(optimal_scale_mode) is not str or optimal_scale_mode not in _SCALE_MODES:
+        raise XferError(
+            f"optimal_scale_mode must be one of {sorted(_SCALE_MODES)}, got {optimal_scale_mode!r}",
+            code="xfer.invalid",
+        )
+
+    eff_k = min(subspace_dim, n, d_src, d_tgt)
+    eff_rank_req: int | None = None
+    if rank is not None:
+        eff_rank_req = _check_int(rank, "rank", min_value=1, max_value=eff_k)
+
+    x_unit, mu_src, x_scale = _center_scaled(x_arr)
+    y_unit, mu_tgt, y_scale = _center_scaled(y_arr)
+
+    if x_scale == 0.0 or y_scale == 0.0:
+        v_a = np.eye(d_src, eff_k, dtype=np.float64)
+        v_b = np.eye(d_tgt, eff_k, dtype=np.float64)
+        m_zero = np.zeros((eff_k, eff_k), dtype=np.float64)
+        used_rank = eff_rank_req if eff_rank_req is not None else eff_k
+        if y_scale == 0.0:
+            fit_mse: float | None = 0.0
+            fit_rmse = 0.0
+            fit_rel_mse = 0.0
+            fit_r2 = 1.0
+        else:
+            y_norm_u = _safe_fro_norm(y_unit)
+            rmse_log = math.log(y_scale) + math.log(y_norm_u) - 0.5 * math.log(float(n * d_tgt))
+            fit_rmse = _canonical_zero(math.exp(rmse_log)) if rmse_log <= _LOG_MAX_F64 else math.inf
+            if not math.isfinite(fit_rmse):
+                raise XferError("Procrustes fit RMSE overflowed float64", code="xfer.overflow")
+            mse_log = 2.0 * rmse_log
+            fit_mse = _canonical_zero(math.exp(mse_log)) if mse_log <= _LOG_MAX_F64 else None
+            fit_rel_mse = 1.0
+            fit_r2 = 0.0
+        return ProcrustesMap(
+            mu_source=mu_src,
+            mu_target=mu_tgt,
+            matrix_m=m_zero,
+            scale_s=0.0,
+            whitening_alpha=alpha,
+            damping_gamma=gamma,
+            orthogonality_defect=0.0,
+            fit_mse=fit_mse,
+            fit_rmse=fit_rmse,
+            fit_relative_mse=fit_rel_mse,
+            fit_r2=fit_r2,
+            rank=used_rank,
+            optimal_scale_mode=optimal_scale_mode,
+            source_dim=d_src,
+            target_dim=d_tgt,
+            n_samples=n,
+            proper_rotation=proper_rot,
+            det_r=None,
+            chiral_reflection_gap=0.0 if proper_rot else None,
+            source_basis=v_a,
+            target_basis=v_b,
+            subspace_dim=eff_k,
+        )
+
+    v_a = _compute_top_k_right_basis(
+        x_unit,
+        eff_k,
+        oversample=subspace_oversample,
+        seed=subspace_seed,
+    )
+    v_b = _compute_top_k_right_basis(
+        y_unit,
+        eff_k,
+        oversample=subspace_oversample,
+        seed=subspace_seed + 1,
+    )
+
+    x_sub_u = x_unit @ v_a  # (n, eff_k)
+    y_sub_u = y_unit @ v_b  # (n, eff_k)
+
+    log_ratio = math.log(y_scale) - math.log(x_scale)
+    log_xy_scale = math.log(x_scale) + math.log(y_scale)
+    det_r: float | None = None
+    chiral_gap: float | None = None
+
+    try:
+        if alpha == 0.0 and eff_rank_req is None:
+            cross_k = x_sub_u.T @ y_sub_u  # (eff_k, eff_k)
+            u_c, s_c, vt_c = np.linalg.svd(cross_k, full_matrices=False)
+            r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                u_c,
+                s_c,
+                vt_c,
+                proper_rotation=proper_rot,
+                log_sigma_scale=log_xy_scale,
+            )
+            orth_defect = _orthogonality_defect(r_mat)
+            used_rank = eff_k
+            m_k_unit = r_mat
+            z_k_unit = x_sub_u @ m_k_unit
+        else:
+            u_a, s_a_all, vt_a = np.linalg.svd(x_sub_u, full_matrices=False)
+            u_b, s_b_all, vt_b = np.linalg.svd(y_sub_u, full_matrices=False)
+            r_avail = min(int(s_a_all.size), int(s_b_all.size))
+            used_rank = r_avail if eff_rank_req is None else min(eff_rank_req, r_avail)
+
+            u_a_r = u_a[:, :used_rank]
+            s_a = s_a_all[:used_rank]
+            va_k = vt_a[:used_rank, :].T
+
+            u_b_r = u_b[:, :used_rank]
+            s_b = s_b_all[:used_rank]
+            vb_k = vt_b[:used_rank, :].T
+
+            if alpha == 0.0:
+                x_tilde = u_a_r * s_a[None, :]
+                y_tilde = u_b_r * s_b[None, :]
+                c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                u_r, s_r, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                    u_r,
+                    s_r,
+                    vt_r,
+                    proper_rotation=proper_rot,
+                    log_sigma_scale=log_xy_scale,
+                )
+                orth_defect = _orthogonality_defect(r_mat)
+                m_k_unit = va_k @ r_mat @ vb_k.T
+            else:
+                s_a2 = s_a * s_a
+                s_b2 = s_b * s_b
+                mean_sa2 = math.fsum(s_a2.tolist()) / float(used_rank)
+                mean_sb2 = math.fsum(s_b2.tolist()) / float(used_rank)
+                s_a_max = float(s_a[0]) if s_a.size > 0 else 0.0
+                s_b_max = float(s_b[0]) if s_b.size > 0 else 0.0
+                log_gamma = math.log(gamma)
+                log_ga = log_gamma + math.log(mean_sa2) if mean_sa2 > 0.0 else log_gamma
+                log_gb = log_gamma + math.log(mean_sb2) if mean_sb2 > 0.0 else log_gamma
+                log_ratio_a = log_ga - 2.0 * math.log(s_a_max) if s_a_max > 0.0 else math.inf
+                log_ratio_b = log_gb - 2.0 * math.log(s_b_max) if s_b_max > 0.0 else math.inf
+
+                if (
+                    log_ga > _LOG_MAX_F64
+                    or log_gb > _LOG_MAX_F64
+                    or (log_ratio_a > _LOG_GAMMA_INF_RATIO and log_ratio_b > _LOG_GAMMA_INF_RATIO)
+                ):
+                    x_tilde = u_a_r * s_a[None, :]
+                    y_tilde = u_b_r * s_b[None, :]
+                    c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                    u_r, s_r, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                    r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                        u_r,
+                        s_r,
+                        vt_r,
+                        proper_rotation=proper_rot,
+                        log_sigma_scale=log_xy_scale,
+                    )
+                    orth_defect = _orthogonality_defect(r_mat)
+                    m_k_unit = va_k @ r_mat @ vb_k.T
+                else:
+                    log_ga_eff = max(log_ga, _LOG_MIN_F64)
+                    log_gb_eff = max(log_gb, _LOG_MIN_F64)
+                    log_da = _log_damped_s2(s_a, log_ga_eff)
+                    log_db = _log_damped_s2(s_b, log_gb_eff)
+
+                    w_a_inv = np.exp(-0.5 * alpha * log_da)
+                    w_b_pos = np.exp(0.5 * alpha * log_db)
+
+                    s_w_a = np.zeros_like(s_a)
+                    pos_a = s_a > 0.0
+                    if bool(np.any(pos_a)):
+                        s_w_a[pos_a] = np.exp(np.log(s_a[pos_a]) - 0.5 * alpha * log_da[pos_a])
+
+                    s_w_b = np.zeros_like(s_b)
+                    pos_b = s_b > 0.0
+                    if bool(np.any(pos_b)):
+                        s_w_b[pos_b] = np.exp(np.log(s_b[pos_b]) - 0.5 * alpha * log_db[pos_b])
+
+                    x_tilde = u_a_r * s_w_a[None, :]
+                    y_tilde = u_b_r * s_w_b[None, :]
+                    c_tilde = _safe_matmul(x_tilde.T, y_tilde)
+                    u_r, s_r, vt_r = np.linalg.svd(c_tilde, full_matrices=False)
+                    r_mat, det_r, chiral_gap = _kabsch_rotation_and_gap(
+                        u_r,
+                        s_r,
+                        vt_r,
+                        proper_rotation=proper_rot,
+                        log_sigma_scale=0.0,
+                    )
+                    orth_defect = _orthogonality_defect(r_mat)
+                    m_k_unit = _safe_matmul(
+                        _safe_matmul(va_k * w_a_inv[None, :], r_mat),
+                        w_b_pos[:, None] * vb_k.T,
+                    )
+            z_k_unit = _safe_matmul(x_sub_u, m_k_unit)
+    except np.linalg.LinAlgError as exc:
+        raise XferError(f"Subspace Procrustes SVD failed: {exc}", code="xfer.linalg") from exc
+
+    # Solve optimal scalar s in subspace (identical to full space since V_b^T V_b = I_k!)
+    y_norm_sq = float(np.sum(y_unit * y_unit))
+    y_norm_u = math.sqrt(y_norm_sq)
+    z_max = float(np.max(np.abs(z_k_unit))) if z_k_unit.size > 0 else 0.0
+    if z_max == 0.0:
+        sz = 1.0
+        z_s = z_k_unit
+        z_norm_s_sq = 0.0
+    else:
+        sz = _pow2_scale(z_max)
+        z_s = z_k_unit / sz
+        z_norm_s_sq = float(np.sum(z_s * z_s))
+
+    if optimal_scale_mode == "unit":
+        scale_s = 1.0
+        log_m_factor = alpha * log_ratio
+        sgn_m = 1.0
+        log_pred_factor = -(1.0 - alpha) * log_ratio
+        sgn_pred = 1.0
+    elif optimal_scale_mode == "frobenius":
+        sgn_m = 1.0
+        sgn_pred = 1.0
+        has_s = z_norm_s_sq > 0.0 and y_norm_sq > 0.0
+        log_su = (
+            0.5 * (math.log(y_norm_sq) - math.log(z_norm_s_sq)) - math.log(sz)
+            if has_s
+            else -math.inf
+        )
+        if not math.isfinite(log_su):
+            scale_s = 0.0
+            log_m_factor = -math.inf
+            log_pred_factor = -math.inf
+        else:
+            log_scale_s = (1.0 - alpha) * log_ratio + log_su
+            if log_scale_s > _LOG_MAX_F64:
+                raise XferError("Procrustes scale_s overflowed float64", code="xfer.overflow")
+            scale_s = 0.0 if log_scale_s < -745.0 else _canonical_zero(math.exp(log_scale_s))
+            log_m_factor = log_ratio + log_su
+            log_pred_factor = log_su
+    else:
+        inner_s = float(np.sum(z_s * y_sub_u)) if z_norm_s_sq > 0.0 else 0.0
+        s_u_scaled = (inner_s / z_norm_s_sq) if z_norm_s_sq > 0.0 else 0.0
+        if proper_rot and eff_k == 1 and s_u_scaled < 0.0:
+            s_u_scaled = 0.0
+        sgn_m = 1.0 if s_u_scaled >= 0.0 else -1.0
+        sgn_pred = sgn_m
+        abs_su_scaled = abs(s_u_scaled)
+        if abs_su_scaled == 0.0:
+            scale_s = 0.0
+            log_m_factor = -math.inf
+            log_pred_factor = -math.inf
+        else:
+            log_su = math.log(abs_su_scaled) - math.log(sz)
+            log_scale_s = (1.0 - alpha) * log_ratio + log_su
+            if log_scale_s > _LOG_MAX_F64:
+                raise XferError("Procrustes scale_s overflowed float64", code="xfer.overflow")
+            scale_s = (
+                0.0
+                if log_scale_s < -745.0
+                else _canonical_zero(math.copysign(math.exp(log_scale_s), sgn_m))
+            )
+            log_m_factor = log_ratio + log_su
+            log_pred_factor = log_su
+
+    # Materialize compact (eff_k, eff_k) core matrix stably (NEVER forming d x d!)
+    if not math.isfinite(log_m_factor):
+        m_k_mat = np.zeros((eff_k, eff_k), dtype=np.float64)
+    else:
+        m_u_max = float(np.max(np.abs(m_k_unit)))
+        if m_u_max == 0.0:
+            m_k_mat = np.zeros((eff_k, eff_k), dtype=np.float64)
+        else:
+            log_m_max = log_m_factor + math.log(m_u_max)
+            if log_m_max > _LOG_MAX_F64:
+                raise XferError("Procrustes matrix_m overflowed float64", code="xfer.overflow")
+            if log_m_max < -745.0:
+                m_k_mat = np.zeros((eff_k, eff_k), dtype=np.float64)
+            else:
+                sm = _pow2_scale(m_u_max)
+                m_k_mat = (m_k_unit / sm) * math.copysign(
+                    math.exp(log_m_factor + math.log(sm)), sgn_m
+                )
+
+    # Exact full-space reconstruction error via (n, eff_k) @ (eff_k, d_tgt) = (n, d_tgt)
+    if not math.isfinite(log_pred_factor) or z_norm_s_sq == 0.0:
+        diff_norm_u = y_norm_u
+        rel_mse = 1.0
+    else:
+        log_pred_s = log_pred_factor + math.log(sz)
+        if log_pred_s > 350.0:
+            z_norm_s = math.sqrt(z_norm_s_sq)
+            log_rel = 2.0 * (log_pred_s + math.log(z_norm_s) - math.log(y_norm_u))
+            if log_rel > _LOG_MAX_F64:
+                raise XferError("Procrustes relative MSE overflowed float64", code="xfer.overflow")
+            rel_mse = math.exp(log_rel)
+            diff_norm_u = math.sqrt(rel_mse * y_norm_sq)
+        elif log_pred_s < -350.0:
+            diff_norm_u = y_norm_u
+            rel_mse = 1.0
+        else:
+            pred_s = math.copysign(math.exp(log_pred_s), sgn_pred)
+            common = max(1.0, abs(pred_s))
+            pred_full = (z_s * (pred_s / common)) @ v_b.T
+            diff_scaled = pred_full - (y_unit / common)
+            diff_norm_scaled = float(np.linalg.norm(diff_scaled, ord="fro"))
+            diff_norm_u = diff_norm_scaled * common
+            rel_mse = (diff_norm_u / y_norm_u) ** 2 if y_norm_u > 0.0 else 0.0
+
+    fit_rel_mse = _canonical_zero(rel_mse)
+    fit_r2 = _canonical_zero(1.0 - fit_rel_mse)
+
+    if diff_norm_u == 0.0:
+        fit_rmse = 0.0
+        fit_mse_out: float | None = 0.0
+    else:
+        log_rmse = math.log(y_scale) + math.log(diff_norm_u) - 0.5 * math.log(float(n * d_tgt))
+        if log_rmse > _LOG_MAX_F64:
+            raise XferError("Procrustes fit RMSE overflowed float64", code="xfer.overflow")
+        fit_rmse = 0.0 if log_rmse < -745.0 else _canonical_zero(math.exp(log_rmse))
+        log_mse = 2.0 * log_rmse
+        if log_mse > _LOG_MAX_F64:
+            fit_mse_out = None
+        elif log_mse < -745.0:
+            fit_mse_out = 0.0
+        else:
+            fit_mse_out = _canonical_zero(math.exp(log_mse))
+
+    return ProcrustesMap(
+        mu_source=mu_src,
+        mu_target=mu_tgt,
+        matrix_m=m_k_mat,
+        scale_s=_canonical_zero(scale_s),
+        whitening_alpha=alpha,
+        damping_gamma=gamma,
+        orthogonality_defect=orth_defect,
+        fit_mse=fit_mse_out,
+        fit_rmse=fit_rmse,
+        fit_relative_mse=fit_rel_mse,
+        fit_r2=fit_r2,
+        rank=used_rank,
+        optimal_scale_mode=optimal_scale_mode,
+        source_dim=d_src,
+        target_dim=d_tgt,
+        n_samples=n,
+        proper_rotation=proper_rot,
+        det_r=det_r,
+        chiral_reflection_gap=chiral_gap,
+        source_basis=v_a,
+        target_basis=v_b,
+        subspace_dim=eff_k,
+    )
+
+
+def _apply_linear_operator(
+    diff: NDArray[np.float64],
+    pmap: ProcrustesMap,
+) -> NDArray[np.float64]:
+    """Compute ``diff @ M`` supporting both dense and subspace-factored ProcrustesMap."""
+    if pmap.source_basis is not None and pmap.target_basis is not None:
+        proj = _safe_matmul(diff, pmap.source_basis)
+        core = _safe_matmul(proj, pmap.matrix_m)
+        return _safe_matmul(core, pmap.target_basis.T)
+    return _safe_matmul(diff, pmap.matrix_m)
+
+
 def apply_procrustes_map(h_source: Any, pmap: ProcrustesMap) -> NDArray[np.float64]:
-    """Apply a fitted :class:`ProcrustesMap`: ``mu_target + (h_source - mu_source) @ matrix_m``."""
+    """Apply a fitted :class:`ProcrustesMap`: ``mu_target + (h_source - mu_source) @ M``."""
     if not isinstance(pmap, ProcrustesMap):
         raise XferError(
             f"pmap must be a ProcrustesMap, got {type(pmap).__name__}",
@@ -612,11 +1232,11 @@ def apply_procrustes_map(h_source: Any, pmap: ProcrustesMap) -> NDArray[np.float
     elif common_max > 1e100 or common_max < 1e-100:
         s_in = _pow2_scale(common_max)
         diff_u = (h2 / s_in) - (pmap.mu_source / s_in)[None, :]
-        prod_u = _safe_matmul(diff_u, pmap.matrix_m)
+        prod_u = _apply_linear_operator(diff_u, pmap)
         mapped = _safe_scale(prod_u, s_in)
     else:
         diff = h2 - pmap.mu_source[None, :]
-        mapped = _safe_matmul(diff, pmap.matrix_m)
+        mapped = _apply_linear_operator(diff, pmap)
 
     # Add mu_target safely
     m_max = float(np.max(np.abs(mapped)))
@@ -699,6 +1319,10 @@ def fit_trajectory_maps(
     auto_whiten_on_sink: bool = True,
     sink_pr_threshold: float = 2.0,
     recipient_layer_indices: Sequence[int] | None = None,
+    subspace_dim: int | None = None,
+    subspace_oversample: int = 8,
+    subspace_seed: int = 0,
+    proper_rotation: bool = False,
 ) -> TrajectoryAlignment:
     """Proportionally align a contiguous band of layers from donor to recipient.
 
@@ -706,6 +1330,10 @@ def fit_trajectory_maps(
     ``l_A = round(l_B * (L_A - 1) / (L_B - 1))`` (or ``0`` when ``L_B == 1``). When
     ``auto_whiten_on_sink=True`` and :func:`audit_geometric_cleanliness` detects attention-sink
     collapse (``PR < sink_pr_threshold``), automatically activates ``whitening_alpha=0.5``.
+
+    When ``subspace_dim`` is provided, projects each paired donor/recipient layer into its
+    top-``k`` principal orthonormal basis via fast thin SVD / randomized range finding
+    (never forming a dense ``d x d`` matrix) and solves Procrustes inside the ``k``-dim subspace.
     """
     if isinstance(donor_layer_states, str | bytes) or not isinstance(donor_layer_states, Sequence):
         raise XferError(
@@ -728,9 +1356,21 @@ def fit_trajectory_maps(
         )
 
     base_alpha = _check_unit_float(whitening_alpha, "whitening_alpha")
-    gamma = _check_pos_float(damping_gamma, "damping_gamma")
+    gamma = _check_nonneg_float(damping_gamma, "damping_gamma")
+    if base_alpha > 0.0 and gamma <= 0.0:
+        raise XferError(
+            f"damping_gamma must be > 0 when whitening_alpha > 0, got {gamma!r}",
+            code="xfer.invalid",
+        )
     _check_bool(auto_whiten_on_sink, "auto_whiten_on_sink")
+    proper_rot = _check_bool(proper_rotation, "proper_rotation")
     pr_thresh = _check_pos_float(sink_pr_threshold, "sink_pr_threshold")
+
+    sub_dim_req: int | None = None
+    sub_oversample = _check_int(subspace_oversample, "subspace_oversample", min_value=0)
+    sub_seed = _check_int(subspace_seed, "subspace_seed", min_value=0)
+    if subspace_dim is not None:
+        sub_dim_req = _check_int(subspace_dim, "subspace_dim", min_value=1)
 
     donor_mats = [
         _as_2d_matrix(st, f"donor_layer_states[{i}]", min_rows=2, min_cols=1)
@@ -776,8 +1416,16 @@ def fit_trajectory_maps(
     mapping_pairs: list[tuple[int, int]] = []
     eff_alphas: list[float] = []
 
-    for idx_b in target_indices:
+    for step_idx, idx_b in enumerate(target_indices):
         idx_a = 0 if l_b == 1 else round(idx_b * (l_a - 1) / (l_b - 1))
+        d_src = int(donor_mats[idx_a].shape[1])
+        d_tgt = int(recip_mats[idx_b].shape[1])
+        if sub_dim_req is not None and sub_dim_req > min(d_src, d_tgt):
+            raise XferError(
+                f"subspace_dim ({sub_dim_req}) exceeds min(d_src={d_src}, d_tgt={d_tgt}) "
+                f"for layer pair ({idx_a}, {idx_b})",
+                code="xfer.invalid",
+            )
         geom = audit_geometric_cleanliness(
             donor_mats[idx_a],
             recip_mats[idx_b],
@@ -785,14 +1433,29 @@ def fit_trajectory_maps(
         )
         auto_whitened = auto_whiten_on_sink and geom.sink_collapse_detected and base_alpha == 0.0
         eff_alpha = 0.5 if auto_whitened else base_alpha
-        pmap = fit_procrustes_map(
-            donor_mats[idx_a],
-            recip_mats[idx_b],
-            whitening_alpha=eff_alpha,
-            damping_gamma=gamma,
-            rank=rank,
-            optimal_scale_mode=optimal_scale_mode,
-        )
+        if sub_dim_req is not None:
+            pmap = _fit_subspace_procrustes_map(
+                donor_mats[idx_a],
+                recip_mats[idx_b],
+                subspace_dim=sub_dim_req,
+                subspace_oversample=sub_oversample,
+                subspace_seed=sub_seed + 2 * step_idx,
+                whitening_alpha=eff_alpha,
+                damping_gamma=gamma,
+                rank=rank,
+                optimal_scale_mode=optimal_scale_mode,
+                proper_rotation=proper_rot,
+            )
+        else:
+            pmap = fit_procrustes_map(
+                donor_mats[idx_a],
+                recip_mats[idx_b],
+                whitening_alpha=eff_alpha,
+                damping_gamma=gamma,
+                rank=rank,
+                optimal_scale_mode=optimal_scale_mode,
+                proper_rotation=proper_rot,
+            )
         entries.append(
             LayerAlignmentEntry(
                 recipient_layer=idx_b,
@@ -904,7 +1567,11 @@ def check_n_model_cycle_consistency(
     mats: dict[str, NDArray[np.float64]] = {}
     dim: int | None = None
     for name in names:
-        mat = _as_2d_matrix(canonical_maps[name], f"canonical_maps[{name!r}]", min_rows=1)
+        raw_entry = canonical_maps[name]
+        if isinstance(raw_entry, ProcrustesMap):
+            mat = raw_entry.dense_matrix()
+        else:
+            mat = _as_2d_matrix(raw_entry, f"canonical_maps[{name!r}]", min_rows=1)
         if mat.shape[0] != mat.shape[1]:
             raise XferError(
                 f"canonical_maps[{name!r}] must be square, got shape {mat.shape}",
@@ -1608,4 +2275,565 @@ def compose_via_causal_interface(
         composition_gain_over_singles=gain_over_singles,
         composition_beats_all_singles=beats_all,
         report_digest=digest,
+    )
+
+
+# --------------------------------------------------------------------------- 5. Shared Probe
+
+
+def _parse_class_labels(labels: object, name: str, expected_len: int) -> NDArray[np.int64]:
+    """Validate 1-D integer/bool class labels of exact length ``expected_len``."""
+    if isinstance(labels, str | bytes):
+        raise XferError(
+            f"{name} must be a 1-D integer/bool sequence/array/tensor, got {type(labels).__name__}",
+            code="xfer.invalid",
+        )
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(labels, torch_mod.Tensor):
+        t = labels.detach().cpu()
+        if t.is_complex() or t.is_floating_point():
+            raise XferError(
+                f"{name} must contain integer or bool class labels, got {t.dtype}",
+                code="xfer.invalid",
+            )
+        if t.ndim != 1 or t.numel() == 0:
+            raise XferError(
+                f"{name} must be a non-empty 1-D vector, got shape {tuple(t.shape)}",
+                code="xfer.invalid",
+            )
+        raw_items: Sequence[object] = t.tolist()
+    elif isinstance(labels, np.ndarray):
+        if labels.ndim != 1 or labels.size == 0:
+            raise XferError(
+                f"{name} must be a non-empty 1-D vector, got shape {labels.shape}",
+                code="xfer.invalid",
+            )
+        if labels.dtype.kind not in {"i", "u", "b"}:
+            raise XferError(
+                f"{name} must contain integer or bool class labels, got dtype {labels.dtype}",
+                code="xfer.invalid",
+            )
+        raw_items = labels.tolist()
+    elif isinstance(labels, Sequence):
+        if len(labels) == 0:
+            raise XferError(f"{name} must be non-empty", code="xfer.invalid")
+        raw_items = labels
+    else:
+        raise XferError(
+            f"{name} must be a 1-D integer/bool sequence/array/tensor, got {type(labels).__name__}",
+            code="xfer.invalid",
+        )
+
+    if len(raw_items) != expected_len:
+        raise XferError(
+            f"{name} length ({len(raw_items)}) must match sample count ({expected_len})",
+            code="xfer.shape_mismatch",
+        )
+
+    parsed = np.empty(expected_len, dtype=np.int64)
+    for idx, val in enumerate(raw_items):
+        if isinstance(val, bool | np.bool_):
+            parsed[idx] = 1 if bool(val) else 0
+        elif isinstance(val, int | np.integer):
+            try:
+                parsed[idx] = int(val)
+            except OverflowError as exc:
+                raise XferError(
+                    f"{name}[{idx}] overflows int64: {val!r}",
+                    code="xfer.overflow",
+                ) from exc
+        else:
+            raise XferError(
+                f"{name}[{idx}] must be an integer or bool class label, got {type(val).__name__}",
+                code="xfer.invalid",
+            )
+    return parsed
+
+
+def _resolve_procrustes_map(obj: object, name: str) -> ProcrustesMap:
+    if isinstance(obj, ProcrustesMap):
+        return obj
+    if isinstance(obj, CausalInterface):
+        return obj.recipient_to_canonical
+    raise XferError(
+        f"{name} must be a ProcrustesMap or CausalInterface, got {type(obj).__name__}",
+        code="xfer.invalid",
+    )
+
+
+def _translate_fb_error(exc: FeedbackError) -> XferError:
+    code_map = {
+        "fb.overflow": "xfer.overflow",
+        "fb.nonfinite": "xfer.nonfinite",
+        "fb.singular": "xfer.singular",
+    }
+    return XferError(str(exc), code=code_map.get(exc.code or "", "xfer.invalid"), hint=exc.hint)
+
+
+def _score_canonical_probe(
+    z_mat: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    bias: NDArray[np.float64],
+    classes: tuple[int, ...],
+    y_true: NDArray[np.int64],
+) -> tuple[float, float | None]:
+    """Compute ``(accuracy, binary_auroc_or_none)`` inside the canonical space."""
+    logits = _safe_matmul(z_mat, weights) + bias[None, :]
+    if not bool(np.all(np.isfinite(logits))):
+        raise XferError("SharedCanonicalProbe logits overflowed float64", code="xfer.overflow")
+    pred_idx = np.argmax(logits, axis=1)
+    cls_arr = np.asarray(classes, dtype=np.int64)
+    preds = cls_arr[pred_idx]
+    acc = _canonical_zero(float(np.mean(preds == y_true)))
+
+    auroc: float | None = None
+    if len(classes) == 2:
+        y_bin = (y_true == classes[1]).astype(np.int8)
+        n_pos = int(np.sum(y_bin == 1))
+        if 0 < n_pos < int(y_bin.shape[0]):
+            margin = logits[:, 1] - logits[:, 0]
+            if not bool(np.all(np.isfinite(margin))):
+                raise XferError(
+                    "SharedCanonicalProbe binary margin overflowed float64",
+                    code="xfer.overflow",
+                )
+            auroc = _exact_mann_whitney_auroc_arrays(margin, y_bin)
+    return acc, auroc
+
+
+@dataclass(frozen=True)
+class SharedProbeTransferResult:
+    """Zero-retrain cross-family probe report with matched Haar-random rotation control."""
+
+    source_name: str
+    target_name: str
+    method: Literal["rlda", "logistic", "ridge"]
+    n_samples: int
+    n_classes: int
+    canonical_dim: int
+    target_accuracy: float
+    target_auroc: float | None
+    random_control_accuracy_mean: float
+    random_control_accuracy_std: float
+    random_control_auroc_mean: float | None
+    gain_over_random_control: float
+    auroc_gain_over_random_control: float | None
+    beats_random_control: bool
+    n_random_rotations: int
+    seed: int
+    probe_digest: str
+    target_map_digest: str
+    result_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.result_digest:
+            object.__setattr__(
+                self,
+                "result_digest",
+                canonical_digest(self._digest_payload()),
+            )
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "auroc_gain_over_random_control": self.auroc_gain_over_random_control,
+            "beats_random_control": self.beats_random_control,
+            "canonical_dim": self.canonical_dim,
+            "gain_over_random_control": self.gain_over_random_control,
+            "method": self.method,
+            "n_classes": self.n_classes,
+            "n_random_rotations": self.n_random_rotations,
+            "n_samples": self.n_samples,
+            "probe_digest": self.probe_digest,
+            "random_control_accuracy_mean": self.random_control_accuracy_mean,
+            "random_control_accuracy_std": self.random_control_accuracy_std,
+            "random_control_auroc_mean": self.random_control_auroc_mean,
+            "seed": self.seed,
+            "source_name": self.source_name,
+            "target_accuracy": self.target_accuracy,
+            "target_auroc": self.target_auroc,
+            "target_map_digest": self.target_map_digest,
+            "target_name": self.target_name,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["result_digest"] = self.result_digest
+        return out
+
+
+@dataclass(frozen=True)
+class SharedCanonicalProbe:
+    """Single linear probe in a shared canonical space for zero-retrain cross-family transfer."""
+
+    source_name: str
+    method: Literal["rlda", "logistic", "ridge"]
+    canonical_dim: int
+    classes: tuple[int, ...]
+    weights: NDArray[np.float64]
+    bias: NDArray[np.float64]
+    source_train_accuracy: float
+    source_train_auroc: float | None
+    n_source_samples: int
+    canonical_maps: Mapping[str, ProcrustesMap]
+    probe_digest: str = ""
+
+    def __post_init__(self) -> None:
+        _check_str(self.source_name, "source_name")
+        object.__setattr__(self, "weights", _freeze_array(self.weights))
+        object.__setattr__(self, "bias", _freeze_array(self.bias))
+        object.__setattr__(self, "canonical_maps", MappingProxyType(dict(self.canonical_maps)))
+        if not self.probe_digest:
+            object.__setattr__(
+                self,
+                "probe_digest",
+                canonical_digest(self._digest_payload()),
+            )
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "bias": self.bias.tolist(),
+            "canonical_dim": self.canonical_dim,
+            "canonical_map_digests": {
+                k: v.map_digest for k, v in sorted(self.canonical_maps.items())
+            },
+            "classes": list(self.classes),
+            "method": self.method,
+            "n_source_samples": self.n_source_samples,
+            "source_name": self.source_name,
+            "source_train_accuracy": self.source_train_accuracy,
+            "source_train_auroc": self.source_train_auroc,
+            "weights": self.weights.tolist(),
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["probe_digest"] = self.probe_digest
+        return out
+
+    def predict_logits_canonical(self, Z_canonical: Any) -> NDArray[np.float64]:
+        """Compute class logits ``Z @ W + b`` for canonical-space representations ``(N, d_c)``."""
+        z_arr = _as_2d_matrix(Z_canonical, "Z_canonical", min_rows=1, min_cols=1)
+        if int(z_arr.shape[1]) != self.canonical_dim:
+            raise XferError(
+                f"Z_canonical dim ({z_arr.shape[1]}) != probe canonical_dim ({self.canonical_dim})",
+                code="xfer.shape_mismatch",
+            )
+        logits = _safe_matmul(z_arr, self.weights) + self.bias[None, :]
+        if not bool(np.all(np.isfinite(logits))):
+            raise XferError("SharedCanonicalProbe logits overflowed float64", code="xfer.overflow")
+        return np.ascontiguousarray(np.where(logits == 0.0, 0.0, logits), dtype=np.float64)
+
+    def predict_canonical(self, Z_canonical: Any) -> NDArray[np.int64]:
+        """Predict class labels for canonical-space representations ``(N, d_c)``."""
+        logits = self.predict_logits_canonical(Z_canonical)
+        cls_arr = np.asarray(self.classes, dtype=np.int64)
+        return np.ascontiguousarray(cls_arr[np.argmax(logits, axis=1)], dtype=np.int64)
+
+    def evaluate_on_target(
+        self,
+        target_name: str,
+        X_tgt: Any,
+        y_tgt: Any,
+        *,
+        target_map: ProcrustesMap | CausalInterface | None = None,
+        n_random_rotations: int = 16,
+        seed: int = 0,
+    ) -> SharedProbeTransferResult:
+        """Evaluate this canonical probe zero-retrain on a target model family with a mandatory
+        matched Haar-random orthogonal rotation control in canonical space.
+        """
+        t_name = _check_str(target_name, "target_name")
+        n_rot = _check_int(n_random_rotations, "n_random_rotations", min_value=1)
+        seed_i = _check_int(seed, "seed", min_value=0)
+
+        if target_map is not None:
+            pmap = _resolve_procrustes_map(target_map, "target_map")
+        elif t_name in self.canonical_maps:
+            pmap = self.canonical_maps[t_name]
+        else:
+            raise XferError(
+                f"target_name {t_name!r} not found in canonical_maps and target_map was not given",
+                code="xfer.invalid",
+            )
+        if pmap.target_dim != self.canonical_dim:
+            raise XferError(
+                f"target_map.target_dim ({pmap.target_dim}) != probe canonical_dim "
+                f"({self.canonical_dim})",
+                code="xfer.shape_mismatch",
+            )
+
+        x_arr = _as_2d_matrix(X_tgt, "X_tgt", min_rows=1, min_cols=1)
+        if int(x_arr.shape[1]) != pmap.source_dim:
+            raise XferError(
+                f"X_tgt dim ({x_arr.shape[1]}) != target_map.source_dim ({pmap.source_dim})",
+                code="xfer.shape_mismatch",
+            )
+        n_samples = int(x_arr.shape[0])
+        y_arr = _parse_class_labels(y_tgt, "y_tgt", n_samples)
+
+        known = set(self.classes)
+        unknown = sorted({int(v) for v in y_arr.tolist()} - known)
+        if unknown:
+            raise XferError(
+                f"y_tgt has unknown class label(s) {unknown}; probe classes are {self.classes}",
+                code="xfer.invalid",
+            )
+
+        z_tgt = apply_procrustes_map(x_arr, pmap)
+        tgt_acc, tgt_auroc = _score_canonical_probe(
+            z_tgt, self.weights, self.bias, self.classes, y_arr
+        )
+
+        # Matched Haar-random orthogonal rotation control around the canonical center mu_target:
+        # preserves exact mean, norms, spectrum, and pairwise distances while randomizing alignment.
+        mu_c = pmap.mu_target
+        z_max = max(float(np.max(np.abs(z_tgt))), float(np.max(np.abs(mu_c))))
+        if z_max == 0.0:
+            z_centered_u = np.zeros_like(z_tgt)
+            z_c_scale = 0.0
+        elif z_max > 1e100 or z_max < 1e-100:
+            z_c_scale = _pow2_scale(z_max)
+            z_centered_u = (z_tgt / z_c_scale) - (mu_c / z_c_scale)[None, :]
+        else:
+            z_c_scale = 1.0
+            z_centered_u = z_tgt - mu_c[None, :]
+
+        rng = np.random.default_rng(seed_i)
+        ctrl_accs: list[float] = []
+        ctrl_aurocs: list[float] = []
+        for _ in range(n_rot):
+            q_rand = _haar_random_orthogonal(rng, self.canonical_dim)
+            if z_c_scale == 0.0:
+                z_rand = np.zeros_like(z_tgt)
+            elif z_c_scale == 1.0:
+                z_rand = _safe_matmul(z_centered_u, q_rand) + mu_c[None, :]
+            else:
+                rot_u = _safe_matmul(z_centered_u, q_rand)
+                z_rand = _safe_scale(rot_u + (mu_c / z_c_scale)[None, :], z_c_scale)
+            acc_r, auc_r = _score_canonical_probe(
+                z_rand, self.weights, self.bias, self.classes, y_arr
+            )
+            ctrl_accs.append(acc_r)
+            if auc_r is not None:
+                ctrl_aurocs.append(auc_r)
+
+        ctrl_acc_mean = _canonical_zero(math.fsum(ctrl_accs) / float(len(ctrl_accs)))
+        ctrl_var = math.fsum((a - ctrl_acc_mean) ** 2 for a in ctrl_accs) / float(len(ctrl_accs))
+        ctrl_acc_std = _canonical_zero(math.sqrt(max(0.0, ctrl_var)))
+        ctrl_auroc_mean: float | None = (
+            None
+            if not ctrl_aurocs or tgt_auroc is None
+            else _canonical_zero(math.fsum(ctrl_aurocs) / float(len(ctrl_aurocs)))
+        )
+
+        acc_gain = _canonical_zero(tgt_acc - ctrl_acc_mean)
+        auroc_gain: float | None = (
+            None
+            if tgt_auroc is None or ctrl_auroc_mean is None
+            else _canonical_zero(tgt_auroc - ctrl_auroc_mean)
+        )
+        beats = bool(acc_gain > 0.0 and (auroc_gain is None or auroc_gain > 0.0))
+
+        return SharedProbeTransferResult(
+            source_name=self.source_name,
+            target_name=t_name,
+            method=self.method,
+            n_samples=n_samples,
+            n_classes=len(self.classes),
+            canonical_dim=self.canonical_dim,
+            target_accuracy=tgt_acc,
+            target_auroc=tgt_auroc,
+            random_control_accuracy_mean=ctrl_acc_mean,
+            random_control_accuracy_std=ctrl_acc_std,
+            random_control_auroc_mean=ctrl_auroc_mean,
+            gain_over_random_control=acc_gain,
+            auroc_gain_over_random_control=auroc_gain,
+            beats_random_control=beats,
+            n_random_rotations=n_rot,
+            seed=seed_i,
+            probe_digest=self.probe_digest,
+            target_map_digest=pmap.map_digest,
+        )
+
+
+def fit_shared_canonical_probe(
+    canonical_maps: CausalInterface | ProcrustesMap | Mapping[str, ProcrustesMap | CausalInterface],
+    X_src: Any,
+    y_src: Any,
+    *,
+    source_name: str | None = None,
+    method: Literal["rlda", "logistic", "ridge"] = "rlda",
+    lam: float | None = None,
+    auto_loo: bool = True,
+    max_iter: int = 25,
+    tol: float = 1e-6,
+) -> SharedCanonicalProbe:
+    """Fit ONE linear probe inside a shared canonical space for zero-retrain cross-family transfer.
+
+    Accepts a :class:`CausalInterface`, a single :class:`ProcrustesMap`, or a mapping
+    ``{model_name: ProcrustesMap | CausalInterface}`` into a shared canonical space, maps
+    ``X_src`` into canonical space, fits the probe via ``"rlda"``
+    (:func:`arah.fb.solvers.rlda_fit`), ``"logistic"``
+    (:func:`arah.fb.solvers.multinomial_irls_fit`), or ``"ridge"``
+    (:func:`arah.fb.solvers.ridge_fit`), and returns a frozen :class:`SharedCanonicalProbe`
+    capable of zero-retrain evaluation on any target model family.
+    """
+    if type(method) is not str or method not in _PROBE_METHODS:
+        raise XferError(
+            f"method must be one of {sorted(_PROBE_METHODS)}, got {method!r}",
+            code="xfer.invalid",
+        )
+    _check_bool(auto_loo, "auto_loo")
+    max_iter_i = _check_int(max_iter, "max_iter", min_value=1)
+    tol_f = _check_pos_float(tol, "tol")
+    lam_f: float | None = None
+    if lam is not None:
+        lam_f = _check_nonneg_float(lam, "lam")
+
+    resolved_maps: dict[str, ProcrustesMap] = {}
+    if isinstance(canonical_maps, CausalInterface):
+        src_name = (
+            canonical_maps.interface_id
+            if source_name is None
+            else _check_str(source_name, "source_name")
+        )
+        src_map = canonical_maps.recipient_to_canonical
+        resolved_maps[src_name] = src_map
+    elif isinstance(canonical_maps, ProcrustesMap):
+        src_name = "source" if source_name is None else _check_str(source_name, "source_name")
+        src_map = canonical_maps
+        resolved_maps[src_name] = src_map
+    elif isinstance(canonical_maps, Mapping):
+        if len(canonical_maps) == 0:
+            raise XferError("canonical_maps must be non-empty", code="xfer.invalid")
+        canon_dim_ref: int | None = None
+        for k, v in canonical_maps.items():
+            k_str = _check_str(k, "canonical_maps key")
+            pm = _resolve_procrustes_map(v, f"canonical_maps[{k_str!r}]")
+            if canon_dim_ref is None:
+                canon_dim_ref = pm.target_dim
+            elif pm.target_dim != canon_dim_ref:
+                raise XferError(
+                    f"canonical_maps[{k_str!r}].target_dim ({pm.target_dim}) != "
+                    f"expected canonical_dim ({canon_dim_ref})",
+                    code="xfer.shape_mismatch",
+                )
+            resolved_maps[k_str] = pm
+        if source_name is None:
+            if len(resolved_maps) == 1:
+                src_name = next(iter(resolved_maps))
+            else:
+                raise XferError(
+                    "source_name is required when canonical_maps contains multiple entries",
+                    code="xfer.invalid",
+                )
+        else:
+            src_name = _check_str(source_name, "source_name")
+            if src_name not in resolved_maps:
+                raise XferError(
+                    f"source_name {src_name!r} not found in canonical_maps",
+                    code="xfer.invalid",
+                )
+        src_map = resolved_maps[src_name]
+    else:
+        raise XferError(
+            "canonical_maps must be a CausalInterface, ProcrustesMap, or mapping of them",
+            code="xfer.invalid",
+        )
+
+    x_arr = _as_2d_matrix(X_src, "X_src", min_rows=2, min_cols=1)
+    if int(x_arr.shape[1]) != src_map.source_dim:
+        raise XferError(
+            f"X_src dim ({x_arr.shape[1]}) != source map source_dim ({src_map.source_dim})",
+            code="xfer.shape_mismatch",
+        )
+    n_samples = int(x_arr.shape[0])
+    y_arr = _parse_class_labels(y_src, "y_src", n_samples)
+    classes = tuple(sorted({int(v) for v in y_arr.tolist()}))
+    if len(classes) < 2:
+        raise XferError(
+            f"y_src must contain at least 2 distinct classes, got {classes}",
+            code="xfer.invalid",
+        )
+
+    z_src = apply_procrustes_map(x_arr, src_map)
+    canon_dim = src_map.target_dim
+
+    # Lazy import of arah.fb.solvers to preserve zero-eager-torch hygiene of arah.xfer.procrustes
+    from arah.fb.solvers import multinomial_irls_fit, ridge_fit, rlda_fit
+
+    try:
+        if method == "rlda":
+            rlda_res = rlda_fit(z_src, y_arr, lambdas=lam_f, auto_loo=auto_loo)
+            w_np = np.ascontiguousarray(
+                rlda_res.weights.detach().cpu().numpy(),
+                dtype=np.float64,
+            )
+            b_np = np.ascontiguousarray(
+                rlda_res.bias.detach().cpu().numpy(),
+                dtype=np.float64,
+            )
+            fit_classes = rlda_res.classes
+        elif method == "logistic":
+            irls_res = multinomial_irls_fit(
+                z_src,
+                y_arr,
+                lam=1.0 if lam_f is None else lam_f,
+                max_iter=max_iter_i,
+                tol=tol_f,
+                fit_intercept=True,
+            )
+            w_np = np.ascontiguousarray(
+                irls_res.weights.detach().cpu().numpy(),
+                dtype=np.float64,
+            )
+            if irls_res.bias is None:
+                b_np = np.zeros(len(irls_res.classes), dtype=np.float64)
+            else:
+                b_np = np.ascontiguousarray(
+                    irls_res.bias.detach().cpu().numpy(),
+                    dtype=np.float64,
+                )
+            fit_classes = irls_res.classes
+        else:
+            k_cls = len(classes)
+            cls_to_idx = {c: i for i, c in enumerate(classes)}
+            y_oh = np.zeros((n_samples, k_cls), dtype=np.float64)
+            for row_i, lbl in enumerate(y_arr.tolist()):
+                y_oh[row_i, cls_to_idx[int(lbl)]] = 1.0
+            ridge_res = ridge_fit(
+                z_src,
+                y_oh,
+                lambdas=lam_f,
+                auto_loo=auto_loo,
+                fit_intercept=True,
+            )
+            w_np = np.ascontiguousarray(
+                ridge_res.weights.detach().cpu().numpy(),
+                dtype=np.float64,
+            )
+            if ridge_res.intercept is None:
+                b_np = np.zeros(k_cls, dtype=np.float64)
+            else:
+                b_np = np.ascontiguousarray(
+                    ridge_res.intercept.detach().cpu().numpy().reshape(k_cls),
+                    dtype=np.float64,
+                )
+            fit_classes = classes
+    except FeedbackError as exc:
+        raise _translate_fb_error(exc) from None
+
+    train_acc, train_auroc = _score_canonical_probe(z_src, w_np, b_np, fit_classes, y_arr)
+
+    return SharedCanonicalProbe(
+        source_name=src_name,
+        method=method,
+        canonical_dim=canon_dim,
+        classes=fit_classes,
+        weights=w_np,
+        bias=b_np,
+        source_train_accuracy=train_acc,
+        source_train_auroc=train_auroc,
+        n_source_samples=n_samples,
+        canonical_maps=resolved_maps,
     )

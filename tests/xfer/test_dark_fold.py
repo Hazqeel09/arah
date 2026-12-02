@@ -983,3 +983,111 @@ print("OK_NO_TORCH")
     )
     assert proc2.returncode == 0, f"stdout={proc2.stdout}\nstderr={proc2.stderr}"
     assert proc2.stdout.strip() == "OK_NO_TORCH"
+
+
+def test_folded_amplification_to_torch_writable_no_warning() -> None:
+    """FoldedAmplificationResult.to_torch returns writable tensors with zero UserWarning."""
+    rng = np.random.default_rng(771)
+    w_np = rng.normal(size=(6, 4))
+    b_np = rng.normal(size=(6,))
+    u_np = rng.normal(size=(6,))
+
+    # 1. NumPy-folded with bias (read-only frozen ndarrays internally)
+    res_np = fold_self_gated_amplification(w_np, u_np, bias=b_np, anchor_mean_tau=0.25, gamma=0.3)
+    assert res_np.new_weight.flags.writeable is False
+    assert res_np.new_bias is not None
+    assert res_np.new_bias.flags.writeable is False
+
+    tensors = res_np.to_torch()
+    assert set(tensors.keys()) == {
+        "new_weight",
+        "new_bias",
+        "delta_weight",
+        "delta_bias",
+        "unit_direction_u",
+    }
+    w_t = tensors["new_weight"]
+    b_t = tensors["new_bias"]
+    dw_t = tensors["delta_weight"]
+    db_t = tensors["delta_bias"]
+    u_t = tensors["unit_direction_u"]
+    assert w_t is not None
+    assert b_t is not None
+    assert dw_t is not None
+    assert db_t is not None
+    assert u_t is not None
+    assert w_t.dtype == torch.float64
+    assert np.allclose(w_t.numpy(), res_np.new_weight)
+    assert np.allclose(b_t.numpy(), res_np.new_bias)
+    assert np.allclose(dw_t.numpy(), res_np.delta_weight)
+    assert np.allclose(db_t.numpy(), res_np.delta_bias)
+    assert np.allclose(u_t.numpy(), res_np.unit_direction_u)
+
+    # Writable: in-place mutation succeeds and does NOT mutate frozen NumPy arrays
+    orig_val = float(res_np.new_weight[0, 0])
+    w_t[0, 0] += 5.0
+    assert float(res_np.new_weight[0, 0]) == orig_val
+
+    # 2. Explicit dtype/device cast and bias=None case
+    res_nobias = fold_self_gated_amplification(w_np, u_np, gamma=0.2)
+    t_f32 = res_nobias.to_torch(dtype=torch.float32, device="cpu")
+    assert t_f32["new_weight"] is not None
+    assert t_f32["new_weight"].dtype == torch.float32
+    assert t_f32["new_weight"].device.type == "cpu"
+    assert t_f32["new_bias"] is None
+    assert t_f32["delta_bias"] is None
+
+    # 3. Torch-folded input and np.longdouble input both convert cleanly
+    res_torch = fold_self_gated_amplification(
+        torch.tensor(w_np, dtype=torch.float32),
+        torch.tensor(u_np, dtype=torch.float32),
+        gamma=0.2,
+    )
+    t_from_torch = res_torch.to_torch(dtype=torch.float64)
+    assert t_from_torch["new_weight"] is not None
+    assert t_from_torch["new_weight"].dtype == torch.float64
+    t_from_torch["new_weight"][0, 0] += 1.0  # writable independent clone
+
+    res_ld = fold_self_gated_amplification(
+        np.eye(3, dtype=np.longdouble),
+        [1.0, 0.0, 0.0],
+        gamma=0.1,
+    )
+    t_ld = res_ld.to_torch(dtype=torch.float32)
+    assert t_ld["new_weight"] is not None
+    assert t_ld["new_weight"].dtype == torch.float32
+
+    # 4. Invalid dtype and dtype overflow raise clean XferError
+    with pytest.raises(XferError) as exc_dt:
+        res_np.to_torch(dtype="float32")
+    assert exc_dt.value.code == "xfer.invalid"
+
+    res_big = fold_self_gated_amplification(np.eye(3) * 1e50, [1.0, 0.0, 0.0], gamma=0.1)
+    with pytest.raises(XferError) as exc_ovf:
+        res_big.to_torch(dtype=torch.float16)
+    assert exc_ovf.value.code == "xfer.overflow"
+
+
+def test_transfer_linear_probe_supports_subspace_procrustes_map() -> None:
+    from arah.xfer.procrustes import fit_trajectory_maps
+
+    rng = np.random.default_rng(772)
+    n, d, k = 32, 64, 8
+    u, _ = np.linalg.qr(rng.normal(size=(n, k)))
+    v_a, _ = np.linalg.qr(rng.normal(size=(d, k)))
+    v_b, _ = np.linalg.qr(rng.normal(size=(d, k)))
+    q_k, _ = np.linalg.qr(rng.normal(size=(k, k)))
+    x = u @ v_a.T
+    y = (u @ q_k) @ v_b.T
+
+    traj = fit_trajectory_maps([x], [y], subspace_dim=k, subspace_oversample=4)
+    pmap = traj.entries[0].procrustes_map
+    assert pmap.is_subspace_factored is True
+
+    h_pos = x[0]
+    h_neg = x[1]
+    w_a = h_pos - h_neg
+    xfer_res = transfer_linear_probe(w_a, pmap)
+    expected = apply_procrustes_map(h_pos, pmap) - apply_procrustes_map(h_neg, pmap)
+    assert np.allclose(xfer_res.raw_direction, expected, atol=1e-12)
+    assert np.linalg.norm(xfer_res.unit_direction_u) == pytest.approx(1.0, abs=1e-13)

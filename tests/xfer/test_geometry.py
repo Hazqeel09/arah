@@ -56,7 +56,7 @@ def test_xfer_ast_no_eager_store_fcntl_or_torch_in_pure_modules() -> None:
     import ast
 
     xfer_dir = Path(__file__).resolve().parents[2] / "src" / "arah" / "xfer"
-    pure_numpy_files = ("__init__.py", "geometry.py", "procrustes.py", "rotate.py")
+    pure_numpy_files = ("__init__.py", "geometry.py", "manifolds.py", "procrustes.py", "rotate.py")
     for filename in pure_numpy_files:
         tree = ast.parse((xfer_dir / filename).read_text(encoding="utf-8"))
         for node in tree.body:
@@ -342,3 +342,82 @@ def test_geometry_mixed_scale_row_and_column_no_underflow() -> None:
     assert rep_mix.mlp_top5pct_energy_concentration == pytest.approx(
         rep_ref.mlp_top5pct_energy_concentration, rel=1e-12
     )
+
+
+def test_welch_coherence_bound_and_donoho_elad_wall() -> None:
+    # 1. Orthogonal dictionary (M == d): mu_W == 0, mu == 0, Donoho-Elad ceiling is None (no wall)
+    rep_orth = audit_geometric_cleanliness(np.eye(8, dtype=np.float64))
+    assert rep_orth.welch_coherence_bound == 0.0
+    assert rep_orth.empirical_mutual_coherence == 0.0
+    assert rep_orth.welch_excess == 0.0
+    assert rep_orth.donoho_elad_max_sparsity is None
+    assert rep_orth.overcomplete_ratio == pytest.approx(1.0)
+    payload_orth = rep_orth.to_json()
+    assert payload_orth["donoho_elad_max_sparsity"] is None
+    assert json.dumps(payload_orth, allow_nan=False)
+
+    # 2. Exact Welch regular simplex ETF (M = 6 vectors in R^5 -> mu_W = mu = 1/5 = 0.2)
+    from arah.xfer.manifolds import build_concept_manifold
+
+    etf = build_concept_manifold("simplex", n_concepts=6, dim=5)
+    rep_etf = audit_geometric_cleanliness(etf.points)
+    expected_welch = math.sqrt((6 - 5) / (5 * 5))  # 0.2
+    assert rep_etf.welch_coherence_bound == pytest.approx(expected_welch, abs=1e-14)
+    assert rep_etf.empirical_mutual_coherence == pytest.approx(expected_welch, abs=1e-14)
+    assert rep_etf.welch_excess < 1e-14
+    # 0.5 * (1 + 1 / 0.2) = 3.0 -> ceiling 3
+    assert rep_etf.donoho_elad_max_sparsity == 3
+    assert rep_etf.overcomplete_ratio == pytest.approx(6.0 / 5.0)
+    assert json.dumps(rep_etf.to_json(), allow_nan=False)
+
+    # 3. Collinear dictionary -> mu = 1.0, Donoho-Elad = 1
+    x_col = np.array([[1.0, 2.0], [2.0, 4.0], [-3.0, -6.0]], dtype=np.float64)
+    rep_col = audit_geometric_cleanliness(x_col)
+    assert rep_col.empirical_mutual_coherence == pytest.approx(1.0, abs=1e-14)
+    assert rep_col.donoho_elad_max_sparsity == 1
+    assert rep_col.welch_coherence_bound == pytest.approx(math.sqrt(1.0 / 4.0), abs=1e-14)
+    assert rep_col.welch_excess == pytest.approx(0.5, abs=1e-14)
+
+    # 4. Zero vectors handled gracefully (all-zero & partial-zero)
+    rep_zero = audit_geometric_cleanliness(np.zeros((5, 3), dtype=np.float64))
+    assert rep_zero.empirical_mutual_coherence == 0.0
+    assert rep_zero.donoho_elad_max_sparsity is None
+    assert rep_zero.welch_excess == 0.0
+    assert json.dumps(rep_zero.to_json(), allow_nan=False)
+
+    x_partial_zero = np.array(
+        [[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 0.0]],
+        dtype=np.float64,
+    )
+    rep_pz = audit_geometric_cleanliness(x_partial_zero)
+    assert rep_pz.empirical_mutual_coherence == 0.0
+    assert rep_pz.donoho_elad_max_sparsity is None
+
+    # 5. Large M > 1024 block-computed coherence matches exact value and obeys Welch bound
+    rng = np.random.default_rng(707)
+    x_large = rng.normal(size=(1100, 16))
+    rep_large = audit_geometric_cleanliness(x_large)
+    expected_w_large = math.sqrt((1100 - 16) / (16 * 1099))
+    assert rep_large.welch_coherence_bound == pytest.approx(expected_w_large, abs=1e-14)
+    assert rep_large.empirical_mutual_coherence >= rep_large.welch_coherence_bound - 1e-12
+    assert rep_large.welch_excess == pytest.approx(
+        max(0.0, rep_large.empirical_mutual_coherence - rep_large.welch_coherence_bound),
+        abs=1e-14,
+    )
+    assert rep_large.donoho_elad_max_sparsity is not None
+    assert rep_large.donoho_elad_max_sparsity == math.floor(
+        0.5 * (1.0 + 1.0 / rep_large.empirical_mutual_coherence)
+    )
+    assert rep_large.overcomplete_ratio == pytest.approx(1100.0 / 16.0)
+
+    # 6. Scale invariance across 1e-200 and 1e200
+    for sc in (1e-200, 1e200):
+        rep_sc = audit_geometric_cleanliness(etf.points * sc)
+        assert rep_sc.empirical_mutual_coherence == pytest.approx(
+            rep_etf.empirical_mutual_coherence, rel=1e-12
+        )
+        assert rep_sc.welch_coherence_bound == pytest.approx(
+            rep_etf.welch_coherence_bound, rel=1e-12
+        )
+        assert rep_sc.donoho_elad_max_sparsity == rep_etf.donoho_elad_max_sparsity
+        assert json.dumps(rep_sc.to_json(), allow_nan=False)

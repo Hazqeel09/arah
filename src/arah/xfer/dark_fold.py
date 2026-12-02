@@ -42,6 +42,7 @@ from arah.xfer.geometry import (
     _check_nonneg_float,
     _check_str,
     _check_unit_float,
+    _exact_mann_whitney_auroc_arrays,
     _freeze_array,
     _pow2_scale,
     _safe_fro_norm_log,
@@ -204,41 +205,7 @@ def _parse_binary_labels(labels: object, name: str = "labels") -> NDArray[np.int
     return parsed
 
 
-def _exact_mann_whitney_auroc(
-    scores: NDArray[np.float64],
-    labels_bin: NDArray[np.int8],
-) -> float:
-    """Exact tie-aware Mann--Whitney U AUROC using integer doubled mid-ranks.
-
-    Rank-invariant across arbitrary finite float64 scales (e.g. ``1e308`` or ``1e-308``)
-    because only total order comparisons on ``scores`` are performed.
-    """
-    n = int(scores.shape[0])
-    order = np.argsort(scores, kind="mergesort")
-    s_sorted = scores[order]
-    y_sorted = labels_bin[order]
-
-    doubled_pos_rank_sum = 0
-    n_pos = 0
-    i = 0
-    while i < n:
-        j = i + 1
-        si = float(s_sorted[i])
-        while j < n and float(s_sorted[j]) == si:
-            j += 1
-        # 1-based ranks span [i + 1, j]; mid-rank is (i + j + 1) / 2, so 2 * rank = i + j + 1.
-        doubled_mid_rank = i + j + 1
-        pos_in_group = int(np.sum(y_sorted[i:j] == 1))
-        if pos_in_group > 0:
-            doubled_pos_rank_sum += pos_in_group * doubled_mid_rank
-            n_pos += pos_in_group
-        i = j
-
-    n_neg = n - n_pos
-    doubled_u = doubled_pos_rank_sum - n_pos * (n_pos + 1)
-    denom = 2 * n_pos * n_neg
-    auroc = doubled_u / denom
-    return _canonical_zero(min(1.0, max(0.0, float(auroc))))
+_exact_mann_whitney_auroc = _exact_mann_whitney_auroc_arrays
 
 
 def _log_norm_to_float(norm_u: float, log_s: float, what: str) -> float:
@@ -814,11 +781,28 @@ def transfer_linear_probe(
         )
     source_norm = _log_norm_to_float(src_u, src_log, "source_direction norm")
 
-    raw_b = _checked_matmul(
-        w_a.reshape(1, -1),
-        procrustes_map.matrix_m,
-        "transferred probe direction",
-    ).reshape(procrustes_map.target_dim)
+    if procrustes_map.source_basis is not None and procrustes_map.target_basis is not None:
+        w_proj = _checked_matmul(
+            w_a.reshape(1, -1),
+            procrustes_map.source_basis,
+            "transferred probe subspace projection",
+        )
+        w_core = _checked_matmul(
+            w_proj,
+            procrustes_map.matrix_m,
+            "transferred probe core map",
+        )
+        raw_b = _checked_matmul(
+            w_core,
+            procrustes_map.target_basis.T,
+            "transferred probe direction",
+        ).reshape(procrustes_map.target_dim)
+    else:
+        raw_b = _checked_matmul(
+            w_a.reshape(1, -1),
+            procrustes_map.matrix_m,
+            "transferred probe direction",
+        ).reshape(procrustes_map.target_dim)
 
     tgt_u, tgt_log = _safe_fro_norm_log(raw_b)
     if tgt_u == 0.0:
@@ -931,6 +915,65 @@ class FoldedAmplificationResult:
     def digest(self) -> str:
         """Return deterministic SHA-256 canonical-JSON digest of this folded weight edit."""
         return self.fold_digest
+
+    def to_torch(
+        self,
+        dtype: Any = None,
+        device: Any = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Return writable PyTorch tensors for folded weights, biases, and unit direction.
+
+        Always copies read-only NumPy buffers via ``torch.from_numpy(np.array(..., copy=True))``
+        so PyTorch never emits a non-writable buffer ``UserWarning``.
+        """
+        import torch
+
+        if dtype is not None and not isinstance(dtype, torch.dtype):
+            raise XferError(
+                f"dtype must be a torch.dtype or None, got {type(dtype).__name__}",
+                code="xfer.invalid",
+            )
+
+        def _convert(val: Any, what: str) -> torch.Tensor | None:
+            if val is None:
+                return None
+            if isinstance(val, torch.Tensor):
+                t = val.detach().clone()
+            elif isinstance(val, np.ndarray):
+                if val.dtype == np.dtype(np.longdouble):
+                    t = torch.from_numpy(np.array(val, dtype=np.float64, copy=True))
+                else:
+                    t = torch.from_numpy(np.array(val, copy=True))
+            else:
+                t = torch.from_numpy(np.array(val, dtype=np.float64, copy=True))
+
+            try:
+                if dtype is not None and device is not None:
+                    t = t.to(dtype=dtype, device=device)
+                elif dtype is not None:
+                    t = t.to(dtype=dtype)
+                elif device is not None:
+                    t = t.to(device=device)
+            except (TypeError, RuntimeError, ValueError) as exc:
+                raise XferError(
+                    f"failed to convert {what} to dtype={dtype!r}, device={device!r}: {exc}",
+                    code="xfer.invalid",
+                ) from exc
+
+            if t.is_floating_point() and not bool(torch.isfinite(t).all().item()):
+                raise XferError(
+                    f"{what} overflowed target dtype {dtype!r}",
+                    code="xfer.overflow",
+                )
+            return t
+
+        return {
+            "delta_bias": _convert(self.delta_bias, "delta_bias"),
+            "delta_weight": _convert(self.delta_weight, "delta_weight"),
+            "new_bias": _convert(self.new_bias, "new_bias"),
+            "new_weight": _convert(self.new_weight, "new_weight"),
+            "unit_direction_u": _convert(self.unit_direction_u, "unit_direction_u"),
+        }
 
 
 def _materialize_like(
