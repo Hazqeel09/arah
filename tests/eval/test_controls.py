@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -534,3 +535,77 @@ class TestRegimeStressTestsAndDecisionLinkage:
             check_decision_linkage([0, 1], [0])
         with pytest.raises(EvalError):
             check_decision_linkage([0, 1], [0, 1], parent_loss=0.5)
+
+    def test_stress_test_regimes_consistent_metric_mode_huge_skew_and_shape_guard(self) -> None:
+        # M4a: binary logits where baseline has negative & positive logits (threshold 0.0),
+        # while extreme class-1 skew resamples only positive logits in (0, 0.4] -> mode MUST
+        # stay fixed at threshold 0.0 (NOT silently flip to 0.5 and hallucinate score drop!).
+        x = np.array([[-2.0], [-1.5], [0.2], [0.3], [0.25], [0.35]])
+        y = np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+
+        def logit_model(arr: np.ndarray) -> np.ndarray:
+            return arr[:, 0]
+
+        rep = stress_test_regimes(logit_model, x, y, skew_factor=1e308, seed=7)
+        assert rep.baseline_score == pytest.approx(1.0)
+        assert rep.skewed_score == pytest.approx(1.0)
+        assert rep.skew_score_drop == pytest.approx(0.0)
+        assert rep.is_brittle is False
+        json.dumps(rep.to_json(), allow_nan=False)
+
+        # M4b: shape mismatch on permuted or skewed calls raises EvalError cleanly
+        calls = {"n": 0}
+
+        def shape_flip_on_perm(arr: np.ndarray) -> np.ndarray:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return np.zeros((arr.shape[0], 2))
+            return arr[:, 0]
+
+        with pytest.raises(EvalError) as exc_perm_shape:
+            stress_test_regimes(shape_flip_on_perm, x, y, seed=0)
+        assert exc_perm_shape.value.code == "eval.control_invalid"
+
+        calls2 = {"n": 0}
+
+        def shape_flip_on_skew(arr: np.ndarray) -> np.ndarray:
+            calls2["n"] += 1
+            # 1=base, 2=perm, 3..8=singletons, 9=skew
+            if calls2["n"] == 2 + x.shape[0] + 1:
+                return np.zeros((arr.shape[0], 2))
+            return arr[:, 0]
+
+        with pytest.raises(EvalError) as exc_skew_shape:
+            stress_test_regimes(shape_flip_on_skew, x, y, seed=0)
+        assert exc_skew_shape.value.code == "eval.control_invalid"
+
+    def test_check_decision_linkage_nan_actions_overflow_and_unscored_honesty(self) -> None:
+        # M5a: NaN actions rejected cleanly (never treated as fake 100% divergence)
+        with pytest.raises(EvalError) as exc_nan1:
+            check_decision_linkage([float("nan"), 1.0], [float("nan"), 1.0])
+        assert exc_nan1.value.code == "eval.control_invalid"
+        with pytest.raises(EvalError) as exc_nan2:
+            check_decision_linkage([0.0, 1.0], [0.0, float("nan")])
+        assert exc_nan2.value.code == "eval.control_invalid"
+
+        # M5b: Overflowing loss/score deltas raise EvalError (never leak inf into to_json)
+        with pytest.raises(EvalError):
+            check_decision_linkage([0, 1], [1, 1], parent_loss=-1e308, candidate_loss=1e308)
+        with pytest.raises(EvalError):
+            check_decision_linkage(
+                [0, 1],
+                [1, 1],
+                parent_scores=[-1e308, 0.0],
+                candidate_scores=[1e308, 0.0],
+            )
+
+        # M5c: When neither losses nor scores are supplied, fortified_non_inferior is None!
+        rep_same = check_decision_linkage([0, 1, 1], [0, 1, 1])
+        assert rep_same.fortified_non_inferior is None
+        assert rep_same.status == "no_change"
+        json.dumps(rep_same.to_json(), allow_nan=False)
+
+        rep_diff = check_decision_linkage([0, 1, 1], [1, 1, 0])
+        assert rep_diff.fortified_non_inferior is None
+        assert rep_diff.status == "actions_changed_unscored"
+        json.dumps(rep_diff.to_json(), allow_nan=False)

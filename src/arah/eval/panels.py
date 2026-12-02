@@ -10,10 +10,11 @@ Reuses :mod:`arah.eval.sequential` (:func:`~arah.eval.sequential.certification_s
 
 from __future__ import annotations
 
+import contextvars
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -248,6 +249,16 @@ def _sample_se(xs: Sequence[float], mean_x: float) -> float:
 # ----------------------------------------------------------------- Section 1: Honest Panel Summary
 
 
+_PANEL_SEAL_TOKEN = object()
+_ALLOW_PANEL_SEAL: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_panels_allow_seal", default=None
+)
+
+
+def _is_sealed_panel_summary(obj: object) -> bool:
+    return isinstance(obj, PanelSummary) and obj._verified_token is _PANEL_SEAL_TOKEN
+
+
 @dataclass(frozen=True)
 class PanelSummary:
     """Honest per-item panel summary with concentration, LOO stability, floor, deflation,
@@ -280,6 +291,54 @@ class PanelSummary:
     effective_selection_k: int = 1
     exposure_allows_generalization: bool = False
     claimability_reason: str = "untracked_exposure"
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
+    _panel_name: str | None = field(default=None, init=False, repr=False, compare=False)
+    _panel_items_digest: str | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if _ALLOW_PANEL_SEAL.get() is _PANEL_SEAL_TOKEN:
+            object.__setattr__(self, "_verified_token", _PANEL_SEAL_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_verified_token"] = None
+        return state
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            type(self),
+            (
+                self.n_items,
+                self.mean_baseline,
+                self.mean_candidate,
+                self.mean_delta,
+                self.median_delta,
+                self.deltas,
+                self.item_ids,
+                self.n_positive,
+                self.n_negative,
+                self.n_zero,
+                self.mean_driven_by,
+                self.top_contributor_share,
+                self.loo_sign_stable,
+                self.loo_min_mean,
+                self.loo_max_mean,
+                self.floor,
+                self.floor_violations,
+                self.deflated_mean_delta_dist_free,
+                self.deflated_mean_delta_subgaussian,
+                self.exposure_label,
+                self.can_claim_generalization,
+                self.verdict,
+                self.min_power_n,
+                self.exposed_items,
+                self.effective_selection_k,
+                self.exposure_allows_generalization,
+                self.claimability_reason,
+            ),
+        )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -355,7 +414,8 @@ def _inspect_ledger_exposure(
     if exposed_set:
         return len(exposed_set), k, "reused-tainted", False
 
-    # Check whether any item overlaps a registered non-eval/non-holdout panel,
+    # Check whether id_set is registered under an evaluation or holdout panel,
+    # whether any item overlaps a registered non-eval/non-holdout panel,
     # and whether a registered panel with matching item digest holds an unretracted label
     panel_digest = items_digest(ids)
     with ledger._lock:
@@ -363,11 +423,17 @@ def _inspect_ledger_exposure(
             ref.role not in ("evaluation", "holdout") and not panel_items.isdisjoint(id_set)
             for ref, panel_items in ledger._panels.values()
         )
+        has_registered_eval_or_holdout = any(
+            ref.role in ("evaluation", "holdout") and id_set.issubset(panel_items)
+            for ref, panel_items in ledger._panels.values()
+        )
         matching_panel_names = {
-            name for name, (ref, _) in ledger._panels.items() if ref.items_digest == panel_digest
+            name
+            for name, (ref, _) in ledger._panels.items()
+            if ref.items_digest == panel_digest and ref.role in ("evaluation", "holdout")
         }
-    role_allows_gen = not has_non_eval_overlap
-    if matching_panel_names:
+    role_allows_gen = has_registered_eval_or_holdout and not has_non_eval_overlap
+    if matching_panel_names and role_allows_gen:
         active = [
             lab
             for lab in ledger.labels()
@@ -375,6 +441,8 @@ def _inspect_ledger_exposure(
         ]
         if active:
             return 0, 0, active[-1].label, role_allows_gen
+    if not has_registered_eval_or_holdout and not has_non_eval_overlap:
+        return 0, 0, "untracked", False
     default_label = "fresh-to-author" if ledger.provenance == "loaded" else "session-unverified"
     return 0, 0, default_label, role_allows_gen
 
@@ -634,35 +702,55 @@ def summarize_panel(
     else:
         claimability_reason = "verdict_not_improved"
 
-    return PanelSummary(
-        n_items=n,
-        mean_baseline=mean_base,
-        mean_candidate=mean_cand,
-        mean_delta=mean_delta,
-        median_delta=median_delta,
-        deltas=deltas,
-        item_ids=ids,
-        n_positive=n_pos,
-        n_negative=n_neg,
-        n_zero=n_zero,
-        mean_driven_by=mean_driven_by,
-        top_contributor_share=top_share,
-        loo_sign_stable=loo_stable,
-        loo_min_mean=loo_min,
-        loo_max_mean=loo_max,
-        floor=checked_floor,
-        floor_violations=floor_violations,
-        deflated_mean_delta_dist_free=deflated_df,
-        deflated_mean_delta_subgaussian=deflated_sg,
-        exposure_label=exposure_label,
-        can_claim_generalization=can_claim_gen,
-        verdict=verdict,
-        min_power_n=req_n,
-        exposed_items=exposed_items,
-        effective_selection_k=effective_k,
-        exposure_allows_generalization=exposure_allows_gen,
-        claimability_reason=claimability_reason,
-    )
+    panel_name_meta: str | None = None
+    panel_digest_meta: str | None = None
+    if dataset_ref is not None:
+        panel_name_meta = dataset_ref.name
+        panel_digest_meta = dataset_ref.items_digest
+    elif exposure_ledger is not None:
+        panel_digest_meta = items_digest(ids)
+        with exposure_ledger._lock:
+            for pname, (ref, _pitems) in exposure_ledger._panels.items():
+                if ref.items_digest == panel_digest_meta and ref.role in ("evaluation", "holdout"):
+                    panel_name_meta = pname
+                    break
+
+    reset = _ALLOW_PANEL_SEAL.set(_PANEL_SEAL_TOKEN)
+    try:
+        summary = PanelSummary(
+            n_items=n,
+            mean_baseline=mean_base,
+            mean_candidate=mean_cand,
+            mean_delta=mean_delta,
+            median_delta=median_delta,
+            deltas=deltas,
+            item_ids=ids,
+            n_positive=n_pos,
+            n_negative=n_neg,
+            n_zero=n_zero,
+            mean_driven_by=mean_driven_by,
+            top_contributor_share=top_share,
+            loo_sign_stable=loo_stable,
+            loo_min_mean=loo_min,
+            loo_max_mean=loo_max,
+            floor=checked_floor,
+            floor_violations=floor_violations,
+            deflated_mean_delta_dist_free=deflated_df,
+            deflated_mean_delta_subgaussian=deflated_sg,
+            exposure_label=exposure_label,
+            can_claim_generalization=can_claim_gen,
+            verdict=verdict,
+            min_power_n=req_n,
+            exposed_items=exposed_items,
+            effective_selection_k=effective_k,
+            exposure_allows_generalization=exposure_allows_gen,
+            claimability_reason=claimability_reason,
+        )
+        object.__setattr__(summary, "_panel_name", panel_name_meta)
+        object.__setattr__(summary, "_panel_items_digest", panel_digest_meta)
+        return summary
+    finally:
+        _ALLOW_PANEL_SEAL.reset(reset)
 
 
 # -------------------------------------------- Section 2: Generator-vs-Selector & Best-of-K Bounds
@@ -982,16 +1070,17 @@ def summarize_solvability_and_capture(
         diagnosis = "selector_saturated"
 
     # Imperfect Verifier Bayes Posterior Lift:
-    # P(valid | pass) = (p * alpha) / (p * alpha + (1 - p) * beta), verifier_helps = (fpr < tpr).
+    # P(valid | pass) = (p * alpha) / (p * alpha + (1 - p) * beta),
+    # verifier_helps reflects strictly positive realized posterior lift (v_lift > 0.0).
     v_posterior: float | None = None
     v_lift: float | None = None
     v_helps: bool | None = None
     if v_tpr is not None and v_fpr is not None:
-        v_helps = v_fpr < v_tpr
         p_pass = solv_rate * v_tpr + (1.0 - solv_rate) * v_fpr
         if p_pass > 0.0:
             v_posterior = _canonical_zero(min(1.0, max(0.0, (solv_rate * v_tpr) / p_pass)))
             v_lift = _canonical_zero(v_posterior - solv_rate)
+        v_helps = v_lift is not None and v_lift > 0.0
 
     return SolvabilityCaptureSummary(
         n_items=n,
@@ -1139,16 +1228,39 @@ def _clipped_log_loss(
     confidences: Sequence[float], outcomes: Sequence[float], eps: float
 ) -> tuple[float, float, float]:
     """Compute exact ``eps``-clipped binary log-loss, ``max_loss_cap = ln(1/eps)``,
-    and ``certainty_regret_bound = -ln(1 - eps)``."""
-    hi = 1.0 - eps
+    and ``certainty_regret_bound = -ln(1 - eps)``.
+
+    Evaluates ``q = max(eps, 1 - c)`` and boundary ``log1p(-eps)`` directly while skipping
+    ``0.0 * log(...)`` terms so any ``0 < eps < 0.5`` (including ``1e-17`` where
+    ``1.0 - eps == 1.0`` in float64) stays domain-error free.
+    """
+    log_eps = math.log(eps)
+    log_1m_eps = math.log1p(-eps)
     terms: list[float] = []
     for c, y in zip(confidences, outcomes, strict=True):
-        p = min(hi, max(eps, c))
-        loss = -(y * math.log(p) + (1.0 - y) * math.log1p(-p))
+        one_minus_c = 1.0 - c
+        loss = 0.0
+        if y > 0.0:
+            if c <= eps:
+                log_p = log_eps
+            elif one_minus_c <= eps:
+                log_p = log_1m_eps
+            else:
+                log_p = math.log(c)
+            loss += -y * log_p
+        if y < 1.0:
+            if one_minus_c <= eps:
+                log_q = log_eps
+            elif c <= eps:
+                log_q = log_1m_eps
+            else:
+                q = max(eps, one_minus_c)
+                log_q = math.log1p(-c) if c < 0.5 else math.log(q)
+            loss += -(1.0 - y) * log_q
         terms.append(max(0.0, loss))
     mean_ll = _canonical_zero(math.fsum(terms) / len(terms))
-    max_cap = _canonical_zero(-math.log(eps))
-    cert_regret = _canonical_zero(-math.log1p(-eps))
+    max_cap = _canonical_zero(-log_eps)
+    cert_regret = _canonical_zero(-log_1m_eps)
     return mean_ll, max_cap, cert_regret
 
 
@@ -1453,19 +1565,21 @@ def _binary_nll_grad_hess(
     y: np.ndarray[Any, np.dtype[np.float64]],
     beta: float,
 ) -> tuple[float, float, float]:
-    u = beta * z
-    # Overflow-safe softplus: log(1 + exp(u)) = max(u, 0) + log1p(exp(-|u|))
-    abs_u = np.abs(u)
-    softplus = np.maximum(u, 0.0) + np.log1p(np.exp(-abs_u))
-    nll = float(np.mean(softplus - y * u))
-    # Overflow-safe sigmoid
-    pos = u >= 0.0
-    p = np.empty_like(u)
-    p[pos] = 1.0 / (1.0 + np.exp(-u[pos]))
-    ez = np.exp(u[~pos])
-    p[~pos] = ez / (1.0 + ez)
-    grad = float(np.mean((p - y) * z))
-    hess = float(np.mean(p * (1.0 - p) * (z * z)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        u = beta * z
+        # Overflow-safe softplus: log(1 + exp(u)) = max(u, 0) + log1p(exp(-|u|))
+        abs_u = np.abs(u)
+        softplus = np.maximum(u, 0.0) + np.log1p(np.exp(-abs_u))
+        nll = float(np.mean(softplus - y * u))
+        # Overflow-safe sigmoid
+        pos = u >= 0.0
+        p = np.empty_like(u)
+        p[pos] = 1.0 / (1.0 + np.exp(-u[pos]))
+        ez = np.exp(u[~pos])
+        p[~pos] = ez / (1.0 + ez)
+        grad = float(np.mean((p - y) * z))
+        pq = p * (1.0 - p)
+        hess = float(np.mean(np.where(pq > 0.0, pq * (z * z), 0.0)))
     return nll, grad, hess
 
 
@@ -1474,20 +1588,28 @@ def _multiclass_nll_grad_hess(
     y: np.ndarray[Any, np.dtype[np.intp]],
     beta: float,
 ) -> tuple[float, float, float]:
-    u = beta * z
-    u_max = np.max(u, axis=1, keepdims=True)
-    shifted = u - u_max
-    exp_s = np.exp(shifted)
-    sum_exp = np.sum(exp_s, axis=1, keepdims=True)
-    log_z = u_max[:, 0] + np.log(sum_exp[:, 0])
-    p = exp_s / sum_exp
-    rows = np.arange(z.shape[0])
-    true_z = z[rows, y]
-    nll = float(np.mean(log_z - beta * true_z))
-    ez = np.sum(p * z, axis=1)
-    ez2 = np.sum(p * (z * z), axis=1)
-    grad = float(np.mean(ez - true_z))
-    hess = float(np.mean(np.maximum(0.0, ez2 - ez * ez)))
+    """Shift-invariant, overflow-safe multiclass NLL, gradient, and centered Hessian w.r.t.
+    ``beta = 1 / T > 0``."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        zc = z - np.max(z, axis=1, keepdims=True)
+        u = beta * zc  # every entry <= 0, row max == 0
+        exp_s = np.exp(u)
+        sum_exp = np.sum(exp_s, axis=1, keepdims=True)
+        log_sum_exp = np.log(sum_exp[:, 0])
+        p = exp_s / sum_exp
+        rows = np.arange(z.shape[0])
+        true_zc = zc[rows, y]
+        nll = float(np.mean(log_sum_exp - beta * true_zc))
+        ez = np.sum(np.where(p > 0.0, p * zc, 0.0), axis=1)
+        grad = float(np.mean(ez - true_zc))
+        # Centered variance Var_p(zc) = sum_c p_c * (zc_c - E_p[zc])^2 (invariant to +1e9 shifts,
+        # free of E[z^2] - E[z]^2 catastrophic cancellation and 0 * inf NaNs)
+        diff = np.where(p > 0.0, zc - ez[:, None], 0.0)
+        row_scale = np.max(np.abs(diff), axis=1, keepdims=True)
+        safe_scale = np.where(row_scale > 0.0, row_scale, 1.0)
+        scaled_diff = diff / safe_scale
+        row_var = np.sum(p * (scaled_diff * scaled_diff), axis=1) * (row_scale[:, 0] ** 2)
+        hess = float(np.mean(row_var))
     return nll, grad, hess
 
 
@@ -1744,21 +1866,29 @@ def fit_temperature_oof(
 
     if multiclass:
         n_classes = int(z.shape[1])
-        p_raw = _softmax_arr(z)
+        z_centered = z - np.max(z, axis=1, keepdims=True)
+        p_raw = _softmax_arr(z_centered)
         p_oof_mc = np.empty((n, n_classes), dtype=np.float64)
+        oof_nll_terms_mc: list[float] = []
         for val_idx in folds:
             train_mask = np.ones(n, dtype=bool)
             train_mask[val_idx] = False
             train_idx = all_idx[train_mask]
             t_k = _fit_temperature_1d(z[train_idx], y_arr[train_idx], multiclass=True)
             fold_temps.append(t_k)
-            p_oof_mc[val_idx] = _softmax_arr(z[val_idx] / t_k)
+            p_oof_mc[val_idx] = _softmax_arr(z_centered[val_idx] / t_k)
+            val_nll, _, _ = _multiclass_nll_grad_hess(z[val_idx], y_arr[val_idx], 1.0 / t_k)
+            oof_nll_terms_mc.append(val_nll * float(val_idx.size))
         full_temp = _fit_temperature_1d(z, y_arr, multiclass=True)
 
         rows = np.arange(n)
         nll_before, _, _ = _multiclass_nll_grad_hess(z, y_arr, 1.0)
-        p_oof_true = np.clip(p_oof_mc[rows, y_arr], 1e-15, 1.0)
-        nll_after_oof = float(-np.mean(np.log(p_oof_true)))
+        nll_after_oof = float(math.fsum(oof_nll_terms_mc) / n)
+        if not (math.isfinite(nll_before) and math.isfinite(nll_after_oof)):
+            raise EvalError(
+                "multiclass temperature scaling NLL overflowed float64 for extreme logits",
+                code=code,
+            )
 
         one_hot = np.zeros((n, n_classes), dtype=np.float64)
         one_hot[rows, y_arr] = 1.0
@@ -1778,7 +1908,7 @@ def fit_temperature_oof(
         ece_before = _exact_ece(raw_conf, raw_acc, bins)
         ece_after_oof = _exact_ece(oof_conf, oof_acc, bins)
 
-        scaled_full = z / full_temp
+        scaled_full = z_centered / full_temp
         rank_ok = (
             full_temp > 0.0
             and all(t > 0.0 for t in fold_temps)
@@ -1805,6 +1935,11 @@ def fit_temperature_oof(
 
         nll_before, _, _ = _binary_nll_grad_hess(z, y_arr, 1.0)
         nll_after_oof = float(math.fsum(oof_nll_terms) / n)
+        if not (math.isfinite(nll_before) and math.isfinite(nll_after_oof)):
+            raise EvalError(
+                "binary temperature scaling NLL overflowed float64 for extreme logits",
+                code=code,
+            )
 
         raw_list = [float(v) for v in p_raw]
         oof_list = [float(v) for v in p_oof_bin]
@@ -1909,22 +2044,29 @@ def blend_cv_and_public(
     w_cv = _canonical_zero(float(n_cv) / total_n)
     w_pub = _canonical_zero(float(n_pub) / total_n)
     blended = _canonical_zero(w_cv * c_mean + w_pub * p_mean)
-    var_blend = _canonical_zero((s * s) / total_n)
     se_blend = _canonical_zero(s / math.sqrt(total_n))
+    var_blend = _canonical_zero(se_blend * se_blend)
     gap = _canonical_zero(abs(c_mean - p_mean))
 
     if n_priv is not None:
-        shake_var = _canonical_zero((s * s) * (1.0 / float(n_pub) + 1.0 / float(n_priv)))
+        s_pub = s / math.sqrt(float(n_pub))
+        s_priv = s / math.sqrt(float(n_priv))
+        shake_std = _canonical_zero(math.hypot(s_pub, s_priv))
+        shake_var = _canonical_zero(shake_std * shake_std)
         denom_pp = float(n_pub) + float(n_priv)
         if not math.isfinite(denom_pp):
             raise EvalError("pub_n + priv_n overflows float64", code="eval.invalid")
-        shake_harm: float | None = _canonical_zero((4.0 * s * s) / denom_pp)
+        harm_root = 2.0 * (s / math.sqrt(denom_pp))
+        shake_harm: float | None = _canonical_zero(harm_root * harm_root)
     else:
-        shake_var = _canonical_zero((s * s) / float(n_pub))
+        shake_std = _canonical_zero(s / math.sqrt(float(n_pub)))
+        shake_var = _canonical_zero(shake_std * shake_std)
         shake_harm = None
-    shake_std = _canonical_zero(math.sqrt(shake_var))
 
-    if not all(math.isfinite(v) for v in (blended, var_blend, se_blend, gap, shake_var, shake_std)):
+    finite_vals = [blended, var_blend, se_blend, gap, shake_var, shake_std]
+    if shake_harm is not None:
+        finite_vals.append(shake_harm)
+    if not all(math.isfinite(v) for v in finite_vals):
         raise EvalError("blend_cv_and_public overflowed float64", code="eval.invalid")
 
     return CVPublicBlendResult(

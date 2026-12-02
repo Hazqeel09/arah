@@ -1216,7 +1216,19 @@ class BradleyTerryResult:
                 f"delta_logit must be > 0, got {d!r}",
                 code="eval.compare_invalid",
             )
-        return _canonical_zero((8.0 * math.log(1.0 / (2.0 * self.alpha))) / (d * d))
+        d_sq = d * d
+        if d_sq == 0.0:
+            raise ComparisonError(
+                f"delta_logit={d!r} is too small (delta_logit^2 underflowed to 0.0)",
+                code="eval.compare_invalid",
+            )
+        n_min = (8.0 * math.log(1.0 / (2.0 * self.alpha))) / d_sq
+        if not math.isfinite(n_min):
+            raise ComparisonError(
+                f"matchup_power_floor overflowed float64 for delta_logit={d!r}",
+                code="eval.compare_invalid",
+            )
+        return _canonical_zero(n_min)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1349,6 +1361,18 @@ def _parse_pair_wins(
     return players, win_mat
 
 
+def _helmert_basis(k: int) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Return deterministic orthonormal ``k x (k - 1)`` Helmert basis for the sum-zero
+    subspace ``1^perp = {v in R^k : sum(v) == 0}``."""
+    q = np.zeros((k, k - 1), dtype=np.float64)
+    for j in range(k - 1):
+        m = j + 1
+        scale = 1.0 / math.sqrt(float(m * (m + 1)))
+        q[:m, j] = scale
+        q[m, j] = -float(m) * scale
+    return q
+
+
 def fit_bradley_terry(
     pair_wins: (
         Mapping[tuple[str, str], int | float]
@@ -1410,6 +1434,7 @@ def fit_bradley_terry(
         np.fill_diagonal(hess, np.sum(pq, axis=1) + reg)
         return obj, grad, hess
 
+    q_basis = _helmert_basis(k)
     theta = np.zeros(k, dtype=np.float64)
     converged = False
     n_iter = 0
@@ -1423,12 +1448,22 @@ def fit_bradley_terry(
         if grad_norm <= 1e-11:
             converged = True
             break
+        # Solve damped Newton step directly in the sum-zero gauge subspace 1^perp so tiny l2
+        # never triggers nullspace singularity or injects shift-gauge noise.
+        h_sub = q_basis.T @ hess @ q_basis
+        h_sub = 0.5 * (h_sub + h_sub.T)
+        g_sub = q_basis.T @ grad
         try:
-            step = np.linalg.solve(hess, -grad)
+            delta_sub = np.linalg.solve(h_sub, -g_sub)
         except np.linalg.LinAlgError:
-            step = -grad / (np.diag(hess) + 1e-12)
-        # Backtracking Armijo line search (guaranteed descent since hess is SPD)
+            delta_sub = np.linalg.pinv(h_sub) @ (-g_sub)
+        step = q_basis @ delta_sub
         slope = float(np.dot(grad, step))
+        if not math.isfinite(slope) or slope >= 0.0:
+            raw_step = -grad / (np.diag(hess) + 1e-12)
+            step = q_basis @ (q_basis.T @ raw_step)
+            slope = float(np.dot(grad, step))
+        # Backtracking Armijo line search (guaranteed descent since H_sub is SPD)
         t_step = 1.0
         while t_step > 1e-12:
             cand = theta + t_step * step
@@ -1450,8 +1485,21 @@ def fit_bradley_terry(
     unreg_nll = max(0.0, obj_final - 0.5 * reg * float(np.dot(theta, theta)))
     mean_nll = _canonical_zero(unreg_nll / total_matches)
 
-    # Fisher covariance envelope: Sigma = H^{-1}
-    cov = np.linalg.inv(hess_final)
+    # Fisher covariance projected onto sum-zero gauge subspace 1^perp:
+    # H_perp = Q^T H Q, Sigma_perp = Q H_perp^{-1} Q^T (removes 1/(k*l2) gauge-mode inflation).
+    h_perp = q_basis.T @ hess_final @ q_basis
+    h_perp = 0.5 * (h_perp + h_perp.T)
+    try:
+        cond = float(np.linalg.cond(h_perp))
+        if math.isfinite(cond) and cond < 1e12:
+            cov_perp = np.linalg.inv(h_perp)
+        else:
+            cov_perp = np.linalg.pinv(h_perp)
+    except np.linalg.LinAlgError:
+        cov_perp = np.linalg.pinv(h_perp)
+    if not bool(np.all(np.isfinite(cov_perp))):
+        cov_perp = np.linalg.pinv(h_perp)
+    cov = q_basis @ cov_perp @ q_basis.T
     variances = np.maximum(0.0, np.diag(cov))
     z_crit = statistics.NormalDist().inv_cdf(1.0 - a / 2.0)
 
@@ -1467,12 +1515,18 @@ def fit_bradley_terry(
         elo_i = _canonical_zero(1500.0 + _ELO_SCALE * r_i)
         elo_se_i = _canonical_zero(_ELO_SCALE * se_i)
         half_w = z_crit * elo_se_i
+        elo_var_i = elo_se_i * elo_se_i
+        if not all(math.isfinite(v) for v in (r_i, se_i, elo_i, elo_se_i, half_w, elo_var_i)):
+            raise ComparisonError(
+                f"Bradley-Terry Fisher variance overflowed float64 for player {name!r}",
+                code="eval.compare_invalid",
+            )
         ratings_map[name] = r_i
         rating_se_map[name] = se_i
         elo_map[name] = elo_i
         elo_se_map[name] = elo_se_i
         elo_ci_map[name] = (_canonical_zero(elo_i - half_w), _canonical_zero(elo_i + half_w))
-        elo_vars.append(elo_se_i * elo_se_i)
+        elo_vars.append(elo_var_i)
 
     max_elo_var = _canonical_zero(max(elo_vars))
     ranking = tuple(sorted(players, key=lambda name: (-ratings_map[name], name)))
@@ -1486,12 +1540,16 @@ def fit_bradley_terry(
             if n_mat[i, j] <= 0.0:
                 continue
             p_ij = win_mat[i, j] / n_mat[i, j]
+            if p_ij <= 0.5:
+                continue
             for m in range(i + 1, k):
                 if m == j or n_mat[j, m] <= 0.0 or n_mat[m, i] <= 0.0:
                     continue
                 p_jm = win_mat[j, m] / n_mat[j, m]
+                if p_jm <= 0.5:
+                    continue
                 p_mi = win_mat[m, i] / n_mat[m, i]
-                if p_ij > 0.5 and p_jm > 0.5 and p_mi > 0.5:
+                if p_mi > 0.5:
                     cycles.append((players[i], players[j], players[m]))
                     margin = min(p_ij - 0.5, p_jm - 0.5, p_mi - 0.5)
                     if margin > max_cycle_margin:
@@ -1562,6 +1620,7 @@ class PayoffMatrixComparison:
     nondominated_coverage: float
     column_best_coverage: Mapping[str, float]
     best_mean_is_nondominated: bool
+    higher_is_better: bool = True
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1577,6 +1636,7 @@ class PayoffMatrixComparison:
             "dominated_by": {k: list(v) for k, v in self.dominated_by.items()},
             "dominated_candidates": list(self.dominated_candidates),
             "has_single_opponent_regression": dict(self.has_single_opponent_regression),
+            "higher_is_better": self.higher_is_better,
             "maximin_candidate": self.maximin_candidate,
             "minimax_regret_candidate": self.minimax_regret_candidate,
             "minimax_regret_value": self.minimax_regret_value,
@@ -1594,10 +1654,17 @@ def compare_payoff_matrix(
     *,
     opponent_names: Sequence[str] | None = None,
     baseline_candidate: str | None = None,
+    higher_is_better: bool = True,
 ) -> PayoffMatrixComparison:
     """Compare candidates over a rectangular ``candidate x opponent/game/seed`` payoff matrix
-    (higher payoff is better), reporting mean, worst-case / maximin row, minimax-regret row,
-    single-opponent regressions vs baseline, and Pareto non-dominated coverage."""
+    (higher or lower is better per ``higher_is_better``), reporting mean, worst-case / maximin
+    row, minimax-regret row, single-opponent regressions vs baseline, and Pareto non-dominated
+    coverage."""
+    if not isinstance(higher_is_better, bool):
+        raise ComparisonError(
+            f"higher_is_better must be a bool, got {type(higher_is_better).__name__}",
+            code="eval.compare_invalid",
+        )
     if not isinstance(payoffs_by_candidate, Mapping) or len(payoffs_by_candidate) < 2:
         raise ComparisonError(
             "payoffs_by_candidate must be a mapping with at least 2 candidates",
@@ -1672,7 +1739,10 @@ def compare_payoff_matrix(
             )
 
     cand_tuple = tuple(candidates)
-    col_best = [max(rows[c][j] for c in cand_tuple) for j in range(m_cols)]
+    if higher_is_better:
+        col_best = [max(rows[c][j] for c in cand_tuple) for j in range(m_cols)]
+    else:
+        col_best = [min(rows[c][j] for c in cand_tuple) for j in range(m_cols)]
 
     means: dict[str, float] = {}
     worst_case: dict[str, float] = {}
@@ -1686,35 +1756,75 @@ def compare_payoff_matrix(
     for c in cand_tuple:
         r = rows[c]
         means[c] = _exact_mean(r)
-        min_idx = min(range(m_cols), key=lambda j: r[j])
-        worst_case[c] = r[min_idx]
-        worst_opp[c] = opp_tuple[min_idx]
-        regrets_c = [_canonical_zero(max(0.0, col_best[j] - r[j])) for j in range(m_cols)]
+        if higher_is_better:
+            worst_idx = min(range(m_cols), key=lambda j: r[j])
+            regrets_c: list[float] = []
+            for j in range(m_cols):
+                diff_j = col_best[j] - r[j]
+                if not math.isfinite(diff_j):
+                    raise ComparisonError(
+                        f"regret overflowed float64 for candidate {c!r} "
+                        f"at opponent {opp_tuple[j]!r}",
+                        code="eval.compare_invalid",
+                    )
+                regrets_c.append(_canonical_zero(max(0.0, diff_j)))
+            n_best = sum(1 for j in range(m_cols) if r[j] >= col_best[j])
+            reg_opps = tuple(opp_tuple[j] for j in range(m_cols) if r[j] < base_row[j])
+        else:
+            worst_idx = max(range(m_cols), key=lambda j: r[j])
+            regrets_c = []
+            for j in range(m_cols):
+                diff_j = r[j] - col_best[j]
+                if not math.isfinite(diff_j):
+                    raise ComparisonError(
+                        f"regret overflowed float64 for candidate {c!r} "
+                        f"at opponent {opp_tuple[j]!r}",
+                        code="eval.compare_invalid",
+                    )
+                regrets_c.append(_canonical_zero(max(0.0, diff_j)))
+            n_best = sum(1 for j in range(m_cols) if r[j] <= col_best[j])
+            reg_opps = tuple(opp_tuple[j] for j in range(m_cols) if r[j] > base_row[j])
+
+        worst_case[c] = r[worst_idx]
+        worst_opp[c] = opp_tuple[worst_idx]
         max_regret[c] = max(regrets_c)
-        n_best = sum(1 for j in range(m_cols) if r[j] >= col_best[j])
         col_cov[c] = _canonical_zero(n_best / m_cols)
-        reg_opps = tuple(opp_tuple[j] for j in range(m_cols) if r[j] < base_row[j])
         regs[c] = reg_opps
         has_reg[c] = bool(reg_opps)
 
-    best_mean_c = max(cand_tuple, key=lambda c: (means[c], -candidates.index(c)))
-    maximin_c = max(cand_tuple, key=lambda c: (worst_case[c], means[c], -candidates.index(c)))
-    minimax_c = min(cand_tuple, key=lambda c: (max_regret[c], -means[c], candidates.index(c)))
+    if higher_is_better:
+        best_mean_c = max(cand_tuple, key=lambda c: (means[c], -candidates.index(c)))
+        maximin_c = max(cand_tuple, key=lambda c: (worst_case[c], means[c], -candidates.index(c)))
+        minimax_c = min(cand_tuple, key=lambda c: (max_regret[c], -means[c], candidates.index(c)))
+    else:
+        best_mean_c = min(cand_tuple, key=lambda c: (means[c], candidates.index(c)))
+        maximin_c = min(cand_tuple, key=lambda c: (worst_case[c], means[c], candidates.index(c)))
+        minimax_c = min(cand_tuple, key=lambda c: (max_regret[c], means[c], candidates.index(c)))
     minimax_val = max_regret[minimax_c]
 
-    # Pareto dominance: a dominates b iff a_j >= b_j for all j and a_j > b_j for some j
+    # Pareto dominance: a dominates b iff a is at least as good on every column and strictly
+    # better on at least one column.
     dom_by: dict[str, tuple[str, ...]] = {}
     frontier: list[str] = []
     dominated: list[str] = []
     for c in cand_tuple:
         rc = rows[c]
-        dominators = [
-            other
-            for other in cand_tuple
-            if other != c
-            and all(rows[other][j] >= rc[j] for j in range(m_cols))
-            and any(rows[other][j] > rc[j] for j in range(m_cols))
-        ]
+        if higher_is_better:
+            dominators = [
+                other
+                for other in cand_tuple
+                if other != c
+                and all(rows[other][j] >= rc[j] for j in range(m_cols))
+                and any(rows[other][j] > rc[j] for j in range(m_cols))
+            ]
+        else:
+            dominators = [
+                other
+                for other in cand_tuple
+                if other != c
+                and all(rows[other][j] <= rc[j] for j in range(m_cols))
+                and any(rows[other][j] < rc[j] for j in range(m_cols))
+            ]
         if dominators:
             dominated.append(c)
             dom_by[c] = tuple(dominators)
@@ -1745,4 +1855,5 @@ def compare_payoff_matrix(
         nondominated_coverage=nondom_cov,
         column_best_coverage=MappingProxyType(col_cov),
         best_mean_is_nondominated=(best_mean_c in frontier_tuple),
+        higher_is_better=higher_is_better,
     )

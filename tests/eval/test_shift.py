@@ -459,6 +459,18 @@ def test_goodhart_chi2_bound_and_catastrophic_kl_risk() -> None:
     with pytest.raises(ShiftError):
         consensus_echo_chamber_floor(0.4, 1.0, n_models=True)  # type: ignore[arg-type]
 
+    # L5: consensus_echo_chamber_floor avoids premature (s * s) overflow and rejects non-finite
+    val_scaled = consensus_echo_chamber_floor(0.0, 1e200, n_models=10**100)
+    assert math.isfinite(val_scaled)
+    assert val_scaled == pytest.approx(1e300, rel=1e-12)
+    assert consensus_echo_chamber_floor(0.0, 1e200) == 0.0
+    with pytest.raises(ShiftError) as ei_ov:
+        consensus_echo_chamber_floor(1.0, 1e200, n_models=1)
+    assert ei_ov.value.code == "eval.shift_invalid"
+    with pytest.raises(ShiftError) as ei_ov2:
+        consensus_echo_chamber_floor(0.5, 1e200)
+    assert ei_ov2.value.code == "eval.shift_invalid"
+
 
 def test_surrogate_paradox_check_exact_boundary() -> None:
     # Exact boundary: 0.6^2 + 0.8^2 == 1.0 -> sign NOT guaranteed, lower == 0.0

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import json
+import pickle
 from pathlib import Path
 
 import pytest
@@ -759,7 +762,18 @@ def test_ledger_record_exposure_receipt_verification_and_sealing(tmp_path: Path)
     ev_anchor = ev_seed.save(eval_path)
     ev_loaded = ExposureLedger.load(eval_path, digest=ev_anchor)
 
-    # Fresh-to-author verified by loaded ExposureLedger; held-out is NOT substantiated by eval-only
+    # Fresh-to-author verified by loaded ExposureLedger WITH explicit exposure_panel;
+    # held-out is NOT substantiated by eval-only, and unbound ledger (exposure_panel=None) is False!
+    rec_fresh_led_unbound = LedgerRecord.from_verified_claim(
+        "f_led_unbound",
+        _verified_checked_claim(),
+        artifact_digest=ART_DIG,
+        values={"score": 0.9},
+        exposure_label="fresh-to-author",
+        exposure_receipt=ev_loaded,
+    )
+    assert rec_fresh_led_unbound.exposure_verified is False
+
     rec_fresh_led = LedgerRecord.from_verified_claim(
         "f_led",
         _verified_checked_claim(),
@@ -767,6 +781,7 @@ def test_ledger_record_exposure_receipt_verification_and_sealing(tmp_path: Path)
         values={"score": 0.9},
         exposure_label="fresh-to-author",
         exposure_receipt=ev_loaded,
+        exposure_panel=eval_ref,
     )
     assert rec_fresh_led.exposure_verified is True
 
@@ -777,6 +792,7 @@ def test_ledger_record_exposure_receipt_verification_and_sealing(tmp_path: Path)
         values={"score": 0.9},
         exposure_label="held-out",
         exposure_receipt=ev_loaded,
+        exposure_panel=eval_ref,
     )
     assert rec_ho_insufficient.exposure_verified is False
 
@@ -837,46 +853,292 @@ def test_ledger_record_exposure_receipt_verification_and_sealing(tmp_path: Path)
         )
     assert exc_bad_rcpt.value.code == "claim.invalid"
 
+    # H3: Forged / unsealed / mismatched receipts can NEVER stamp exposure_verified=True!
+    from arah.eval.panels import PanelSummary
+    from arah.eval.tiers import HoldoutDecision, HoldoutReceipt, certification_power
+    from arah.meter import RoleLabel
+
+    forged_decision = HoldoutDecision(
+        passed=True,
+        verdict="pass",
+        threshold=0.8,
+        n_items=10,
+        power=certification_power(10),
+        exposure_label="held-out",
+        holdout_digest=ho_ref.items_digest,
+        config_digest=CFG_1,
+        receipt_digest="d" * 64,
+        artifact_digest=ac.artifact_digest,
+    )
+    forged_receipt = HoldoutReceipt(
+        query_index=0,
+        decision=forged_decision,
+        score_digest="e" * 64,
+        ledger_head="f" * 64,
+        role_label="held-out",
+        panel_name="ho_panel",
+        audit_mode=False,
+    )
+    forged_panel = PanelSummary(
+        n_items=40,
+        mean_baseline=0.0,
+        mean_candidate=1.0,
+        mean_delta=1.0,
+        median_delta=1.0,
+        deltas=(1.0,) * 40,
+        item_ids=tuple(eval_items),
+        n_positive=40,
+        n_negative=0,
+        n_zero=0,
+        mean_driven_by=None,
+        top_contributor_share=0.025,
+        loo_sign_stable=True,
+        loo_min_mean=1.0,
+        loo_max_mean=1.0,
+        floor=None,
+        floor_violations=(),
+        deflated_mean_delta_dist_free=None,
+        deflated_mean_delta_subgaussian=None,
+        exposure_label="held-out",
+        can_claim_generalization=True,
+        verdict="improved",
+        min_power_n=10,
+        exposed_items=0,
+        effective_selection_k=1,
+        exposure_allows_generalization=True,
+        claimability_reason="claimable",
+    )
+    forged_role_label = RoleLabel(
+        panel="ho_panel",
+        label="held-out",
+        role="holdout",
+        ledger_digest="0" * 64,
+        queries_total=0,
+        exposed_items=0,
+        provenance="loaded",
+        anchored=True,
+        anchor="0" * 64,
+    )
+    # Cloned/pickled/replaced copies of REAL sealed decision/receipt/panel also lose seal
+    for lbl, bad_rcpt in (
+        ("forged_decision", forged_decision),
+        ("forged_receipt", forged_receipt),
+        ("forged_panel", forged_panel),
+        ("forged_role_label", forged_role_label),
+        ("pickled_decision", pickle.loads(pickle.dumps(decision))),
+        ("deepcopied_decision", copy.deepcopy(decision)),
+        ("replaced_decision", dataclasses.replace(decision, threshold=0.80)),
+        ("pickled_panel", pickle.loads(pickle.dumps(panel_sum))),
+    ):
+        rec_f = LedgerRecord.from_artifact_claim(
+            f"f_{lbl}",
+            ac,
+            exposure_label="held-out" if "panel" not in lbl else "fresh-to-author",
+            exposure_receipt=bad_rcpt,
+        )
+        assert rec_f.exposure_verified is False, f"accepted unsealed receipt: {lbl}"
+
+    # H3 cryptographic claim binding: mismatched config_digest, mismatched artifact_digest,
+    # or failed HoldoutDecision must NOT stamp exposure_verified=True!
+    mismatch_path = tmp_path / "mismatch.jsonl"
+    m_seed = ExposureLedger()
+    m_seed.register(ho_ref, ho_items)
+    m_anchor = m_seed.save(mismatch_path)
+    m_guard = HoldoutGuard(
+        holdout_ref=ho_ref,
+        item_ids=ho_items,
+        threshold=0.80,
+        ledger=ExposureLedger.load(mismatch_path, digest=m_anchor),
+        donor_exposure=DonorExposure(
+            exposed="claimed-none",
+            training_cutoff="2025-12-31",
+            evidence="post-cutoff benchmark release",
+        ),
+        earliest_item_date="2026-03-01",
+    )
+    dec_wrong_cfg = m_guard.evaluate(0.91, config_digest="9" * 64)
+    assert (
+        LedgerRecord.from_artifact_claim(
+            "cfg_mis", ac, exposure_label="held-out", exposure_receipt=dec_wrong_cfg
+        ).exposure_verified
+        is False
+    )
+
+    art_path = tmp_path / "art_bind.jsonl"
+    a_seed = ExposureLedger()
+    a_seed.register(ho_ref, ho_items)
+    a_anchor = a_seed.save(art_path)
+    a_guard = HoldoutGuard(
+        holdout_ref=ho_ref,
+        item_ids=ho_items,
+        threshold=0.80,
+        ledger=ExposureLedger.load(art_path, digest=a_anchor),
+        donor_exposure=DonorExposure(
+            exposed="claimed-none",
+            training_cutoff="2025-12-31",
+            evidence="post-cutoff benchmark release",
+        ),
+        earliest_item_date="2026-03-01",
+    )
+    dec_wrong_art = a_guard.evaluate(0.91, config_digest=CFG_1, artifact_digest="9" * 64)
+    assert (
+        LedgerRecord.from_artifact_claim(
+            "art_mis", ac, exposure_label="held-out", exposure_receipt=dec_wrong_art
+        ).exposure_verified
+        is False
+    )
+
+    fail_path = tmp_path / "fail_bind.jsonl"
+    f_seed = ExposureLedger()
+    f_seed.register(ho_ref, ho_items)
+    f_anchor = f_seed.save(fail_path)
+    f_guard = HoldoutGuard(
+        holdout_ref=ho_ref,
+        item_ids=ho_items,
+        threshold=0.80,
+        ledger=ExposureLedger.load(fail_path, digest=f_anchor),
+        donor_exposure=DonorExposure(
+            exposed="claimed-none",
+            training_cutoff="2025-12-31",
+            evidence="post-cutoff benchmark release",
+        ),
+        earliest_item_date="2026-03-01",
+    )
+    dec_failed = f_guard.evaluate(0.40, config_digest=CFG_1, artifact_digest=ac.artifact_digest)
+    assert dec_failed.passed is False
+    assert (
+        LedgerRecord.from_artifact_claim(
+            "fail_ho", ac, exposure_label="held-out", exposure_receipt=dec_failed
+        ).exposure_verified
+        is False
+    )
+
+    # Tainted ledger with an unrelated unexposed dummy panel cannot verify tainted panel!
+    taint_path = tmp_path / "tainted_dummy.jsonl"
+    dummy_items = [item_digest(f"dum-{i}".encode()) for i in range(4)]
+    dummy_ref = DatasetRef.of("dummy_ho", "holdout", dummy_items)
+    t_seed = ExposureLedger()
+    t_seed.register(eval_ref, eval_items)
+    t_seed.register(dummy_ref, dummy_items)
+    t_seed.query(eval_ref, "peek", len(eval_items), kind="selection", unseal="test")
+    t_seed.save(taint_path)
+    t_loaded = ExposureLedger.load(taint_path)
+    assert (
+        LedgerRecord.from_verified_claim(
+            "t_unbound",
+            _verified_checked_claim(),
+            artifact_digest=ART_DIG,
+            values={"score": 0.9},
+            exposure_label="fresh-to-author",
+            exposure_receipt=t_loaded,
+        ).exposure_verified
+        is False
+    )
+    assert (
+        LedgerRecord.from_verified_claim(
+            "t_bound_tainted",
+            _verified_checked_claim(),
+            artifact_digest=ART_DIG,
+            values={"score": 0.9},
+            exposure_label="fresh-to-author",
+            exposure_receipt=t_loaded,
+            exposure_panel=eval_ref,
+        ).exposure_verified
+        is False
+    )
+    json.dumps(rec_verified.to_json(), allow_nan=False)
+
 
 def test_report_guard_unlinked_number_exemptions_and_strict_enforcement() -> None:
     rec = _checked_record("r1", {"score": 0.925, "delta": 0.04})
-    guard = ReportGuard([rec])
+    guard_default = ReportGuard([rec])
 
-    # (a) Inline code spans, (b) {{literal:...}} escapes, and (c) version/arm/model/stage/wave IDs
+    # H2-1: Default allow_literal_escapes=False REJECTS {{literal:...}} escapes!
+    with pytest.raises(ClaimError) as exc_lit_off:
+        guard_default.render("At {{literal:alpha=0.05}}, score is {{record:r1.score}}.")
+    assert exc_lit_off.value.code == "claim.report_unlinked"
+
+    # Without {{literal:...}}, strict semver, doc refs, integer IDs & safe inline code work
+    rendered_def = guard_default.render(
+        "In v1.0, v0.1.0, Section 2.1, Table 3.2, Fig. 4.1 (Model-2, Arm 6, Stage 1, Wave 3, "
+        "Task 4), using `lr=1e-4`, ``eps=0.01``, `--alpha=0.05`, `src/arah/claim/report.py`, "
+        "score is {{record:r1.score}} (delta {{record:r1.delta}})."
+    )
+    assert "0.925" in rendered_def.text
+    assert rendered_def.literal_escapes == ()
+    json.dumps(rendered_def.to_json(), allow_nan=False)
+
+    # Opt-in allow_literal_escapes=True permits audited hyperparameter tokens and records them!
+    guard = ReportGuard([rec], allow_literal_escapes=True)
     rendered = guard.render(
         "In v1.0 and v1.1 (Model-2, Arm 6, Stage 1, Wave 3), using `lr=1e-4` and "
         "``eps=0.01`` at {{literal:alpha=0.05}}, score is {{record:r1.score}} "
         "(delta {{record:r1.delta}}).",
         declared_claims=[
-            "Model-2 in Wave 3 (v1.1) achieved {{record:r1.score}} at {{literal:alpha=0.05}}."
+            "Model-2 in Wave 3 (v1.1) achieved {{record:r1.score}} at {{literal:seed=42}}."
         ],
     )
     assert "0.925" in rendered.text
     assert "alpha=0.05" in rendered.text
     assert "{{literal:" not in rendered.text
-    assert "`lr=1e-4`" in rendered.text
-    assert "v1.0" in rendered.text
-    assert "Model-2" in rendered.text
-    assert "Arm 6" in rendered.text
-    assert "Stage 1" in rendered.text
-    assert "Wave 3" in rendered.text
+    assert rendered.literal_escapes == ("alpha=0.05", "seed=42")
+    assert rendered.to_json()["literal_escapes"] == ["alpha=0.05", "seed=42"]
+    json.dumps(rendered.to_json(), allow_nan=False)
 
-    # Overstatement words CANNOT hide inside {{literal:...}}
+    # Overstatement words CANNOT hide inside {{literal:...}} even with allow_literal_escapes=True
     with pytest.raises(ClaimError) as exc_hide:
         guard.render("Score on {{literal:held-out}} split: {{record:r1.score}}")
     assert exc_hide.value.code == "claim.report_overstated"
 
-    # Unlinked metrics next to exempted identifiers MUST STILL be caught!
+    # H2-1: Disallowed content inside {{literal:...}} rejected even with allow_literal_escapes=True
+    for bad_lit in (
+        "{{literal:99.4%}} score: {{record:r1.score}}",
+        "{{literal:99.4% accuracy}} score: {{record:r1.score}}",
+        "{{literal:accuracy=0.994}} score: {{record:r1.score}}",
+        "{{literal:auroc=0.998}} score: {{record:r1.score}}",
+        "{{literal:f1=0.95}} score: {{record:r1.score}}",
+        "{{literal:loss=0.12}} score: {{record:r1.score}}",
+        "{{literal:rmse=0.04}} score: {{record:r1.score}}",
+        "{{literal:12.5x}} score: {{record:r1.score}}",
+        "{{literal:4.2ms}} score: {{record:r1.score}}",
+        "{{literal:16gb}} score: {{record:r1.score}}",
+        "{{literal:0.998}} score: {{record:r1.score}}",
+        "{{literal:foo=12.5x}} score: {{record:r1.score}}",
+        "{{literal:v0.994}} score: {{record:r1.score}}",
+        "{{literal:multi word prose}} score: {{record:r1.score}}",
+    ):
+        with pytest.raises(ClaimError) as exc_bl:
+            guard.render(bad_lit)
+        assert exc_bl.value.code == "claim.report_unlinked", (
+            f"Failed to reject literal: {bad_lit!r}"
+        )
+
+    # H2-2, H2-3, H2-4: Inline code smuggling, decimal Model/Task/v0.994, & v99.4%/v1.0% caught!
     for leaky in (
         "Model-2 achieved 94.2% on probes.",
         "Arm 6: 0.95 without binding.",
         "Stage 1% regression observed.",
         "Model 0.95 without binding.",
+        "Model 99.4 achieved strong gain.",
+        "Task 95.2 outperformed baseline.",
         "Version 1.0% improvement over baseline.",
+        "Version 0.994 improvement over baseline.",
         "v1.0 achieved 95% on benchmark.",
+        "v0.994 achieved improvement.",
+        "v99.4% accuracy on benchmark.",
+        "v1.0% gain over baseline.",
+        "v1.5x speedup over baseline.",
+        "t4.2ms latency observed.",
         "Wave 3 = 95 on benchmark.",
         "Model-2 achieved 1.5x speedup.",
         "{{literal:alpha=0.05}} and unlinked 0.95 here.",
+        "We achieved `99.4% accuracy` on eval.",
+        "We achieved ``99.4% accuracy`` on eval.",
+        "Score was `0.998 AUROC` on benchmark.",
+        "Observed `12.5x speedup` on CPU.",
+        "Reported `accuracy=0.994` without binding.",
+        "Reported `auroc=0.998` without binding.",
+        "Reported `v0.994` without binding.",
     ):
         with pytest.raises(ClaimError) as exc_leak:
             guard.render(leaky)

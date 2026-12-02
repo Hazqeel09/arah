@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -650,3 +651,68 @@ class TestBradleyTerryAndPayoffMatrix:
             compare_payoff_matrix({"a": [1.0, 2.0], "b": [1.0]})
         with pytest.raises(ComparisonError):
             compare_payoff_matrix({"a": [1.0, 2.0], "b": [1.0, 2.0]}, opponent_names=["x"])
+
+    def test_fit_bradley_terry_gauge_projection_tiny_l2_and_power_floor_guards(self) -> None:
+        # H4: sum-zero subspace projection eliminates 1/(k*l2) gauge inflation
+        big = fit_bradley_terry({("A", "B"): 600_000, ("B", "A"): 400_000}, l2=1e-4)
+        assert big.converged is True
+        assert big.elo_se["A"] == pytest.approx(0.1773, rel=1e-2)
+        assert big.elo_se["B"] == pytest.approx(0.1773, rel=1e-2)
+        json.dumps(big.to_json(), allow_nan=False)
+
+        # Tiny l2=1e-20 succeeds cleanly without LinAlgError and matches exact Fisher SE
+        tiny_l2 = fit_bradley_terry({("A", "B"): 600_000, ("B", "A"): 400_000}, l2=1e-20)
+        assert tiny_l2.converged is True
+        assert tiny_l2.elo_se["A"] == pytest.approx(0.1773, rel=1e-2)
+        json.dumps(tiny_l2.to_json(), allow_nan=False)
+
+        # Disconnected components with tiny l2=1e-20 use pinv fallback cleanly (finite JSON)
+        disc = fit_bradley_terry(
+            {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
+            l2=1e-20,
+        )
+        assert all(math.isfinite(v) for v in disc.elo_se.values())
+        json.dumps(disc.to_json(), allow_nan=False)
+
+        # L2: matchup_power_floor rejects underflowing d*d == 0 and overflowing N_min
+        with pytest.raises(ComparisonError) as exc_uf:
+            big.matchup_power_floor(1e-200)
+        assert exc_uf.value.code == "eval.compare_invalid"
+        with pytest.raises(ComparisonError) as exc_of:
+            big.matchup_power_floor(1e-155)
+        assert exc_of.value.code == "eval.compare_invalid"
+
+    def test_compare_payoff_matrix_lower_is_better_and_nonfinite_regret_guard(self) -> None:
+        # L2: lower-is-better loss matrix
+        losses = {
+            "baseline": [0.40, 0.40, 0.40],
+            "specialist": [0.05, 0.10, 0.85],  # mean 0.333, worst 0.85, regresses on opp_2
+            "robust": [0.25, 0.25, 0.30],  # mean 0.267, worst 0.30, max regret 0.20, 0 regressions
+            "dominated": [0.50, 0.50, 0.50],
+        }
+        res = compare_payoff_matrix(
+            losses,
+            opponent_names=["g0", "g1", "hard"],
+            baseline_candidate="baseline",
+            higher_is_better=False,
+        )
+        assert res.higher_is_better is False
+        assert res.best_mean_candidate == "robust"
+        assert res.maximin_candidate == "robust"
+        assert res.minimax_regret_candidate == "robust"
+        assert res.minimax_regret_value == pytest.approx(0.20)
+        assert res.candidate_worst_case["specialist"] == pytest.approx(0.85)
+        assert res.candidate_worst_opponent["specialist"] == "hard"
+        assert res.single_opponent_regressions["specialist"] == ("hard",)
+        assert res.single_opponent_regressions["robust"] == ()
+        assert set(res.pareto_frontier) == {"specialist", "robust"}
+        assert "dominated" in res.dominated_candidates
+        assert "robust" in res.dominated_by["dominated"]
+        json.dumps(res.to_json(), allow_nan=False)
+
+        # Non-finite regret (1e308 - (-1e308) -> inf) raises ComparisonError
+        with pytest.raises(ComparisonError) as exc_reg:
+            compare_payoff_matrix({"a": [1e308, 0.0], "b": [-1e308, 0.0]})
+        assert exc_reg.value.code == "eval.compare_invalid"
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"a": [1.0], "b": [2.0]}, higher_is_better="no")  # type: ignore[arg-type]

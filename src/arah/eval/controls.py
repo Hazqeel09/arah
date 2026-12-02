@@ -55,6 +55,7 @@ DecisionLinkageStatus = Literal[
     "cosmetic_only",
     "regressed",
     "no_change",
+    "actions_changed_unscored",
 ]
 
 _CONTROL_INVALID = "eval.control_invalid"
@@ -683,27 +684,52 @@ def _to_pred_array(raw: Any, expected_n: int, label: str) -> np.ndarray[Any, np.
     return out
 
 
-def _default_regime_metric(
+def _infer_regime_metric_mode(
     y_true: np.ndarray[Any, np.dtype[np.float64]],
-    y_pred: np.ndarray[Any, np.dtype[np.float64]],
-) -> float:
+    base_pred: np.ndarray[Any, np.dtype[np.float64]],
+) -> tuple[bool, bool, float]:
+    """Infer ``(is_discrete, is_binary_1d, binary_threshold)`` ONCE from baseline ``(y, preds)``
+    so every stress regime is scored under the exact same metric semantics."""
     is_discrete = bool(np.all(np.equal(np.floor(y_true), y_true))) and (
         len(np.unique(y_true)) <= max(2, min(20, int(y_true.size) // 2 + 1))
     )
+    if not is_discrete:
+        return False, False, 0.0
+    if base_pred.ndim == 2:
+        return True, False, 0.0
+    unique_y = set(y_true.tolist())
+    if unique_y.issubset({0.0, 1.0}):
+        thresh = 0.5 if bool(np.all((base_pred >= 0.0) & (base_pred <= 1.0))) else 0.0
+        return True, True, thresh
+    return True, False, 0.0
+
+
+def _default_regime_metric(
+    y_true: np.ndarray[Any, np.dtype[np.float64]],
+    y_pred: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    is_discrete: bool,
+    is_binary_1d: bool,
+    binary_threshold: float,
+) -> float:
     if is_discrete:
         if y_pred.ndim == 2:
             pred_cls = np.argmax(y_pred, axis=1).astype(np.float64)
             return _canonical_zero(float(np.mean(pred_cls == y_true)))
-        unique_y = set(y_true.tolist())
-        if unique_y.issubset({0.0, 1.0}):
-            if bool(np.all((y_pred >= 0.0) & (y_pred <= 1.0))):
-                pred_cls = (y_pred >= 0.5).astype(np.float64)
-            else:
-                pred_cls = (y_pred >= 0.0).astype(np.float64)
+        if is_binary_1d:
+            pred_cls = (y_pred >= binary_threshold).astype(np.float64)
             return _canonical_zero(float(np.mean(pred_cls == y_true)))
         return _canonical_zero(float(np.mean(np.rint(y_pred) == y_true)))
     pred_1d = y_pred[:, 0] if y_pred.ndim == 2 else y_pred
-    rmse = float(np.sqrt(np.mean((pred_1d - y_true) ** 2)))
+    diff = pred_1d - y_true
+    max_abs = float(np.max(np.abs(diff)))
+    if not math.isfinite(max_abs):
+        raise EvalError("regime RMSE difference overflowed float64", code=_CONTROL_INVALID)
+    if max_abs == 0.0:
+        return 0.0
+    rmse = float(np.sqrt(np.mean((diff / max_abs) ** 2))) * max_abs
+    if not math.isfinite(rmse):
+        raise EvalError("regime RMSE overflowed float64", code=_CONTROL_INVALID)
     return _canonical_zero(-rmse)
 
 
@@ -827,14 +853,32 @@ def stress_test_regimes(
         raise EvalError(f"X sample count ({n_x}) must equal y length ({n})", code=_CONTROL_INVALID)
     y_arr = np.asarray(y_list, dtype=np.float64)
 
+    base_preds = _to_pred_array(predict_fn(X), n, "predict_fn(X)")
+    mode_discrete, mode_binary_1d, mode_bin_thresh = _infer_regime_metric_mode(y_arr, base_preds)
+
     def _score(
         yt: np.ndarray[Any, np.dtype[np.float64]], yp: np.ndarray[Any, np.dtype[np.float64]]
     ) -> float:
         if metric_fn is not None:
             return _finite_float(metric_fn(yt, yp), "metric_fn result")
-        return _default_regime_metric(yt, yp)
+        return _default_regime_metric(
+            yt,
+            yp,
+            is_discrete=mode_discrete,
+            is_binary_1d=mode_binary_1d,
+            binary_threshold=mode_bin_thresh,
+        )
 
-    base_preds = _to_pred_array(predict_fn(X), n, "predict_fn(X)")
+    def _max_abs_diff(
+        a: np.ndarray[Any, np.dtype[np.float64]],
+        b: np.ndarray[Any, np.dtype[np.float64]],
+        label: str,
+    ) -> float:
+        d = float(np.max(np.abs(a - b)))
+        if not math.isfinite(d):
+            raise EvalError(f"{label} difference overflowed float64", code=_CONTROL_INVALID)
+        return _canonical_zero(d)
+
     base_score = _score(y_arr, base_preds)
 
     # (d) Row-order permutation invariance
@@ -845,9 +889,15 @@ def stress_test_regimes(
     perm_preds = _to_pred_array(
         predict_fn(_index_rows(X, perm.tolist())), n, "predict_fn(X_permuted)"
     )
+    if perm_preds.shape != base_preds.shape:
+        raise EvalError(
+            f"predict_fn(X_permuted) output shape {perm_preds.shape} does not match "
+            f"predict_fn(X) output shape {base_preds.shape}",
+            code=_CONTROL_INVALID,
+        )
     inv_perm = np.argsort(perm)
     unpermuted_preds = perm_preds[inv_perm]
-    order_max_diff = _canonical_zero(float(np.max(np.abs(unpermuted_preds - base_preds))))
+    order_max_diff = _max_abs_diff(unpermuted_preds, base_preds, "permuted prediction")
     order_invariant = order_max_diff <= tol
     permuted_score = _score(y_arr, unpermuted_preds)
 
@@ -869,7 +919,7 @@ def stress_test_regimes(
                 f"singleton stacked shape {singleton_preds.shape} != batch shape {base_preds.shape}"
             )
         singleton_score = _score(y_arr, singleton_preds)
-        singleton_max_diff = _canonical_zero(float(np.max(np.abs(singleton_preds - base_preds))))
+        singleton_max_diff = _max_abs_diff(singleton_preds, base_preds, "singleton prediction")
         singleton_consistent = singleton_max_diff <= tol
     except Exception as exc:
         singleton_supported = False
@@ -889,11 +939,17 @@ def stress_test_regimes(
                 code=_CONTROL_INVALID,
             )
         ind_score = _score(y_arr, ind_preds)
-        trans_gap = _canonical_zero(base_score - ind_score)
-        max_ind_diff = _canonical_zero(float(np.max(np.abs(base_preds - ind_preds))))
+        raw_tgap = base_score - ind_score
+        if not math.isfinite(raw_tgap):
+            raise EvalError("transductive_gap overflowed float64", code=_CONTROL_INVALID)
+        trans_gap = _canonical_zero(raw_tgap)
+        max_ind_diff = _max_abs_diff(base_preds, ind_preds, "inductive prediction")
     elif singleton_supported and singleton_score is not None and singleton_max_diff is not None:
         ind_score = singleton_score
-        trans_gap = _canonical_zero(base_score - singleton_score)
+        raw_tgap = base_score - singleton_score
+        if not math.isfinite(raw_tgap):
+            raise EvalError("transductive_gap overflowed float64", code=_CONTROL_INVALID)
+        trans_gap = _canonical_zero(raw_tgap)
         max_ind_diff = singleton_max_diff
 
     trans_over_reliance = (
@@ -902,23 +958,37 @@ def stress_test_regimes(
         or (inductive_predict_fn is None and not singleton_supported)
     )
 
-    # (b) Class-prior / target-prior skew
+    # (b) Class-prior / target-prior skew (overflow-safe normalized weights for arbitrary sf > 1)
     skew_rng = np.random.default_rng(_derive_seed(s, "regime_skew"))
     unique_vals = np.unique(y_arr)
     if unique_vals.size >= 2 and unique_vals.size <= max(2, min(20, n // 2 + 1)):
         target_cls = float(unique_vals[-1])
-        weights = np.where(y_arr == target_cls, sf, 1.0)
+        is_target = y_arr == target_cls
     else:
         med_y = float(np.median(y_arr))
-        weights = np.where(y_arr >= med_y, sf, 1.0)
-    probs = weights / float(np.sum(weights))
+        is_target = y_arr >= med_y
+    n_t = int(np.sum(is_target))
+    n_o = n - n_t
+    inv_sf = 1.0 / sf
+    denom_w = float(n_t) + float(n_o) * inv_sf
+    probs = np.where(is_target, 1.0 / denom_w, inv_sf / denom_w)
+    probs = probs / float(np.sum(probs))
     skew_idx = skew_rng.choice(n, size=n, replace=True, p=probs).tolist()
     skew_preds = _to_pred_array(predict_fn(_index_rows(X, skew_idx)), n, "predict_fn(X_skewed)")
+    if skew_preds.shape != base_preds.shape:
+        raise EvalError(
+            f"predict_fn(X_skewed) output shape {skew_preds.shape} does not match "
+            f"predict_fn(X) output shape {base_preds.shape}",
+            code=_CONTROL_INVALID,
+        )
     skew_y = y_arr[np.asarray(skew_idx, dtype=np.intp)]
     skewed_score = _score(skew_y, skew_preds)
-    skew_score_drop = _canonical_zero(base_score - skewed_score)
+    raw_skew_drop = base_score - skewed_score
+    if not math.isfinite(raw_skew_drop):
+        raise EvalError("skew_score_drop overflowed float64", code=_CONTROL_INVALID)
+    skew_score_drop = _canonical_zero(raw_skew_drop)
     expected_skew_preds = base_preds[np.asarray(skew_idx, dtype=np.intp)]
-    skew_pred_drift = _canonical_zero(float(np.max(np.abs(skew_preds - expected_skew_preds))))
+    skew_pred_drift = _max_abs_diff(skew_preds, expected_skew_preds, "skewed prediction")
 
     flags: list[str] = []
     if not order_invariant:
@@ -988,7 +1058,7 @@ class DecisionLinkageReport:
     action_divergence_rate: float
     zero_behavioral_change: bool
     cosmetic_loss_improvement: bool
-    fortified_non_inferior: bool
+    fortified_non_inferior: bool | None
     status: DecisionLinkageStatus
     parent_loss: float | None = None
     candidate_loss: float | None = None
@@ -1080,6 +1150,17 @@ def check_decision_linkage(
             code=_CONTROL_INVALID,
         )
 
+    for arr_items, arr_name in ((p_acts, "parent_actions"), (c_acts, "candidate_actions")):
+        for idx, elem in enumerate(arr_items):
+            if (isinstance(elem, float | np.floating) and math.isnan(float(elem))) or (
+                isinstance(elem, complex | np.complexfloating)
+                and (math.isnan(float(elem.real)) or math.isnan(float(elem.imag)))
+            ):
+                raise EvalError(
+                    f"{arr_name}[{idx}] must not contain NaN",
+                    code=_CONTROL_INVALID,
+                )
+
     divergent_indices = [
         i for i, (pa, ca) in enumerate(zip(p_acts, c_acts, strict=True)) if pa != ca
     ]
@@ -1095,9 +1176,15 @@ def check_decision_linkage(
     if parent_loss is not None and candidate_loss is not None:
         p_loss_mean, _ = _scalar_or_mean_sequence(parent_loss, "parent_loss", n)
         c_loss_mean, _ = _scalar_or_mean_sequence(candidate_loss, "candidate_loss", n)
-        loss_delta = _canonical_zero(c_loss_mean - p_loss_mean)
+        raw_ld = c_loss_mean - p_loss_mean
+        if not math.isfinite(raw_ld):
+            raise EvalError(
+                "candidate_loss - parent_loss overflowed float64",
+                code=_CONTROL_INVALID,
+            )
+        loss_delta = _canonical_zero(raw_ld)
         loss_improved = c_loss_mean < p_loss_mean
-        loss_non_inf = c_loss_mean <= p_loss_mean + margin
+        loss_non_inf = loss_delta <= margin
 
     p_score_mean: float | None = None
     c_score_mean: float | None = None
@@ -1108,16 +1195,36 @@ def check_decision_linkage(
     if parent_scores is not None and candidate_scores is not None:
         p_score_mean, p_seq = _scalar_or_mean_sequence(parent_scores, "parent_scores", n)
         c_score_mean, c_seq = _scalar_or_mean_sequence(candidate_scores, "candidate_scores", n)
-        score_delta = _canonical_zero(c_score_mean - p_score_mean)
+        raw_sd = c_score_mean - p_score_mean
+        if not math.isfinite(raw_sd):
+            raise EvalError(
+                "candidate_scores - parent_scores overflowed float64", code=_CONTROL_INVALID
+            )
+        score_delta = _canonical_zero(raw_sd)
         score_improved = c_score_mean > p_score_mean
-        score_non_inf = c_score_mean >= p_score_mean - margin
+        score_non_inf = score_delta >= -margin
         if p_seq is not None and c_seq is not None and divergent_indices:
-            div_score_delta = _exact_mean([c_seq[i] - p_seq[i] for i in divergent_indices])
+            div_diffs: list[float] = []
+            for i in divergent_indices:
+                di = c_seq[i] - p_seq[i]
+                if not math.isfinite(di):
+                    raise EvalError(
+                        f"divergent score difference at index {i} overflowed float64",
+                        code=_CONTROL_INVALID,
+                    )
+                div_diffs.append(di)
+            div_score_delta = _exact_mean(div_diffs)
+            if not math.isfinite(div_score_delta):
+                raise EvalError("divergent_score_delta overflowed float64", code=_CONTROL_INVALID)
 
     cosmetic = zero_beh and bool(loss_improved)
+    fortified: bool | None
     if score_non_inf is False or loss_non_inf is False:
         fortified = False
         status: DecisionLinkageStatus = "regressed"
+    elif score_non_inf is None and loss_non_inf is None:
+        fortified = None
+        status = "no_change" if zero_beh else "actions_changed_unscored"
     else:
         fortified = True
         if zero_beh:

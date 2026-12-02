@@ -60,32 +60,102 @@ _IDENT_UNIT_LOOKAHEAD = (
     r"db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)(?![A-Za-z0-9_])"
     r"|/\d|[eE][+\-\u2212]?\d)"
 )
+_METRIC_WORDS = frozenset(
+    {
+        "acc",
+        "accuracy",
+        "auc",
+        "auprc",
+        "auroc",
+        "brier",
+        "delta",
+        "ece",
+        "elo",
+        "err",
+        "error",
+        "f1",
+        "gain",
+        "improvement",
+        "latency",
+        "lift",
+        "loss",
+        "mae",
+        "mse",
+        "nll",
+        "pass_rate",
+        "perplexity",
+        "ppl",
+        "precision",
+        "r2",
+        "recall",
+        "regression",
+        "regret",
+        "rmse",
+        "score",
+        "scores",
+        "speedup",
+        "throughput",
+        "win_rate",
+    }
+)
+_UNIT_SUFFIX_IN_TOKEN_RE = re.compile(
+    r"\d+(?:\.\d*)?\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|"
+    r"[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_STRICT_SEMVER_RE = re.compile(
+    r"^v(?:[1-9]\d*\.\d+(?:\.\d+)*|0\.\d+\.\d+)(?:(?:a|b|rc|dev|post)\d*)?$",
+    re.IGNORECASE,
+)
+_PURE_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_LITERAL_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
+_LITERAL_BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
+_SAFE_CODE_KEY_RE = re.compile(r"^(?:--?[A-Za-z_]|[A-Za-z_])[A-Za-z0-9_./:-]*$")
+_DECIMAL_IN_TOKEN_RE = re.compile(r"\d+\.\d+")
+
 _BENIGN_IDENTIFIER_RE = re.compile(
     r"(?:"
-    r"\b(?:v|version[\s\-]+)\d+(?:[.\-]\d+)*(?:(?:a|b|rc|dev|post)\d*)?"
+    # Strict semver v<major>.<minor>[.<patch>...] (major >= 1, or v0.<minor>.<patch> — NOT v0.994!)
+    r"\bv(?:[1-9]\d*\.\d+(?:\.\d+)*|0\.\d+\.\d+)(?:(?:a|b|rc|dev|post)\d*)?"
     + _IDENT_UNIT_LOOKAHEAD
     + r"\b"
-    r"|\b(?:model|arm|stage|wave|tier|phase|section|table|figure|fig\.?|step|layer|"
-    r"block|head|epoch|task|split|fold|seed)"
-    r"[\s\-]+(?:0(?![.\d])|[1-9]\d*(?:\.\d+)*)" + _IDENT_UNIT_LOOKAHEAD + r"\b"
+    # version <major>[.<minor>...] or version 0.<minor>.<patch>
+    r"|\bversion[\s\-]+(?:[1-9]\d*(?:\.\d+)*|0\.\d+\.\d+)(?:(?:a|b|rc|dev|post)\d*)?"
+    + _IDENT_UNIT_LOOKAHEAD
+    + r"\b"
+    # Document structure references allow dotted numbers (Section 1.2, Table 2.1, Fig. 3.4)
+    r"|\b(?:section|table|figure|fig\.?)[\s\-]+(?:0(?![.\d])|[1-9]\d*(?:\.\d+)*)"
+    + _IDENT_UNIT_LOOKAHEAD
+    + r"\b"
+    # Experiment/model/task IDs allow INTEGERS ONLY (NOT Model 99.4 or Task 95.2!)
+    r"|\b(?:model|arm|stage|wave|tier|phase|step|layer|block|head|epoch|task|split|fold|seed)"
+    r"[\s\-]+(?:0(?![.\d])|[1-9]\d*(?![.\d]))" + _IDENT_UNIT_LOOKAHEAD + r"\b"
     r")",
     re.IGNORECASE,
 )
 
 # Bare hand-typed metric numbers (floats including leading/trailing dot, percentages,
-# multipliers, scientific notation, fractions, metric-unit numbers, or explicit numeric
-# comparisons/assignments with ASCII or Unicode operators/minus)
+# multipliers, scientific notation, fractions, metric-unit numbers, letter-prefixed percentages/
+# units/decimals like v99.4%, v1.0%, v0.994, or explicit numeric comparisons/assignments)
 _UNLINKED_NUMBER_RE = re.compile(
     r"(?:"
     # floats (standard, leading-dot .942, trailing-dot 95., optional exponent)
     r"(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+\.\d*|\.\d+)(?:[eE][+\-\u2212]?\d+)?(?![A-Za-z0-9_])"
     # percentages: 94.2%, 95%, .5%, 95.%, 95 %, 95\u2009%
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)\s*%"
+    # letter-prefixed percentages: v99.4%, v1.0%, acc95%
+    r"|\b[A-Za-z_][A-Za-z0-9_-]*?(?:\d+(?:\.\d*)?|\.\d+)\s*%"
     # numeric values with common units/multipliers: 0.42s, 3.2GiB, 0.05dB, 12.3pp, 5.2x,
     # 3.5GHz, 42.5TFLOPS, 15μs/µs
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
     r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)"
     r"(?![A-Za-z0-9_])"
+    # letter-prefixed numbers with metric/unit suffixes: v1.5x, t4.2ms, m16gb
+    r"|\b[A-Za-z_][A-Za-z0-9_-]*?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
+    r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)"
+    r"(?![A-Za-z0-9_])"
+    # letter-prefixed decimals not exempted as strict semver: v0.994, acc0.994, p0.05
+    r"|\b[A-Za-z_]+\d+\.\d+(?![A-Za-z0-9_])"
     # scientific notation on integers: 1e-4, 2e-5 (with ASCII or Unicode minus)
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+[eE][+\-\u2212]?\d+(?![A-Za-z0-9_])"
     # fractions: 9/10, 95/100
@@ -95,6 +165,110 @@ _UNLINKED_NUMBER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+def _has_metric_word_segment(token: str) -> bool:
+    parts = [p for p in re.split(r"[._/:-]+", token.strip().lstrip("-").lower()) if p]
+    if any(p in _METRIC_WORDS for p in parts):
+        return True
+    # Catch glued metric stem + digits like "auroc99" or "acc95"
+    for p in parts:
+        m = re.fullmatch(r"([a-z_]+)\d+", p)
+        if m is not None and m.group(1) in _METRIC_WORDS:
+            return True
+    return False
+
+
+def _validate_literal_escape(content: str, *, where: str) -> str:
+    """Validate that ``{{literal:<content>}}`` contains ONLY a short config/hyperparameter token
+    (``key=value`` or bare identifier/semver) with zero ``%``, metric/unit suffixes, metric-named
+    keys, or multi-word prose."""
+    if not content or len(content) > 64 or any(ch.isspace() for ch in content) or "%" in content:
+        raise ClaimError(
+            f"disallowed {{{{literal:{content}}}}} escape in {where}: only short single-token "
+            "config/hyperparameter literals (e.g. alpha=0.05) without %, units, or prose are "
+            "permitted",
+            code="claim.report_unlinked",
+        )
+    if _UNIT_SUFFIX_IN_TOKEN_RE.search(content):
+        raise ClaimError(
+            f"disallowed {{{{literal:{content}}}}} escape in {where}: metric/unit suffixes are "
+            "forbidden inside literal escapes",
+            code="claim.report_unlinked",
+        )
+    if "=" in content:
+        if content.count("=") != 1:
+            raise ClaimError(
+                f"disallowed {{{{literal:{content}}}}} escape in {where}",
+                code="claim.report_unlinked",
+            )
+        key, val = content.split("=", 1)
+        if _LITERAL_KEY_RE.fullmatch(key) is None or _has_metric_word_segment(key):
+            raise ClaimError(
+                f"disallowed {{{{literal:{content}}}}} escape in {where}: metric-named or "
+                "invalid key cannot be escaped as literal",
+                code="claim.report_unlinked",
+            )
+        val_ok = (
+            _PURE_NUM_RE.fullmatch(val) is not None
+            or _STRICT_SEMVER_RE.fullmatch(val) is not None
+            or (
+                _LITERAL_BARE_IDENT_RE.fullmatch(val) is not None
+                and not (any(ch.isdigit() for ch in val) and _has_metric_word_segment(val))
+            )
+        )
+        if not val_ok:
+            raise ClaimError(
+                f"disallowed {{{{literal:{content}}}}} escape in {where}: invalid hyperparameter "
+                "value",
+                code="claim.report_unlinked",
+            )
+        return content
+
+    if _STRICT_SEMVER_RE.fullmatch(content) is not None:
+        return content
+    if _LITERAL_BARE_IDENT_RE.fullmatch(content) is not None and not (
+        any(ch.isdigit() for ch in content) and _has_metric_word_segment(content)
+    ):
+        return content
+    raise ClaimError(
+        f"disallowed {{{{literal:{content}}}}} escape in {where}: bare numbers, percentages, "
+        "metrics, or multi-word prose cannot be escaped via {{literal:...}}",
+        code="claim.report_unlinked",
+    )
+
+
+def _is_safe_code_token(inner: str) -> bool:
+    """Return True iff inline backtick span ``inner`` is a single no-whitespace identifier,
+    path, CLI flag, or hyperparameter ``key=value`` token with NO ``%``, metric units, or
+    metric-named numeric assignments."""
+    if not inner or any(ch.isspace() for ch in inner) or "%" in inner:
+        return False
+    if _UNIT_SUFFIX_IN_TOKEN_RE.search(inner):
+        return False
+    if "=" in inner:
+        if inner.count("=") != 1:
+            return False
+        key, val = inner.split("=", 1)
+        if _SAFE_CODE_KEY_RE.fullmatch(key) is None or _has_metric_word_segment(key):
+            return False
+        if _PURE_NUM_RE.fullmatch(val) is not None:
+            return True
+        if _STRICT_SEMVER_RE.fullmatch(val) is not None:
+            return True
+        return (
+            _SAFE_CODE_KEY_RE.fullmatch(val) is not None
+            and _DECIMAL_IN_TOKEN_RE.search(val) is None
+            and not (any(ch.isdigit() for ch in val) and _has_metric_word_segment(val))
+        )
+    if _STRICT_SEMVER_RE.fullmatch(inner) is not None:
+        return True
+    if _SAFE_CODE_KEY_RE.fullmatch(inner) is None:
+        return False
+    if _DECIMAL_IN_TOKEN_RE.search(inner) is not None:
+        return False
+    return not (any(ch.isdigit() for ch in inner) and _has_metric_word_segment(inner))
+
 
 _KW_FORMAL_RE = re.compile(r"\b(?:formal(?:ly)?|prov(?:ed|en|es))\b", re.IGNORECASE)
 _KW_VERIFIED_RE = re.compile(r"\bverified\b", re.IGNORECASE)
@@ -138,31 +312,77 @@ def _exposure_tier_rank(normalized_label: str) -> int:
     return 0
 
 
-def _verify_exposure_receipt(exposure_label: str, exposure_receipt: Any) -> bool:
-    """Verify whether ``exposure_receipt`` (e.g. :class:`~arah.eval.tiers.HoldoutDecision`,
-    :class:`~arah.eval.tiers.HoldoutReceipt`, :class:`~arah.meter.RoleLabel`,
-    :class:`~arah.meter.ExposureLedger`, or :class:`~arah.eval.panels.PanelSummary`) substantiates
-    ``exposure_label``.
+def _verify_exposure_receipt(
+    exposure_label: str,
+    exposure_receipt: Any,
+    *,
+    expected_config_digest: str | None = None,
+    expected_artifact_digest: str | None = None,
+    exposure_panel: Any = None,
+) -> bool:
+    """Verify whether ``exposure_receipt`` (a verifier-sealed
+    :class:`~arah.eval.tiers.HoldoutDecision`, :class:`~arah.eval.tiers.HoldoutReceipt`,
+    :class:`~arah.eval.panels.PanelSummary`, or a loaded :class:`~arah.meter.ExposureLedger`
+    bound to an explicit ``exposure_panel``) substantiates ``exposure_label`` and binds to
+    the claim's digests.
 
-    Without an ``exposure_receipt``, strong sealed/fresh tiers (``held-out``, ``fresh-to-author``,
-    ``one-shot-sealed``, ``sealed-holdout``) ALWAYS return ``False`` so self-declared strings are
-    never mistaken for ledger-verified exposure.
+    Rejects unsealed / forged receipts, unsealed bare :class:`~arah.meter.RoleLabel` instances,
+    mismatched ``config_digest`` / ``artifact_digest``, failed/inconclusive holdout decisions,
+    and unbound ``ExposureLedger`` instances so self-declared or unrelated receipts can never
+    mint ``exposure_verified=True``.
     """
+    from arah.eval.panels import PanelSummary, _is_sealed_panel_summary
+    from arah.eval.tiers import (
+        HoldoutDecision,
+        HoldoutReceipt,
+        _is_sealed_holdout_decision,
+        _is_sealed_holdout_receipt,
+    )
+    from arah.meter import DatasetRef, ExposureLedger, RoleLabel
+
+    if exposure_panel is not None and (
+        not isinstance(exposure_panel, DatasetRef | str)
+        or (isinstance(exposure_panel, str) and not exposure_panel.strip())
+    ):
+        raise ClaimError(
+            "exposure_panel must be a DatasetRef, non-empty str, or None, "
+            f"got {type(exposure_panel).__name__}",
+            code="claim.invalid",
+        )
+
     norm_label = _normalize_exposure_label(exposure_label)
     req_rank = _exposure_tier_rank(norm_label)
     if exposure_receipt is None:
         return False
 
-    from arah.eval.panels import PanelSummary
-    from arah.eval.tiers import HoldoutDecision, HoldoutReceipt
-    from arah.meter import ExposureLedger, RoleLabel
-
     if isinstance(exposure_receipt, HoldoutReceipt):
-        if exposure_receipt.audit_mode:
+        if not _is_sealed_holdout_receipt(exposure_receipt) or exposure_receipt.audit_mode:
+            return False
+        if isinstance(exposure_panel, str) and exposure_receipt.panel_name != exposure_panel:
             return False
         exposure_receipt = exposure_receipt.decision
 
     if isinstance(exposure_receipt, HoldoutDecision):
+        if not _is_sealed_holdout_decision(exposure_receipt):
+            return False
+        if exposure_receipt.passed is not True or exposure_receipt.verdict != "pass":
+            return False
+        if (
+            expected_config_digest is not None
+            and exposure_receipt.config_digest != expected_config_digest
+        ):
+            return False
+        if (
+            expected_artifact_digest is not None
+            and exposure_receipt.artifact_digest is not None
+            and exposure_receipt.artifact_digest != expected_artifact_digest
+        ):
+            return False
+        if (
+            isinstance(exposure_panel, DatasetRef)
+            and exposure_receipt.holdout_digest != exposure_panel.items_digest
+        ):
+            return False
         rcpt_norm = _normalize_exposure_label(exposure_receipt.exposure_label)
         if rcpt_norm in _HELD_OUT_LABELS:
             rcpt_rank = 3
@@ -173,45 +393,61 @@ def _verify_exposure_receipt(exposure_label: str, exposure_receipt: Any) -> bool
         return rcpt_rank > 0 and rcpt_rank >= req_rank
 
     if isinstance(exposure_receipt, RoleLabel):
-        if (
-            exposure_receipt.retracted
-            or exposure_receipt.exposed_items > 0
-            or exposure_receipt.provenance != "loaded"
-        ):
-            return False
-        if exposure_receipt.label == "held-out" and exposure_receipt.anchored:
-            rcpt_rank = 3 if exposure_receipt.role == "holdout" else 2
-        elif exposure_receipt.label == "fresh-to-author":
-            rcpt_rank = 1
-        else:
-            rcpt_rank = 0
-        return rcpt_rank > 0 and rcpt_rank >= req_rank
+        # Bare RoleLabel objects are unsealed dataclasses and cannot be verified independently
+        # of a live loaded ExposureLedger + explicit panel binding.
+        return False
 
     if isinstance(exposure_receipt, ExposureLedger):
-        if exposure_receipt.provenance != "loaded":
+        if exposure_receipt.provenance != "loaded" or exposure_panel is None:
             return False
-        max_rank = 0
-        for lab in exposure_receipt.labels():
-            if lab.retracted or lab.exposed_items > 0:
-                continue
-            if lab.label == "held-out" and lab.anchored:
-                max_rank = max(max_rank, 3 if lab.role == "holdout" else 2)
-            elif lab.label == "fresh-to-author":
-                max_rank = max(max_rank, 1)
-        if max_rank == 0:
-            # Loaded ledger with at least one unexposed registered eval/holdout panel
-            with exposure_receipt._lock:
-                for ref, _items in exposure_receipt._panels.values():
-                    if (
-                        ref.role in ("evaluation", "holdout")
-                        and exposure_receipt.exposure(ref).exposed_items == 0
-                    ):
-                        max_rank = 1
-                        break
+        with exposure_receipt._lock:
+            if isinstance(exposure_panel, DatasetRef):
+                entry = exposure_receipt._panels.get(exposure_panel.name)
+                if entry is None or entry[0] != exposure_panel:
+                    return False
+                panel_ref, panel_items = entry
+            else:
+                entry = exposure_receipt._panels.get(exposure_panel)
+                if entry is None:
+                    return False
+                panel_ref, panel_items = entry
+            if panel_ref.role not in ("evaluation", "holdout"):
+                return False
+            if exposure_receipt.exposure(panel_ref).exposed_items > 0:
+                return False
+            has_non_eval_overlap = any(
+                ref.role not in ("evaluation", "holdout") and not items.isdisjoint(panel_items)
+                for ref, items in exposure_receipt._panels.values()
+            )
+            if has_non_eval_overlap:
+                return False
+            max_rank = 0
+            for lab in exposure_receipt.labels(panel_ref):
+                if lab.retracted or lab.exposed_items > 0:
+                    continue
+                if lab.label == "held-out" and lab.anchored:
+                    max_rank = max(max_rank, 3 if lab.role == "holdout" else 2)
+                elif lab.label == "fresh-to-author":
+                    max_rank = max(max_rank, 1)
+            if max_rank == 0:
+                max_rank = 1
         return max_rank > 0 and max_rank >= req_rank
 
     if isinstance(exposure_receipt, PanelSummary):
-        if not exposure_receipt.exposure_allows_generalization:
+        if not _is_sealed_panel_summary(exposure_receipt):
+            return False
+        if (
+            not exposure_receipt.exposure_allows_generalization
+            or exposure_receipt.exposed_items > 0
+            or exposure_receipt.effective_selection_k > 1
+        ):
+            return False
+        if (
+            isinstance(exposure_panel, DatasetRef)
+            and exposure_receipt._panel_items_digest != exposure_panel.items_digest
+        ):
+            return False
+        if isinstance(exposure_panel, str) and exposure_receipt._panel_name != exposure_panel:
             return False
         sum_norm = _normalize_exposure_label(exposure_receipt.exposure_label)
         rcpt_rank = _exposure_tier_rank(sum_norm)
@@ -220,7 +456,8 @@ def _verify_exposure_receipt(exposure_label: str, exposure_receipt: Any) -> bool
     raise ClaimError(
         f"unsupported exposure_receipt type {type(exposure_receipt).__name__}",
         code="claim.invalid",
-        hint="pass a HoldoutDecision, HoldoutReceipt, RoleLabel, ExposureLedger, or PanelSummary",
+        hint="pass a sealed HoldoutDecision, HoldoutReceipt, PanelSummary, or a loaded "
+        "ExposureLedger paired with exposure_panel",
     )
 
 
@@ -432,6 +669,7 @@ class LedgerRecord:
         *,
         exposure_label: str,
         exposure_receipt: Any = None,
+        exposure_panel: Any = None,
         capability_state: CapabilityState | None = None,
         capability: str | None = None,
         registry: CapabilityRegistry | None = None,
@@ -443,7 +681,13 @@ class LedgerRecord:
                 code="claim.invalid",
             )
         _req_str(exposure_label, "exposure_label")
-        exp_verified = _verify_exposure_receipt(exposure_label, exposure_receipt)
+        exp_verified = _verify_exposure_receipt(
+            exposure_label,
+            exposure_receipt,
+            expected_config_digest=artifact_claim.config_digest,
+            expected_artifact_digest=artifact_claim.artifact_digest,
+            exposure_panel=exposure_panel,
+        )
         resolved_cap_state = _resolve_verified_capability_state(
             capability, capability_state, registry
         )
@@ -477,6 +721,8 @@ class LedgerRecord:
         values: Mapping[str, Any],
         exposure_label: str,
         exposure_receipt: Any = None,
+        exposure_panel: Any = None,
+        config_digest: str | None = None,
         artifact_digest: str | None = None,
         capability: str | None = None,
         capability_state: CapabilityState | None = None,
@@ -504,7 +750,14 @@ class LedgerRecord:
             digest = claim.canonical_digest() if artifact_digest is None else artifact_digest
 
         _req_str(exposure_label, "exposure_label")
-        exp_verified = _verify_exposure_receipt(exposure_label, exposure_receipt)
+        expected_cfg = None if config_digest is None else _req_str(config_digest, "config_digest")
+        exp_verified = _verify_exposure_receipt(
+            exposure_label,
+            exposure_receipt,
+            expected_config_digest=expected_cfg,
+            expected_artifact_digest=digest,
+            exposure_panel=exposure_panel,
+        )
         resolved_cap_state = _resolve_verified_capability_state(
             capability, capability_state, registry
         )
@@ -660,6 +913,7 @@ class RenderedReport:
     cited_record_ids: tuple[str, ...]
     report_digest: str
     wsp12: WSP12AuditResult | None = None
+    literal_escapes: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -670,6 +924,7 @@ class RenderedReport:
             "cited_record_ids": list(self.cited_record_ids),
             "report_digest": self.report_digest,
             "wsp12": None if self.wsp12 is None else self.wsp12.to_json(),
+            "literal_escapes": list(self.literal_escapes),
         }
 
 
@@ -693,6 +948,7 @@ class ReportGuard:
         registry: CapabilityRegistry | None = None,
         reach_report: ReachReport | None = None,
         aliases: Mapping[str, Sequence[str]] | None = None,
+        allow_literal_escapes: bool = False,
     ) -> None:
         if isinstance(records, str | bytes) or not isinstance(records, Sequence):
             raise ClaimError(
@@ -712,10 +968,16 @@ class ReportGuard:
                     f"reach_report must be ReachReport or None, got {type(reach_report).__name__}",
                     code="claim.invalid",
                 )
+        if type(allow_literal_escapes) is not bool:
+            raise ClaimError(
+                f"allow_literal_escapes must be a bool, got {type(allow_literal_escapes).__name__}",
+                code="claim.invalid",
+            )
         self._aliases = _validate_aliases(aliases)
         self._records: dict[str, LedgerRecord] = {}
         self._registry = registry
         self._reach_report = reach_report
+        self._allow_literal_escapes = allow_literal_escapes
         for rec in records:
             self.add_record(rec)
 
@@ -785,10 +1047,33 @@ class ReportGuard:
             cited_order.append(record_id)
         return _format_bound_value(val)
 
-    def _audit_unlinked_numbers(self, text: str, *, where: str) -> None:
+    def _audit_unlinked_numbers(self, text: str, *, where: str, literal_escapes: list[str]) -> None:
         stripped = _ANY_PLACEHOLDER_RE.sub(" __BOUND__ ", text)
-        stripped = _LITERAL_ESCAPE_RE.sub(" __LITERAL__ ", stripped)
-        stripped = _INLINE_CODE_RE.sub(" __CODE__ ", stripped)
+
+        def _handle_literal(m: re.Match[str]) -> str:
+            content = m.group(1)
+            if not self._allow_literal_escapes:
+                raise ClaimError(
+                    f"{{{{literal:{content}}}}} escape found in {where}, but "
+                    "allow_literal_escapes=False on ReportGuard",
+                    code="claim.report_unlinked",
+                    hint="opt in with ReportGuard(..., allow_literal_escapes=True) only for "
+                    "audited config/hyperparameter tokens",
+                )
+            validated = _validate_literal_escape(content, where=where)
+            literal_escapes.append(validated)
+            return " __LITERAL__ "
+
+        stripped = _LITERAL_ESCAPE_RE.sub(_handle_literal, stripped)
+
+        def _handle_code(m: re.Match[str]) -> str:
+            raw = m.group(0)
+            inner = raw[2:-2] if raw.startswith("``") else raw[1:-1]
+            if _is_safe_code_token(inner):
+                return " __CODE__ "
+            return f" {inner} "
+
+        stripped = _INLINE_CODE_RE.sub(_handle_code, stripped)
         stripped = _BENIGN_IDENTIFIER_RE.sub(" __IDENT__ ", stripped)
         match = _UNLINKED_NUMBER_RE.search(stripped)
         if match is not None:
@@ -923,11 +1208,17 @@ class ReportGuard:
         if type(require_verified_exposure) is not bool:
             raise ClaimError("require_verified_exposure must be a bool", code="claim.invalid")
 
-        # 1. Unlinked-number audit BEFORE substitution (exempting bound placeholders, inline
-        # code spans, explicit {{literal:...}} escapes, and version/arm/model identifiers)
-        self._audit_unlinked_numbers(template, where="template")
+        # 1. Unlinked-number audit BEFORE substitution (exempting bound placeholders, safe
+        # single-token inline code spans, opt-in audited {{literal:...}} tokens, and strict
+        # semver / doc-structure / integer-only identifier labels)
+        literal_escapes: list[str] = []
+        self._audit_unlinked_numbers(template, where="template", literal_escapes=literal_escapes)
         for idx, claim_line in enumerate(declared_claims):
-            self._audit_unlinked_numbers(claim_line, where=f"declared_claims[{idx}]")
+            self._audit_unlinked_numbers(
+                claim_line,
+                where=f"declared_claims[{idx}]",
+                literal_escapes=literal_escapes,
+            )
 
         # 2. Resolve every {{record:<id>.<field_path>}} placeholder strictly, then strip
         # {{literal:...}} wrappers to their literal text in rendered output.
@@ -994,6 +1285,7 @@ class ReportGuard:
                 "declared_claims": rendered_claims,
                 "rendered_bindings": bindings,
                 "cited_record_ids": cited_order,
+                "literal_escapes": literal_escapes,
                 "wsp12": None if audit is None else audit.to_json(),
             }
         )
@@ -1003,4 +1295,5 @@ class ReportGuard:
             cited_record_ids=tuple(cited_order),
             report_digest=report_digest,
             wsp12=audit,
+            literal_escapes=tuple(literal_escapes),
         )

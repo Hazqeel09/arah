@@ -414,10 +414,12 @@ class IndependenceResult:
     runtime_leaks: tuple[str, ...]
     closure_leaks: tuple[str, ...]
     limitations: tuple[str, ...] = _INDEPENDENCE_LIMITATIONS
+    runtime_traced: bool = True
     _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_bool(self.independent, "IndependenceResult.independent")
+        _require_bool(self.runtime_traced, "IndependenceResult.runtime_traced")
         for attr in ("leaked_params", "runtime_leaks", "closure_leaks", "limitations"):
             val = getattr(self, attr)
             if not isinstance(val, tuple) or any(type(s) is not str for s in val):
@@ -430,7 +432,7 @@ class IndependenceResult:
                 "IndependenceResult cannot be independent=True while reporting leaks",
                 code="eval.invalid",
             )
-        if _ALLOW_SEALED_ORACLE_GATE.get() is _ORACLE_GATE_TOKEN:
+        if _ALLOW_SEALED_ORACLE_GATE.get() is _ORACLE_GATE_TOKEN and self.runtime_traced:
             object.__setattr__(self, "_verified_token", _ORACLE_GATE_TOKEN)
         else:
             object.__setattr__(self, "_verified_token", None)
@@ -449,6 +451,7 @@ class IndependenceResult:
         runtime_leaks: tuple[str, ...],
         closure_leaks: tuple[str, ...],
         limitations: tuple[str, ...] = _INDEPENDENCE_LIMITATIONS,
+        runtime_traced: bool = True,
         token: object,
     ) -> IndependenceResult:
         """Build a verifier-sealed independence result (reserved for oracle gate verifiers)."""
@@ -466,6 +469,7 @@ class IndependenceResult:
                 runtime_leaks=runtime_leaks,
                 closure_leaks=closure_leaks,
                 limitations=limitations,
+                runtime_traced=runtime_traced,
             )
         finally:
             _ALLOW_SEALED_ORACLE_GATE.reset(reset)
@@ -477,20 +481,36 @@ class IndependenceResult:
             "runtime_leaks": list(self.runtime_leaks),
             "closure_leaks": list(self.closure_leaks),
             "limitations": list(self.limitations),
+            "runtime_traced": self.runtime_traced,
         }
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> IndependenceResult:
-        d = _require_keys(data, _IND_KEYS, "IndependenceResult")
+        if not isinstance(data, Mapping):
+            raise EvalError(
+                f"IndependenceResult JSON must be an object, got {type(data).__name__}",
+                code="eval.invalid",
+            )
+        keys = set(data)
+        allowed = _IND_KEYS | {"runtime_traced"}
+        if keys != _IND_KEYS and keys != allowed:
+            raise EvalError(
+                f"IndependenceResult JSON keys must be {sorted(_IND_KEYS)} "
+                "(plus optional 'runtime_traced')",
+                code="eval.invalid",
+            )
         for k in ("leaked_params", "runtime_leaks", "closure_leaks", "limitations"):
-            if not isinstance(d[k], list):
+            if not isinstance(data[k], list):
                 raise EvalError(f"IndependenceResult.{k} must be a list", code="eval.invalid")
+        rt = data.get("runtime_traced", True)
+        _require_bool(rt, "IndependenceResult.runtime_traced")
         return cls(
-            independent=d["independent"],
-            leaked_params=tuple(d["leaked_params"]),
-            runtime_leaks=tuple(d["runtime_leaks"]),
-            closure_leaks=tuple(d["closure_leaks"]),
-            limitations=tuple(d["limitations"]),
+            independent=data["independent"],
+            leaked_params=tuple(data["leaked_params"]),
+            runtime_leaks=tuple(data["runtime_leaks"]),
+            closure_leaks=tuple(data["closure_leaks"]),
+            limitations=tuple(data["limitations"]),
+            runtime_traced=rt,
         )
 
 
@@ -719,6 +739,7 @@ class OracleGateReceipt:
             )
         if (
             _ALLOW_SEALED_ORACLE_GATE.get() is _ORACLE_GATE_TOKEN
+            and self.independence.runtime_traced
             and self.independence._verified_token is _ORACLE_GATE_TOKEN
             and self.falsifiability._verified_token is _ORACLE_GATE_TOKEN
         ):
@@ -748,10 +769,12 @@ class OracleGateReceipt:
             )
         if (
             not isinstance(independence, IndependenceResult)
+            or not independence.runtime_traced
             or independence._verified_token is not _ORACLE_GATE_TOKEN
         ):
             raise EvalError(
-                "OracleGateReceipt._from_verified requires a sealed IndependenceResult",
+                "OracleGateReceipt._from_verified requires a runtime-traced sealed "
+                "IndependenceResult",
                 code="eval.unverified",
             )
         if (
@@ -1050,8 +1073,39 @@ def _restore_snapshots(
     all_snapshots: Sequence[tuple[str, torch.Tensor, torch.Tensor, str]],
 ) -> None:
     with torch.no_grad():
-        for _name, tensor, snap, _orig_d in reversed(all_snapshots):
-            tensor.copy_(snap)
+        for _name, tensor, snap, orig_d in reversed(all_snapshots):
+            # Skip unmodified tensors (avoids RuntimeError on unmodified 0-stride expanded buffers)
+            if tensor_digest(tensor.detach()) == orig_d:
+                continue
+            if tensor.dim() > 0 and any(s == 0 for s in tensor.stride()):
+                idx = tuple(slice(0, 1) if s == 0 else slice(None) for s in tensor.stride())
+                tensor[idx].copy_(snap[idx])
+            else:
+                tensor.copy_(snap)
+
+
+def _dedupe_overlapping_params(
+    param_snapshots: Sequence[tuple[str, torch.Tensor, torch.Tensor, str]],
+) -> list[tuple[str, torch.Tensor, torch.Tensor, str]]:
+    """Deduplicate storage-overlapping parameters via :func:`arah.reach._overlaps` so each
+    shared byte range is mutated at most once per mutation pass (selecting larger spans first)."""
+    indexed: list[tuple[int, int, _Layout | None, tuple[str, torch.Tensor, torch.Tensor, str]]] = []
+    for orig_idx, entry in enumerate(param_snapshots):
+        lay = _layout(entry[1])
+        span = (lay.hi - lay.lo) if lay is not None else 0
+        indexed.append((span, orig_idx, lay, entry))
+    indexed.sort(key=lambda item: (-item[0], item[1]))
+
+    selected: list[tuple[int, tuple[str, torch.Tensor, torch.Tensor, str]]] = []
+    seen_layouts: list[_Layout] = []
+    for _span, orig_idx, lay, entry in indexed:
+        if lay is not None and any(_overlaps(lay, prev) for prev in seen_layouts):
+            continue
+        if lay is not None:
+            seen_layouts.append(lay)
+        selected.append((orig_idx, entry))
+    selected.sort(key=lambda item: item[0])
+    return [entry for _idx, entry in selected]
 
 
 def _verify_snapshots_restored(
@@ -1368,6 +1422,9 @@ def _apply_mutation(p: torch.Tensor, mutation: str, seed: int) -> None:
     """Mutate parameter ``p`` in place deterministically (caller restores from snapshot)."""
     if p.numel() == 0:
         return
+    if p.dim() > 0 and any(s == 0 for s in p.stride()):
+        idx = tuple(slice(0, 1) if s == 0 else slice(None) for s in p.stride())
+        p = p[idx]
     with torch.no_grad():
         if mutation == "zero":
             p.zero_()
@@ -1506,8 +1563,10 @@ def check_oracle_falsifiability(
     items = _normalize_probe_items(inputs)
     raw_model = _unwrap(model)
 
-    # Snapshot every unique registered parameter and buffer tensor
+    # Snapshot every unique registered parameter and buffer tensor, deduplicating
+    # storage-overlapping parameters so overlapping views are never double-mutated.
     all_snapshots, param_snapshots = _snapshot_model_tensors(raw_model, allow_meta=False)
+    mut_params = _dedupe_overlapping_params(param_snapshots)
 
     outcomes: list[tuple[str, str]] = []
     n_effective = 0
@@ -1568,7 +1627,7 @@ def check_oracle_falsifiability(
 
         for mut_idx, mut_name in enumerate(mut_list):
             try:
-                for p_idx, (_name, param, _copy, _orig_d) in enumerate(param_snapshots):
+                for p_idx, (_name, param, _copy, _orig_d) in enumerate(mut_params):
                     mut_seed = seed * 1_000_003 + mut_idx * 10_007 + p_idx * 997 + 31
                     _apply_mutation(param, mut_name, mut_seed)
 
@@ -1639,7 +1698,10 @@ def run_oracle_gate(
     When ``stateless_oracle=True``, the caller explicitly certifies a pure functional oracle:
     static closure/object-graph inspection and full mutation falsifiability still run, while
     runtime ``TorchDispatchMode``/``TorchFunctionMode`` hook setup is skipped for speed.
-    Defaults to strict ``stateless_oracle=False``.
+    Because runtime tracing did not run, ``IndependenceResult.runtime_traced`` is ``False``
+    and the returned :class:`OracleGateReceipt` is intentionally left **unsealed** (refused by
+    :func:`verify_contract_claim` for ``Status.checked`` promotion). Defaults to strict
+    ``stateless_oracle=False``.
     """
     _require_bool(stateless_oracle, "stateless_oracle")
     if stateless_oracle:
@@ -1661,13 +1723,13 @@ def run_oracle_gate(
         all_leaked = tuple(sorted(closure_params))
         closure_tuple = tuple(closure_leaks)
         independent = len(all_leaked) == 0 and len(closure_tuple) == 0
-        ind = IndependenceResult._from_verified(
+        ind = IndependenceResult(
             independent=independent,
             leaked_params=all_leaked,
             runtime_leaks=(),
             closure_leaks=closure_tuple,
             limitations=_STATELESS_INDEPENDENCE_LIMITATIONS,
-            token=_ORACLE_GATE_TOKEN,
+            runtime_traced=False,
         )
         if not independent and strict:
             raise OracleError(
@@ -1677,9 +1739,18 @@ def run_oracle_gate(
                 path=all_leaked[0] if all_leaked else None,
                 hint="remove references to the subject model or its weights from the oracle",
             )
-    else:
-        ind = check_oracle_independence(model, oracle, inputs, strict=strict)
+        fals = check_oracle_falsifiability(
+            model,
+            oracle,
+            inputs,
+            seed=seed,
+            mutations=mutations,
+            min_detection_rate=min_detection_rate,
+            strict=strict,
+        )
+        return OracleGateReceipt(independence=ind, falsifiability=fals)
 
+    ind = check_oracle_independence(model, oracle, inputs, strict=strict)
     fals = check_oracle_falsifiability(
         model,
         oracle,
@@ -1777,13 +1848,14 @@ def verify_contract_claim(
     if oracle_gate is not None:
         if isinstance(oracle_gate, OracleGateReceipt):
             if (
-                oracle_gate._verified_token is not _ORACLE_GATE_TOKEN
+                not oracle_gate.independence.runtime_traced
+                or oracle_gate._verified_token is not _ORACLE_GATE_TOKEN
                 or oracle_gate.independence._verified_token is not _ORACLE_GATE_TOKEN
                 or oracle_gate.falsifiability._verified_token is not _ORACLE_GATE_TOKEN
             ):
                 raise EvalError(
-                    "cannot promote claim with unverified or deserialized OracleGateReceipt; "
-                    "re-run run_oracle_gate",
+                    "cannot promote claim with unverified, deserialized, or stateless_oracle=True "
+                    "OracleGateReceipt; re-run run_oracle_gate(..., stateless_oracle=False)",
                     code="eval.unverified",
                 )
             if not oracle_gate.independence.independent:
@@ -1797,10 +1869,13 @@ def verify_contract_claim(
                     code="eval.oracle_unfalsifiable",
                 )
         elif isinstance(oracle_gate, IndependenceResult):
-            if oracle_gate._verified_token is not _ORACLE_GATE_TOKEN:
+            if (
+                not oracle_gate.runtime_traced
+                or oracle_gate._verified_token is not _ORACLE_GATE_TOKEN
+            ):
                 raise EvalError(
-                    "cannot promote claim with unverified or deserialized IndependenceResult; "
-                    "re-run check_oracle_independence",
+                    "cannot promote claim with unverified, deserialized, or stateless_oracle=True "
+                    "IndependenceResult; re-run check_oracle_independence",
                     code="eval.unverified",
                 )
             if not oracle_gate.independent:

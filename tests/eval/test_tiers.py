@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import json
 import math
+import pickle
 import subprocess
 import sys
 import time
@@ -1539,3 +1543,176 @@ def test_ladder_gate_budget_adaptive_ceiling_and_shakeup_floor() -> None:
     s3 = low_gate.submit(0.10, config_digest="loss-3")
     assert s3.improved is False
     assert low_gate.diagnostics().adaptive_budget_exceeded is True
+    json.dumps(low_gate.diagnostics().to_json(), allow_nan=False)
+
+
+def test_holdout_guard_file_and_store_evaluate_cross_process_sync_and_sealing(
+    tmp_path: Path,
+) -> None:
+    from arah.eval.tiers import _is_sealed_holdout_decision, _is_sealed_holdout_receipt
+
+    items = _make_items(20)
+    ids = [it.digest for it in items]
+    ref = DatasetRef.of("sync_holdout", "holdout", ids)
+    ledger_path = tmp_path / "sync_eval.jsonl"
+
+    init = ExposureLedger()
+    init.register(ref, ids)
+    anchor = init.save(ledger_path)
+
+    # H6a: Two from_file HoldoutGuards on the same path always agree on queries_used /
+    # remaining_queries and second evaluate() raises HoldoutError(eval.holdout_exposed),
+    # NEVER RoleError(role.conflict), without mutating g2.history!
+    g1 = HoldoutGuard.from_file(ledger_path, ref, ids, threshold=0.5, digest=anchor, max_queries=1)
+    g2 = HoldoutGuard.from_file(ledger_path, ref, ids, threshold=0.5, digest=anchor, max_queries=1)
+
+    d1 = g1.evaluate(0.85, config_digest="cfg-1", artifact_digest="a" * 64)
+    assert d1.passed is True
+    assert g1.queries_used == 1
+    assert g1.remaining_queries == 0
+    assert g2.queries_used == 1
+    assert g2.remaining_queries == 0
+
+    with pytest.raises(HoldoutError) as ei_g2:
+        g2.evaluate(0.95, config_digest="cfg-2")
+    assert ei_g2.value.code == "eval.holdout_exposed"
+    assert len(g2.history) == 0
+
+    # H6b: Subprocess calling evaluate() on a second file is immediately observed by parent
+    ledger_path2 = tmp_path / "sub_eval.jsonl"
+    init2 = ExposureLedger()
+    init2.register(ref, ids)
+    anchor2 = init2.save(ledger_path2)
+    g_parent = HoldoutGuard.from_file(
+        ledger_path2, ref, ids, threshold=0.5, digest=anchor2, max_queries=1
+    )
+    sub_code = (
+        "from arah.eval.tiers import HoldoutGuard\n"
+        "from arah.meter import DatasetRef\n"
+        f"ids = {ids!r}\n"
+        "ref = DatasetRef.of('sync_holdout', 'holdout', ids)\n"
+        f"g = HoldoutGuard.from_file({str(ledger_path2)!r}, ref, ids, "
+        f"threshold=0.5, digest={anchor2!r}, max_queries=1)\n"
+        "dec = g.evaluate(0.9, config_digest='child-cfg')\n"
+        "assert dec.passed is True\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", sub_code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert g_parent.queries_used == 1
+    assert g_parent.remaining_queries == 0
+    with pytest.raises(HoldoutError) as ei_par:
+        g_parent.evaluate(0.9, config_digest="parent-cfg")
+    assert ei_par.value.code == "eval.holdout_exposed"
+    assert len(g_parent.history) == 0
+
+    # H6c: Two Store-backed guards sharing a Store serialize atomically via ExposureLedger.locked
+    store_dir = tmp_path / "sync_store"
+    store_dir.mkdir()
+    store = Store.init(store_dir)
+    s_init = ExposureLedger()
+    s_init.register(ref, ids)
+    s_anchor = s_init.save(store, author="tester", message="init")
+    sg1 = HoldoutGuard(
+        ref,
+        ids,
+        threshold=0.5,
+        ledger=ExposureLedger.load(store, digest=s_anchor),
+        ledger_target=store,
+        max_queries=1,
+    )
+    sg2 = HoldoutGuard(
+        ref,
+        ids,
+        threshold=0.5,
+        ledger=ExposureLedger.load(store, digest=s_anchor),
+        ledger_target=store,
+        max_queries=1,
+    )
+    sg1.evaluate(0.8, config_digest="store-c1")
+    assert sg2.queries_used == 1
+    assert sg2.remaining_queries == 0
+    with pytest.raises(HoldoutError) as ei_s2:
+        sg2.evaluate(0.9, config_digest="store-c2")
+    assert ei_s2.value.code == "eval.holdout_exposed"
+    assert len(sg2.history) == 0
+
+    # H3: HoldoutDecision & HoldoutReceipt verifier sealing stripped on forgery/copy/pickle/replace
+    rcpt = g1.history[0]
+    assert _is_sealed_holdout_decision(d1) is True
+    assert _is_sealed_holdout_receipt(rcpt) is True
+    assert _is_sealed_holdout_decision(dataclasses.replace(d1, exposure_label="held-out")) is False
+    assert _is_sealed_holdout_decision(copy.copy(d1)) is False
+    assert _is_sealed_holdout_decision(copy.deepcopy(d1)) is False
+    assert _is_sealed_holdout_decision(pickle.loads(pickle.dumps(d1))) is False
+    assert _is_sealed_holdout_receipt(dataclasses.replace(rcpt, audit_mode=False)) is False
+    assert _is_sealed_holdout_receipt(copy.copy(rcpt)) is False
+    assert _is_sealed_holdout_receipt(copy.deepcopy(rcpt)) is False
+    assert _is_sealed_holdout_receipt(pickle.loads(pickle.dumps(rcpt))) is False
+
+    # Inconsistent verdict/passed rejected by HoldoutDecision.__post_init__
+    with pytest.raises(HoldoutError) as ei_incons:
+        HoldoutDecision(
+            passed=True,
+            verdict="fail",
+            threshold=0.5,
+            n_items=20,
+            power=d1.power,
+            exposure_label="held-out",
+            holdout_digest=d1.holdout_digest,
+            config_digest="cfg-bad",
+            receipt_digest="b" * 64,
+        )
+    assert ei_incons.value.code == "eval.holdout_invalid"
+
+
+def test_ladder_gate_adversarial_numerical_and_step_hardening() -> None:
+    # M3a: Huge n_public / n_private overflows float64 -> HoldoutError (never raw OverflowError)
+    with pytest.raises(HoldoutError) as ei_npub:
+        LadderGate(n_public=10**400, sigma=0.1)
+    assert ei_npub.value.code == "eval.holdout_invalid"
+    with pytest.raises(HoldoutError) as ei_npriv:
+        LadderGate(n_public=100, n_private=10**400, sigma=0.1)
+    assert ei_npriv.value.code == "eval.holdout_invalid"
+
+    # M3b: Tiny sigma=1e-200, epsilon=1e-200 -> ratio_es = 1.0 (no 0/0 ZeroDivisionError/NaN!)
+    g_tiny = LadderGate(n_public=100, sigma=1e-200, epsilon=1e-200)
+    assert g_tiny.log_max_candidates == pytest.approx(50.0)
+    assert math.isfinite(g_tiny.max_candidates)
+    json.dumps(g_tiny.diagnostics().to_json(), allow_nan=False)
+
+    # M3c: Shakeup variance overflow raises HoldoutError (never leaks inf into to_json)
+    with pytest.raises(HoldoutError) as ei_sh:
+        LadderGate(n_public=10, n_private=10, sigma=1e200, epsilon=1.0)
+    assert ei_sh.value.code == "eval.holdout_invalid"
+
+    # High-but-finite shakeup (sigma=1e154, n=100) stays finite without premature sigma^2 overflow
+    g_big_ok = LadderGate(n_public=100, n_private=100, sigma=1e154, epsilon=1.0)
+    assert math.isfinite(g_big_ok.shakeup_variance_floor)
+    assert g_big_ok.shakeup_harmonic_floor is not None
+    assert math.isfinite(g_big_ok.shakeup_harmonic_floor)
+    json.dumps(g_big_ok.diagnostics().to_json(), allow_nan=False)
+
+    # M3d: Tiny step_size=1e-16 NEVER accepts a regressing or equal score!
+    g_step = LadderGate(
+        baseline_score=0.5,
+        score_range=1e-14,
+        step_size=1e-16,
+        n_public=100,
+        sigma=0.1,
+    )
+    reg = g_step.submit(0.5 - 1e-17, config_digest="regress")
+    assert reg.improved is False
+    eq = g_step.submit(0.5, config_digest="equal")
+    assert eq.improved is False
+    json.dumps(reg.to_json(), allow_nan=False)
+
+    # M3e: Exact rational max_updates avoids +1e-12 over-rounding
+    g_below = LadderGate(
+        score_range=0.9999999999999,
+        step_size=1.0,
+        n_public=100,
+        sigma=0.1,
+    )
+    assert g_below.max_updates == 0
+    g_exact = LadderGate(score_range=1.0, step_size=0.05, n_public=100, sigma=0.1)
+    assert g_exact.max_updates == 20

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import inspect
 import itertools
+import json
 import math
 import subprocess
 import sys
@@ -1291,18 +1292,29 @@ class TestBoundTouchWarningAndSelfNormalizedEProcess:
         r_const = fn([1.0, 1.0, 1.0, 1.0, 1.0], low=-1.0, high=1.0)
         assert r_const.bound_touch_warning is False
 
+        # L1: scaled bound_touch_warning tolerance = 1e-12 * span
+        # Tiny span [0, 1e-12] with interior points at 2e-13..8e-13 must NOT false-trigger!
+        r_tiny_span = fn([2e-13, 4e-13, 6e-13, 8e-13], low=0.0, high=1e-12, mu0=5e-13)
+        assert r_tiny_span.bound_touch_warning is False
+        # Huge span [0, 1e6] touching within 1e-12 * 1e6 = 1e-6 DOES trigger warning
+        r_huge_span = fn([1e5, 3e5, 6e5, 1e6 - 5e-7], low=0.0, high=1e6, mu0=5e5)
+        assert r_huge_span.bound_touch_warning is True
+
     def test_self_normalized_eprocess_unbounded_heavy_tailed_and_counts(self) -> None:
-        # Empty sequence returns initial wealth
+        # Empty sequence returns initial wealth (symmetric branch)
         r_empty = self_normalized_eprocess([], alpha=0.05, scale_prior=2.0)
         assert r_empty.e_value == 1.0
         assert r_empty.n_obs == 0
         assert r_empty.rejected is False
-        assert r_empty.method == "self_normalized"
+        assert r_empty.method == "self_normalized_symmetric"
+        assert r_empty.null_assumption == "conditional_symmetry"
+        assert r_empty.variance_bound is None
         assert r_empty.horizon == "anytime-valid"
         assert r_empty.bound_touch_warning is False
+        json.dumps(r_empty.to_json(), allow_nan=False)
         _roundtrip_canonical(r_empty)
 
-        # Ville Type-I error control under heavy-tailed Cauchy & Student-t(2) nulls
+        # Ville Type-I error control under symmetric heavy-tailed Cauchy & Student-t(2) nulls
         rng = np.random.default_rng(777)
         for dist_name, sampler in (
             ("t2", lambda: rng.standard_t(2, size=120)),
@@ -1316,6 +1328,7 @@ class TestBoundTouchWarningAndSelfNormalizedEProcess:
             n_trials = 200
             for _ in range(n_trials):
                 res = self_normalized_eprocess(sampler().tolist(), alpha=0.05, record_history=False)
+                assert res.method == "self_normalized_symmetric"
                 if res.rejected:
                     rejs += 1
             assert rejs / n_trials <= 0.08, (
@@ -1329,14 +1342,106 @@ class TestBoundTouchWarningAndSelfNormalizedEProcess:
         assert r_alt.stopping_time is not None
         assert r_alt.max_e_value >= 20.0
         assert len(r_alt.history) == len(alt_stream)
+        json.dumps(r_alt.to_json(), allow_nan=False)
         _roundtrip_canonical(r_alt)
 
-        # Validation rejects invalid scale_prior, alpha, NaN/Inf
+        # Validation rejects invalid scale_prior, variance_bound, alpha, NaN/Inf
         with pytest.raises(EvalError):
             self_normalized_eprocess([1.0], scale_prior=0.0)
         with pytest.raises(EvalError):
             self_normalized_eprocess([1.0], scale_prior=-1.0)
         with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], variance_bound=0.0)
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], variance_bound=-2.0)
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], variance_bound=math.inf)
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], variance_bound=math.nan)
+        with pytest.raises(EvalError):
             self_normalized_eprocess([math.nan])
         with pytest.raises(EvalError):
             self_normalized_eprocess([1.0], alpha=1.0)
+
+    def test_catoni_variance_bounded_asymmetric_nulls_and_power(self) -> None:
+        """H1: Wang-Ramdas (2023) Catoni heavy-tailed mean e-process controls Type-I error <= alpha
+        on strongly asymmetric distributions (where symmetric tests fail by Bahadur-Savage) while
+        achieving strong power under H_1."""
+        rng = np.random.default_rng(202612)
+        alpha = 0.05
+        n_trials = 400
+        sigma_ln = 0.8
+        ln_mean = math.exp(0.5 * sigma_ln * sigma_ln)
+        ln_var = (math.exp(sigma_ln * sigma_ln) - 1.0) * math.exp(sigma_ln * sigma_ln)
+
+        # Empty input metadata check
+        r0 = self_normalized_eprocess([], alpha=alpha, variance_bound=4.0)
+        assert r0.method == "catoni_variance_bounded"
+        assert r0.null_assumption == "mean_le_mu0_variance_bounded"
+        assert r0.variance_bound == 4.0
+        assert r0.e_value == 1.0
+        assert r0.rejected is False
+        json.dumps(r0.to_json(), allow_nan=False)
+        _roundtrip_canonical(r0)
+
+        asymmetric_nulls = (
+            (
+                "bernoulli_skew_90_10",
+                9.0,
+                lambda: np.where(rng.random(150) < 0.9, 1.0, -9.0),
+            ),
+            (
+                "one_minus_exp1",
+                1.0,
+                lambda: 1.0 - rng.exponential(1.0, size=150),
+            ),
+            (
+                "two_minus_pois2",
+                2.0,
+                lambda: 2.0 - rng.poisson(2.0, size=150).astype(float),
+            ),
+            (
+                "shifted_lognormal",
+                ln_var,
+                lambda: ln_mean - rng.lognormal(0.0, sigma_ln, size=150),
+            ),
+        )
+        for dist_name, v_bound, sampler in asymmetric_nulls:
+            rejs = 0
+            for _ in range(n_trials):
+                res = self_normalized_eprocess(
+                    sampler().tolist(),
+                    alpha=alpha,
+                    variance_bound=v_bound,
+                    record_history=False,
+                )
+                assert res.method == "catoni_variance_bounded"
+                assert res.variance_bound == v_bound
+                if res.rejected:
+                    rejs += 1
+            emp_rate = rejs / n_trials
+            assert emp_rate <= alpha + 0.025, (
+                f"Catoni variance-bounded Type-I error violated for {dist_name}: {emp_rate:.4f}"
+            )
+
+        # Strong power under H_1 (positive mean asymmetric & outlier-contaminated streams)
+        alt_asym = (1.6 - rng.exponential(1.0, size=180)).tolist()  # true mean = +0.6, E[X^2]=1.36
+        r_pow = self_normalized_eprocess(alt_asym, alpha=0.05, variance_bound=2.0)
+        assert r_pow.method == "catoni_variance_bounded"
+        assert r_pow.rejected is True
+        assert r_pow.stopping_time is not None
+        assert r_pow.max_e_value >= 20.0
+        json.dumps(r_pow.to_json(), allow_nan=False)
+        _roundtrip_canonical(r_pow)
+
+        # Extreme variance bounds stay finite without overflow/NaN
+        for vb, stream in (
+            (1e-300, [1e-150, 2e-150, -1e-150, 1e-150]),
+            (1e300, [1e150, 2e150, 1e150, 1e150]),
+            (1e-200, [1e200, -1e200, 1e200]),
+        ):
+            r_ext = self_normalized_eprocess(stream, alpha=0.05, variance_bound=vb)
+            assert math.isfinite(r_ext.log_e_value)
+            assert math.isfinite(r_ext.max_log_e_value)
+            if math.isfinite(r_ext.e_value) and math.isfinite(r_ext.max_e_value):
+                json.dumps(r_ext.to_json(), allow_nan=False)

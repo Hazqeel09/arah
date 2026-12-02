@@ -8,6 +8,7 @@ no eager ``arah.store`` or ``fcntl`` imports (off-POSIX safe).
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import math
@@ -20,9 +21,10 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
+from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
 
 from arah._canonical import canonical_digest, canonical_dumps
 from arah._io import fsync_dir, write_bytes
@@ -172,7 +174,17 @@ def _check_int(value: object, what: str, *, code: str = "eval.holdout_invalid") 
     return value
 
 
-def _is_store(target: object) -> bool:
+def _int_to_finite_float(value: int, what: str, *, code: str = "eval.holdout_invalid") -> float:
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise HoldoutError(f"{what} overflows float64, got {value!r}", code=code) from exc
+    if not math.isfinite(out):
+        raise HoldoutError(f"{what} overflows float64, got {value!r}", code=code)
+    return out
+
+
+def _is_store(target: object) -> TypeGuard[Store]:
     """Lazily detect :class:`arah.store.repo.Store` without importing ``arah.store`` or
     ``fcntl``."""
     mod = sys.modules.get("arah.store.repo")
@@ -1184,6 +1196,24 @@ def certification_power(
 # --- Decision-Only HoldoutGuard ----------------------------------------------------------
 
 
+_HOLDOUT_SEAL_TOKEN = object()
+_ALLOW_HOLDOUT_SEAL: contextvars.ContextVar[object | None] = contextvars.ContextVar(
+    "arah_tiers_allow_holdout_seal", default=None
+)
+
+
+def _is_sealed_holdout_decision(obj: object) -> bool:
+    return isinstance(obj, HoldoutDecision) and obj._verified_token is _HOLDOUT_SEAL_TOKEN
+
+
+def _is_sealed_holdout_receipt(obj: object) -> bool:
+    return (
+        isinstance(obj, HoldoutReceipt)
+        and obj._verified_token is _HOLDOUT_SEAL_TOKEN
+        and obj.decision._verified_token is _HOLDOUT_SEAL_TOKEN
+    )
+
+
 @dataclass(frozen=True)
 class HoldoutDecision:
     """Public decision-only holdout verdict. Never exposes the raw continuous score."""
@@ -1198,6 +1228,45 @@ class HoldoutDecision:
     config_digest: str
     receipt_digest: str
     artifact_digest: str | None = None
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if (
+            (self.verdict == "pass" and self.passed is not True)
+            or (self.verdict == "fail" and self.passed is not False)
+            or (self.verdict == "inconclusive" and self.passed is not None)
+            or self.verdict not in ("pass", "fail", "inconclusive")
+        ):
+            raise HoldoutError(
+                f"inconsistent HoldoutDecision verdict={self.verdict!r} and passed={self.passed!r}",
+                code="eval.holdout_invalid",
+            )
+        if _ALLOW_HOLDOUT_SEAL.get() is _HOLDOUT_SEAL_TOKEN:
+            object.__setattr__(self, "_verified_token", _HOLDOUT_SEAL_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_verified_token"] = None
+        return state
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            type(self),
+            (
+                self.passed,
+                self.verdict,
+                self.threshold,
+                self.n_items,
+                self.power,
+                self.exposure_label,
+                self.holdout_digest,
+                self.config_digest,
+                self.receipt_digest,
+                self.artifact_digest,
+            ),
+        )
 
     def to_json(self) -> dict[str, Any]:
         """Canonical-JSON-ready representation."""
@@ -1230,6 +1299,36 @@ class HoldoutReceipt:
     role_label: ExposureLabel | None
     panel_name: str
     audit_mode: bool
+    _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if (
+            _ALLOW_HOLDOUT_SEAL.get() is _HOLDOUT_SEAL_TOKEN
+            and isinstance(self.decision, HoldoutDecision)
+            and self.decision._verified_token is _HOLDOUT_SEAL_TOKEN
+        ):
+            object.__setattr__(self, "_verified_token", _HOLDOUT_SEAL_TOKEN)
+        else:
+            object.__setattr__(self, "_verified_token", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_verified_token"] = None
+        return state
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (
+            type(self),
+            (
+                self.query_index,
+                self.decision,
+                self.score_digest,
+                self.ledger_head,
+                self.role_label,
+                self.panel_name,
+                self.audit_mode,
+            ),
+        )
 
     def to_json(self) -> dict[str, Any]:
         """Canonical-JSON-ready representation."""
@@ -1551,15 +1650,58 @@ class HoldoutGuard:
 
     @property
     def queries_used(self) -> int:
-        """Total queries observed (locally or persisted in the ledger)."""
+        """Total queries observed (locally or persisted in the ledger, synced atomically for
+        file-backed guards)."""
         with self._lock:
-            own_queries, _, _ = self._ledger_query_counts()
+            p = self._file_target_path()
+            if p is not None and (p.exists() or _reservations_path(p).exists()):
+                with _holdout_flock(p):
+                    self._sync_ledger_readonly()
+                    own_queries, _, _ = self._ledger_query_counts_for(self._ledger)
+                    return max(
+                        self._queries_used,
+                        own_queries,
+                        len(self._ledger.labels(self._holdout_ref)),
+                    )
+            target = self._ledger_target
+            if target is not None and _is_store(target) and target.exposure_head() is not None:
+                self._sync_ledger_readonly()
+            own_queries, _, _ = self._ledger_query_counts_for(self._ledger)
             return max(self._queries_used, own_queries, len(self._ledger.labels(self._holdout_ref)))
 
     @property
     def remaining_queries(self) -> int:
-        """Remaining query budget before refusal (accounting for pending reservations)."""
-        return max(0, self._max_queries - self.queries_used - self.pending_reservations)
+        """Remaining query budget before refusal (atomically syncing ledger and pending
+        reservations for file-backed guards)."""
+        with self._lock:
+            p = self._file_target_path()
+            if p is not None and (p.exists() or _reservations_path(p).exists()):
+                res_path = _reservations_path(p)
+                with _holdout_flock(p):
+                    self._sync_ledger_readonly()
+                    own_queries, _, _ = self._ledger_query_counts_for(self._ledger)
+                    used = max(
+                        self._queries_used,
+                        own_queries,
+                        len(self._ledger.labels(self._holdout_ref)),
+                    )
+                    pending = (
+                        self._pending_count_from(_load_reservations_file(res_path))
+                        if res_path.exists()
+                        else 0
+                    )
+                    return max(0, self._max_queries - used - pending)
+            target = self._ledger_target
+            if target is not None and _is_store(target) and target.exposure_head() is not None:
+                self._sync_ledger_readonly()
+            own_queries, _, _ = self._ledger_query_counts_for(self._ledger)
+            used = max(
+                self._queries_used,
+                own_queries,
+                len(self._ledger.labels(self._holdout_ref)),
+            )
+            pending = self._pending_count_from(self._reservations)
+            return max(0, self._max_queries - used - pending)
 
     @property
     def power(self) -> CertificationPower:
@@ -1605,7 +1747,7 @@ class HoldoutGuard:
             except RoleError as exc:
                 raise HoldoutError(str(exc), code="eval.holdout_invalid_ledger") from exc
 
-    def _finalize_decision(
+    def _prepare_decision_on_ledger(
         self,
         *,
         ledger: ExposureLedger,
@@ -1614,8 +1756,11 @@ class HoldoutGuard:
         audit: bool,
         artifact_digest: str | None,
         reservation_id: str | None,
-    ) -> HoldoutDecision:
-        """Issue label + query on ``ledger`` and construct sealed decision and receipt."""
+        pending_reservations: int = 0,
+    ) -> tuple[HoldoutDecision, HoldoutReceipt, int]:
+        """Validate exposure/budget/reservations, issue label + query on ``ledger``, and return
+        ``(sealed_decision, sealed_receipt, next_queries_used)`` WITHOUT mutating in-memory
+        ``_history`` or ``_queries_used`` until the caller commits persistence."""
         own_queries, ext_exposed_items, ext_decisions = self._ledger_query_counts_for(ledger)
         prior_labels = ledger.labels(self._holdout_ref)
         prior_queries = max(self._queries_used, own_queries, len(prior_labels))
@@ -1639,6 +1784,18 @@ class HoldoutGuard:
                 code="eval.holdout_exposed",
                 hint="a sealed holdout may only be evaluated once; pass audit=True for a "
                 "tainted audit record",
+            )
+        if (
+            pending_reservations > 0
+            and not audit
+            and prior_queries + pending_reservations >= self._max_queries
+        ):
+            raise HoldoutError(
+                f"holdout query budget ({self._max_queries}) for "
+                f"{self._holdout_ref.name!r} is held by {pending_reservations} pending "
+                "reservation(s)",
+                code="eval.holdout_exposed",
+                hint="commit or abort_uninspected the pending reservation first",
             )
 
         role_label_val: ExposureLabel | None = None
@@ -1708,30 +1865,32 @@ class HoldoutGuard:
             receipt_parts.append(reservation_id)
         receipt_digest = canonical_digest(receipt_parts)
 
-        decision = HoldoutDecision(
-            passed=passed,
-            verdict=verdict,
-            threshold=self._threshold,
-            n_items=self._holdout_ref.n,
-            power=self._power,
-            exposure_label=exposure_label,
-            holdout_digest=self._holdout_digest,
-            config_digest=cfg,
-            receipt_digest=receipt_digest,
-            artifact_digest=artifact_digest,
-        )
-        receipt = HoldoutReceipt(
-            query_index=query_index,
-            decision=decision,
-            score_digest=score_digest,
-            ledger_head=ledger_head,
-            role_label=role_label_val,
-            panel_name=self._holdout_ref.name,
-            audit_mode=audit,
-        )
-        self._history.append(receipt)
-        self._queries_used = prior_queries + 1
-        return decision
+        reset = _ALLOW_HOLDOUT_SEAL.set(_HOLDOUT_SEAL_TOKEN)
+        try:
+            decision = HoldoutDecision(
+                passed=passed,
+                verdict=verdict,
+                threshold=self._threshold,
+                n_items=self._holdout_ref.n,
+                power=self._power,
+                exposure_label=exposure_label,
+                holdout_digest=self._holdout_digest,
+                config_digest=cfg,
+                receipt_digest=receipt_digest,
+                artifact_digest=artifact_digest,
+            )
+            receipt = HoldoutReceipt(
+                query_index=query_index,
+                decision=decision,
+                score_digest=score_digest,
+                ledger_head=ledger_head,
+                role_label=role_label_val,
+                panel_name=self._holdout_ref.name,
+                audit_mode=audit,
+            )
+        finally:
+            _ALLOW_HOLDOUT_SEAL.reset(reset)
+        return decision, receipt, prior_queries + 1
 
     def _ledger_query_counts_for(self, ledger: ExposureLedger) -> tuple[int, int, tuple[str, ...]]:
         unseal_prefix = "holdout-guard-eval:"
@@ -1942,26 +2101,42 @@ class HoldoutGuard:
                         )
                     cfg = str(rec["config_digest"])
                     if not p.exists():
-                        self._ledger.save(p)
+                        try:
+                            self._ledger.save(p)
+                        except RoleError as exc:
+                            raise HoldoutError(
+                                str(exc), code="eval.holdout_invalid_ledger"
+                            ) from exc
                     anchor = self._ledger._anchor
                     latest = self._ledger._latest
-                    with ExposureLedger.locked(p, digest=anchor, latest=latest) as live_ledger:
-                        if self._holdout_ref.name not in live_ledger._panels:
-                            live_ledger.register(self._holdout_ref, self._item_ids)
-                        decision = self._finalize_decision(
-                            ledger=live_ledger,
-                            score=s,
-                            cfg=cfg,
-                            audit=audit,
-                            artifact_digest=checked_art,
-                            reservation_id=rid,
-                        )
-                        self._ledger = live_ledger
+                    try:
+                        with ExposureLedger.locked(p, digest=anchor, latest=latest) as live_ledger:
+                            if self._holdout_ref.name not in live_ledger._panels:
+                                try:
+                                    live_ledger.register(self._holdout_ref, self._item_ids)
+                                except RoleError as exc:
+                                    raise HoldoutError(
+                                        str(exc), code="eval.holdout_mismatch"
+                                    ) from exc
+                            decision, receipt, next_q = self._prepare_decision_on_ledger(
+                                ledger=live_ledger,
+                                score=s,
+                                cfg=cfg,
+                                audit=audit,
+                                artifact_digest=checked_art,
+                                reservation_id=rid,
+                            )
+                            committed_ledger = live_ledger
+                    except RoleError as exc:
+                        raise HoldoutError(str(exc), code="eval.holdout_invalid_ledger") from exc
                     rec["status"] = "committed"
                     rec["artifact_digest"] = checked_art
                     rec["receipt_digest"] = decision.receipt_digest
                     entries[rid] = rec
                     _save_reservations_file(res_path, entries)
+                    self._ledger = committed_ledger
+                    self._history.append(receipt)
+                    self._queries_used = next_q
                     self._reservations[rid] = dict(rec)
                     return decision
 
@@ -1981,22 +2156,31 @@ class HoldoutGuard:
             if self._ledger_target is not None and _is_store(self._ledger_target):
                 anchor = self._ledger._anchor
                 latest = self._ledger._latest
-                with ExposureLedger.locked(
-                    self._ledger_target, digest=anchor, latest=latest
-                ) as live_ledger:
-                    if self._holdout_ref.name not in live_ledger._panels:
-                        live_ledger.register(self._holdout_ref, self._item_ids)
-                    decision = self._finalize_decision(
-                        ledger=live_ledger,
-                        score=s,
-                        cfg=cfg,
-                        audit=audit,
-                        artifact_digest=checked_art,
-                        reservation_id=rid,
-                    )
-                    self._ledger = live_ledger
+                try:
+                    with ExposureLedger.locked(
+                        self._ledger_target, digest=anchor, latest=latest
+                    ) as live_ledger:
+                        if self._holdout_ref.name not in live_ledger._panels:
+                            try:
+                                live_ledger.register(self._holdout_ref, self._item_ids)
+                            except RoleError as exc:
+                                raise HoldoutError(str(exc), code="eval.holdout_mismatch") from exc
+                        decision, receipt, next_q = self._prepare_decision_on_ledger(
+                            ledger=live_ledger,
+                            score=s,
+                            cfg=cfg,
+                            audit=audit,
+                            artifact_digest=checked_art,
+                            reservation_id=rid,
+                        )
+                        committed_ledger = live_ledger
+                except RoleError as exc:
+                    raise HoldoutError(str(exc), code="eval.holdout_invalid_ledger") from exc
+                self._ledger = committed_ledger
+                self._history.append(receipt)
+                self._queries_used = next_q
             else:
-                decision = self._finalize_decision(
+                decision, receipt, next_q = self._prepare_decision_on_ledger(
                     ledger=self._ledger,
                     score=s,
                     cfg=cfg,
@@ -2004,6 +2188,8 @@ class HoldoutGuard:
                     artifact_digest=checked_art,
                     reservation_id=rid,
                 )
+                self._history.append(receipt)
+                self._queries_used = next_q
             rec["status"] = "committed"
             rec["artifact_digest"] = checked_art
             rec["receipt_digest"] = decision.receipt_digest
@@ -2014,6 +2200,7 @@ class HoldoutGuard:
         score: float,
         *,
         config_digest: str,
+        artifact_digest: str | None = None,
         audit: bool = False,
     ) -> HoldoutDecision:
         """Evaluate ``score`` against the pre-registered threshold and return a decision-only
@@ -2024,39 +2211,124 @@ class HoldoutGuard:
           exposed to a decision (``selection``, ``tuning``, ``design``, ``calibration``) or if
           the holdout query budget is exhausted (unless ``audit=True``, which marks
           ``exposure_label="reused-tainted"``).
+        - For file-backed and ``Store``-backed guards, acquires exclusive cross-process locks
+          and validates live ledger + pending reservations atomically before persisting and
+          updating in-memory state.
         - Respects donor exposure via :meth:`ExposureLedger.label`: defaults to ``unknown``
           (yielding ``fresh-to-author`` or ``session-unverified``, never ``held-out``).
         """
         s = _check_finite_float(score, "score")
         cfg = _check_nonempty_str(config_digest, "config_digest")
+        checked_art = (
+            None
+            if artifact_digest is None
+            else _check_nonempty_str(artifact_digest, "artifact_digest")
+        )
         if not isinstance(audit, bool):
             raise HoldoutError("audit must be a bool", code="eval.holdout_invalid")
 
         with self._lock:
-            pending = self.pending_reservations
-            if pending > 0 and not audit:
-                own_q, _, _ = self._ledger_query_counts_for(self._ledger)
-                prior_q = max(
-                    self._queries_used, own_q, len(self._ledger.labels(self._holdout_ref))
-                )
-                if prior_q + pending >= self._max_queries:
-                    raise HoldoutError(
-                        f"holdout query budget ({self._max_queries}) for "
-                        f"{self._holdout_ref.name!r} is held by {pending} pending reservation(s)",
-                        code="eval.holdout_exposed",
-                        hint="commit or abort_uninspected the pending reservation first",
-                    )
+            p = self._file_target_path()
+            if p is not None:
+                res_path = _reservations_path(p)
+                with _holdout_flock(p):
+                    entries = _load_reservations_file(res_path) if res_path.exists() else {}
+                    pending = self._pending_count_from(entries)
+                    if p.exists():
+                        anchor = self._ledger._anchor
+                        latest = self._ledger._latest
+                        try:
+                            with ExposureLedger.locked(
+                                p, digest=anchor, latest=latest
+                            ) as live_ledger:
+                                if self._holdout_ref.name not in live_ledger._panels:
+                                    try:
+                                        live_ledger.register(self._holdout_ref, self._item_ids)
+                                    except RoleError as exc:
+                                        raise HoldoutError(
+                                            str(exc), code="eval.holdout_mismatch"
+                                        ) from exc
+                                decision, receipt, next_q = self._prepare_decision_on_ledger(
+                                    ledger=live_ledger,
+                                    score=s,
+                                    cfg=cfg,
+                                    audit=audit,
+                                    artifact_digest=checked_art,
+                                    reservation_id=None,
+                                    pending_reservations=pending,
+                                )
+                                committed_ledger = live_ledger
+                        except RoleError as exc:
+                            raise HoldoutError(
+                                str(exc), code="eval.holdout_invalid_ledger"
+                            ) from exc
+                        self._ledger = committed_ledger
+                        self._history.append(receipt)
+                        self._queries_used = next_q
+                        return decision
 
-            decision = self._finalize_decision(
+                    # New file target that does not exist on disk yet: preserve provenance and
+                    # persist atomically under _holdout_flock before mutating in-memory history.
+                    pending_total = max(pending, self._pending_count_from(self._reservations))
+                    decision, receipt, next_q = self._prepare_decision_on_ledger(
+                        ledger=self._ledger,
+                        score=s,
+                        cfg=cfg,
+                        audit=audit,
+                        artifact_digest=checked_art,
+                        reservation_id=None,
+                        pending_reservations=pending_total,
+                    )
+                    try:
+                        self._ledger.save(p)
+                    except RoleError as exc:
+                        raise HoldoutError(str(exc), code="eval.holdout_invalid_ledger") from exc
+                    self._history.append(receipt)
+                    self._queries_used = next_q
+                    return decision
+
+            if self._ledger_target is not None and _is_store(self._ledger_target):
+                anchor = self._ledger._anchor
+                latest = self._ledger._latest
+                pending = self._pending_count_from(self._reservations)
+                try:
+                    with ExposureLedger.locked(
+                        self._ledger_target, digest=anchor, latest=latest
+                    ) as live_ledger:
+                        if self._holdout_ref.name not in live_ledger._panels:
+                            try:
+                                live_ledger.register(self._holdout_ref, self._item_ids)
+                            except RoleError as exc:
+                                raise HoldoutError(str(exc), code="eval.holdout_mismatch") from exc
+                        decision, receipt, next_q = self._prepare_decision_on_ledger(
+                            ledger=live_ledger,
+                            score=s,
+                            cfg=cfg,
+                            audit=audit,
+                            artifact_digest=checked_art,
+                            reservation_id=None,
+                            pending_reservations=pending,
+                        )
+                        committed_ledger = live_ledger
+                except RoleError as exc:
+                    raise HoldoutError(str(exc), code="eval.holdout_invalid_ledger") from exc
+                self._ledger = committed_ledger
+                self._history.append(receipt)
+                self._queries_used = next_q
+                return decision
+
+            pending = self._pending_count_from(self._reservations)
+            decision, receipt, next_q = self._prepare_decision_on_ledger(
                 ledger=self._ledger,
                 score=s,
                 cfg=cfg,
                 audit=audit,
-                artifact_digest=None,
+                artifact_digest=checked_art,
                 reservation_id=None,
+                pending_reservations=pending,
             )
-            if self._ledger_target is not None:
-                self._ledger.save(self._ledger_target)
+            self._history.append(receipt)
+            self._queries_used = next_q
             return decision
 
 
@@ -2181,6 +2453,8 @@ class LadderGate:
                 f"n_public must be >= 1, got {self._n_public!r}",
                 code="eval.holdout_invalid",
             )
+        n_pub_f = _int_to_finite_float(self._n_public, "n_public")
+        n_priv_f: float | None = None
         if n_private is not None:
             checked_priv = _check_int(n_private, "n_private")
             if checked_priv < 1:
@@ -2188,6 +2462,7 @@ class LadderGate:
                     f"n_private must be >= 1, got {checked_priv!r}",
                     code="eval.holdout_invalid",
                 )
+            n_priv_f = _int_to_finite_float(checked_priv, "n_private")
             self._n_private: int | None = checked_priv
         else:
             self._n_private = None
@@ -2210,37 +2485,66 @@ class LadderGate:
         self._higher_is_better = higher_is_better
         self._enforce_budget = enforce_budget
 
-        ratio = self._score_range / self._step_size
-        if not math.isfinite(ratio):
-            raise HoldoutError(
-                "score_range / step_size overflows float64",
-                code="eval.holdout_invalid",
-            )
-        self._max_updates = math.floor(ratio + 1e-12)
+        # Exact rational floor(score_range / step_size) without +1e-12 over-rounding
+        self._max_updates = int(Fraction(str(self._score_range)) // Fraction(str(self._step_size)))
 
         if self._sigma == 0.0:
             self._log_max_candidates = math.inf
             self._max_candidates = math.inf
             self._shakeup_var = 0.0
-            self._shakeup_harm: float | None = 0.0 if self._n_private is not None else None
+            self._shakeup_harm: float | None = 0.0 if n_priv_f is not None else None
+            self._shakeup_std = 0.0
         else:
-            self._log_max_candidates = (float(self._n_public) * self._epsilon * self._epsilon) / (
-                2.0 * self._sigma * self._sigma
-            )
-            self._max_candidates = (
-                math.inf if self._log_max_candidates > 709.0 else math.exp(self._log_max_candidates)
-            )
-            if self._n_private is not None:
-                self._shakeup_var = (self._sigma * self._sigma) * (
-                    1.0 / float(self._n_public) + 1.0 / float(self._n_private)
-                )
-                self._shakeup_harm = (4.0 * self._sigma * self._sigma) / (
-                    float(self._n_public) + float(self._n_private)
-                )
+            # Compute epsilon / sigma before squaring to prevent 0/0 underflow or premature overflow
+            ratio_es = self._epsilon / self._sigma
+            if not math.isfinite(ratio_es):
+                self._log_max_candidates = math.inf
+                self._max_candidates = math.inf
             else:
-                self._shakeup_var = (self._sigma * self._sigma) / float(self._n_public)
+                scaled_es = math.sqrt(0.5 * n_pub_f) * ratio_es
+                log_m = scaled_es * scaled_es
+                self._log_max_candidates = log_m if math.isfinite(log_m) else math.inf
+                self._max_candidates = (
+                    math.inf
+                    if (
+                        not math.isfinite(self._log_max_candidates)
+                        or self._log_max_candidates > 709.0
+                    )
+                    else math.exp(self._log_max_candidates)
+                )
+
+            if n_priv_f is not None:
+                denom_pp = n_pub_f + n_priv_f
+                if not math.isfinite(denom_pp):
+                    raise HoldoutError(
+                        "n_public + n_private overflows float64",
+                        code="eval.holdout_invalid",
+                    )
+                s_pub = self._sigma / math.sqrt(n_pub_f)
+                s_priv = self._sigma / math.sqrt(n_priv_f)
+                shake_std = math.hypot(s_pub, s_priv)
+                shake_var = shake_std * shake_std
+                harm_root = 2.0 * (self._sigma / math.sqrt(denom_pp))
+                shake_harm = harm_root * harm_root
+                if not all(math.isfinite(v) for v in (shake_std, shake_var, shake_harm)):
+                    raise HoldoutError(
+                        "LadderGate shakeup variance overflows float64",
+                        code="eval.holdout_invalid",
+                    )
+                self._shakeup_std = 0.0 if shake_std == 0.0 else shake_std
+                self._shakeup_var = 0.0 if shake_var == 0.0 else shake_var
+                self._shakeup_harm = 0.0 if shake_harm == 0.0 else shake_harm
+            else:
+                shake_std = self._sigma / math.sqrt(n_pub_f)
+                shake_var = shake_std * shake_std
+                if not (math.isfinite(shake_std) and math.isfinite(shake_var)):
+                    raise HoldoutError(
+                        "LadderGate shakeup variance overflows float64",
+                        code="eval.holdout_invalid",
+                    )
+                self._shakeup_std = 0.0 if shake_std == 0.0 else shake_std
+                self._shakeup_var = 0.0 if shake_var == 0.0 else shake_var
                 self._shakeup_harm = None
-        self._shakeup_std = math.sqrt(self._shakeup_var)
 
         self._updates_used = 0
         self._n_submissions = 0
@@ -2320,7 +2624,7 @@ class LadderGate:
             margin = (
                 (s - self._current_best) if self._higher_is_better else (self._current_best - s)
             )
-            qualifies = margin >= self._step_size - 1e-15
+            qualifies = margin > 0.0 and margin >= self._step_size * (1.0 - 1e-12)
             if qualifies and self._updates_used >= self._max_updates:
                 if self._enforce_budget:
                     raise HoldoutError(

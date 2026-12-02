@@ -717,6 +717,19 @@ def verify_artifact_claim(
     return True
 
 
+_CHECK_FAILURE_CODES = frozenset(
+    {
+        "claim.digest_mismatch",
+        "claim.missing_field",
+        "claim.nonfinite",
+        "claim.value_mismatch",
+        "claim.config_mismatch",
+        "claim.unreached",
+        "claim.control_mismatch",
+    }
+)
+
+
 def check_artifact_claim(
     artifact_claim: ArtifactClaim,
     artifact_payload: Any,
@@ -726,17 +739,41 @@ def check_artifact_claim(
     aliases: Mapping[str, Sequence[str]] | None = None,
     control_receipts: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Boolean companion to :func:`verify_artifact_claim` returning ``False`` on tamper or
-    mismatch instead of raising :class:`~arah.errors.ClaimError`.
+    """Boolean companion to :func:`verify_artifact_claim` returning ``False`` on verification
+    or integrity failures (including malformed non-canonical ``artifact_payload``) instead of
+    raising :class:`~arah.errors.ClaimError`.
 
-    Raises :class:`~arah.errors.ClaimError` only if ``artifact_claim`` is not an
-    :class:`ArtifactClaim`.
+    Re-raises :class:`~arah.errors.ClaimError` (``claim.invalid`` / ``claim.invalid_receipts``)
+    when caller arguments are malformed (e.g. non-``ArtifactClaim``, invalid hex64
+    ``shipped_config_digest``, invalid ``reach_report``/``aliases``, or non-mapping
+    ``control_receipts``).
     """
     if not isinstance(artifact_claim, ArtifactClaim):
         raise ClaimError(
             f"artifact_claim must be an ArtifactClaim, got {type(artifact_claim).__name__}",
             code="claim.invalid",
         )
+    if shipped_config_digest is not None:
+        _require_hex64(shipped_config_digest, "shipped_config_digest")
+    _validate_aliases(aliases)
+    if reach_report is not None:
+        from arah.reach import ReachReport
+
+        if not isinstance(reach_report, ReachReport):
+            raise ClaimError(
+                f"reach_report must be a ReachReport or None, got {type(reach_report).__name__}",
+                code="claim.invalid",
+            )
+    if control_receipts is not None and not isinstance(control_receipts, Mapping):
+        raise ClaimError(
+            f"control_receipts must be a mapping or None, got {type(control_receipts).__name__}",
+            code="claim.invalid_receipts",
+        )
+    try:
+        canonical_digest(artifact_payload)
+    except ArahError:
+        return False
+
     try:
         return verify_artifact_claim(
             artifact_claim,
@@ -746,5 +783,7 @@ def check_artifact_claim(
             aliases=aliases,
             control_receipts=control_receipts,
         )
-    except ClaimError:
-        return False
+    except ClaimError as exc:
+        if exc.code in _CHECK_FAILURE_CODES:
+            return False
+        raise

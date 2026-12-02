@@ -1306,10 +1306,18 @@ def consensus_echo_chamber_floor(
     if s < 0.0:
         raise ShiftError(f"sigma must be >= 0, got {s!r}", code="eval.shift_invalid")
     if n_models is None:
-        return float(r * s * s)
-    m = _check_pos_int(n_models, "n_models")
-    m_f = _int_to_finite_float(m, "n_models")
-    return float((s * s) * (r + (1.0 - r) / m_f))
+        factor = r
+    else:
+        m = _check_pos_int(n_models, "n_models")
+        m_f = _int_to_finite_float(m, "n_models")
+        factor = r + (1.0 - r) / m_f
+    out = 0.0 if (s == 0.0 or factor == 0.0) else float((s * factor) * s)
+    if not math.isfinite(out):
+        raise ShiftError(
+            f"consensus_echo_chamber_floor overflowed float64 for rho={r!r}, sigma={s!r}",
+            code="eval.shift_invalid",
+        )
+    return out
 
 
 @dataclass(frozen=True)

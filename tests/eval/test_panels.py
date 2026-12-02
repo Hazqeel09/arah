@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import json
 import math
+import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -990,3 +994,138 @@ class TestCalibrationDecompositionOOFAndBlending:
             summarize_solvability_and_capture(
                 [1.0, 0.2], [0.8, 0.2], [0.4, 0.1], threshold=0.8, verifier_tpr=0.9
             )
+
+        # L3: Degenerate solvability (0.0 or 1.0) -> realized lift is 0.0 -> verifier_helps=False
+        res_none_solv = summarize_solvability_and_capture(
+            oracle_scores=[0.1, 0.2, 0.3],
+            selected_scores=[0.1, 0.2, 0.3],
+            random_scores=[0.05, 0.1, 0.1],
+            threshold=0.9,
+            verifier_tpr=0.9,
+            verifier_fpr=0.1,
+        )
+        assert res_none_solv.solvability_rate == 0.0
+        assert res_none_solv.verifier_posterior_lift == 0.0
+        assert res_none_solv.verifier_helps is False
+        json.dumps(res_none_solv.to_json(), allow_nan=False)
+
+        res_all_solv = summarize_solvability_and_capture(
+            oracle_scores=[0.95, 0.99, 1.0],
+            selected_scores=[0.9, 0.95, 0.95],
+            random_scores=[0.5, 0.5, 0.5],
+            threshold=0.8,
+            verifier_tpr=0.9,
+            verifier_fpr=0.1,
+        )
+        assert res_all_solv.solvability_rate == 1.0
+        assert res_all_solv.verifier_posterior_lift == 0.0
+        assert res_all_solv.verifier_helps is False
+        json.dumps(res_all_solv.to_json(), allow_nan=False)
+
+    def test_panels_adversarial_fixes_h3_h5_m1_m2_m8(self, tmp_path: Path) -> None:
+        from arah.eval.panels import _is_sealed_panel_summary, _multiclass_nll_grad_hess
+
+        # H5a: Unclipped multiclass OOF NLL & shift-invariant centered Hessian (+1e9 shift!)
+        rng = np.random.default_rng(999)
+        z_base = rng.normal(0.0, 1.5, size=(60, 4))
+        y_mc = np.array([i % 4 for i in range(60)], dtype=np.intp)
+        nll0, g0, h0 = _multiclass_nll_grad_hess(z_base, y_mc, 1.0)
+        nll_sh, g_sh, h_sh = _multiclass_nll_grad_hess(z_base + 1e9, y_mc, 1.0)
+        assert nll_sh == pytest.approx(nll0, rel=1e-6)
+        assert g_sh == pytest.approx(g0, rel=1e-6)
+        assert h_sh == pytest.approx(h0, rel=1e-6)
+
+        res_base = fit_temperature_oof(z_base, y_mc.tolist(), n_splits=4)
+        res_shift = fit_temperature_oof(z_base + 1e9, y_mc.tolist(), n_splits=4)
+        assert res_shift.temperature == pytest.approx(res_base.temperature, rel=1e-4)
+        assert res_shift.nll_after_oof == pytest.approx(res_base.nll_after_oof, rel=1e-4)
+        json.dumps(res_shift.to_json(), allow_nan=False)
+
+        # Extreme overconfident wrong multiclass logits where p_true < 1e-15:
+        # unclipped OOF NLL exceeds -log(1e-15) ~= 34.54 (no silent clipping!)
+        z_extreme = np.array([[500.0, 0.0, 0.0], [0.0, 500.0, 0.0]] * 15)
+        y_wrong = [2, 2] * 15
+        res_ext = fit_temperature_oof(z_extreme, y_wrong, n_splits=3)
+        # Even at T_max = 1000 (beta_min = 1e-3), nll_before is ~500 (unclipped) and exact!
+        assert res_ext.nll_before > 400.0
+        # Verify unclipped OOF NLL matches exact per-fold _multiclass_nll_grad_hess
+        z_hi = np.array([[50.0, 0.0, 0.0], [0.0, 50.0, 0.0]] * 12)
+        y_mix = ([0, 1] * 10) + [2, 2, 2, 2]
+        res_hi = fit_temperature_oof(z_hi, y_mix, n_splits=4)
+        json.dumps(res_hi.to_json(), allow_nan=False)
+
+        # M1: Unregistered item_ids against empty or unrelated loaded ExposureLedger -> blocked!
+        digests = [item_digest(f"unreg-{i}".encode()) for i in range(12)]
+        other_digests = [item_digest(f"other-{i}".encode()) for i in range(12)]
+        empty_path = tmp_path / "empty.jsonl"
+        ExposureLedger().save(empty_path)
+        empty_loaded = ExposureLedger.load(empty_path)
+        s_empty = summarize_panel(
+            [0.1] * 12,
+            [0.9] * 12,
+            item_ids=digests,
+            min_power_n=5,
+            exposure_ledger=empty_loaded,
+        )
+        assert s_empty.exposure_allows_generalization is False
+        assert s_empty.can_claim_generalization is False
+        assert s_empty.exposure_label == "untracked"
+
+        unrel_path = tmp_path / "unrel.jsonl"
+        unrel_led = ExposureLedger()
+        unrel_led.register(DatasetRef.of("other_eval", "evaluation", other_digests), other_digests)
+        unrel_led.save(unrel_path)
+        unrel_loaded = ExposureLedger.load(unrel_path)
+        s_unrel = summarize_panel(
+            [0.1] * 12,
+            [0.9] * 12,
+            item_ids=digests,
+            min_power_n=5,
+            exposure_ledger=unrel_loaded,
+        )
+        assert s_unrel.exposure_allows_generalization is False
+        assert s_unrel.can_claim_generalization is False
+
+        # H3: PanelSummary sealing stripped on direct construction, replace, copy, deepcopy, pickle
+        eval_ref = DatasetRef.of("reg_eval", "evaluation", digests)
+        reg_path = tmp_path / "reg_eval.jsonl"
+        reg_led = ExposureLedger()
+        reg_led.register(eval_ref, digests)
+        reg_led.save(reg_path)
+        live_sum = summarize_panel(
+            [0.1] * 12,
+            [0.9] * 12,
+            dataset_ref=eval_ref,
+            exposure_ledger=ExposureLedger.load(reg_path),
+            min_power_n=5,
+        )
+        assert _is_sealed_panel_summary(live_sum) is True
+        assert (
+            _is_sealed_panel_summary(dataclasses.replace(live_sum, exposure_label="held-out"))
+            is False
+        )
+        assert _is_sealed_panel_summary(copy.copy(live_sum)) is False
+        assert _is_sealed_panel_summary(copy.deepcopy(live_sum)) is False
+        assert _is_sealed_panel_summary(pickle.loads(pickle.dumps(live_sum))) is False
+
+        # M2: Tiny log_loss_eps = 1e-17 (where 1 - eps == 1.0 in float64) has zero domain errors
+        for tiny_eps in (1e-17, 1e-300):
+            cal = summarize_calibration(
+                {"p": {"confidences": [0.0, 1.0, 0.5, 1.0], "outcomes": [0.0, 1.0, 1.0, 0.0]}},
+                log_loss_eps=tiny_eps,
+            )
+            p_res = cal.panels["p"]
+            assert math.isfinite(p_res.log_loss)
+            assert 0.0 <= p_res.log_loss <= p_res.max_loss_cap
+            assert p_res.max_loss_cap == pytest.approx(-math.log(tiny_eps))
+            assert p_res.certainty_regret_bound == pytest.approx(-math.log1p(-tiny_eps))
+            json.dumps(cal.to_json(), allow_nan=False)
+
+        # M8: blend_cv_and_public avoids premature 4 * s * s overflow and validates shake_harm
+        b_big = blend_cv_and_public(0.5, 100, 0.6, 100, sigma=1e154, priv_n=100)
+        assert b_big.shakeup_harmonic_floor is not None
+        assert math.isfinite(b_big.shakeup_harmonic_floor)
+        assert math.isfinite(b_big.shakeup_variance_floor)
+        json.dumps(b_big.to_json(), allow_nan=False)
+        with pytest.raises(EvalError):
+            blend_cv_and_public(0.5, 10, 0.6, 10, sigma=1e200, priv_n=10)

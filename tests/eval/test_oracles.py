@@ -1737,10 +1737,11 @@ def test_run_oracle_gate_stateless_fast_path_and_no_deepcopy(
     # Default strict stateless_oracle=False still runs full dispatch + falsifiability
     gate_full = run_oracle_gate(layer, clean_oracle, x, seed=0, strict=True)
     assert gate_full.passed is True
+    assert gate_full.independence.runtime_traced is True
     assert _snapshot_digests(layer) == before
 
     # Opt-in stateless_oracle=True skips dispatch hooks while still catching static closure leaks
-    # and running full weight-mutation falsifiability + claim promotion
+    # and running full weight-mutation falsifiability, but leaves receipt unsealed!
     gate_fast = run_oracle_gate(
         layer,
         clean_oracle,
@@ -1751,9 +1752,18 @@ def test_run_oracle_gate_stateless_fast_path_and_no_deepcopy(
     )
     assert gate_fast.passed is True
     assert gate_fast.independence.independent is True
+    assert gate_fast.independence.runtime_traced is False
     assert gate_fast.falsifiability.falsifiable is True
     assert any("stateless_oracle=True" in s for s in gate_fast.independence.limitations)
     assert _snapshot_digests(layer) == before
+
+    # JSON roundtrip preserves runtime_traced and accepts legacy 5-key payloads
+    ind_json = gate_fast.independence.to_json()
+    assert ind_json["runtime_traced"] is False
+    assert IndependenceResult.from_json(ind_json) == gate_fast.independence
+    legacy_json = dict(ind_json)
+    del legacy_json["runtime_traced"]
+    assert IndependenceResult.from_json(legacy_json).runtime_traced is True
 
     # Static closure leak is STILL caught even with stateless_oracle=True!
     def leaky_closure(_inp: torch.Tensor, out: torch.Tensor) -> bool:
@@ -1773,7 +1783,7 @@ def test_run_oracle_gate_stateless_fast_path_and_no_deepcopy(
     with pytest.raises(EvalError):
         run_oracle_gate(layer, clean_oracle, x, stateless_oracle=1)  # type: ignore[arg-type]
 
-    # Sealed receipt from stateless_oracle=True promotes via verify_contract_claim
+    # M7: Unsealed receipt from stateless_oracle=True MUST be rejected by verify_contract_claim!
     verdict = check_contract(
         layer,
         IdentityContract(
@@ -1781,12 +1791,89 @@ def test_run_oracle_gate_stateless_fast_path_and_no_deepcopy(
         ),
         [x],
     )
+    with pytest.raises(EvalError) as exc_fast:
+        verify_contract_claim(
+            "linear matches ref fast",
+            Exactness.approximate,
+            verdict,
+            oracle_gate=gate_fast,
+            error_bound=1e-5,
+            require_oracle_gate=True,
+        )
+    assert exc_fast.value.code == "eval.unverified"
+
+    with pytest.raises(EvalError) as exc_fast_ind:
+        verify_contract_claim(
+            "linear matches ref fast ind",
+            Exactness.approximate,
+            verdict,
+            oracle_gate=gate_fast.independence,
+            error_bound=1e-5,
+            require_oracle_gate=True,
+        )
+    assert exc_fast_ind.value.code == "eval.unverified"
+
+    # Full runtime-traced receipt promotes cleanly to Status.checked
     claim = verify_contract_claim(
         "linear matches ref",
         Exactness.approximate,
         verdict,
-        oracle_gate=gate_fast,
+        oracle_gate=gate_full,
         error_bound=1e-5,
         require_oracle_gate=True,
     )
     assert claim.status is Status.checked
+
+
+def test_oracle_falsifiability_dedupes_overlapping_params_and_handles_zero_stride_buffers() -> None:
+    # L4a: Model with 0-stride expanded buffer must NOT crash on restore copy_
+    class ExpandedBufferNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = nn.Parameter(torch.tensor([1.0, 2.0, 3.0, 4.0]))
+            self.register_buffer("mask", torch.ones(1).expand(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.w * self.mask
+
+    m_buf = ExpandedBufferNet()
+    x = torch.tensor([1.0, 1.0, 1.0, 1.0])
+    w_ref = m_buf.w.detach().clone()
+    before_buf = _snapshot_digests(m_buf)
+
+    def oracle_buf(inp: torch.Tensor, out: torch.Tensor) -> bool:
+        return bool(torch.allclose(out, inp * w_ref))
+
+    gate = run_oracle_gate(m_buf, oracle_buf, x, seed=0, strict=True)
+    assert gate.passed is True
+    assert _snapshot_digests(m_buf) == before_buf
+
+    # L4b: Storage-overlapping slice parameters (p_view aliases first half of p_full):
+    # deduplicating via _overlaps prevents double-negation canceling out mutations!
+    class OverlappingParamNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            base = torch.tensor([1.5, -2.5, 3.0, -4.0])
+            self.p_full = nn.Parameter(base)
+            self.p_view = nn.Parameter(base[:2])
+
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+            return inp[:2] * self.p_view
+
+    m_ov = OverlappingParamNet()
+    before_ov = _snapshot_digests(m_ov)
+    view_ref = m_ov.p_view.detach().clone()
+
+    def oracle_ov(inp: torch.Tensor, out: torch.Tensor) -> bool:
+        return bool(torch.allclose(out, inp[:2] * view_ref))
+
+    fals = check_oracle_falsifiability(
+        m_ov,
+        oracle_ov,
+        x,
+        mutations=("negate", "zero", "scale_10x"),
+        strict=True,
+    )
+    assert fals.falsifiable is True
+    assert ("negate", "detected") in fals.mutation_outcomes
+    assert _snapshot_digests(m_ov) == before_ov
