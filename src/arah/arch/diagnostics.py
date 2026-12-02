@@ -1640,20 +1640,31 @@ def ssm_stability_diagnostic(
             frob_a = math.sqrt(frob_a_sq)
             is_skew_hermitian = (frob_a > 0.0) and (frob_sym <= 1e-14 * frob_a)
 
-            with np.errstate(over="ignore", under="ignore"):
-                eig_scaled = np.linalg.eigvals(a_s)
-            if not (
-                bool(np.isfinite(eig_scaled.real).all())
-                and bool(np.isfinite(eig_scaled.imag).all())
-            ):
-                raise ArchError(
-                    "eigendecomposition of a_matrix produced non-finite values",
-                    code="arch.invalid",
-                )
-            for z in eig_scaled.tolist():
-                modes.append(
-                    (_canonical_zero(float(z.real)), _canonical_zero(float(z.imag)), exp_s)
-                )
+            if is_skew_hermitian:
+                with np.errstate(over="ignore", under="ignore"):
+                    eig_im = -np.linalg.eigvalsh(0.5j * (a_s - ah))
+                if not bool(np.isfinite(eig_im).all()):
+                    raise ArchError(
+                        "eigendecomposition of a_matrix produced non-finite values",
+                        code="arch.invalid",
+                    )
+                for w in eig_im.tolist():
+                    modes.append((0.0, _canonical_zero(float(w)), exp_s))
+            else:
+                with np.errstate(over="ignore", under="ignore"):
+                    eig_scaled = np.linalg.eigvals(a_s)
+                if not (
+                    bool(np.isfinite(eig_scaled.real).all())
+                    and bool(np.isfinite(eig_scaled.imag).all())
+                ):
+                    raise ArchError(
+                        "eigendecomposition of a_matrix produced non-finite values",
+                        code="arch.invalid",
+                    )
+                for z in eig_scaled.tolist():
+                    modes.append(
+                        (_canonical_zero(float(z.real)), _canonical_zero(float(z.imag)), exp_s)
+                    )
 
     n_modes = len(modes)
 
@@ -1766,7 +1777,7 @@ def ssm_stability_diagnostic(
             max_mag = mag
 
     rho: float | None = None if unbounded else _canonical_zero(max_mag)
-    schur_stable = (rho is not None) and (rho < 1.0 - 1e-12)
+    schur_stable = hurwitz and (rho is not None) and (rho < 1.0 - 1e-12)
 
     bibo_gain: float | None = None
     horizon_steps: int | None = None

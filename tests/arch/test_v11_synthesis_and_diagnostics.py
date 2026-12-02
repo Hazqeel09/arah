@@ -4,6 +4,7 @@ lossless speculative decoding, active bottleneck diagnosis, and general mutation
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import subprocess
@@ -291,6 +292,74 @@ class TestTRMPBlock:
         assert torch.allclose(y32_huge, y32_base, atol=1e-6, rtol=1e-6)
         assert torch.allclose(y32_tiny, y32_base, atol=1e-6, rtol=1e-6)
 
+    def test_trmp_deepcopy_and_carve_sublayers_in_sequential_and_modulelist(self) -> None:
+        orig = TRMPBlock(d_model=4, hidden_dim=8)
+        cloned = copy.deepcopy(orig)
+        assert cloned is not orig
+        assert isinstance(cloned, TRMPBlock)
+        assert isinstance(cloned, torch.nn.Module)
+        assert cloned.d_model == 4
+        assert cloned.hidden_dim == 8
+        assert cloned.max_steps == orig.max_steps
+        assert cloned.halt_eps == orig.halt_eps
+        assert cloned.bias == orig.bias
+
+        x32 = torch.randn(2, 3, 4, generator=torch.Generator().manual_seed(17))
+        y_orig = orig(x32)
+        assert torch.equal(cloned(x32), y_orig)
+        with torch.no_grad():
+            for p in cloned.parameters():
+                p.add_(1.0)
+        assert torch.equal(orig(x32), y_orig)
+
+        trmp_zero = TRMPBlock(d_model=4, hidden_dim=8, max_steps=3, seed=1, dtype=torch.float64)
+        with torch.no_grad():
+            trmp_zero.out_proj.weight.zero_()
+            trmp_zero.out_proj.bias.zero_()
+        trmp_active = TRMPBlock(d_model=4, hidden_dim=8, max_steps=3, seed=2, dtype=torch.float64)
+        x64 = torch.randn(2, 3, 4, generator=torch.Generator().manual_seed(29), dtype=torch.float64)
+
+        seq = torch.nn.Sequential(
+            OrderedDict(
+                [
+                    ("trmp_zero", trmp_zero),
+                    ("trmp_active", trmp_active),
+                ]
+            )
+        )
+        res_seq = carve_sublayers(seq, x64, max_carve_count=1, max_output_drift=0.05)
+        assert res_seq.carved_nodes == ("trmp_zero",)
+        assert isinstance(res_seq.pruned_model, torch.nn.Sequential)
+        assert len(res_seq.pruned_model) == 1
+        assert isinstance(res_seq.pruned_model[0], TRMPBlock)
+        assert res_seq.params_after < res_seq.params_before
+        assert res_seq.flops_after < res_seq.flops_before
+        assert res_seq.measured_output_drift <= 1e-12
+        assert torch.allclose(res_seq.pruned_model(x64), seq(x64), atol=1e-12, rtol=1e-12)
+        json.dumps(res_seq.to_json(), allow_nan=False)
+
+        class _TRMPListNet(torch.nn.Module):
+            def __init__(self, blocks: list[Any]) -> None:
+                super().__init__()
+                self.blocks = torch.nn.ModuleList(blocks)
+
+            def forward(self, inp: torch.Tensor) -> torch.Tensor:
+                h = inp
+                for blk in self.blocks:
+                    h = blk(h)
+                return h
+
+        list_net = _TRMPListNet([copy.deepcopy(trmp_zero), copy.deepcopy(trmp_active)])
+        res_list = carve_sublayers(list_net, x64, max_carve_count=1, max_output_drift=0.05)
+        assert res_list.carved_nodes == ("blocks.0",)
+        assert len(res_list.pruned_model.blocks) == 1
+        assert isinstance(res_list.pruned_model.blocks[0], TRMPBlock)
+        assert res_list.params_after < res_list.params_before
+        assert res_list.flops_after < res_list.flops_before
+        assert res_list.measured_output_drift <= 1e-12
+        assert torch.allclose(res_list.pruned_model(x64), list_net(x64), atol=1e-12, rtol=1e-12)
+        json.dumps(res_list.to_json(), allow_nan=False)
+
 
 class TestSSMStabilityDiagnostic:
     def test_euler_blowup_vs_zoh_and_bilinear_unconditional_stability(self) -> None:
@@ -448,6 +517,66 @@ class TestSSMStabilityDiagnostic:
         rep_mixed = ssm_stability_diagnostic(a_matrix=mixed_mat, dt=0.1, discretization="euler")
         assert rep_mixed.continuous_hurwitz_stable is False
         assert rep_mixed.euler_max_stable_dt == 0.0
+
+    def test_skew_symmetric_exact_imaginary_and_non_normal_hurwitz_schur_consistency(self) -> None:
+        rng = np.random.default_rng(2026)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for idx in range(100):
+                n = 2 + (idx % 5)
+                m = rng.standard_normal((n, n))
+                skew = m - m.T
+                for mat, dt in (
+                    (skew, 0.5),
+                    (skew, 1e6),
+                    (skew, 1e18),
+                    (1e20 * skew, 0.5),
+                ):
+                    for disc in ("zoh", "bilinear"):
+                        rep = ssm_stability_diagnostic(
+                            a_matrix=mat,
+                            dt=dt,
+                            discretization=disc,  # type: ignore[arg-type]
+                        )
+                        assert rep.max_continuous_real_part == 0.0
+                        assert rep.discrete_spectral_radius == 1.0
+                        assert rep.spectral_radius_unbounded is False
+                        assert rep.continuous_hurwitz_stable is False
+                        assert rep.is_schur_stable is False
+                        assert rep.discretization_safe is False
+                        assert rep.bibo_l1_gain_bound is None
+                        assert rep.memory_horizon_steps is None
+
+            # Non-normal purely imaginary similarity transforms scaled by 1e20 under ZOH
+            for idx in range(50):
+                n = 2 + (idx % 4)
+                m = rng.standard_normal((n, n))
+                skew = m - m.T
+                u, _, vt = np.linalg.svd(rng.standard_normal((n, n)))
+                s_vals = np.geomspace(1.0, 100.0, n)
+                t_mat = (u * s_vals[None, :]) @ vt
+                non_normal = (t_mat @ skew @ np.linalg.inv(t_mat)) * 1e20
+                rep_nn = ssm_stability_diagnostic(a_matrix=non_normal, dt=0.5, discretization="zoh")
+                if not rep_nn.continuous_hurwitz_stable:
+                    assert rep_nn.is_schur_stable is False
+                    assert rep_nn.discretization_safe is False
+                    assert rep_nn.bibo_l1_gain_bound is None
+                    assert rep_nn.memory_horizon_steps is None
+                json.dumps(rep_nn.to_json(), allow_nan=False)
+
+            # Explicit non-normal sub-tolerance perturbation where naive rho==0 while hurwitz==False
+            t_shear = np.array([[1.0, 2.0], [0.0, 1.0]], dtype=np.float64)
+            near_imag = np.array([[-1e-15, 1.0], [-1.0, -1e-15]], dtype=np.float64)
+            non_normal_edge = (t_shear @ near_imag @ np.linalg.inv(t_shear)) * 1e20
+            rep_edge = ssm_stability_diagnostic(
+                a_matrix=non_normal_edge, dt=0.5, discretization="zoh"
+            )
+            assert rep_edge.continuous_hurwitz_stable is False
+            assert rep_edge.is_schur_stable is False
+            assert rep_edge.discretization_safe is False
+            assert rep_edge.bibo_l1_gain_bound is None
+            assert rep_edge.memory_horizon_steps is None
+            json.dumps(rep_edge.to_json(), allow_nan=False)
 
     def test_bilinear_pole_zero_radius_and_extreme_scales(self) -> None:
         # Exact Bilinear pole: 1 - 0.5 * dt * lam == 0 at lam = +2.0, dt = 1.0

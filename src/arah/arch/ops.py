@@ -1367,18 +1367,7 @@ class TRMPBlock:
     out_proj: Any
     halt_proj: Any
 
-    def __new__(
-        cls,
-        d_model: int,
-        hidden_dim: int | None = None,
-        max_steps: int = 4,
-        *,
-        halt_eps: float = 1e-2,
-        bias: bool = True,
-        seed: int = 0,
-        dtype: Any = None,
-        _generator: Any = None,
-    ) -> TRMPBlock:
+    def __new__(cls, *args: Any, **kwargs: Any) -> TRMPBlock:
         if cls is TRMPBlock:
             impl_cls = _get_torch_trmp_block_class()
             return object.__new__(impl_cls)  # type: ignore[no-any-return]
