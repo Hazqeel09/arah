@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -20,7 +22,14 @@ from arah.tgt import (
     get_target_preset,
     profile_model_on_target,
 )
-from arah.tgt.profile import PreflightBudgetReport, preflight_budget
+from arah.tgt.profile import (
+    PreflightBudgetReport,
+    _capture_cuda_vram_multi,
+    _check_device_target_match,
+    _extract_gpu_skus,
+    _unique_tensor_bytes,
+    preflight_budget,
+)
 
 
 class _TinyNet(nn.Module):
@@ -887,3 +896,236 @@ class TestDeviceHonestyCudaVramAndPreflight:
         )
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    def test_gpu_sku_structured_collision_matrix(self) -> None:
+        base_kw = {
+            "peak_flops_fp32": 1e12,
+            "peak_flops_bf16": 2e12,
+            "peak_flops_int8": 4e12,
+            "memory_bandwidth_bytes_s": 500e9,
+            "pcie_bandwidth_bytes_s": 32e9,
+            "vram_bytes": 16 * 1024**3,
+            "host_ram_bytes": 64 * 1024**3,
+            "native_dtypes": ("fp32", "bf16"),
+        }
+
+        matrix = [
+            ("rtx_5060_8gb_16gb_ram", "NVIDIA GeForce RTX 5060", True),
+            ("rtx_5060_8gb_16gb_ram", "NVIDIA GeForce RTX 5060 Ti", False),
+            ("rtx_5060_8gb_16gb_ram", "NVIDIA GeForce RTX 5060 Laptop GPU", False),
+            ("rtx_5060_8gb_laptop", "NVIDIA GeForce RTX 5060 Laptop GPU", True),
+            ("rtx_3090_24gb", "NVIDIA GeForce RTX 3090", True),
+            ("rtx_3090_24gb", "NVIDIA GeForce RTX 3090 Ti", False),
+            ("rtx_4070_ti_12gb", "NVIDIA GeForce RTX 4070 Ti SUPER", False),
+            ("rtx_4070_ti_super_16gb", "NVIDIA GeForce RTX 4070 Ti SUPER", True),
+            ("rtx_4080_16gb", "NVIDIA GeForce RTX 4080 SUPER", False),
+            ("datacenter_h100_80gb", "NVIDIA H100 80GB HBM3", True),
+            ("datacenter_h100_80gb", "NVIDIA GH100", False),
+            ("datacenter_gh100_96gb", "NVIDIA H100 80GB HBM3", False),
+            ("datacenter_gh100_96gb", "NVIDIA GH100", True),
+            ("a40_48gb", "NVIDIA RTX A4000", False),
+            ("a40_48gb", "NVIDIA A40", True),
+            ("rtx_a4000_16gb", "NVIDIA RTX A4000", True),
+            ("rtx_a4000_16gb", "NVIDIA RTX A4000 Ada Generation", False),
+            ("rtx_4000_ada_20gb", "NVIDIA RTX 4000 Ada Generation", True),
+            ("rtx_4000_ada_20gb", "NVIDIA RTX 4000", False),
+            ("l4_24gb", "NVIDIA L40S", False),
+            ("l40_48gb", "NVIDIA L40S", False),
+            ("l40s_48gb", "NVIDIA L40S", True),
+            ("l4_24gb", "NVIDIA L4", True),
+            ("a10_24gb", "NVIDIA A100-SXM4-80GB", False),
+            ("a10_24gb", "NVIDIA A10G", False),
+            ("a100_80gb", "NVIDIA A100-SXM4-80GB", True),
+            ("mi300_192gb", "AMD Instinct MI300X", False),
+            ("mi300x_192gb", "AMD Instinct MI300X", True),
+            ("rtx_6000_pro", "NVIDIA RTX PRO 6000", True),
+            ("rtx_6000", "NVIDIA RTX PRO 6000", False),
+            ("rtx_5090_ultra", "NVIDIA GeForce RTX 5090", False),
+            ("rtx_5090_max", "NVIDIA GeForce RTX 5090", False),
+            ("rtx_5060_8gb_16gb_ram", "cuda:0", False),
+        ]
+        dev = torch.device("cuda:0")
+        for target_name, gpu_name, expected in matrix:
+            assert (_extract_gpu_skus(target_name) == _extract_gpu_skus(gpu_name)) is expected, (
+                f"SKU mismatch for {target_name!r} vs {gpu_name!r}"
+            )
+            fake_cuda = types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_name=lambda _d, _n=gpu_name: _n,
+            )
+            fake_torch = types.SimpleNamespace(cuda=fake_cuda)
+            target = TargetProfile(name=target_name, **base_kw)  # type: ignore[arg-type]
+            matched, warn = _check_device_target_match(dev, "cuda:0", target, fake_torch)
+            assert matched is expected, f"{target_name!r} vs {gpu_name!r}: matched={matched}"
+            if expected:
+                assert warn is None
+            else:
+                assert warn is not None
+
+    def test_multi_device_detection_meta_dedup_and_multi_cuda_aggregation(self) -> None:
+        # Distinct meta tensors (data_ptr() == 0) must NEVER be falsely deduplicated
+        m1 = torch.empty((4, 4), dtype=torch.float32, device="meta")
+        m2 = torch.empty((4, 4), dtype=torch.float32, device="meta")
+        assert m1.data_ptr() == 0
+        assert m2.data_ptr() == 0
+        assert _unique_tensor_bytes([m1, m2]) == 2 * (4 * 4 * 4)
+        # Tied meta tensor reference is still deduplicated
+        assert _unique_tensor_bytes([m1, m1]) == 4 * 4 * 4
+
+        # Model spanning CPU parameters and a meta buffer -> detected as multi(cpu,meta)
+        class _MultiDeviceNet(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc = nn.Linear(8, 4)
+                self.register_buffer("meta_marker", torch.empty((2, 2), device="meta"))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.fc(x)
+
+        rep = profile_model_on_target(
+            _MultiDeviceNet().eval(),
+            torch.randn(2, 8),
+            target=get_target_preset("edge_cpu_4gb"),
+            measure_wall_ms=False,
+        )
+        assert rep.measured_device == "multi(cpu,meta)"
+        assert rep.device_matches_target is False
+        assert rep.device_mismatch_warning is not None
+        assert "multi(cpu,meta)" in rep.device_mismatch_warning
+        # Strict RFC-8259 JSON serialization
+        json.dumps(rep.to_json(), allow_nan=False)
+
+        # Multi-CUDA VRAM aggregation helper sums across all active CUDA devices
+        dev0 = torch.device("cuda:0")
+        dev1 = torch.device("cuda:1")
+        fake_cuda = types.SimpleNamespace(
+            max_memory_allocated=lambda d: 1000 if d.index == 0 else 2500,
+            max_memory_reserved=lambda d: 2000 if d.index == 0 else 4000,
+            mem_get_info=lambda d: (5000, 10000) if d.index == 0 else (6000, 12000),
+            memory_reserved=lambda d: 1500 if d.index == 0 else 3000,
+        )
+        fake_torch = types.SimpleNamespace(cuda=fake_cuda)
+        peak, res, usable = _capture_cuda_vram_multi(fake_torch, (dev0, dev1))
+        assert peak == 3500
+        assert res == 6000
+        assert usable == (5000 + 1500) + (6000 + 3000)
+
+        if torch.cuda.is_available():
+
+            class _CpuToCudaNet(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.cpu_fc = nn.Linear(8, 8)
+                    self.gpu_fc = nn.Linear(8, 4).to("cuda:0")
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    return self.gpu_fc(self.cpu_fc(x).to("cuda:0"))
+
+            rep_cc = profile_model_on_target(
+                _CpuToCudaNet().eval(),
+                torch.randn(4, 8),
+                target=get_target_preset("rtx_3090_24gb"),
+                measure_wall_ms=True,
+                n_warmup=0,
+                n_runs=2,
+            )
+            assert rep_cc.measured_device == "multi(cpu,cuda:0)"
+            assert rep_cc.device_matches_target is False
+            assert rep_cc.device_mismatch_warning is not None
+            assert rep_cc.measured_peak_vram_bytes is not None
+            assert rep_cc.measured_peak_vram_bytes > 0
+            json.dumps(rep_cc.to_json(), allow_nan=False)
+
+    def test_preflight_float_boundary_cpu_oom_sticky_cuda_and_cpu_vram_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Exact IEEE-754 boundary: 0.411764705882353 * 17 == 7.000000000000001 > 7.0
+        # while 7.0 / 0.411764705882353 == 17.0
+        s = 0.411764705882353
+        assert s * 17.0 > 7.0
+        assert 7.0 / s == 17.0
+        t_seq = iter([0.0, s, 10.0, 10.0 + s])
+        monkeypatch.setattr("arah.tgt.profile.time.perf_counter", lambda: next(t_seq))
+
+        rep_b = preflight_budget(
+            lambda: None,
+            total_steps=17,
+            time_budget_s=7.0,
+            warmup_steps=0,
+            probe_steps=2,
+        )
+        assert rep_b.fits_time_budget is False
+        assert rep_b.recommended_max_steps < 17
+        assert rep_b.median_step_s * float(rep_b.recommended_max_steps) <= rep_b.time_budget_s
+        json.dumps(rep_b.to_json(), allow_nan=False)
+        monkeypatch.undo()
+
+        # PyTorch CPU allocator OOM message ("not enough memory") is caught cleanly
+        def _cpu_alloc_oom() -> None:
+            raise RuntimeError(
+                "DefaultCPUAllocator: not enough memory: you tried to allocate 64000000000 bytes."
+            )
+
+        rep_cpu_oom = preflight_budget(
+            _cpu_alloc_oom, total_steps=10, time_budget_s=5.0, warmup_steps=0
+        )
+        assert rep_cpu_oom.oom_detected is True
+        assert rep_cpu_oom.fits_budget is False
+        assert rep_cpu_oom.recommended_max_steps == 0
+        json.dumps(rep_cpu_oom.to_json(), allow_nan=False)
+
+        # Sticky post-OOM CUDA sync failure must never mask oom_detected=True
+        oom_raised = False
+
+        def _sticky_sync(_dev: object = None) -> None:
+            if oom_raised:
+                raise RuntimeError("CUDA error: unspecified launch failure")
+
+        fake_cuda = types.SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            current_device=lambda: 0,
+            synchronize=_sticky_sync,
+            reset_peak_memory_stats=lambda _dev: None,
+            memory_stats=lambda _dev: {"allocation.all.allocated": 1},
+            memory_allocated=lambda _dev: 0,
+            memory_reserved=lambda _dev: 0,
+            max_memory_allocated=lambda _dev: 0,
+            max_memory_reserved=lambda _dev: 0,
+            mem_get_info=lambda _dev: (1024, 2048),
+        )
+        monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=fake_cuda))
+
+        def _cuda_oom() -> None:
+            nonlocal oom_raised
+            oom_raised = True
+            raise RuntimeError("CUDA out of memory. Tried to allocate 16.00 GiB")
+
+        rep_sticky = preflight_budget(_cuda_oom, total_steps=10, time_budget_s=5.0, warmup_steps=0)
+        assert rep_sticky.oom_detected is True
+        assert rep_sticky.fits_budget is False
+        assert rep_sticky.recommended_max_steps == 0
+        assert any("telemetry unavailable" in w.lower() for w in rep_sticky.warnings)
+        json.dumps(rep_sticky.to_json(), allow_nan=False)
+        monkeypatch.undo()
+
+        # CPU-only step_fn with vram_budget_bytes emits clear warning and does NOT attribute
+        # pre-existing idle CUDA allocations (even if CUDA is already initialized!)
+        pre_existing_gpu_tensor = (
+            torch.empty((1024, 1024), dtype=torch.float32, device="cuda:0")
+            if torch.cuda.is_available()
+            else None
+        )
+        rep_cpu_vram = preflight_budget(
+            lambda: sum(range(100)),
+            total_steps=10,
+            time_budget_s=10.0,
+            vram_budget_bytes=1024,
+            warmup_steps=1,
+            probe_steps=2,
+        )
+        assert rep_cpu_vram.measured_peak_vram_bytes is None
+        assert rep_cpu_vram.fits_vram_budget is True
+        assert any("cpu-only" in w.lower() for w in rep_cpu_vram.warnings)
+        json.dumps(rep_cpu_vram.to_json(), allow_nan=False)
+        del pre_existing_gpu_tensor

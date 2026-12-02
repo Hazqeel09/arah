@@ -140,6 +140,7 @@ _SPEC_DECODE_KEYS = frozenset(
 )
 
 _MAX_SPEC_GAMMA = 4096
+_ALPHA_POW_EPS = Fraction(1, 1 << 120)
 
 
 # ------------------------------------------------------------------ Exact Fraction rounding
@@ -976,22 +977,31 @@ def speculative_decoding_plan(
             saturated = True
     else:
         one_minus_alpha = one - alpha_frac
+        inv_one_minus_alpha = one / one_minus_alpha
+        asymp_e_float: float | None = None
+        dropped_alpha_pow = False
         alpha_pow = alpha_frac  # alpha^(g + 1) for g = 0
         for g in range(mg + 1):
+            denom_frac = Fraction(g) * c_frac + one
+            if dropped_alpha_pow:
+                assert asymp_e_float is not None
+                s_frac = inv_one_minus_alpha / denom_frac
+                expected_curve.append(asymp_e_float)
+                speedup_curve.append(_fraction_to_float(s_frac, f"speedup_curve[{g}]"))
+                continue
+
             one_minus_pow = one - alpha_pow
             e_frac = one_minus_pow / one_minus_alpha
-            denom_frac = Fraction(g) * c_frac + one
             s_frac = e_frac / denom_frac
             expected_curve.append(_fraction_to_float(e_frac, f"expected_tokens_curve[{g}]"))
             speedup_curve.append(_fraction_to_float(s_frac, f"speedup_curve[{g}]"))
 
-            # Exact marginal-gain inequality for advancing from g to g + 1:
-            # c * (1 - alpha^(g + 1)) < (1 - alpha) * alpha^(g + 1) * (g * c + 1)
-            lhs = c_frac * one_minus_pow
-            rhs = one_minus_alpha * alpha_pow * denom_frac
-            positive_marginal = lhs < rhs
             if not found_optimum:
-                if positive_marginal:
+                # Exact marginal-gain inequality for advancing from g to g + 1:
+                # c * (1 - alpha^(g + 1)) < (1 - alpha) * alpha^(g + 1) * (g * c + 1)
+                lhs = c_frac * one_minus_pow
+                rhs = one_minus_alpha * alpha_pow * denom_frac
+                if lhs < rhs:
                     if g < mg:
                         optimal_gamma = g + 1
                     else:
@@ -1001,7 +1011,13 @@ def speculative_decoding_plan(
                     found_optimum = True
 
             if g < mg:
-                alpha_pow *= alpha_frac
+                if found_optimum and alpha_pow < _ALPHA_POW_EPS:
+                    dropped_alpha_pow = True
+                    asymp_e_float = _fraction_to_float(
+                        inv_one_minus_alpha, f"expected_tokens_curve[{g + 1}]"
+                    )
+                else:
+                    alpha_pow *= alpha_frac
 
     return SpeculativeDecodingPlan(
         acceptance_alpha=alpha,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -1097,20 +1098,70 @@ class TestStochasticSamplingDiagnosis:
         det = diagnose_stochastic_sampling({"a": [0.2, 0.2, 0.2], "b": [0.8, 0.8, 0.8]}, max_k=8)
         assert det.within_case_variance == 0.0
         assert det.between_case_variance > 0.0
-        assert math.isinf(det.sampling_snr)
+        assert det.sampling_snr is None
         assert det.icc == 1.0
         assert det.worth_sampling is False
         assert det.verdict == "noise_saturated"
         assert det.recommended_k == 1
         assert all(g == 0.0 for g in det.best_of_k_gains)
+        assert json.loads(json.dumps(det.to_json(), allow_nan=False))["sampling_snr"] is None
 
         const = diagnose_stochastic_sampling({"a": [0.5, 0.5], "b": [0.5, 0.5]}, max_k=4)
         assert const.within_case_variance == 0.0
         assert const.between_case_variance == 0.0
-        assert const.sampling_snr == 0.0
+        assert const.sampling_snr is None
         assert const.icc == 0.0
         assert const.worth_sampling is False
         assert const.recommended_k == 1
+        assert json.loads(json.dumps(const.to_json(), allow_nan=False))["sampling_snr"] is None
+
+        # Direct construction rejects non-finite sampling_snr
+        with pytest.raises(CapacityError):
+            StochasticSamplingDiagnosis(
+                n_cases=2,
+                total_samples=4,
+                min_replicates=2,
+                max_replicates=2,
+                higher_is_better=True,
+                max_k=2,
+                between_case_variance=1.0,
+                within_case_variance=0.0,
+                sampling_snr=math.inf,
+                icc=1.0,
+                best_of_k_scores=(0.5, 0.5),
+                best_of_k_gains=(0.0, 0.0),
+                marginal_gain_2x=0.0,
+                recommended_k=1,
+                worth_sampling=False,
+                verdict="noise_saturated",
+                recommendation="deterministic",
+            )
+
+    def test_stochastic_sampling_strict_affine_scale_and_shift_invariance(self) -> None:
+        base = {
+            "case_a": [0.0, 0.0, 1.0, 1.0],
+            "case_b": [0.0, 1.0, 1.0, 1.0],
+            "case_c": [0.0, 0.0, 0.0, 1.0],
+        }
+        ref = diagnose_stochastic_sampling(base, higher_is_better=True, max_k=12)
+        assert ref.worth_sampling is True
+        assert ref.verdict == "worth_sampling"
+        assert ref.recommended_k >= 2
+
+        transforms = [
+            ("scale_1e-13", lambda x: x * 1e-13),
+            ("scale_1e-100", lambda x: x * 1e-100),
+            ("scale_1e100", lambda x: x * 1e100),
+            ("shift_+1e8", lambda x: x + 1e8),
+            ("affine_1e8+1e-4", lambda x: 1e8 + 1e-4 * x),
+        ]
+        for label, fn in transforms:
+            transformed = {k: [fn(v) for v in vs] for k, vs in base.items()}
+            diag = diagnose_stochastic_sampling(transformed, higher_is_better=True, max_k=12)
+            assert diag.worth_sampling == ref.worth_sampling, label
+            assert diag.verdict == ref.verdict, label
+            assert diag.recommended_k == ref.recommended_k, label
+            json.dumps(diag.to_json(), allow_nan=False)
 
     def test_stochastic_sampling_validation(self) -> None:
         with pytest.raises(CapacityError):
@@ -1232,3 +1283,51 @@ class TestComputeMultiplierReport:
             compute_multiplier_report(base_2, cand_2, amortization_overhead=-1.0)
         with pytest.raises(CapacityError):
             compute_multiplier_report(base_2, cand_2, target_loss=0.0)
+
+    def test_constant_multipt_curves_rejected_and_llm_scale_compute_invariance(self) -> None:
+        valid_cand = [(10.0, 4.0), (100.0, 2.0), (1000.0, 1.5)]
+        # Constant 3-point and 5-point curves MUST be rejected with cap.noise_degenerate_signal
+        for const_curve in (
+            [(10.0, 2.0), (100.0, 2.0), (1000.0, 2.0)],
+            [(1.0, 1.7), (2.0, 1.7), (4.0, 1.7), (8.0, 1.7), (16.0, 1.7)],
+            [(10.0, 0.3), (100.0, 0.3), (1000.0, 0.3)],
+            # Tiny 1e-15 floating-point wobble on flat curve
+            [(10.0, 2.0), (100.0, 2.0 - 1e-15), (1000.0, 2.0 - 2e-15)],
+            # Symmetric non-decreasing U-shaped curve
+            [(10.0, 2.0), (100.0, 1.0), (1000.0, 2.0)],
+        ):
+            with pytest.raises(CapacityError) as exc_c:
+                compute_multiplier_report(const_curve, valid_cand)
+            assert exc_c.value.code == "cap.noise_degenerate_signal"
+
+        # LLM-scale compute C ~ 1e20 with steep gamma = 16 where uncentered a = exp(log_a) > 1e308
+        cs_unit = [1.0, 1.05, 1.10, 1.15, 1.20]
+        e_true, gamma_true = 1.5, 16.0
+        base_unit = [(c, e_true + 2.0 * (c**-gamma_true)) for c in cs_unit]
+        cand_unit = [(c, e_true + 2.0 * ((1.10 * c) ** -gamma_true)) for c in cs_unit]
+        rep_unit = compute_multiplier_report(base_unit, cand_unit)
+
+        scale = 1e20
+        base_llm = [(scale * c, loss) for c, loss in base_unit]
+        cand_llm = [(scale * c, loss) for c, loss in cand_unit]
+        rep_llm = compute_multiplier_report(base_llm, cand_llm)
+
+        # Uncentered scale_a exceeds float64 -> None, while log_scale_a, gamma, E stay exact!
+        assert rep_llm.baseline_fit.scale_a is None
+        assert math.isfinite(rep_llm.baseline_fit.log_scale_a)
+        assert rep_llm.baseline_fit.log_scale_a > 709.78
+        assert rep_llm.baseline_fit.exponent_gamma == pytest.approx(gamma_true, rel=1e-5)
+        assert rep_llm.baseline_fit.irreducible_loss_e == pytest.approx(e_true, rel=1e-5)
+        assert rep_llm.candidate_fit.scale_a is None
+        assert rep_llm.compute_multiplier == pytest.approx(rep_unit.compute_multiplier, rel=1e-6)
+        assert rep_llm.raw_compute_multiplier == pytest.approx(1.10, rel=1e-6)
+        assert rep_llm.baseline_fit.predict_loss(1.10 * scale) == pytest.approx(
+            e_true + 2.0 * (1.10**-gamma_true), rel=1e-6
+        )
+        assert rep_llm.baseline_fit.invert_compute(
+            e_true + 2.0 * (1.10**-gamma_true)
+        ) == pytest.approx(1.10 * scale, rel=1e-6)
+
+        # Strict RFC-8259 JSON serialization
+        json.dumps(rep_llm.to_json(), allow_nan=False)
+        json.dumps(rep_unit.to_json(), allow_nan=False)

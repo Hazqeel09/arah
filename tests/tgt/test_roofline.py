@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
+import time
 from fractions import Fraction
 
 import pytest
@@ -461,3 +463,31 @@ class TestSpeculativeDecodingPlan:
     ) -> None:
         with pytest.raises(TargetError):
             speculative_decoding_plan(alpha, draft, target, max_gamma=max_gamma)  # type: ignore[arg-type]
+
+    def test_speculative_decoding_subnormal_alpha_max_gamma_no_bit_explosion(self) -> None:
+        t0 = time.perf_counter()
+        plan = speculative_decoding_plan(5e-324, 1.0, 10.0, max_gamma=4096)
+        elapsed_s = time.perf_counter() - t0
+        assert elapsed_s < 2.0, f"bit-length explosion suspected: took {elapsed_s:.2f}s"
+        assert len(plan.expected_tokens_curve) == 4097
+        assert len(plan.speedup_curve) == 4097
+        assert plan.beats_autoregressive_at_gamma1 is False
+        assert plan.optimal_gamma == 0
+        assert plan.optimal_speedup == 1.0
+        assert plan.expected_tokens_curve[0] == 1.0
+        assert plan.speedup_curve[0] == 1.0
+        assert all(
+            plan.speedup_curve[i + 1] <= plan.speedup_curve[i]
+            for i in range(len(plan.speedup_curve) - 1)
+        )
+        json.dumps(plan.to_json(), allow_nan=False)
+
+        # Moderate alpha at max_gamma=4096 also drops negligible alpha^g cleanly after optimum
+        t1 = time.perf_counter()
+        plan_half = speculative_decoding_plan(0.5, 1.0, 100.0, max_gamma=4096)
+        elapsed_half = time.perf_counter() - t1
+        assert elapsed_half < 2.0
+        assert plan_half.optimal_gamma == 5
+        assert plan_half.optimal_speedup == max(plan_half.speedup_curve)
+        assert plan_half.expected_tokens_curve[-1] == pytest.approx(2.0, rel=1e-15)
+        json.dumps(plan_half.to_json(), allow_nan=False)

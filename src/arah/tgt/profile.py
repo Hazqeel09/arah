@@ -149,10 +149,16 @@ _PREFLIGHT_REPORT_KEYS = frozenset(
 )
 
 _GPU_FAMILY_PREFIXES = frozenset({"rtx", "gtx", "rx", "arc", "quadro", "titan", "tesla"})
+_GPU_VARIANT_QUALIFIERS = frozenset(
+    {"ti", "super", "s", "x", "xt", "xtx", "ada", "pro", "ultra", "max", "laptop", "sff"}
+)
+_GPU_VARIANT_SUFFIX_PAT = r"(?:ti|super|xtx|xt|ada|pro|ultra|max|laptop|sff|s|x|g|m|e)*"
+_GPU_MODEL_NUM_RE = re.compile(rf"^\d{{3,4}}{_GPU_VARIANT_SUFFIX_PAT}$")
 _GPU_FUSED_SKU_RE = re.compile(
-    r"^(?:(?:rtx|gtx|rx|mi|gh|gb)\d{3,4}(?:ti|super|s|x|ada|m|e)?|"
-    r"(?:a|h|b|l|v|p)\d{2,4}(?:s|x|ada|m|e)?|"
-    r"[tlp]4)$"
+    rf"^(?:(?:rtx|gtx|rx)\d{{3,4}}{_GPU_VARIANT_SUFFIX_PAT}|"
+    rf"(?:mi|gh|gb)\d{{2,4}}{_GPU_VARIANT_SUFFIX_PAT}|"
+    rf"(?:a|h|b|l|v|p)\d{{2,4}}{_GPU_VARIANT_SUFFIX_PAT}|"
+    rf"[tlp]4{_GPU_VARIANT_SUFFIX_PAT})$"
 )
 
 
@@ -915,10 +921,13 @@ def _first_tensor(obj: Any, torch_mod: Any) -> Any:
 
 
 def _unique_tensor_bytes(tensors: Sequence[Any]) -> int:
-    seen: set[tuple[int, int, int, str]] = set()
+    seen: set[tuple[Any, ...]] = set()
     total = 0
     for t in tensors:
-        key = (int(t.data_ptr()), int(t.numel()), int(t.element_size()), str(t.device))
+        if getattr(t.device, "type", None) == "meta":
+            key: tuple[Any, ...] = ("meta", id(t))
+        else:
+            key = (int(t.data_ptr()), int(t.numel()), int(t.element_size()), str(t.device))
         if key not in seen:
             seen.add(key)
             total += int(t.numel() * t.element_size())
@@ -1089,53 +1098,100 @@ def _collect_profiled_modules(model: nn.Module, torch_mod: Any) -> list[tuple[st
     return selected
 
 
-def _detect_execution_device(
+def _collect_tensor_devices(obj: Any, torch_mod: Any, out: list[Any]) -> None:
+    if isinstance(obj, torch_mod.Tensor):
+        out.append(obj.device)
+        return
+    if isinstance(obj, tuple | list):
+        for item in obj:
+            _collect_tensor_devices(item, torch_mod, out)
+        return
+    if isinstance(obj, Mapping):
+        for v in obj.values():
+            _collect_tensor_devices(v, torch_mod, out)
+
+
+def _normalize_torch_device(dev: Any, torch_mod: Any) -> Any:
+    if dev.type == "cuda" and dev.index is None:
+        idx = int(torch_mod.cuda.current_device()) if torch_mod.cuda.is_available() else 0
+        return torch_mod.device(f"cuda:{idx}")
+    return dev
+
+
+def _detect_execution_devices(
     model: nn.Module,
     call_args: tuple[Any, ...],
     call_kwargs: Mapping[str, Any],
     torch_mod: Any,
-) -> tuple[Any, str]:
-    """Detect the actual PyTorch execution device for ``model`` and ``sample_inputs``."""
-    dev: Any = None
+) -> tuple[tuple[Any, ...], str]:
+    """Scan all parameters, buffers, and input tensors to detect distinct execution devices."""
+    raw_devices: list[Any] = []
     for p in model.parameters():
-        dev = p.device
-        break
-    if dev is None:
-        for b in model.buffers():
-            dev = b.device
-            break
-    if dev is None:
-        inp_t = _first_tensor(call_args, torch_mod)
-        if inp_t is None:
-            inp_t = _first_tensor(call_kwargs, torch_mod)
-        if inp_t is not None:
-            dev = inp_t.device
-    if dev is None:
-        dev = torch_mod.device("cpu")
-    if dev.type == "cuda" and dev.index is None:
-        idx = int(torch_mod.cuda.current_device()) if torch_mod.cuda.is_available() else 0
-        dev = torch_mod.device(f"cuda:{idx}")
-    return dev, str(dev)
+        raw_devices.append(p.device)
+    for b in model.buffers():
+        raw_devices.append(b.device)
+    _collect_tensor_devices(call_args, torch_mod, raw_devices)
+    _collect_tensor_devices(call_kwargs, torch_mod, raw_devices)
+
+    by_key: dict[str, Any] = {}
+    for dev in raw_devices:
+        norm = _normalize_torch_device(dev, torch_mod)
+        by_key.setdefault(str(norm), norm)
+
+    if not by_key:
+        cpu = torch_mod.device("cpu")
+        return (cpu,), "cpu"
+
+    ordered_keys = sorted(by_key)
+    ordered_devs = tuple(by_key[k] for k in ordered_keys)
+    if len(ordered_devs) == 1:
+        return ordered_devs, ordered_keys[0]
+    return ordered_devs, f"multi({','.join(ordered_keys)})"
 
 
-def _extract_target_gpu_skus(target_tokens: Sequence[str]) -> tuple[str, ...]:
-    skus: list[str] = []
+def _extract_gpu_skus(text: str) -> frozenset[str]:
+    """Extract canonical GPU SKU tokens (including trailing variant qualifiers) from text."""
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    skus: set[str] = set()
     i = 0
-    n = len(target_tokens)
+    n = len(tokens)
     while i < n:
-        tok = target_tokens[i]
-        if (
-            tok in _GPU_FAMILY_PREFIXES
-            and i + 1 < n
-            and re.fullmatch(r"\d{3,4}[a-z]*", target_tokens[i + 1])
-        ):
-            skus.append(tok + target_tokens[i + 1])
-            i += 2
+        tok = tokens[i]
+        base: str | None = None
+        pre_qual: str | None = None
+        if tok in _GPU_FAMILY_PREFIXES:
+            if i + 1 < n and _GPU_MODEL_NUM_RE.fullmatch(tokens[i + 1]):
+                base = tok + tokens[i + 1]
+                i += 2
+            elif (
+                i + 2 < n
+                and tokens[i + 1] in _GPU_VARIANT_QUALIFIERS
+                and _GPU_MODEL_NUM_RE.fullmatch(tokens[i + 2])
+            ):
+                base = tok + tokens[i + 2]
+                pre_qual = tokens[i + 1]
+                i += 3
+            else:
+                i += 1
+                continue
+        elif _GPU_FUSED_SKU_RE.fullmatch(tok):
+            base = tok
+            i += 1
+        else:
+            i += 1
             continue
-        if _GPU_FUSED_SKU_RE.fullmatch(tok):
-            skus.append(tok)
-        i += 1
-    return tuple(skus)
+
+        quals: list[str] = []
+        while i < n and tokens[i] in _GPU_VARIANT_QUALIFIERS:
+            quals.append(tokens[i])
+            i += 1
+        if pre_qual is not None:
+            quals.append(pre_qual)
+        skus.add(base + "".join(quals))
+
+    if "laptop" in tokens and skus:
+        skus = {s if s.endswith("laptop") else f"{s}laptop" for s in skus}
+    return frozenset(skus)
 
 
 def _check_device_target_match(
@@ -1174,10 +1230,10 @@ def _check_device_target_match(
                 f"not match target profile {target.name!r}; measured_wall_ms reflects CUDA "
                 f"latency, not {target.name!r}.",
             )
-        expected_skus = _extract_target_gpu_skus(target_tokens)
+        expected_skus = _extract_gpu_skus(target.name)
         if expected_skus:
-            gpu_compact = re.sub(r"[^a-z0-9]+", "", gpu_name.lower())
-            if any(sku not in gpu_compact for sku in expected_skus):
+            actual_skus = _extract_gpu_skus(gpu_name)
+            if actual_skus != expected_skus:
                 return (
                     False,
                     f"Device mismatch: model executed on {measured_device!r} ({gpu_name}), "
@@ -1216,6 +1272,44 @@ def _capture_cuda_vram(
     cur_res = max(0, int(torch_mod.cuda.memory_reserved(device)))
     usable = max(0, min(int(total_b), int(free_b) + cur_res))
     return peak_alloc, peak_res, usable
+
+
+def _sync_cuda_devices(torch_mod: Any, cuda_devices: Sequence[Any]) -> None:
+    for dev in cuda_devices:
+        torch_mod.cuda.synchronize(dev)
+
+
+def _reset_cuda_peak_stats(torch_mod: Any, cuda_devices: Sequence[Any]) -> None:
+    for dev in cuda_devices:
+        torch_mod.cuda.reset_peak_memory_stats(dev)
+
+
+def _capture_cuda_vram_multi(
+    torch_mod: Any,
+    cuda_devices: Sequence[Any],
+) -> tuple[int, int, int]:
+    """Aggregate peak allocated, peak reserved, and usable VRAM across active CUDA devices."""
+    total_peak = 0
+    total_res = 0
+    total_usable = 0
+    for dev in cuda_devices:
+        p_alloc, p_res, usable = _capture_cuda_vram(torch_mod, dev)
+        total_peak += p_alloc
+        total_res += p_res
+        total_usable += usable
+    return total_peak, total_res, total_usable
+
+
+def _cuda_alloc_count(torch_mod: Any, device: Any) -> int | None:
+    try:
+        stats = torch_mod.cuda.memory_stats(device)
+        if isinstance(stats, Mapping):
+            val = stats.get("allocation.all.allocated")
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+    except Exception:
+        pass
+    return None
 
 
 def _current_rss_bytes() -> int | None:
@@ -1257,6 +1351,7 @@ def _is_oom_exception(exc: BaseException) -> bool:
             pat in msg
             for pat in (
                 "out of memory",
+                "not enough memory",
                 "cublas_status_alloc_failed",
                 "can't allocate memory",
                 "cannot allocate memory",
@@ -1345,11 +1440,26 @@ def profile_model_on_target(
             code=_INVALID,
         )
 
-    actual_device, measured_device = _detect_execution_device(model, call_args, call_kwargs, torch)
-    is_cuda = actual_device.type == "cuda" and bool(torch.cuda.is_available())
-    device_matches_target, device_mismatch_warning = _check_device_target_match(
-        actual_device, measured_device, target, torch
+    actual_devices, measured_device = _detect_execution_devices(
+        model, call_args, call_kwargs, torch
     )
+    cuda_devices = (
+        tuple(d for d in actual_devices if d.type == "cuda")
+        if bool(torch.cuda.is_available())
+        else ()
+    )
+    is_cuda = len(cuda_devices) > 0
+    if len(actual_devices) > 1:
+        device_matches_target = False
+        device_mismatch_warning: str | None = (
+            f"Device mismatch: model and inputs span multiple devices ({measured_device}), "
+            f"which does not match single-device target profile {target.name!r}; "
+            f"measured_wall_ms reflects cross-device latency, not {target.name!r}."
+        )
+    else:
+        device_matches_target, device_mismatch_warning = _check_device_target_match(
+            actual_devices[0], measured_device, target, torch
+        )
 
     # Deduplicated model-wide weight + buffer footprint
     all_state_tensors = [*list(model.parameters()), *list(model.buffers())]
@@ -1365,7 +1475,7 @@ def profile_model_on_target(
     def _make_pre_hook(mod_id: int) -> Any:
         def _pre_hook(_mod: Any, _inp: Any) -> None:
             if wall_flag and is_cuda:
-                torch.cuda.synchronize(actual_device)
+                _sync_cuda_devices(torch, cuda_devices)
             t_start.setdefault(mod_id, []).append(time.perf_counter())
 
         return _pre_hook
@@ -1378,7 +1488,7 @@ def profile_model_on_target(
             out: Any,
         ) -> None:
             if wall_flag and is_cuda:
-                torch.cuda.synchronize(actual_device)
+                _sync_cuda_devices(torch, cuda_devices)
             stack = t_start.get(mod_id)
             t0 = stack.pop() if stack else None
             dt_ms = 0.0 if t0 is None else max(0.0, (time.perf_counter() - t0) * 1000.0)
@@ -1417,11 +1527,11 @@ def profile_model_on_target(
             for _ in range(warmup):
                 model(*call_args, **call_kwargs)
             if is_cuda:
-                torch.cuda.synchronize(actual_device)
+                _sync_cuda_devices(torch, cuda_devices)
 
         if vram_flag and is_cuda and not wall_flag:
-            torch.cuda.synchronize(actual_device)
-            torch.cuda.reset_peak_memory_stats(actual_device)
+            _sync_cuda_devices(torch, cuda_devices)
+            _reset_cuda_peak_stats(torch, cuda_devices)
 
         try:
             for mod_name, mod in profiled_modules:
@@ -1436,26 +1546,26 @@ def profile_model_on_target(
                 handle.remove()
 
         if vram_flag and is_cuda and not wall_flag:
-            torch.cuda.synchronize(actual_device)
+            _sync_cuda_devices(torch, cuda_devices)
             (
                 measured_peak_vram_bytes,
                 measured_reserved_vram_bytes,
                 usable_device_vram_bytes,
-            ) = _capture_cuda_vram(torch, actual_device)
+            ) = _capture_cuda_vram_multi(torch, cuda_devices)
 
         measured_wall_ms: float | None = None
         if wall_flag:
             if vram_flag and is_cuda:
-                torch.cuda.synchronize(actual_device)
-                torch.cuda.reset_peak_memory_stats(actual_device)
+                _sync_cuda_devices(torch, cuda_devices)
+                _reset_cuda_peak_stats(torch, cuda_devices)
             timings: list[float] = []
             for _ in range(runs):
                 if is_cuda:
-                    torch.cuda.synchronize(actual_device)
+                    _sync_cuda_devices(torch, cuda_devices)
                 t0 = time.perf_counter()
                 model(*call_args, **call_kwargs)
                 if is_cuda:
-                    torch.cuda.synchronize(actual_device)
+                    _sync_cuda_devices(torch, cuda_devices)
                 timings.append((time.perf_counter() - t0) * 1000.0)
             measured_wall_ms = float(statistics.median(timings)) + 0.0
             if vram_flag and is_cuda:
@@ -1463,7 +1573,7 @@ def profile_model_on_target(
                     measured_peak_vram_bytes,
                     measured_reserved_vram_bytes,
                     usable_device_vram_bytes,
-                ) = _capture_cuda_vram(torch, actual_device)
+                ) = _capture_cuda_vram_multi(torch, cuda_devices)
 
     module_profiles: list[ModuleProfile] = []
     total_activation_bytes = 0
@@ -1613,6 +1723,23 @@ def preflight_budget(
     rss_before = _current_rss_bytes()
     peak_rss = rss_before
 
+    # Snapshot pre-existing CUDA state before running step_fn so idle allocations from
+    # unrelated prior code are never falsely attributed to a CPU-only step_fn.
+    initial_cuda = _cuda_state()
+    cuda_was_initialized = initial_cuda is not None
+    alloc_before: int | None = None
+    mem_before: int | None = None
+    res_before: int | None = None
+    if initial_cuda is not None:
+        init_torch, init_dev = initial_cuda
+        alloc_before = _cuda_alloc_count(init_torch, init_dev)
+        try:
+            mem_before = max(0, int(init_torch.cuda.memory_allocated(init_dev)))
+            res_before = max(0, int(init_torch.cuda.memory_reserved(init_dev)))
+        except Exception:
+            mem_before = None
+            res_before = None
+
     oom_detected = False
     oom_message: str | None = None
     step_times: list[float] = []
@@ -1634,8 +1761,15 @@ def preflight_budget(
     cuda_info = _cuda_state()
     if cuda_info is not None and not oom_detected:
         torch_mod, cuda_dev = cuda_info
-        torch_mod.cuda.synchronize(cuda_dev)
-        torch_mod.cuda.reset_peak_memory_stats(cuda_dev)
+        try:
+            torch_mod.cuda.synchronize(cuda_dev)
+            torch_mod.cuda.reset_peak_memory_stats(cuda_dev)
+        except Exception as exc:
+            if _is_oom_exception(exc):
+                oom_detected = True
+                oom_message = str(exc).strip() or type(exc).__name__
+            else:
+                raise
 
     if not oom_detected:
         for _ in range(p_steps):
@@ -1644,16 +1778,16 @@ def preflight_budget(
             t0 = time.perf_counter()
             try:
                 step_fn()
+                if cuda_info is None:
+                    cuda_info = _cuda_state()
+                if cuda_info is not None:
+                    cuda_info[0].cuda.synchronize(cuda_info[1])
             except Exception as exc:
                 if _is_oom_exception(exc):
                     oom_detected = True
                     oom_message = str(exc).strip() or type(exc).__name__
                     break
                 raise
-            if cuda_info is None:
-                cuda_info = _cuda_state()
-            if cuda_info is not None:
-                cuda_info[0].cuda.synchronize(cuda_info[1])
             dt = max(0.0, time.perf_counter() - t0) + 0.0
             step_times.append(dt)
             cur_rss = _current_rss_bytes()
@@ -1668,10 +1802,37 @@ def preflight_budget(
     usable_vram: int | None = None
     if cuda_info is not None:
         torch_mod, cuda_dev = cuda_info
-        torch_mod.cuda.synchronize(cuda_dev)
-        measured_peak_vram, measured_reserved_vram, usable_vram = _capture_cuda_vram(
-            torch_mod, cuda_dev
-        )
+        try:
+            torch_mod.cuda.synchronize(cuda_dev)
+            peak_a, peak_r, usable_v = _capture_cuda_vram(torch_mod, cuda_dev)
+            alloc_after = _cuda_alloc_count(torch_mod, cuda_dev)
+            cuda_used = (
+                (not cuda_was_initialized)
+                or (
+                    alloc_before is not None
+                    and alloc_after is not None
+                    and alloc_after > alloc_before
+                )
+                or (mem_before is not None and peak_a > mem_before)
+                or (res_before is not None and peak_r > res_before)
+                or (alloc_before is None and mem_before is None)
+                or (
+                    oom_detected
+                    and oom_message is not None
+                    and ("cuda" in oom_message.lower() or "cublas" in oom_message.lower())
+                )
+            )
+            if cuda_used:
+                measured_peak_vram = peak_a
+                measured_reserved_vram = peak_r
+                usable_vram = usable_v
+        except Exception as exc:
+            if oom_detected:
+                warnings_list.append(
+                    f"Post-OOM CUDA VRAM telemetry unavailable ({type(exc).__name__}: {exc})."
+                )
+            else:
+                raise
 
     rss_delta: int | None = None
     if rss_before is not None and peak_rss is not None:
@@ -1708,6 +1869,11 @@ def preflight_budget(
             fits_vram_budget = measured_peak_vram <= usable_vram
         else:
             fits_vram_budget = True
+            if v_budget is not None:
+                warnings_list.append(
+                    "vram_budget_bytes was provided, but no CUDA activity was observed during "
+                    "preflight (CPU-only run); VRAM budget could not be verified."
+                )
 
         if not fits_vram_budget:
             recommended_max_steps = 0
@@ -1716,14 +1882,17 @@ def preflight_budget(
                 f"Measured peak CUDA VRAM ({measured_peak_vram} B) exceeds budget "
                 f"({limit_b} B); reduce memory footprint before launching sweep."
             )
-        elif median_step_s <= 0.0:
+        elif fits_time_budget:
             recommended_max_steps = t_steps
         else:
             ratio = t_budget / median_step_s
-            if not math.isfinite(ratio) or ratio >= float(t_steps):
-                recommended_max_steps = t_steps
+            if not math.isfinite(ratio):
+                rec = t_steps - 1
             else:
-                recommended_max_steps = max(0, math.floor(ratio))
+                rec = min(t_steps - 1, max(0, math.floor(ratio)))
+            while rec > 0 and (median_step_s * float(rec)) > t_budget:
+                rec -= 1
+            recommended_max_steps = rec
 
         if not fits_time_budget:
             warnings_list.append(
