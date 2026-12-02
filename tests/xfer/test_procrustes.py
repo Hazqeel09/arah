@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 
 import numpy as np
 import pytest
@@ -14,11 +15,14 @@ from arah.xfer.procrustes import (
     CausalABI,
     CausalCapabilityModule,
     CausalInterface,
+    SharedCanonicalProbe,
+    SharedProbeTransferResult,
     apply_procrustes_map,
     check_n_model_cycle_consistency,
     compose_via_causal_interface,
     fit_causal_interface,
     fit_procrustes_map,
+    fit_shared_canonical_probe,
     fit_trajectory_maps,
 )
 
@@ -352,8 +356,14 @@ def test_procrustes_strict_validation() -> None:
         fit_procrustes_map(x, y[:6])
     with pytest.raises(XferError):
         fit_procrustes_map(x, y, whitening_alpha=1.5)
+    # damping_gamma == 0.0 is allowed when whitening_alpha == 0.0, rejected when > 0
+    pm_zero_gamma = fit_procrustes_map(x, y, whitening_alpha=0.0, damping_gamma=0.0)
+    assert pm_zero_gamma.damping_gamma == 0.0
+    assert pm_zero_gamma.orthogonality_defect < 1e-12
     with pytest.raises(XferError):
-        fit_procrustes_map(x, y, damping_gamma=0.0)
+        fit_procrustes_map(x, y, whitening_alpha=0.5, damping_gamma=0.0)
+    with pytest.raises(XferError):
+        fit_procrustes_map(x, y, whitening_alpha=0.0, damping_gamma=-1e-3)
     with pytest.raises(XferError):
         fit_procrustes_map(x, y, optimal_scale_mode="invalid")  # type: ignore[arg-type]
     with pytest.raises(XferError):
@@ -505,3 +515,691 @@ def test_causal_interface_extreme_1e308_scale_and_overflow() -> None:
     with pytest.raises(XferError) as exc_ovf:
         compose_via_causal_interface(iface_orth, h_huge, [cap_flip])
     assert exc_ovf.value.code == "xfer.overflow"
+
+
+def test_proper_rotation_so_d_kabsch_and_exact_4sigma_min_gap() -> None:
+    """Verify SO(d)/SO(3) Kabsch-Umeyama det=+1, chiral 4*sigma_min identity, and v1 JSON compat."""
+    rng = np.random.default_rng(314)
+
+    for d in (3, 5, 6):
+        x = rng.normal(size=(36, d)) + rng.normal(size=(1, d))
+        q = _rand_orth(rng, d)
+        # Ensure q is an improper reflection (det = -1)
+        if np.linalg.det(q) > 0:
+            q[:, -1] *= -1.0
+        assert np.linalg.det(q) == pytest.approx(-1.0, abs=1e-12)
+
+        y_reflected = (x - np.mean(x, axis=0)) @ q + 0.2 * rng.normal(size=(36, d)) + 2.0
+
+        pm_o = fit_procrustes_map(
+            x, y_reflected, optimal_scale_mode="unit", proper_rotation=False, damping_gamma=0.0
+        )
+        pm_so = fit_procrustes_map(
+            x, y_reflected, optimal_scale_mode="unit", proper_rotation=True, damping_gamma=0.0
+        )
+
+        # Unconstrained O(d) picks the reflection (det = -1); SO(d) enforces det = +1
+        assert pm_o.proper_rotation is False
+        assert pm_o.det_r == pytest.approx(-1.0, abs=1e-12)
+        assert pm_o.chiral_reflection_gap is None
+
+        assert pm_so.proper_rotation is True
+        assert pm_so.det_r == pytest.approx(1.0, abs=1e-12)
+        assert np.linalg.det(pm_so.matrix_m) == pytest.approx(1.0, abs=1e-12)
+        assert pm_so.orthogonality_defect < 1e-12
+        assert pm_so.chiral_reflection_gap is not None
+        assert pm_so.chiral_reflection_gap > 0.0
+
+        # Exact algebraic identity to 1e-12:
+        # ||X_c R_+ - Y_c||_F^2 - ||X_c R_+- - Y_c||_F^2 == 4 * sigma_min(X_c^T Y_c)
+        x_c = x - np.mean(x, axis=0)
+        y_c = y_reflected - np.mean(y_reflected, axis=0)
+        r_plus = pm_so.matrix_m
+        r_pm = pm_o.matrix_m
+        fro_gap = float(np.sum((x_c @ r_plus - y_c) ** 2) - np.sum((x_c @ r_pm - y_c) ** 2))
+        sigma_min = float(np.linalg.svd(x_c.T @ y_c, compute_uv=False)[-1])
+        assert pm_so.chiral_reflection_gap == pytest.approx(4.0 * sigma_min, rel=1e-12, abs=1e-12)
+        assert fro_gap == pytest.approx(pm_so.chiral_reflection_gap, rel=1e-12, abs=1e-12)
+
+        # v1 JSON backwards compatibility: omit new fields when proper_rotation=False
+        j_o = pm_o.to_json()
+        assert "proper_rotation" not in j_o
+        assert "det_r" not in j_o
+        assert "chiral_reflection_gap" not in j_o
+        assert json.dumps(j_o, allow_nan=False)
+
+        j_so = pm_so.to_json()
+        assert j_so["proper_rotation"] is True
+        assert j_so["det_r"] == pytest.approx(1.0, abs=1e-12)
+        assert j_so["chiral_reflection_gap"] == pytest.approx(fro_gap, rel=1e-12, abs=1e-12)
+        assert json.dumps(j_so, allow_nan=False)
+        assert canonical_dumps(j_so)
+
+    # Proper rotation input (det(U V^T) > 0): chiral_reflection_gap == 0.0, R_+ == R_+-
+    x3 = rng.normal(size=(24, 3))
+    q_prop = _rand_orth(rng, 3)
+    if np.linalg.det(q_prop) < 0:
+        q_prop[:, -1] *= -1.0
+    y3_prop = x3 @ q_prop
+    pm_prop = fit_procrustes_map(x3, y3_prop, optimal_scale_mode="unit", proper_rotation=True)
+    assert pm_prop.det_r == pytest.approx(1.0, abs=1e-12)
+    assert pm_prop.chiral_reflection_gap == 0.0
+    assert np.allclose(pm_prop.matrix_m, q_prop, atol=1e-12)
+
+    # Non-square with proper_rotation=True raises xfer.invalid
+    with pytest.raises(XferError) as exc_rect:
+        fit_procrustes_map(rng.normal(size=(10, 3)), rng.normal(size=(10, 4)), proper_rotation=True)
+    assert exc_rect.value.code == "xfer.invalid"
+
+    # Extreme scale 1e200 stays JSON-safe (no inf/NaN)
+    pm_big = fit_procrustes_map(
+        x3 * 1e200, (x3 @ np.diag([1.0, 1.0, -1.0])) * 1e200, proper_rotation=True
+    )
+    assert pm_big.det_r == pytest.approx(1.0, abs=1e-12)
+    assert json.dumps(pm_big.to_json(), allow_nan=False)
+
+
+def test_fast_subspace_trajectory_maps_speedup_and_exact_accuracy() -> None:
+    """Verify >50x speedup on (n=128, d=2048) with subspace_dim=32 and exact reconstruction."""
+    rng = np.random.default_rng(2048)
+    n, d, k_true = 128, 2048, 32
+    u, _ = np.linalg.qr(rng.normal(size=(n, k_true)))
+    v_src, _ = np.linalg.qr(rng.normal(size=(d, k_true)))
+    v_tgt, _ = np.linalg.qr(rng.normal(size=(d, k_true)))
+    q_k = _rand_orth(rng, k_true)
+    scales = np.linspace(5.0, 1.0, k_true)
+    x_big = (u * scales[None, :]) @ v_src.T + 0.5
+    y_big = 2.0 * ((u * scales[None, :]) @ q_k @ v_tgt.T) - 1.0
+
+    # Warmup tiny call
+    _ = fit_trajectory_maps([x_big[:8, :16]], [y_big[:8, :16]], subspace_dim=8)
+
+    t0 = time.perf_counter()
+    traj_sub = fit_trajectory_maps(
+        [x_big],
+        [y_big],
+        subspace_dim=32,
+        subspace_oversample=8,
+        subspace_seed=0,
+    )
+    t_sub = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    traj_full = fit_trajectory_maps([x_big], [y_big])
+    t_full = time.perf_counter() - t1
+
+    assert traj_full.entries[0].procrustes_map.fit_r2 == pytest.approx(1.0, abs=1e-12)
+    speedup = t_full / t_sub
+    assert speedup > 50.0, (
+        f"expected >50x speedup, got {speedup:.1f}x (sub={t_sub:.3f}s, full={t_full:.3f}s)"
+    )
+
+    pm_sub = traj_sub.entries[0].procrustes_map
+    assert pm_sub.is_subspace_factored is True
+    assert pm_sub.subspace_dim == 32
+    assert pm_sub.source_dim == d
+    assert pm_sub.target_dim == d
+    assert pm_sub.matrix_m.shape == (32, 32)
+    assert pm_sub.source_basis is not None
+    assert pm_sub.source_basis.shape == (d, 32)
+    assert pm_sub.target_basis is not None
+    assert pm_sub.target_basis.shape == (d, 32)
+    assert pm_sub.fit_r2 == pytest.approx(1.0, abs=1e-12)
+    assert pm_sub.scale_s == pytest.approx(2.0, rel=1e-12)
+
+    y_hat = apply_procrustes_map(x_big, pm_sub)
+    rel_err = float(np.linalg.norm(y_hat - y_big) / np.linalg.norm(y_big))
+    assert rel_err < 1e-12
+    assert json.dumps(traj_sub.to_json(), allow_nan=False)
+
+
+def test_fast_subspace_trajectory_maps_clamping_whitening_and_validation() -> None:
+    rng = np.random.default_rng(2049)
+    # 1. Clamping when subspace_dim >= min(n, d) -> exact thin SVD (n=12, d=32, subspace_dim=24)
+    u, _ = np.linalg.qr(rng.normal(size=(12, 6)))
+    v_a, _ = np.linalg.qr(rng.normal(size=(32, 6)))
+    v_b, _ = np.linalg.qr(rng.normal(size=(40, 6)))
+    x = u @ v_a.T
+    y = (u @ _rand_orth(rng, 6)) @ v_b.T
+
+    traj_clamp = fit_trajectory_maps([x], [y], subspace_dim=24, subspace_oversample=4)
+    pm_c = traj_clamp.entries[0].procrustes_map
+    assert pm_c.subspace_dim == 12  # clamped to min(24, n=12, d_src=32, d_tgt=40)
+    assert pm_c.fit_r2 == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(apply_procrustes_map(x, pm_c), y, atol=1e-11)
+
+    # 2. Subspace mode with auto-whitening on sink (non-square rejects proper_rotation=True)
+    sig_sink = np.array([400.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    x_sink = (u * sig_sink[None, :]) @ v_a.T
+    with pytest.raises(XferError) as exc_sub_pr:
+        fit_trajectory_maps(
+            [x_sink], [y], subspace_dim=6, auto_whiten_on_sink=True, proper_rotation=True
+        )
+    assert exc_sub_pr.value.code == "xfer.invalid"
+
+    traj_sink_rect = fit_trajectory_maps(
+        [x_sink], [y], subspace_dim=6, auto_whiten_on_sink=True, proper_rotation=False
+    )
+    assert traj_sink_rect.any_sink_collapse_detected is True
+    assert traj_sink_rect.entries[0].auto_whitened is True
+    assert json.dumps(traj_sink_rect.to_json(), allow_nan=False)
+
+    # Full-dimension square subspace with auto-whitening on sink + proper_rotation=True
+    q6 = _rand_orth(rng, 6)
+    x_sink_sq = (u * sig_sink[None, :]) @ q6.T
+    y_sq = u @ _rand_orth(rng, 6).T
+    traj_sink = fit_trajectory_maps(
+        [x_sink_sq], [y_sq], subspace_dim=6, auto_whiten_on_sink=True, proper_rotation=True
+    )
+    assert traj_sink.any_sink_collapse_detected is True
+    assert traj_sink.entries[0].auto_whitened is True
+    assert traj_sink.entries[0].procrustes_map.det_r == pytest.approx(1.0, abs=1e-12)
+    assert np.linalg.det(traj_sink.entries[0].procrustes_map.dense_matrix()) > 0.0
+    assert json.dumps(traj_sink.to_json(), allow_nan=False)
+
+    # 3. Validation errors
+    with pytest.raises(XferError):
+        fit_trajectory_maps([x], [y], subspace_dim=0)
+    with pytest.raises(XferError):
+        fit_trajectory_maps([x], [y], subspace_dim=33)  # > min(32, 40)
+    with pytest.raises(XferError):
+        fit_trajectory_maps([x], [y], subspace_dim=True)  # type: ignore[arg-type]
+    with pytest.raises(XferError):
+        fit_trajectory_maps([x], [y], subspace_dim=4, subspace_oversample=-1)
+
+
+def test_cycle_consistency_accepts_procrustes_maps_directly() -> None:
+    """check_n_model_cycle_consistency accepts orthogonal, whitened, subspace & mixed maps."""
+    rng = np.random.default_rng(606)
+    z_canon = rng.normal(size=(36, 6))
+    x_a = z_canon @ _rand_orth(rng, 6)
+    x_b = z_canon @ _rand_orth(rng, 6)
+    x_c = z_canon @ _rand_orth(rng, 6)
+
+    pm_a = fit_procrustes_map(x_a, z_canon, optimal_scale_mode="unit")
+    pm_b = fit_procrustes_map(x_b, z_canon, optimal_scale_mode="unit")
+    pm_c = fit_procrustes_map(x_c, z_canon, optimal_scale_mode="unit")
+
+    # 1. Pure ProcrustesMap dict matches raw matrix_m dict identically
+    rep_pm = check_n_model_cycle_consistency({"a": pm_a, "b": pm_b, "c": pm_c})
+    rep_arr = check_n_model_cycle_consistency(
+        {"a": pm_a.matrix_m, "b": pm_b.matrix_m, "c": pm_c.matrix_m}
+    )
+    assert rep_pm.consistent is True
+    assert rep_pm.max_self_defect < 1e-12
+    assert rep_pm.max_cycle_defect < 1e-12
+    assert rep_pm.report_digest == rep_arr.report_digest
+    assert json.dumps(rep_pm.to_json(), allow_nan=False)
+
+    # 2. Mixed ProcrustesMap and 2D ndarray
+    rep_mix = check_n_model_cycle_consistency({"a": pm_a, "b": pm_b.matrix_m, "c": pm_c})
+    assert rep_mix.consistent is True
+    assert rep_mix.report_digest == rep_arr.report_digest
+
+    # 3. Whitened ProcrustesMaps satisfy exact chained triangle bound
+    pm_wa = fit_procrustes_map(x_a * np.array([5.0, 1, 1, 1, 1, 1]), z_canon, whitening_alpha=0.5)
+    pm_wb = fit_procrustes_map(x_b * np.array([1, 4.0, 1, 1, 1, 1]), z_canon, whitening_alpha=0.5)
+    rep_w = check_n_model_cycle_consistency({"a": pm_wa, "b": pm_wb})
+    assert rep_w.max_cycle_defect <= rep_w.chained_triangle_bound + 1e-12
+    assert json.dumps(rep_w.to_json(), allow_nan=False)
+
+    # 4. Subspace-factored ProcrustesMaps work cleanly
+    traj_a = fit_trajectory_maps([x_a], [z_canon], subspace_dim=4, optimal_scale_mode="unit")
+    traj_b = fit_trajectory_maps([x_b], [z_canon], subspace_dim=4, optimal_scale_mode="unit")
+    pm_sa = traj_a.entries[0].procrustes_map
+    pm_sb = traj_b.entries[0].procrustes_map
+    rep_sub = check_n_model_cycle_consistency({"a": pm_sa, "b": pm_sb})
+    assert rep_sub.dim == 6
+    assert rep_sub.max_cycle_defect <= rep_sub.chained_triangle_bound + 1e-12
+    assert json.dumps(rep_sub.to_json(), allow_nan=False)
+
+    # 5. Non-square ProcrustesMap raises xfer.shape_mismatch
+    pm_rect = fit_procrustes_map(rng.normal(size=(12, 4)), rng.normal(size=(12, 6)))
+    with pytest.raises(XferError) as exc_nsq:
+        check_n_model_cycle_consistency({"a": pm_rect, "b": pm_rect})
+    assert exc_nsq.value.code == "xfer.shape_mismatch"
+
+
+@pytest.mark.parametrize("method", ["rlda", "logistic", "ridge"])
+def test_shared_canonical_probe_zero_retrain_binary_and_multiclass(
+    method: str,
+) -> None:
+    """Fit ONE probe in shared canonical space and evaluate zero-retrain across model families."""
+    rng = np.random.default_rng(909)
+    d_canon = 12
+    d_src = 16
+    d_tgt = 20
+
+    # Embedding frames for two distinct model families into shared canonical space
+    q_src, _ = np.linalg.qr(rng.normal(size=(d_src, d_canon)))
+    q_tgt, _ = np.linalg.qr(rng.normal(size=(d_tgt, d_canon)))
+    shift_src = rng.normal(size=(d_src,))
+    shift_tgt = rng.normal(size=(d_tgt,))
+
+    # Unlabeled parallel calibration anchor set to fit family -> canonical Procrustes maps
+    z_cal = rng.normal(size=(48, d_canon))
+    h_src_cal = shift_src + z_cal @ q_src.T
+    h_tgt_cal = shift_tgt + z_cal @ q_tgt.T
+
+    pm_src = fit_procrustes_map(h_src_cal, z_cal)
+    iface_tgt = fit_causal_interface(h_tgt_cal, z_cal, interface_id="family-b")
+
+    # 1. Binary task: linearly separable in canonical space
+    n_bin = 80
+    y_bin = np.array([0] * (n_bin // 2) + [1] * (n_bin // 2), dtype=np.int64)
+    sep_dir = np.zeros(d_canon, dtype=np.float64)
+    sep_dir[0] = 2.5
+    z_src_bin = rng.normal(scale=0.6, size=(n_bin, d_canon)) + np.where(
+        y_bin[:, None] == 1, sep_dir[None, :], -sep_dir[None, :]
+    )
+    z_tgt_bin = rng.normal(scale=0.6, size=(n_bin, d_canon)) + np.where(
+        y_bin[:, None] == 1, sep_dir[None, :], -sep_dir[None, :]
+    )
+    x_src_bin = shift_src + z_src_bin @ q_src.T
+    x_tgt_bin = shift_tgt + z_tgt_bin @ q_tgt.T
+
+    probe = fit_shared_canonical_probe(
+        {"family_a": pm_src, "family_b": iface_tgt},
+        x_src_bin,
+        y_bin,
+        source_name="family_a",
+        method=method,  # type: ignore[arg-type]
+    )
+    assert isinstance(probe, SharedCanonicalProbe)
+    assert probe.canonical_dim == d_canon
+    assert probe.classes == (0, 1)
+    assert probe.source_train_accuracy >= 0.95
+    assert probe.source_train_auroc is not None
+    assert probe.source_train_auroc >= 0.98
+    assert json.dumps(probe.to_json(), allow_nan=False)
+
+    # Zero-retrain transfer to family_b via registered map
+    res = probe.evaluate_on_target("family_b", x_tgt_bin, y_bin, n_random_rotations=24, seed=42)
+    assert isinstance(res, SharedProbeTransferResult)
+    assert res.target_accuracy >= 0.95
+    assert res.target_auroc is not None
+    assert res.target_auroc >= 0.98
+    assert res.random_control_auroc_mean is not None
+    assert 0.3 <= res.random_control_accuracy_mean <= 0.7
+    assert res.gain_over_random_control > 0.30
+    assert res.auroc_gain_over_random_control is not None
+    assert res.auroc_gain_over_random_control > 0.30
+    assert res.beats_random_control is True
+    assert json.dumps(res.to_json(), allow_nan=False)
+    assert canonical_dumps(res.to_json())
+
+    # 2. Multiclass (3 classes) using single CausalInterface + explicit target_map
+    n_mc = 90
+    y_mc = np.array([0] * 30 + [1] * 30 + [2] * 30, dtype=np.int64)
+    centers = np.zeros((3, d_canon), dtype=np.float64)
+    centers[0, 0] = 3.0
+    centers[1, 1] = 3.0
+    centers[2, 2] = 3.0
+    z_src_mc = rng.normal(scale=0.5, size=(n_mc, d_canon)) + centers[y_mc]
+    z_tgt_mc = rng.normal(scale=0.5, size=(n_mc, d_canon)) + centers[y_mc]
+    x_src_mc = shift_src + z_src_mc @ q_src.T
+    x_tgt_mc = shift_tgt + z_tgt_mc @ q_tgt.T
+
+    iface_src = fit_causal_interface(h_src_cal, z_cal, interface_id="family-a")
+    pm_tgt = fit_procrustes_map(h_tgt_cal, z_cal)
+    probe_mc = fit_shared_canonical_probe(
+        iface_src,
+        x_src_mc,
+        y_mc,
+        method=method,  # type: ignore[arg-type]
+    )
+    assert probe_mc.classes == (0, 1, 2)
+    assert probe_mc.source_train_auroc is None
+    res_mc = probe_mc.evaluate_on_target(
+        "family_b_direct", x_tgt_mc, y_mc, target_map=pm_tgt, n_random_rotations=16, seed=7
+    )
+    assert res_mc.target_accuracy >= 0.95
+    assert res_mc.target_auroc is None
+    assert res_mc.random_control_auroc_mean is None
+    assert res_mc.gain_over_random_control > 0.45
+    assert res_mc.beats_random_control is True
+    assert json.dumps(res_mc.to_json(), allow_nan=False)
+
+    # Scrambled/unaligned target map fails to beat random control cleanly
+    x_tgt_scrambled = shift_tgt + rng.normal(scale=1.5, size=(n_bin, d_canon)) @ q_tgt.T
+    res_unaligned = probe.evaluate_on_target(
+        "family_b", x_tgt_scrambled, y_bin, n_random_rotations=16, seed=99
+    )
+    assert abs(res_unaligned.gain_over_random_control) < 0.25
+
+
+def test_shared_canonical_probe_validation_errors() -> None:
+    rng = np.random.default_rng(910)
+    z = rng.normal(size=(16, 4))
+    pm = fit_procrustes_map(z, z)
+    y_bin = [0, 1] * 8
+
+    with pytest.raises(XferError):
+        fit_shared_canonical_probe(pm, z, y_bin, method="svm")  # type: ignore[arg-type]
+    with pytest.raises(XferError):
+        fit_shared_canonical_probe(pm, z, [0] * 16)  # single class
+    with pytest.raises(XferError):
+        fit_shared_canonical_probe({}, z, y_bin)
+    with pytest.raises(XferError):
+        fit_shared_canonical_probe({"a": pm, "b": pm}, z, y_bin)  # missing source_name
+
+    probe = fit_shared_canonical_probe(pm, z, y_bin, method="rlda")
+    with pytest.raises(XferError):
+        probe.evaluate_on_target("missing", z, y_bin)
+    with pytest.raises(XferError):
+        probe.evaluate_on_target("source", z, [0, 2] * 8)  # unknown class label
+    with pytest.raises(XferError):
+        probe.evaluate_on_target("source", z, y_bin, n_random_rotations=0)
+
+
+def test_proper_rotation_so_d_ambient_orientation_and_rejections() -> None:
+    """H1 regression: ambient SO(d) orientation across whitened/rank/subspace paths & rejections."""
+    rng = np.random.default_rng(2026)
+
+    # 1. Strict xfer.invalid rejections whenever ambient SO(d) is undefined
+    x_rect_a = rng.normal(size=(16, 4))
+    y_rect_b = rng.normal(size=(16, 6))
+    with pytest.raises(XferError) as exc_nsq:
+        fit_procrustes_map(x_rect_a, y_rect_b, proper_rotation=True)
+    assert exc_nsq.value.code == "xfer.invalid"
+
+    with pytest.raises(XferError) as exc_traj_nsq:
+        fit_trajectory_maps([x_rect_a], [y_rect_b], proper_rotation=True)
+    assert exc_traj_nsq.value.code == "xfer.invalid"
+
+    with pytest.raises(XferError) as exc_traj_sub_nsq:
+        fit_trajectory_maps([x_rect_a], [y_rect_b], subspace_dim=4, proper_rotation=True)
+    assert exc_traj_sub_nsq.value.code == "xfer.invalid"
+
+    x_sq = rng.normal(size=(16, 5))
+    y_sq = rng.normal(size=(16, 5))
+    for alpha in (0.0, 0.5):
+        with pytest.raises(XferError) as exc_rank:
+            fit_procrustes_map(x_sq, y_sq, whitening_alpha=alpha, rank=3, proper_rotation=True)
+        assert exc_rank.value.code == "xfer.invalid"
+
+    with pytest.raises(XferError) as exc_sub_lt:
+        fit_trajectory_maps([x_sq], [y_sq], subspace_dim=3, proper_rotation=True)
+    assert exc_sub_lt.value.code == "xfer.invalid"
+
+    # n < d_src with alpha > 0 or subspace_dim=d_src has rank < d_src -> det(M) == 0 -> xfer.invalid
+    x_thin = rng.normal(size=(3, 5))
+    y_thin = rng.normal(size=(3, 5))
+    with pytest.raises(XferError) as exc_thin_w:
+        fit_procrustes_map(x_thin, y_thin, whitening_alpha=0.5, proper_rotation=True)
+    assert exc_thin_w.value.code == "xfer.invalid"
+
+    with pytest.raises(XferError) as exc_thin_sub:
+        fit_trajectory_maps([x_thin], [y_thin], subspace_dim=5, proper_rotation=True)
+    assert exc_thin_sub.value.code == "xfer.invalid"
+
+    # 2. 20 random trials across d=2, 3, 5 with whitening_alpha=0.5, rank=d, and subspace_dim=d
+    for d in (2, 3, 5):
+        for trial in range(20):
+            x = rng.normal(size=(24, d)) + rng.normal(size=(1, d))
+            q_so = _rand_orth(rng, d)
+            if np.linalg.det(q_so) < 0.0:
+                q_so[:, 0] *= -1.0
+            assert np.linalg.det(q_so) == pytest.approx(1.0, abs=1e-12)
+
+            q_refl = q_so.copy()
+            q_refl[:, -1] *= -1.0
+            assert np.linalg.det(q_refl) == pytest.approx(-1.0, abs=1e-12)
+
+            y_so = (x - np.mean(x, axis=0)) @ q_so + 1.25
+            y_refl = (x - np.mean(x, axis=0)) @ q_refl - 0.75
+
+            # (a) Whitened (alpha=0.5, rank=d)
+            pm_w_so = fit_procrustes_map(x, y_so, whitening_alpha=0.5, rank=d, proper_rotation=True)
+            assert np.linalg.det(pm_w_so.matrix_m) > 0.0
+            assert pm_w_so.det_r == pytest.approx(1.0, abs=1e-12)
+            assert pm_w_so.fit_r2 == pytest.approx(1.0, abs=1e-10)
+            assert pm_w_so.chiral_reflection_gap == 0.0
+
+            pm_w_refl = fit_procrustes_map(
+                x, y_refl, whitening_alpha=0.5, rank=d, proper_rotation=True
+            )
+            assert np.linalg.det(pm_w_refl.matrix_m) > 0.0
+            assert pm_w_refl.det_r == pytest.approx(1.0, abs=1e-12)
+            assert pm_w_refl.chiral_reflection_gap is not None
+            assert pm_w_refl.chiral_reflection_gap > 0.0
+
+            # (b) Unwhitened explicit rank=d
+            pm_r_so = fit_procrustes_map(x, y_so, whitening_alpha=0.0, rank=d, proper_rotation=True)
+            assert np.linalg.det(pm_r_so.matrix_m) > 0.0
+            assert pm_r_so.fit_r2 == pytest.approx(1.0, abs=1e-10)
+            assert pm_r_so.chiral_reflection_gap == 0.0
+
+            pm_r_refl = fit_procrustes_map(
+                x, y_refl, whitening_alpha=0.0, rank=d, proper_rotation=True
+            )
+            assert np.linalg.det(pm_r_refl.matrix_m) > 0.0
+            assert pm_r_refl.chiral_reflection_gap is not None
+            assert pm_r_refl.chiral_reflection_gap > 0.0
+
+            # (c) Subspace path (subspace_dim=d) with whitening_alpha=0.5
+            traj_so = fit_trajectory_maps(
+                [x],
+                [y_so],
+                whitening_alpha=0.5,
+                subspace_dim=d,
+                subspace_seed=trial,
+                proper_rotation=True,
+                auto_whiten_on_sink=False,
+            )
+            pm_s_so = traj_so.entries[0].procrustes_map
+            assert np.linalg.det(pm_s_so.dense_matrix()) > 0.0
+            assert np.linalg.det(pm_s_so.matrix_m) > 0.0
+            assert pm_s_so.fit_r2 == pytest.approx(1.0, abs=1e-10)
+            assert pm_s_so.chiral_reflection_gap == 0.0
+
+            traj_refl = fit_trajectory_maps(
+                [x],
+                [y_refl],
+                whitening_alpha=0.5,
+                subspace_dim=d,
+                subspace_seed=trial,
+                proper_rotation=True,
+                auto_whiten_on_sink=False,
+            )
+            pm_s_refl = traj_refl.entries[0].procrustes_map
+            assert np.linalg.det(pm_s_refl.dense_matrix()) > 0.0
+            assert np.linalg.det(pm_s_refl.matrix_m) > 0.0
+            assert pm_s_refl.chiral_reflection_gap is not None
+            assert pm_s_refl.chiral_reflection_gap > 0.0
+
+    # 3. Odd d with alpha > 0 and pythagorean scale: negative s_u_scaled clamped to 0.0
+    # Construct mismatched spectra where mode 0 dominates unwhitened inner product negatively,
+    # while modes 1, 2 dominate whitened alignment positively (forcing mode 0 flip in SO(3)).
+    u_odd, _ = np.linalg.qr(rng.normal(size=(30, 3)))
+    u_odd = u_odd - np.mean(u_odd, axis=0, keepdims=True)
+    u_odd, _, _ = np.linalg.svd(u_odd, full_matrices=False)
+    x_odd = u_odd * np.array([100.0, 2.0, 2.0])[None, :]
+    y_odd = u_odd * np.array([-100.0, 2.0, 2.0])[None, :]
+    pm_odd = fit_procrustes_map(
+        x_odd,
+        y_odd,
+        whitening_alpha=0.95,
+        damping_gamma=1e-4,
+        optimal_scale_mode="pythagorean",
+        proper_rotation=True,
+    )
+    assert pm_odd.scale_s >= 0.0
+    assert np.linalg.det(pm_odd.matrix_m) >= 0.0
+
+    traj_odd = fit_trajectory_maps(
+        [x_odd],
+        [y_odd],
+        whitening_alpha=0.95,
+        damping_gamma=1e-4,
+        subspace_dim=3,
+        optimal_scale_mode="pythagorean",
+        proper_rotation=True,
+        auto_whiten_on_sink=False,
+    )
+    pm_odd_sub = traj_odd.entries[0].procrustes_map
+    assert pm_odd_sub.scale_s >= 0.0
+    assert np.linalg.det(pm_odd_sub.dense_matrix()) >= 0.0
+
+
+def test_whitened_chiral_reflection_gap_exact_scale_covariance() -> None:
+    """H2 regression: whitened chiral_reflection_gap scales strictly as (c_x*c_y)^(1-alpha)."""
+    rng = np.random.default_rng(2027)
+    d = 4
+    x = rng.normal(size=(28, d))
+    q_refl = _rand_orth(rng, d)
+    if np.linalg.det(q_refl) > 0.0:
+        q_refl[:, -1] *= -1.0
+    y = x @ q_refl + 0.1 * rng.normal(size=(28, d))
+
+    for alpha in (0.25, 0.5, 0.75, 1.0):
+        base_dense = fit_procrustes_map(x, y, whitening_alpha=alpha, proper_rotation=True)
+        base_sub = (
+            fit_trajectory_maps(
+                [x],
+                [y],
+                whitening_alpha=alpha,
+                subspace_dim=d,
+                proper_rotation=True,
+                auto_whiten_on_sink=False,
+            )
+            .entries[0]
+            .procrustes_map
+        )
+
+        assert base_dense.chiral_reflection_gap is not None
+        assert base_dense.chiral_reflection_gap > 0.0
+        assert base_sub.chiral_reflection_gap is not None
+        assert base_sub.chiral_reflection_gap == pytest.approx(
+            base_dense.chiral_reflection_gap, rel=1e-12
+        )
+
+        # Symmetric scales including non-power-of-2 (1.5, 3.7) and exact power-of-2 (2.0)
+        for c in (1.5, 2.0, 3.7, 1e-4, 1e4):
+            expected_ratio = c ** (2.0 * (1.0 - alpha))
+            pm_d = fit_procrustes_map(x * c, y * c, whitening_alpha=alpha, proper_rotation=True)
+            pm_s = (
+                fit_trajectory_maps(
+                    [x * c],
+                    [y * c],
+                    whitening_alpha=alpha,
+                    subspace_dim=d,
+                    proper_rotation=True,
+                    auto_whiten_on_sink=False,
+                )
+                .entries[0]
+                .procrustes_map
+            )
+            assert pm_d.chiral_reflection_gap is not None
+            assert pm_s.chiral_reflection_gap is not None
+            assert pm_d.chiral_reflection_gap / base_dense.chiral_reflection_gap == pytest.approx(
+                expected_ratio, rel=1e-12
+            )
+            assert pm_s.chiral_reflection_gap / base_sub.chiral_reflection_gap == pytest.approx(
+                expected_ratio, rel=1e-12
+            )
+
+        # Asymmetric scales (c_x * X, c_y * Y) -> (c_x * c_y)^(1 - alpha)
+        pm_asym = fit_procrustes_map(x * 1.5, y * 4.0, whitening_alpha=alpha, proper_rotation=True)
+        assert pm_asym.chiral_reflection_gap is not None
+        assert pm_asym.chiral_reflection_gap / base_dense.chiral_reflection_gap == pytest.approx(
+            (1.5 * 4.0) ** (1.0 - alpha), rel=1e-12
+        )
+
+
+def test_fit_trajectory_maps_sink_auto_whiten_zero_damping_gamma() -> None:
+    """M1 regression: sink auto-whitening with damping_gamma=0.0 substitutes default 1e-3."""
+    rng = np.random.default_rng(2028)
+    u, _ = np.linalg.qr(rng.normal(size=(24, 6)))
+    u = u - np.mean(u, axis=0, keepdims=True)
+    u, _, _ = np.linalg.svd(u, full_matrices=False)
+
+    sig_sink = np.array([500.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    x_sink = (u * sig_sink[None, :]) @ _rand_orth(rng, 6).T
+    y_sink = (u * sig_sink[None, :]) @ _rand_orth(rng, 6).T
+    x_clean = u @ _rand_orth(rng, 6).T
+    y_clean = u @ _rand_orth(rng, 6).T
+
+    # Dense path: clean layer keeps damping_gamma=0.0; sink layer gets eff_gamma=1e-3
+    traj = fit_trajectory_maps(
+        [x_clean, x_sink],
+        [y_clean, y_sink],
+        whitening_alpha=0.0,
+        damping_gamma=0.0,
+        auto_whiten_on_sink=True,
+    )
+    assert traj.entries[0].auto_whitened is False
+    assert traj.entries[0].procrustes_map.damping_gamma == 0.0
+    assert traj.entries[1].auto_whitened is True
+    assert traj.entries[1].procrustes_map.whitening_alpha == pytest.approx(0.5)
+    assert traj.entries[1].procrustes_map.damping_gamma == pytest.approx(1e-3)
+    assert traj.entries[1].procrustes_map.fit_r2 == pytest.approx(1.0, abs=1e-6)
+    assert json.dumps(traj.to_json(), allow_nan=False)
+
+    # Subspace path also succeeds cleanly with damping_gamma=0.0
+    traj_sub = fit_trajectory_maps(
+        [x_sink],
+        [y_sink],
+        whitening_alpha=0.0,
+        damping_gamma=0.0,
+        subspace_dim=4,
+        auto_whiten_on_sink=True,
+    )
+    assert traj_sub.entries[0].auto_whitened is True
+    assert traj_sub.entries[0].procrustes_map.damping_gamma == pytest.approx(1e-3)
+    assert json.dumps(traj_sub.to_json(), allow_nan=False)
+
+
+def test_shared_canonical_probe_extreme_1e308_logits_zero_warnings() -> None:
+    """L2 regression: ±1e308 binary logits & bias addition emit zero RuntimeWarnings."""
+    from arah.xfer.procrustes import _score_canonical_probe
+
+    z_ext = np.array([[-1e308], [-0.5e308], [0.5e308], [1e308]], dtype=np.float64)
+    w_bin = np.array([[-1.0, 1.0]], dtype=np.float64)
+    b_zero = np.array([0.0, 0.0], dtype=np.float64)
+    y_bin = np.array([0, 0, 1, 1], dtype=np.int64)
+
+    # Binary score difference (0.5 * logits[:, 1]) - (0.5 * logits[:, 0]) avoids ±2e308 overflow
+    acc, auroc = _score_canonical_probe(z_ext, w_bin, b_zero, (0, 1), y_bin)
+    assert acc == pytest.approx(1.0)
+    assert auroc == pytest.approx(1.0)
+
+    # SharedCanonicalProbe.predict_logits_canonical handles ±1e308 with zero RuntimeWarnings
+    pm = fit_procrustes_map(np.array([[1.0], [2.0], [3.0]]), np.array([[1.0], [2.0], [3.0]]))
+    probe = SharedCanonicalProbe(
+        source_name="src",
+        method="rlda",
+        canonical_dim=1,
+        classes=(0, 1),
+        weights=w_bin,
+        bias=b_zero,
+        source_train_accuracy=1.0,
+        source_train_auroc=1.0,
+        n_source_samples=4,
+        canonical_maps={"src": pm},
+    )
+    logits = probe.predict_logits_canonical(z_ext)
+    assert np.all(np.isfinite(logits))
+    assert np.array_equal(probe.predict_canonical(z_ext), y_bin)
+
+    # Genuine logits + bias overflow (+1e308 + +1e308) raises clean xfer.overflow (zero warnings)
+    b_huge = np.array([1e308, 1e308], dtype=np.float64)
+    with pytest.raises(XferError) as exc_ovf:
+        _score_canonical_probe(z_ext, w_bin, b_huge, (0, 1), y_bin)
+    assert exc_ovf.value.code == "xfer.overflow"
+
+    probe_ovf = SharedCanonicalProbe(
+        source_name="src",
+        method="rlda",
+        canonical_dim=1,
+        classes=(0, 1),
+        weights=w_bin,
+        bias=b_huge,
+        source_train_accuracy=1.0,
+        source_train_auroc=1.0,
+        n_source_samples=4,
+        canonical_maps={"src": pm},
+    )
+    with pytest.raises(XferError) as exc_pred_ovf:
+        probe_ovf.predict_logits_canonical(z_ext)
+    assert exc_pred_ovf.value.code == "xfer.overflow"

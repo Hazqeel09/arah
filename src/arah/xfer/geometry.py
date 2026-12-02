@@ -288,7 +288,11 @@ def _safe_fro_norm(arr: NDArray[np.float64]) -> float:
         return 0.0
     s = _pow2_scale(max_abs)
     scaled = arr / s
-    norm_s = math.sqrt(math.fsum((scaled * scaled).ravel().tolist()))
+    norm_s = (
+        math.sqrt(math.fsum((scaled * scaled).ravel().tolist()))
+        if arr.size <= 4096
+        else float(np.linalg.norm(scaled.ravel()))
+    )
     log_norm = math.log(s) + math.log(norm_s)
     if log_norm > _LOG_MAX_F64:
         return math.inf
@@ -304,7 +308,11 @@ def _safe_fro_norm_log(arr: NDArray[np.float64]) -> tuple[float, float]:
         return 0.0, 0.0
     s = _pow2_scale(max_abs)
     scaled = arr / s
-    norm_s = math.sqrt(math.fsum((scaled * scaled).ravel().tolist()))
+    norm_s = (
+        math.sqrt(math.fsum((scaled * scaled).ravel().tolist()))
+        if arr.size <= 4096
+        else float(np.linalg.norm(scaled.ravel()))
+    )
     return norm_s, math.log(s)
 
 
@@ -328,7 +336,8 @@ def _safe_scale(arr: NDArray[np.float64], factor: float) -> NDArray[np.float64]:
     if log_total < -745.0:
         return np.zeros_like(arr)
     scale_eff = math.copysign(math.exp(log_total), factor)
-    out = arr_u * scale_eff
+    with np.errstate(over="ignore", under="ignore"):
+        out = arr_u * scale_eff
     if not bool(np.all(np.isfinite(out))):
         raise XferError("array scaling overflowed float64", code="xfer.overflow")
     return out
@@ -360,7 +369,15 @@ def _safe_matmul(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.f
         return np.zeros_like(prod_u)
     sp = _pow2_scale(p_max)
     log_rest = math.log(sp) + math.log(sa) + math.log(sb)
-    return (prod_u / sp) * math.exp(log_rest)
+    with np.errstate(over="ignore", under="ignore"):
+        if abs(log_rest) > 700.0:
+            half = 0.5 * log_rest
+            out = ((prod_u / sp) * math.exp(half)) * math.exp(log_rest - half)
+        else:
+            out = (prod_u / sp) * math.exp(log_rest)
+    if not bool(np.all(np.isfinite(out))):
+        raise XferError("matrix multiplication overflowed float64", code="xfer.overflow")
+    return out
 
 
 # --------------------------------------------------------------------------- Geometric metrics
@@ -370,7 +387,44 @@ def _participation_ratio_from_unit(x_unit: NDArray[np.float64]) -> tuple[float, 
     """Compute ``(PR, top1_variance_share)`` from power-of-2 scaled centered matrix ``x_unit``."""
     if x_unit.size == 0 or float(np.max(np.abs(x_unit))) == 0.0:
         return 0.0, 0.0
-    svals = np.linalg.svd(x_unit, compute_uv=False)
+    n, d = int(x_unit.shape[0]), int(x_unit.shape[1])
+    if d > 2 * n or n > 2 * d:
+        # Fast exact Gram eigendecomposition for high-aspect matrices:
+        # PR = (sum lambda_i)^2 / sum lambda_i^2 matches SVD to full float64 precision
+        # because any mode with sigma_i / sigma_1 < 1e-8 contributes < 1e-16 to sum sigma^2.
+        fro = _safe_fro_norm(x_unit)
+        if fro == 0.0 or not math.isfinite(fro):
+            return 0.0, 0.0
+        xn = x_unit / fro
+        gram = (xn @ xn.T) if d > 2 * n else (xn.T @ xn)
+        gram = 0.5 * (gram + gram.T)
+        try:
+            eigs = np.linalg.eigvalsh(gram)
+        except np.linalg.LinAlgError as exc:
+            raise XferError(
+                f"Gram eigendecomposition failed in participation ratio: {exc}",
+                code="xfer.linalg",
+            ) from exc
+        lam_pos = np.maximum(eigs, 0.0)
+        lam_max = float(lam_pos[-1]) if lam_pos.size > 0 else 0.0
+        if lam_max <= 0.0:
+            return 0.0, 0.0
+        lam_norm = lam_pos / lam_max
+        sum_s2 = math.fsum(lam_norm.tolist())
+        sum_s4 = math.fsum((lam_norm * lam_norm).tolist())
+        if sum_s2 <= 0.0 or sum_s4 <= 0.0:
+            return 0.0, 0.0
+        pr = (sum_s2 * sum_s2) / sum_s4
+        top1_share = 1.0 / sum_s2
+        return _canonical_zero(pr), _canonical_zero(min(1.0, max(0.0, top1_share)))
+
+    try:
+        svals = np.linalg.svd(x_unit, compute_uv=False)
+    except np.linalg.LinAlgError as exc:
+        raise XferError(
+            f"SVD failed in participation ratio: {exc}",
+            code="xfer.linalg",
+        ) from exc
     if svals.size == 0 or float(svals[0]) == 0.0:
         return 0.0, 0.0
     s_norm = svals / float(svals[0])
@@ -383,6 +437,117 @@ def _participation_ratio_from_unit(x_unit: NDArray[np.float64]) -> tuple[float, 
     pr = (sum_s2 * sum_s2) / sum_s4
     top1_share = float(s2[0]) / sum_s2
     return _canonical_zero(pr), _canonical_zero(min(1.0, max(0.0, top1_share)))
+
+
+def _welch_coherence_bound(n_vectors: int, dim: int) -> float:
+    """Exact Welch lower bound ``sqrt((M - d) / (d * (M - 1)))`` when ``M > d >= 1``, else 0.0."""
+    if dim < 1 or n_vectors <= dim:
+        return 0.0
+    return _canonical_zero(math.sqrt(float(n_vectors - dim) / float(dim * (n_vectors - 1))))
+
+
+def _empirical_mutual_coherence(arr: NDArray[np.float64], *, block_size: int = 512) -> float:
+    """Exact scale-invariant mutual coherence ``max_{i != j} |<v_hat_i, v_hat_j>|``.
+
+    Handles zero rows gracefully and block-computes in ``block_size x block_size`` tiles
+    whenever ``M > 1024`` so peak memory stays bounded.
+    """
+    m = int(arr.shape[0])
+    if m < 2 or arr.size == 0:
+        return 0.0
+    row_max = np.max(np.abs(arr), axis=1)
+    nonzero = row_max > 0.0
+    nz_count = int(np.sum(nonzero))
+    if nz_count < 2:
+        return 0.0
+
+    # Normalize only nonzero rows using per-row max scaling (scale-invariant across 1e-308..1e308)
+    nz_rows = arr[nonzero]
+    scaled = nz_rows / row_max[nonzero, None]
+    norms = np.sqrt(np.sum(scaled * scaled, axis=1))
+    valid = norms > 0.0
+    if int(np.sum(valid)) < 2:
+        return 0.0
+    unit_rows = np.ascontiguousarray(scaled[valid] / norms[valid, None], dtype=np.float64)
+    k = int(unit_rows.shape[0])
+
+    if k <= 1024:
+        gram = np.abs(unit_rows @ unit_rows.T)
+        np.fill_diagonal(gram, 0.0)
+        mu = float(np.max(gram))
+    else:
+        mu = 0.0
+        for i0 in range(0, k, block_size):
+            i1 = min(i0 + block_size, k)
+            ui = unit_rows[i0:i1]
+            for j0 in range(i0, k, block_size):
+                j1 = min(j0 + block_size, k)
+                uj = unit_rows[j0:j1]
+                blk = np.abs(ui @ uj.T)
+                if i0 == j0:
+                    np.fill_diagonal(blk, 0.0)
+                blk_max = float(np.max(blk))
+                if blk_max > mu:
+                    mu = blk_max
+    return _canonical_zero(min(1.0, max(0.0, mu)))
+
+
+def _donoho_elad_max_sparsity(mu: float) -> int | None:
+    """Exact Donoho--Elad unique sparse recovery ceiling ``floor(0.5 * (1 + 1 / mu))``.
+
+    Returns ``None`` when ``mu == 0.0`` (orthogonal dictionary with no coherence wall)
+    or when ``1 / mu`` overflows float64 (never returns ``inf``).
+    """
+    if mu <= 0.0 or not math.isfinite(mu):
+        return None
+    with np.errstate(over="ignore", divide="ignore"):
+        inv_mu = 1.0 / mu
+        ceiling = 0.5 * (1.0 + inv_mu)
+    if not math.isfinite(ceiling):
+        return None
+    # Guard exact integer boundaries (e.g. simplex ETF mu = 1 / (2k - 1)) against few-ULP roundoff
+    if ceiling < 1e10:
+        nearest = round(ceiling)
+        tol = 64.0 * _F64_EPS * max(1.0, abs(ceiling))
+        if abs(ceiling - nearest) <= tol:
+            return nearest
+    return math.floor(ceiling)
+
+
+def _exact_mann_whitney_auroc_arrays(
+    scores: NDArray[np.float64],
+    labels_bin: NDArray[np.int8],
+) -> float:
+    """Exact tie-aware Mann--Whitney U AUROC using integer doubled mid-ranks.
+
+    Rank-invariant across arbitrary finite float64 scales (e.g. ``1e308`` or ``1e-308``)
+    because only total order comparisons on ``scores`` are performed.
+    """
+    n = int(scores.shape[0])
+    order = np.argsort(scores, kind="mergesort")
+    s_sorted = scores[order]
+    y_sorted = labels_bin[order]
+
+    doubled_pos_rank_sum = 0
+    n_pos = 0
+    i = 0
+    while i < n:
+        j = i + 1
+        si = float(s_sorted[i])
+        while j < n and float(s_sorted[j]) == si:
+            j += 1
+        doubled_mid_rank = i + j + 1
+        pos_in_group = int(np.sum(y_sorted[i:j] == 1))
+        if pos_in_group > 0:
+            doubled_pos_rank_sum += pos_in_group * doubled_mid_rank
+            n_pos += pos_in_group
+        i = j
+
+    n_neg = n - n_pos
+    doubled_u = doubled_pos_rank_sum - n_pos * (n_pos + 1)
+    denom = 2 * n_pos * n_neg
+    auroc = doubled_u / denom
+    return _canonical_zero(min(1.0, max(0.0, float(auroc))))
 
 
 def _entity_interference_from_unit(x_unit: NDArray[np.float64]) -> float:
@@ -452,12 +617,21 @@ def _debiased_linear_cka_from_unit(
         return _canonical_zero(min(1.0, max(-1.0, cka)))
 
     # Fallback for N in {2, 3} where unbiased HSIC denominator n(n-3) <= 0
-    cross = xn.T @ yn
-    xx = xn.T @ xn
-    yy = yn.T @ yn
-    num = math.fsum((cross * cross).ravel().tolist())
-    den_x = math.sqrt(math.fsum((xx * xx).ravel().tolist()))
-    den_y = math.sqrt(math.fsum((yy * yy).ravel().tolist()))
+    d_x = int(xn.shape[1])
+    d_y = int(yn.shape[1])
+    if n < max(d_x, d_y):
+        k_mat = xn @ xn.T
+        l_mat = yn @ yn.T
+        num = math.fsum((k_mat * l_mat).ravel().tolist())
+        den_x = _safe_fro_norm(k_mat)
+        den_y = _safe_fro_norm(l_mat)
+    else:
+        cross = xn.T @ yn
+        xx = xn.T @ xn
+        yy = yn.T @ yn
+        num = math.fsum((cross * cross).ravel().tolist())
+        den_x = math.sqrt(math.fsum((xx * xx).ravel().tolist()))
+        den_y = math.sqrt(math.fsum((yy * yy).ravel().tolist()))
     if den_x <= 0.0 or den_y <= 0.0:
         return 0.0
     return _canonical_zero(min(1.0, max(0.0, num / (den_x * den_y))))
@@ -536,7 +710,7 @@ def _mlp_selectivity_from_unit(k_unit: NDArray[np.float64]) -> tuple[float, floa
 
 @dataclass(frozen=True)
 class GeometricCleanlinessReport:
-    """Preflight representation-geometry cleanliness and attention-sink audit report."""
+    """Preflight representation-geometry cleanliness, attention-sink, and coherence report."""
 
     n_samples: int
     donor_dim: int
@@ -555,19 +729,27 @@ class GeometricCleanlinessReport:
     sink_collapse_detected: bool
     recommendation: str
     report_digest: str
+    welch_coherence_bound: float = 0.0
+    empirical_mutual_coherence: float = 0.0
+    welch_excess: float = 0.0
+    donoho_elad_max_sparsity: int | None = None
+    overcomplete_ratio: float = 0.0
 
     def to_json(self) -> dict[str, Any]:
         return {
             "cka_transfer_decoupled": self.cka_transfer_decoupled,
             "debiased_linear_cka": self.debiased_linear_cka,
             "direct_unaligned_mse": self.direct_unaligned_mse,
+            "donoho_elad_max_sparsity": self.donoho_elad_max_sparsity,
             "donor_dim": self.donor_dim,
             "donor_top1_variance_share": self.donor_top1_variance_share,
+            "empirical_mutual_coherence": self.empirical_mutual_coherence,
             "entity_interference": self.entity_interference,
             "mlp_neuron_peak_to_rms_max": self.mlp_neuron_peak_to_rms_max,
             "mlp_neuron_peak_to_rms_mean": self.mlp_neuron_peak_to_rms_mean,
             "mlp_top5pct_energy_concentration": self.mlp_top5pct_energy_concentration,
             "n_samples": self.n_samples,
+            "overcomplete_ratio": self.overcomplete_ratio,
             "participation_ratio": self.participation_ratio,
             "recipient_dim": self.recipient_dim,
             "recipient_participation_ratio": self.recipient_participation_ratio,
@@ -575,6 +757,8 @@ class GeometricCleanlinessReport:
             "report_digest": self.report_digest,
             "sink_collapse_detected": self.sink_collapse_detected,
             "sink_pr_threshold": self.sink_pr_threshold,
+            "welch_coherence_bound": self.welch_coherence_bound,
+            "welch_excess": self.welch_excess,
         }
 
 
@@ -617,6 +801,11 @@ def audit_geometric_cleanliness(
     x_unit, _, x_scale = _center_scaled(x_arr)
     donor_pr, donor_top1 = _participation_ratio_from_unit(x_unit)
     entity_ie = _entity_interference_from_unit(x_unit)
+    welch_bound = _welch_coherence_bound(n, d_donor)
+    emp_coherence = _empirical_mutual_coherence(x_arr)
+    welch_exc = _canonical_zero(max(0.0, emp_coherence - welch_bound))
+    donoho_elad = _donoho_elad_max_sparsity(emp_coherence)
+    overcomplete = _canonical_zero(float(n) / float(d_donor))
 
     recipient_dim: int | None = None
     recipient_pr: float | None = None
@@ -666,19 +855,24 @@ def audit_geometric_cleanliness(
         "cka_transfer_decoupled": cka_decoupled,
         "debiased_linear_cka": cka,
         "direct_unaligned_mse": unaligned_mse,
+        "donoho_elad_max_sparsity": donoho_elad,
         "donor_dim": d_donor,
         "donor_top1_variance_share": donor_top1,
+        "empirical_mutual_coherence": emp_coherence,
         "entity_interference": entity_ie,
         "mlp_neuron_peak_to_rms_max": mlp_max,
         "mlp_neuron_peak_to_rms_mean": mlp_mean,
         "mlp_top5pct_energy_concentration": mlp_top5,
         "n_samples": n,
+        "overcomplete_ratio": overcomplete,
         "participation_ratio": donor_pr,
         "recipient_dim": recipient_dim,
         "recipient_participation_ratio": recipient_pr,
         "recommendation": recommendation,
         "sink_collapse_detected": sink_collapsed,
         "sink_pr_threshold": pr_thresh,
+        "welch_coherence_bound": welch_bound,
+        "welch_excess": welch_exc,
     }
     digest = canonical_digest(payload)
 
@@ -700,4 +894,9 @@ def audit_geometric_cleanliness(
         sink_collapse_detected=sink_collapsed,
         recommendation=recommendation,
         report_digest=digest,
+        welch_coherence_bound=welch_bound,
+        empirical_mutual_coherence=emp_coherence,
+        welch_excess=welch_exc,
+        donoho_elad_max_sparsity=donoho_elad,
+        overcomplete_ratio=overcomplete,
     )
