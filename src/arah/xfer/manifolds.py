@@ -292,11 +292,12 @@ def _relative_gram_distortion(
     x_scale: float,
     p_unit: NDArray[np.float64],
     p_scale: float,
-) -> float:
+) -> float | None:
     """Scale-safe relative Gram distortion ``||P_c P_c^T - X_c X_c^T||_F / ||X_c X_c^T||_F``.
 
-    Works across arbitrary ``d_in != d_target`` and equals ``0.0`` to machine precision
-    whenever ``P_c`` is an exact orthogonal isometry of ``X_c``.
+    Works across arbitrary ``d_in != d_target``, equals ``0.0`` to machine precision
+    whenever ``P_c`` is an exact orthogonal isometry of ``X_c``, and returns ``None``
+    only when the true distortion overflows float64.
     """
     if x_scale == 0.0:
         return 0.0 if p_scale == 0.0 else 1.0
@@ -328,9 +329,7 @@ def _relative_gram_distortion(
             - math.log(gx_norm)
         )
         if log_val > _LOG_MAX_F64:
-            raise XferError(
-                "relative geometric distortion overflowed float64", code="xfer.overflow"
-            )
+            return None
         return _canonical_zero(math.exp(log_val))
     if log_r < -150.0:
         return 1.0
@@ -367,7 +366,7 @@ def _relative_gram_distortion(
         val = num / denom
 
     if not math.isfinite(val):
-        raise XferError("relative geometric distortion overflowed float64", code="xfer.overflow")
+        return None
     return _canonical_zero(val)
 
 
@@ -597,7 +596,7 @@ class ManifoldProjectionResult:
     projected_representations: NDArray[np.float64]
     pre_alignment_mse: float | None
     post_alignment_mse: float | None
-    relative_distortion: float
+    relative_distortion: float | None
     pre_coherence: float
     post_coherence: float
     welch_bound_target: float
@@ -862,7 +861,7 @@ def _materialize_from_log_scale(
     arr_u = arr / sa
     log_rest = log_scale + math.log(sa)
     with np.errstate(over="ignore", under="ignore"):
-        if log_rest < -700.0:
+        if abs(log_rest) > 700.0:
             half = 0.5 * log_rest
             out = (arr_u * math.exp(half)) * math.exp(log_rest - half)
         else:

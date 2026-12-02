@@ -472,3 +472,45 @@ def test_debiased_linear_cka_small_n_high_dim_gram_path() -> None:
     traj = fit_trajectory_maps([x3], [-x3], subspace_dim=2, auto_whiten_on_sink=False)
     assert traj.entries[0].geometry_report.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
     assert traj.entries[0].procrustes_map.fit_r2 == pytest.approx(1.0, abs=1e-12)
+
+
+def test_safe_matmul_and_canonical_probe_subnormal_large_log_rest() -> None:
+    """Round 2 regression: subnormal product with log_rest > +700 avoids math.exp overflow."""
+    from arah.xfer.geometry import _safe_matmul
+    from arah.xfer.procrustes import SharedCanonicalProbe, fit_procrustes_map
+
+    s = math.ldexp(1.0, 1023)
+    t = math.ldexp(1.0, 508)
+    a = np.array([[s, 0.0, t]], dtype=np.float64)
+    b = np.array([[0.0, 0.0], [s, 0.0], [t, 0.0]], dtype=np.float64)
+    expected = np.array([[math.ldexp(1.0, 1016), 0.0]], dtype=np.float64)
+
+    # (a / sa) @ (b / sb) has subnormal max 2**-1030, so sp clamps at 2**-1022
+    # and log_rest = log(2**1024) > _LOG_MAX_F64 even though exact product is finite 2**1016.
+    out = _safe_matmul(a, b)
+    assert out.shape == (1, 2)
+    assert np.all(np.isfinite(out))
+    assert np.allclose(out, expected, rtol=1e-12, atol=0.0)
+    assert float(out[0, 1]) == 0.0
+
+    # End-to-end SharedCanonicalProbe.predict_logits_canonical exercises _safe_matmul cleanly.
+    pm = fit_procrustes_map(np.eye(3, dtype=np.float64), np.eye(3, dtype=np.float64))
+    probe = SharedCanonicalProbe(
+        source_name="src",
+        method="rlda",
+        canonical_dim=3,
+        classes=(0, 1),
+        weights=b,
+        bias=np.zeros(2, dtype=np.float64),
+        source_train_accuracy=1.0,
+        source_train_auroc=1.0,
+        n_source_samples=3,
+        canonical_maps={"src": pm},
+    )
+    logits = probe.predict_logits_canonical(a)
+    assert logits.shape == (1, 2)
+    assert np.all(np.isfinite(logits))
+    assert np.allclose(logits, expected, rtol=1e-12, atol=0.0)
+    assert float(logits[0, 1]) == 0.0
+    assert int(probe.predict_canonical(a)[0]) == 0
+    assert json.dumps(probe.to_json(), allow_nan=False)

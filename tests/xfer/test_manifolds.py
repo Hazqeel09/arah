@@ -131,6 +131,7 @@ def test_project_to_concept_manifold_orthogonal_and_ridge() -> None:
     assert res_orth.pre_alignment_mse > 1.0
     assert res_orth.post_alignment_mse is not None
     assert res_orth.post_alignment_mse < 1e-24
+    assert res_orth.relative_distortion is not None
     assert res_orth.relative_distortion < 1e-13
     assert res_orth.post_coherence == pytest.approx(1.0 / 7.0, abs=1e-13)
     assert res_orth.welch_gap_after < 1e-13
@@ -150,6 +151,7 @@ def test_project_to_concept_manifold_orthogonal_and_ridge() -> None:
     assert res_iso.pre_alignment_mse is None  # mismatched dims
     assert res_iso.post_alignment_mse is not None
     assert res_iso.post_alignment_mse < 1e-24
+    assert res_iso.relative_distortion is not None
     assert res_iso.relative_distortion < 1e-13
 
     # 3. Ridge projection handles arbitrary d_in -> d_target and drives coherence toward Welch bound
@@ -170,6 +172,7 @@ def test_project_to_concept_manifold_orthogonal_and_ridge() -> None:
     res_idx = project_to_concept_manifold(x_rep, etf_small, concept_indices=idx, mode="orthogonal")
     assert res_idx.post_alignment_mse is not None
     assert res_idx.post_alignment_mse < 1e-24
+    assert res_idx.relative_distortion is not None
     assert res_idx.relative_distortion < 1e-13
 
     # 5. Writable torch helper
@@ -502,6 +505,7 @@ def test_relative_gram_distortion_large_n_qr_machine_precision() -> None:
     p = (x - np.mean(x, axis=0)) @ q - 1.5
 
     res_orth = project_to_concept_manifold(x, p, mode="orthogonal")
+    assert res_orth.relative_distortion is not None
     assert res_orth.relative_distortion < 1e-13
 
     # Rectangular exact isometry d_x=12 -> d_p=20 for N=1500
@@ -511,15 +515,100 @@ def test_relative_gram_distortion_large_n_qr_machine_precision() -> None:
     xu, _, xs = _center_scaled(x12)
     pu, _, ps = _center_scaled(p20)
     dist_iso = _relative_gram_distortion(xu, xs, pu, ps)
+    assert dist_iso is not None
     assert dist_iso < 1e-13
 
     # Non-isometric perturbation matches explicit Gram norm to machine precision
     p_pert = p20 + 0.05 * rng.normal(size=(n, 20))
     pu_p, _, ps_p = _center_scaled(p_pert)
     dist_qr = _relative_gram_distortion(xu, xs, pu_p, ps_p)
+    assert dist_qr is not None
     xc = x12 - np.mean(x12, axis=0)
     pc = p_pert - np.mean(p_pert, axis=0)
     gx = xc @ xc.T
     gp = pc @ pc.T
     expected = float(np.linalg.norm(gp - gx, ord="fro") / np.linalg.norm(gx, ord="fro"))
     assert dist_qr == pytest.approx(expected, rel=1e-12, abs=1e-13)
+
+
+def test_materialize_and_ridge_projection_subnormal_large_log_rest() -> None:
+    """Round 2 regression: subnormal arr with log_rest > +700 succeeds without OverflowError."""
+    from arah.xfer.manifolds import _materialize_from_log_scale
+
+    # 1. Direct _materialize_from_log_scale: subnormal 2**-1068 scaled by 2**2085 -> exact 2**1017
+    sub_arr = np.array([[0.0, 0.0], [0.0, math.ldexp(1.0, -1068)]], dtype=np.float64)
+    mat = _materialize_from_log_scale(
+        sub_arr,
+        2085.0 * math.log(2.0),
+        "ridge projection_matrix",
+    )
+    expected_p = math.ldexp(1.0, 1017)
+    assert mat.shape == (2, 2)
+    assert np.all(np.isfinite(mat))
+    assert float(mat[1, 1]) == pytest.approx(expected_p, rel=1e-13)
+    assert float(mat[0, 0]) == 0.0
+
+    # 2. Full end-to-end project_to_concept_manifold(X2, T2, mode="ridge", ridge_lam=0.0):
+    # subnormal s1 = 2**-1062, s0 = 2**-1022 with large t0 = 2**1023, a1 = 2**-45
+    # -> p_unit_mat is subnormal (~2**-1067.5), log_rest ~ 736.5 > _LOG_MAX_F64,
+    #    exact finite projection_matrix[1, 1] ~ a1 / s1 = 2**1017, relative_distortion=None.
+    s0 = math.ldexp(1.0, -1022)
+    s1 = math.ldexp(1.0, -1062)
+    t0 = math.ldexp(1.0, 1023)
+    a1 = math.ldexp(1.0, -45)
+    x2 = np.array(
+        [
+            [s0, 0.0],
+            [-s0, 0.0],
+            [0.0, s1],
+            [0.0, -s1],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    t2 = np.array(
+        [
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, a1],
+            [0.0, -a1],
+            [t0, 0.0],
+            [-t0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+
+    res = project_to_concept_manifold(x2, t2, mode="ridge", ridge_lam=0.0)
+    assert res.projection_matrix.shape == (2, 2)
+    assert np.all(np.isfinite(res.projection_matrix))
+    assert float(res.projection_matrix[0, 0]) == 0.0
+    assert float(res.projection_matrix[0, 1]) == 0.0
+    assert float(res.projection_matrix[1, 0]) == 0.0
+    # Subnormal a1 / t0 = 2**-1068 retains ~6 bits of significand precision -> ~0.6% rel tol
+    assert float(res.projection_matrix[1, 1]) == pytest.approx(expected_p, rel=1e-2)
+    assert np.all(np.isfinite(res.projected_representations))
+    expected_proj = np.array(
+        [
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, a1],
+            [0.0, -a1],
+            [0.0, 0.0],
+            [0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    assert np.allclose(res.projected_representations, expected_proj, rtol=1e-2, atol=0.0)
+    assert np.all(np.isfinite(res.bias))
+    assert np.all(res.bias == 0.0)
+    assert res.pre_alignment_mse is None
+    assert res.post_alignment_mse is None
+    assert res.relative_distortion is None
+
+    payload = res.to_json()
+    assert payload["relative_distortion"] is None
+    assert payload["pre_alignment_mse"] is None
+    assert payload["post_alignment_mse"] is None
+    assert json.dumps(payload, allow_nan=False)
+    assert canonical_dumps(payload)

@@ -370,7 +370,7 @@ def _safe_matmul(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.f
     sp = _pow2_scale(p_max)
     log_rest = math.log(sp) + math.log(sa) + math.log(sb)
     with np.errstate(over="ignore", under="ignore"):
-        if log_rest < -700.0:
+        if abs(log_rest) > 700.0:
             half = 0.5 * log_rest
             out = ((prod_u / sp) * math.exp(half)) * math.exp(log_rest - half)
         else:
