@@ -32,7 +32,7 @@ import shutil
 import stat
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -57,10 +57,14 @@ from arah.compress.certificate import (
 )
 from arah.compress.formats import (
     _COMPUTE_DTYPES,
+    AliasOf,
+    Cast,
     Int4Group,
     Int8Channel,
     Int8Group,
+    Keep,
     PackedTensors,
+    _apply_compute_dtype,
     _normalize_dtype_choice,
     bytes_of,
     format_from_json,
@@ -113,28 +117,45 @@ from arah.store.repo import AUTHOR_MAX, MESSAGE_MAX, Store, check_branch
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
 if TYPE_CHECKING:
+    from torch import nn
+
     from arah.donor.handle import Donor
     from arah.donor.lazy import DonorResolver
 
 __all__ = [
+    "COMPOSITE_COMPONENTS_DIR",
+    "COMPOSITE_FORMAT",
+    "COMPOSITE_MANIFEST_FILE",
     "FORMAT",
     "MANIFEST_FILE",
     "MANIFEST_MAX_BYTES",
     "WEIGHTS_FILE",
+    "ArtifactWeightsHandle",
     "CompiledArtifact",
+    "CompositeCompiledArtifact",
+    "CompositeComponentMeta",
     "EmbeddedModuleSpec",
     "EmbeddedTensorMeta",
     "PackedBlobMeta",
+    "build_composite_runtime",
     "commit_compiled",
+    "export_plain_safetensors",
     "read_compiled",
+    "read_composite",
     "write_compiled",
+    "write_composite",
 ]
 
 FORMAT = "arah-compiled-v1"
 """Value of the compiled artifact manifest's ``format`` key."""
 
+COMPOSITE_FORMAT = "arah-composite-v1"
+"""Value of a composite compiled artifact manifest's ``format`` key."""
+
 WEIGHTS_FILE = "weights.safetensors"
 MANIFEST_FILE = "manifest.json"
+COMPOSITE_MANIFEST_FILE = "composite_manifest.json"
+COMPOSITE_COMPONENTS_DIR = "components"
 MANIFEST_MAX_BYTES = 256 * 1024 * 1024
 """Largest ``manifest.json`` :func:`read_compiled` will read."""
 
@@ -1366,6 +1387,143 @@ class CompiledArtifact:
         """SHA-256 digest of the canonical ``manifest.json``."""
         return canonical_digest(self.manifest_to_json())
 
+    def open_weights(self) -> ArtifactWeightsHandle:
+        """Open ``weights.safetensors`` once and parse its safetensors header once.
+
+        Use as a context manager for batch reads across many tensors (turning ``O(T^2)``
+        repeated header parsing into ``O(T)``) via :meth:`load_packed_from_handle`,
+        :meth:`load_overlays_from_handle`, or the handle's own methods.
+        """
+        if self.path is None:
+            raise _comp_err("CompiledArtifact has no directory path on disk")
+        return ArtifactWeightsHandle(self)
+
+    def load_packed_from_handle(
+        self,
+        handle: ArtifactWeightsHandle,
+        name: str,
+        *,
+        verify_digest: bool = True,
+    ) -> PackedTensors:
+        """Read packed tensors for ``name`` from an open :class:`ArtifactWeightsHandle`."""
+        if not isinstance(handle, ArtifactWeightsHandle):
+            raise _comp_err(
+                f"handle must be an ArtifactWeightsHandle, got {type(handle).__name__}",
+                path="handle",
+            )
+        if handle._artifact is not self:
+            raise _comp_err(
+                "ArtifactWeightsHandle does not belong to this CompiledArtifact",
+                path="handle",
+            )
+        if type(verify_digest) is not bool:
+            raise _comp_err(
+                f"verify_digest must be a bool, got {verify_digest!r}", path="verify_digest"
+            )
+        if name not in self.packed_tensors:
+            raise _comp_err(f"tensor {name!r} not found in compiled artifact", path=name)
+        handle._check_open()
+        blobs_meta = self.packed_tensors[name]
+        if not blobs_meta:
+            return PackedTensors({})
+        wfd = handle._wfd
+        assert wfd is not None
+        header = handle._header
+        assert header is not None
+        loaded: dict[str, torch.Tensor] = {}
+        for suf, bm in blobs_meta.items():
+            info = header.get(bm.key)
+            if info is None:
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE}: missing packed key {bm.key!r}",
+                    code="checkpoint.invalid",
+                    path=bm.key,
+                )
+            want_dt = dtype_from_name(bm.dtype)
+            if info.dtype != want_dt or info.shape != bm.shape:
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE}: packed blob {bm.key!r} is "
+                    f"{dtype_name(info.dtype)}{info.shape}, manifest expects "
+                    f"{bm.dtype}{bm.shape}",
+                    code="checkpoint.invalid",
+                    path=bm.key,
+                )
+            t = _read_tensor_from_fd(wfd, info, f"{WEIGHTS_FILE}[{bm.key!r}]")
+            if verify_digest:
+                got = digest(t)
+                if not hmac.compare_digest(got, bm.digest):
+                    raise CheckpointError(
+                        f"{WEIGHTS_FILE}: packed blob {bm.key!r} digest {got} "
+                        f"does not match manifest {bm.digest}",
+                        code="checkpoint.invalid",
+                        path=bm.key,
+                    )
+            loaded[suf] = t
+        return PackedTensors(loaded)
+
+    def load_overlays_from_handle(
+        self,
+        handle: ArtifactWeightsHandle,
+        name: str,
+        *,
+        verify_digest: bool = True,
+    ) -> tuple[torch.Tensor, ...]:
+        """Read stored overlay blocks for ``name`` from an open :class:`ArtifactWeightsHandle`."""
+        if not isinstance(handle, ArtifactWeightsHandle):
+            raise _comp_err(
+                f"handle must be an ArtifactWeightsHandle, got {type(handle).__name__}",
+                path="handle",
+            )
+        if handle._artifact is not self:
+            raise _comp_err(
+                "ArtifactWeightsHandle does not belong to this CompiledArtifact",
+                path="handle",
+            )
+        if type(verify_digest) is not bool:
+            raise _comp_err(
+                f"verify_digest must be a bool, got {verify_digest!r}", path="verify_digest"
+            )
+        if name not in self.certificate.per_tensor:
+            raise _comp_err(f"tensor {name!r} not found in compiled artifact", path=name)
+        handle._check_open()
+        ov_specs = self.certificate.per_tensor[name].overlay_values
+        if not ov_specs:
+            return ()
+        wfd = handle._wfd
+        assert wfd is not None
+        header = handle._header
+        assert header is not None
+        blocks: list[torch.Tensor] = []
+        for idx, spec in enumerate(ov_specs):
+            key = f"{_OVERLAY_PREFIX}{name}/{idx}"
+            info = header.get(key)
+            if info is None:
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE}: missing overlay key {key!r}",
+                    code="checkpoint.invalid",
+                    path=key,
+                )
+            if info.dtype != spec.torch_dtype or info.shape != spec.shape:
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE}: overlay {key!r} is "
+                    f"{dtype_name(info.dtype)}{info.shape}, certificate expects "
+                    f"{spec.dtype}{spec.shape}",
+                    code="checkpoint.invalid",
+                    path=key,
+                )
+            t = _read_tensor_from_fd(wfd, info, f"{WEIGHTS_FILE}[{key!r}]")
+            if verify_digest:
+                got = digest(t)
+                if not hmac.compare_digest(got, spec.digest):
+                    raise CheckpointError(
+                        f"{WEIGHTS_FILE}: overlay blob {key!r} digest {got} "
+                        f"does not match certificate {spec.digest}",
+                        code="checkpoint.invalid",
+                        path=key,
+                    )
+            blocks.append(t)
+        return tuple(blocks)
+
     def load_packed(self, name: str, *, verify_digest: bool = True) -> PackedTensors:
         """Safely read the packed tensors for ``name`` from ``self.path / weights.safetensors``."""
         if type(verify_digest) is not bool:
@@ -1376,48 +1534,10 @@ class CompiledArtifact:
             raise _comp_err("CompiledArtifact has no directory path on disk")
         if name not in self.packed_tensors:
             raise _comp_err(f"tensor {name!r} not found in compiled artifact", path=name)
-        blobs_meta = self.packed_tensors[name]
-        if not blobs_meta:
+        if not self.packed_tensors[name]:
             return PackedTensors({})
-        dir_fd = _open_artifact_dir_ro(self.path)
-        try:
-            wfd = _open_reg_in_dir(dir_fd, WEIGHTS_FILE, WEIGHTS_FILE)
-            try:
-                header = read_safetensors_header(wfd, file=0)
-                loaded: dict[str, torch.Tensor] = {}
-                for suf, bm in blobs_meta.items():
-                    info = header.get(bm.key)
-                    if info is None:
-                        raise CheckpointError(
-                            f"{WEIGHTS_FILE}: missing packed key {bm.key!r}",
-                            code="checkpoint.invalid",
-                            path=bm.key,
-                        )
-                    want_dt = dtype_from_name(bm.dtype)
-                    if info.dtype != want_dt or info.shape != bm.shape:
-                        raise CheckpointError(
-                            f"{WEIGHTS_FILE}: packed blob {bm.key!r} is "
-                            f"{dtype_name(info.dtype)}{info.shape}, manifest expects "
-                            f"{bm.dtype}{bm.shape}",
-                            code="checkpoint.invalid",
-                            path=bm.key,
-                        )
-                    t = _read_tensor_from_fd(wfd, info, f"{WEIGHTS_FILE}[{bm.key!r}]")
-                    if verify_digest:
-                        got = digest(t)
-                        if not hmac.compare_digest(got, bm.digest):
-                            raise CheckpointError(
-                                f"{WEIGHTS_FILE}: packed blob {bm.key!r} digest {got} "
-                                f"does not match manifest {bm.digest}",
-                                code="checkpoint.invalid",
-                                path=bm.key,
-                            )
-                    loaded[suf] = t
-                return PackedTensors(loaded)
-            finally:
-                os.close(wfd)
-        finally:
-            os.close(dir_fd)
+        with self.open_weights() as handle:
+            return self.load_packed_from_handle(handle, name, verify_digest=verify_digest)
 
     def load_overlays(self, name: str, *, verify_digest: bool = True) -> tuple[torch.Tensor, ...]:
         """Safely read the stored overlay blocks for ``name`` from ``weights.safetensors``."""
@@ -1429,48 +1549,153 @@ class CompiledArtifact:
             raise _comp_err("CompiledArtifact has no directory path on disk")
         if name not in self.certificate.per_tensor:
             raise _comp_err(f"tensor {name!r} not found in compiled artifact", path=name)
-        ov_specs = self.certificate.per_tensor[name].overlay_values
-        if not ov_specs:
+        if not self.certificate.per_tensor[name].overlay_values:
             return ()
-        dir_fd = _open_artifact_dir_ro(self.path)
+        with self.open_weights() as handle:
+            return self.load_overlays_from_handle(handle, name, verify_digest=verify_digest)
+
+
+class ArtifactWeightsHandle:
+    """Context-managed batch reader over a compiled artifact's ``weights.safetensors``.
+
+    Opens the artifact directory and ``weights.safetensors`` once and parses the safetensors
+    header once on entry, serving repeated :meth:`load_packed`, :meth:`load_overlays`, and
+    :meth:`read_tensor` calls in ``O(1)`` header overhead per tensor.
+    """
+
+    __slots__ = ("_artifact", "_closed", "_dir_fd", "_header", "_wfd")
+
+    def __init__(self, artifact: CompiledArtifact) -> None:
+        if not isinstance(artifact, CompiledArtifact):
+            raise _comp_err(
+                f"ArtifactWeightsHandle requires a CompiledArtifact, got {type(artifact).__name__}"
+            )
+        if artifact.path is None:
+            raise _comp_err("CompiledArtifact has no directory path on disk")
+        self._artifact = artifact
+        self._dir_fd: int | None = None
+        self._wfd: int | None = None
+        self._header: Mapping[str, TensorInfo] | None = None
+        self._closed = False
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise _comp_err("ArtifactWeightsHandle is closed", code="compress.artifact")
+        if self._wfd is not None:
+            return
+        assert self._artifact.path is not None
+        dir_fd = _open_artifact_dir_ro(self._artifact.path)
         try:
             wfd = _open_reg_in_dir(dir_fd, WEIGHTS_FILE, WEIGHTS_FILE)
             try:
-                header = read_safetensors_header(wfd, file=0)
-                blocks: list[torch.Tensor] = []
-                for idx, spec in enumerate(ov_specs):
-                    key = f"{_OVERLAY_PREFIX}{name}/{idx}"
-                    info = header.get(key)
-                    if info is None:
-                        raise CheckpointError(
-                            f"{WEIGHTS_FILE}: missing overlay key {key!r}",
-                            code="checkpoint.invalid",
-                            path=key,
-                        )
-                    if info.dtype != spec.torch_dtype or info.shape != spec.shape:
-                        raise CheckpointError(
-                            f"{WEIGHTS_FILE}: overlay {key!r} is "
-                            f"{dtype_name(info.dtype)}{info.shape}, certificate expects "
-                            f"{spec.dtype}{spec.shape}",
-                            code="checkpoint.invalid",
-                            path=key,
-                        )
-                    t = _read_tensor_from_fd(wfd, info, f"{WEIGHTS_FILE}[{key!r}]")
-                    if verify_digest:
-                        got = digest(t)
-                        if not hmac.compare_digest(got, spec.digest):
-                            raise CheckpointError(
-                                f"{WEIGHTS_FILE}: overlay blob {key!r} digest {got} "
-                                f"does not match certificate {spec.digest}",
-                                code="checkpoint.invalid",
-                                path=key,
-                            )
-                    blocks.append(t)
-                return tuple(blocks)
-            finally:
+                try:
+                    header = read_safetensors_header(wfd, file=0)
+                except ArahError as exc:
+                    raise CheckpointError(
+                        f"{WEIGHTS_FILE}: invalid safetensors header: {exc}",
+                        code="checkpoint.invalid",
+                        path=WEIGHTS_FILE,
+                    ) from None
+            except BaseException:
                 os.close(wfd)
-        finally:
+                raise
+        except BaseException:
             os.close(dir_fd)
+            raise
+        self._dir_fd = dir_fd
+        self._wfd = wfd
+        self._header = MappingProxyType(header)
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise _comp_err("ArtifactWeightsHandle is closed", code="compress.artifact")
+        if self._wfd is None or self._header is None:
+            self._ensure_open()
+
+    @property
+    def closed(self) -> bool:
+        """Whether this weights handle has been closed."""
+        return self._closed
+
+    @property
+    def header(self) -> Mapping[str, TensorInfo]:
+        """Parsed read-only safetensors header mapping tensor key -> :class:`TensorInfo`."""
+        self._check_open()
+        assert self._header is not None
+        return self._header
+
+    def load_packed(self, name: str, *, verify_digest: bool = True) -> PackedTensors:
+        """Read packed tensors for ``name`` using this open handle."""
+        return self._artifact.load_packed_from_handle(self, name, verify_digest=verify_digest)
+
+    def load_overlays(self, name: str, *, verify_digest: bool = True) -> tuple[torch.Tensor, ...]:
+        """Read stored overlay blocks for ``name`` using this open handle."""
+        return self._artifact.load_overlays_from_handle(self, name, verify_digest=verify_digest)
+
+    def read_tensor(
+        self,
+        key: str,
+        *,
+        expected_dtype: torch.dtype | None = None,
+        expected_shape: tuple[int, ...] | None = None,
+        expected_digest: str | None = None,
+    ) -> torch.Tensor:
+        """Read one raw tensor by safetensors ``key`` from the open file descriptor."""
+        self._check_open()
+        assert self._wfd is not None
+        assert self._header is not None
+        info = self._header.get(key)
+        if info is None:
+            raise CheckpointError(
+                f"{WEIGHTS_FILE}: missing tensor {key!r}",
+                code="checkpoint.invalid",
+                path=key,
+            )
+        if expected_dtype is not None and info.dtype != expected_dtype:
+            raise CheckpointError(
+                f"{WEIGHTS_FILE}: {key!r} has dtype {dtype_name(info.dtype)}, "
+                f"expected {dtype_name(expected_dtype)}",
+                code="checkpoint.invalid",
+                path=key,
+            )
+        if expected_shape is not None and info.shape != expected_shape:
+            raise CheckpointError(
+                f"{WEIGHTS_FILE}: {key!r} has shape {info.shape}, expected {expected_shape}",
+                code="checkpoint.invalid",
+                path=key,
+            )
+        t = _read_tensor_from_fd(self._wfd, info, f"{WEIGHTS_FILE}[{key!r}]")
+        if expected_digest is not None:
+            got = digest(t)
+            if not hmac.compare_digest(got, expected_digest):
+                raise CheckpointError(
+                    f"{WEIGHTS_FILE}: {key!r} hashes to {got}, manifest expects {expected_digest}",
+                    code="checkpoint.invalid",
+                    path=key,
+                )
+        return t
+
+    def close(self) -> None:
+        """Close the open file descriptors. Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        wfd, self._wfd = self._wfd, None
+        dir_fd, self._dir_fd = self._dir_fd, None
+        self._header = None
+        if wfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(wfd)
+        if dir_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(dir_fd)
+
+    def __enter__(self) -> ArtifactWeightsHandle:
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
 
 
 # --------------------------------------------------------------------------------------
@@ -1668,6 +1893,401 @@ def _put_artifact_tensors_to_store(
         os.close(dir_fd)
 
 
+def _parse_allow_extra_files(allow_extra_files: object) -> frozenset[str]:
+    if isinstance(allow_extra_files, (str, bytes, bytearray)) or not isinstance(
+        allow_extra_files, Sequence
+    ):
+        raise CheckpointError(
+            "allow_extra_files must be a sequence of plain filenames, "
+            f"got {type(allow_extra_files).__name__}",
+            code="checkpoint.invalid",
+            path="allow_extra_files",
+        )
+    out: set[str] = set()
+    for i, raw in enumerate(allow_extra_files):
+        if (
+            type(raw) is not str
+            or not raw
+            or "\x00" in raw
+            or "/" in raw
+            or "\\" in raw
+            or raw in (".", "..")
+        ):
+            raise CheckpointError(
+                f"allow_extra_files[{i}] must be a plain filename without path separators, "
+                f"got {raw!r}",
+                code="checkpoint.invalid",
+                path="allow_extra_files",
+            )
+        out.add(raw)
+    return frozenset(out)
+
+
+def _verify_manifest_format_in_dir(
+    dir_fd: int,
+    manifest_name: str,
+    expected_format: str,
+    dest_path: Path,
+) -> None:
+    """Verify ``manifest_name`` inside ``dir_fd`` is a regular JSON file with expected format."""
+    try:
+        mfd = os.open(manifest_name, _READ_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _comp_err(
+                f"existing destination {dest_path / manifest_name} is a symlink; "
+                "refusing to overwrite",
+                code="compress.unsafe_path",
+                path=str(dest_path),
+            ) from None
+        raise _comp_err(
+            f"cannot inspect {dest_path / manifest_name}: {exc}; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    try:
+        st = os.fstat(mfd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(mfd)
+            raise _comp_err(
+                f"existing destination {dest_path / manifest_name} is not a regular file; "
+                "refusing to overwrite",
+                code="compress.exists",
+                path=str(dest_path),
+            )
+    except ArahError:
+        raise
+    except OSError as exc:
+        os.close(mfd)
+        raise _comp_err(
+            f"cannot stat {dest_path / manifest_name}: {exc}; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    try:
+        raw = _read_fd_exact(mfd, MANIFEST_MAX_BYTES, manifest_name)
+    except CheckpointError as exc:
+        raise _comp_err(
+            f"existing destination {dest_path / manifest_name} is unreadable ({exc}); "
+            "refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    try:
+        parsed = canonical_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, CanonicalFormError, CanonicalTypeError, RecursionError, ValueError):
+        raise _comp_err(
+            f"existing destination {dest_path / manifest_name} is not a valid arah manifest; "
+            "refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    if not isinstance(parsed, dict) or parsed.get("format") != expected_format:
+        raise _comp_err(
+            f"destination {dest_path} {manifest_name} does not declare "
+            f"format={expected_format!r}; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        )
+
+
+def _check_existing_artifact_dir(
+    parent_fd: int,
+    target_name: str,
+    dest_path: Path,
+    *,
+    overwrite: bool,
+    expected_entries: frozenset[str],
+    expected_manifest_file: str,
+    expected_format: str,
+    allow_subdir: str | None = None,
+) -> bool:
+    """Validate an existing destination path before publish.
+
+    Returns ``True`` iff an existing valid artifact directory exists and ``overwrite=True``.
+    Always refuses symlinks, non-matching directories, manifests with wrong ``format``, and
+    composite ``components/`` subtrees containing non-artifact entries or symlinks.
+    """
+    try:
+        st = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _comp_err(f"cannot inspect {dest_path}: {exc}", path=str(dest_path)) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise _comp_err(
+            f"destination {dest_path} is a symbolic link (refused)",
+            code="compress.unsafe_path",
+            path=str(dest_path),
+            hint="choose a new directory path; arah never follows or replaces symlinks",
+        )
+    if not overwrite:
+        raise _comp_err(
+            f"destination {dest_path} already exists; pass overwrite=True to replace it",
+            code="compress.exists",
+            path=str(dest_path),
+            hint="remove the existing path, pass overwrite=True, or choose a new destination",
+        )
+    if not stat.S_ISDIR(st.st_mode):
+        raise _comp_err(
+            f"destination {dest_path} exists and is not a directory; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        )
+    try:
+        existing_fd = os.open(target_name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _comp_err(
+                f"destination {dest_path} is a symbolic link (refused)",
+                code="compress.unsafe_path",
+                path=str(dest_path),
+            ) from None
+        raise _comp_err(
+            f"cannot open existing directory {dest_path}: {exc}", path=str(dest_path)
+        ) from None
+    try:
+        with os.scandir(existing_fd) as it:
+            found = [
+                (
+                    e.name,
+                    e.is_symlink(),
+                    e.is_file(follow_symlinks=False),
+                    e.is_dir(follow_symlinks=False),
+                )
+                for e in it
+            ]
+        found_names = {e[0] for e in found}
+        if found_names != expected_entries:
+            raise _comp_err(
+                f"destination {dest_path} is not a recognized arah artifact directory "
+                f"(expected {sorted(expected_entries)}, found {sorted(found_names)}); "
+                "refusing to overwrite",
+                code="compress.exists",
+                path=str(dest_path),
+            )
+        for ename, is_link, is_reg, is_dir in found:
+            if is_link:
+                raise _comp_err(
+                    f"existing destination {dest_path / ename} is a symlink; refusing to overwrite",
+                    code="compress.unsafe_path",
+                    path=str(dest_path),
+                )
+            if allow_subdir is not None and ename == allow_subdir:
+                if not is_dir:
+                    raise _comp_err(
+                        f"existing destination {dest_path / ename} is not a directory; "
+                        "refusing to overwrite",
+                        code="compress.exists",
+                        path=str(dest_path),
+                    )
+            elif not is_reg:
+                raise _comp_err(
+                    f"existing destination {dest_path / ename} is not a regular file; "
+                    "refusing to overwrite",
+                    code="compress.exists",
+                    path=str(dest_path),
+                )
+
+        _verify_manifest_format_in_dir(
+            existing_fd, expected_manifest_file, expected_format, dest_path
+        )
+
+        if allow_subdir == COMPOSITE_COMPONENTS_DIR:
+            try:
+                comps_fd = os.open(
+                    COMPOSITE_COMPONENTS_DIR, _DIR_NOFOLLOW_FLAGS, dir_fd=existing_fd
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise _comp_err(
+                        f"existing destination {dest_path / COMPOSITE_COMPONENTS_DIR} is a "
+                        "symlink; refusing to overwrite",
+                        code="compress.unsafe_path",
+                        path=str(dest_path),
+                    ) from None
+                raise _comp_err(
+                    f"cannot inspect {dest_path / COMPOSITE_COMPONENTS_DIR}: {exc}; "
+                    "refusing to overwrite",
+                    code="compress.exists",
+                    path=str(dest_path),
+                ) from None
+            try:
+                with os.scandir(comps_fd) as it:
+                    comp_entries = [
+                        (e.name, e.is_symlink(), e.is_dir(follow_symlinks=False)) for e in it
+                    ]
+                if len(comp_entries) < 2:
+                    raise _comp_err(
+                        f"existing composite {dest_path / COMPOSITE_COMPONENTS_DIR} has fewer "
+                        "than 2 component directories; refusing to overwrite",
+                        code="compress.exists",
+                        path=str(dest_path),
+                    )
+                sub_expected = frozenset({MANIFEST_FILE, WEIGHTS_FILE})
+                for cname, c_link, c_dir in comp_entries:
+                    c_path = dest_path / COMPOSITE_COMPONENTS_DIR / cname
+                    if c_link:
+                        raise _comp_err(
+                            f"existing composite component {c_path} is a symlink; "
+                            "refusing to overwrite",
+                            code="compress.unsafe_path",
+                            path=str(dest_path),
+                        )
+                    if not c_dir:
+                        raise _comp_err(
+                            f"existing composite entry {c_path} is not a directory; "
+                            "refusing to overwrite",
+                            code="compress.exists",
+                            path=str(dest_path),
+                        )
+                    try:
+                        sub_fd = os.open(cname, _DIR_NOFOLLOW_FLAGS, dir_fd=comps_fd)
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise _comp_err(
+                                f"existing composite component {c_path} is a symlink; "
+                                "refusing to overwrite",
+                                code="compress.unsafe_path",
+                                path=str(dest_path),
+                            ) from None
+                        raise _comp_err(
+                            f"cannot inspect composite component {c_path}: {exc}; "
+                            "refusing to overwrite",
+                            code="compress.exists",
+                            path=str(dest_path),
+                        ) from None
+                    try:
+                        with os.scandir(sub_fd) as sub_it:
+                            sub_found = [
+                                (se.name, se.is_symlink(), se.is_file(follow_symlinks=False))
+                                for se in sub_it
+                            ]
+                        sub_names = {se[0] for se in sub_found}
+                        if sub_names != sub_expected:
+                            raise _comp_err(
+                                f"existing composite component {c_path} is not a recognized "
+                                f"compiled artifact directory (found {sorted(sub_names)}); "
+                                "refusing to overwrite",
+                                code="compress.exists",
+                                path=str(dest_path),
+                            )
+                        for sname, s_link, s_reg in sub_found:
+                            if s_link:
+                                raise _comp_err(
+                                    f"existing composite file {c_path / sname} is a symlink; "
+                                    "refusing to overwrite",
+                                    code="compress.unsafe_path",
+                                    path=str(dest_path),
+                                )
+                            if not s_reg:
+                                raise _comp_err(
+                                    f"existing composite file {c_path / sname} is not a regular "
+                                    "file; refusing to overwrite",
+                                    code="compress.exists",
+                                    path=str(dest_path),
+                                )
+                        _verify_manifest_format_in_dir(sub_fd, MANIFEST_FILE, FORMAT, c_path)
+                    finally:
+                        os.close(sub_fd)
+            finally:
+                os.close(comps_fd)
+    finally:
+        os.close(existing_fd)
+    return True
+
+
+def _publish_staged_dir(
+    parent_fd: int,
+    parent: Path,
+    tmp_name: str,
+    target_name: str,
+    dest_path: Path,
+    *,
+    overwrite: bool,
+    expected_entries: frozenset[str],
+    expected_manifest_file: str,
+    expected_format: str,
+    allow_subdir: str | None = None,
+) -> None:
+    """Atomically publish staged ``tmp_name`` onto ``target_name`` inside ``parent_fd``."""
+    if not overwrite:
+        claimed = False
+        try:
+            try:
+                os.mkdir(target_name, 0o755, dir_fd=parent_fd)
+            except FileExistsError:
+                _refuse_existing(parent_fd, target_name, dest_path)
+                raise _comp_err(
+                    f"destination {dest_path} already exists",
+                    code="compress.exists",
+                    path=str(dest_path),
+                ) from None
+            claimed = True
+            os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            claimed = False
+            os.fsync(parent_fd)
+        except BaseException:
+            if claimed:
+                with contextlib.suppress(OSError):
+                    os.rmdir(target_name, dir_fd=parent_fd)
+            raise
+        return
+
+    exists = _check_existing_artifact_dir(
+        parent_fd,
+        target_name,
+        dest_path,
+        overwrite=True,
+        expected_entries=expected_entries,
+        expected_manifest_file=expected_manifest_file,
+        expected_format=expected_format,
+        allow_subdir=allow_subdir,
+    )
+    if not exists:
+        claimed = False
+        try:
+            try:
+                os.mkdir(target_name, 0o755, dir_fd=parent_fd)
+            except FileExistsError:
+                exists = _check_existing_artifact_dir(
+                    parent_fd,
+                    target_name,
+                    dest_path,
+                    overwrite=True,
+                    expected_entries=expected_entries,
+                    expected_manifest_file=expected_manifest_file,
+                    expected_format=expected_format,
+                    allow_subdir=allow_subdir,
+                )
+            else:
+                claimed = True
+                os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                claimed = False
+                os.fsync(parent_fd)
+                return
+        except BaseException:
+            if claimed:
+                with contextlib.suppress(OSError):
+                    os.rmdir(target_name, dir_fd=parent_fd)
+            raise
+
+    aside_name = f".{target_name}.arah-compiled-old-{secrets.token_hex(8)}"
+    aside_path = parent / aside_name
+    moved_aside = False
+    try:
+        os.rename(target_name, aside_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        moved_aside = True
+        os.rename(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except BaseException:
+        if moved_aside:
+            with contextlib.suppress(OSError):
+                os.rename(aside_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        raise
+    shutil.rmtree(aside_path, ignore_errors=True)
+
+
 def write_compiled(
     plan: CompressionPlan,
     cert: PartitionCertificate,
@@ -1675,14 +2295,15 @@ def write_compiled(
     *,
     packed: Mapping[str, PackedTensors] | None = None,
     store: Store | None = None,
+    overwrite: bool = False,
 ) -> CompiledArtifact:
-    """Write a compiled donor artifact atomically into a new directory ``dest_dir``.
+    """Write a compiled donor artifact atomically into a directory ``dest_dir``.
 
-    Refuses existing paths and symlinks, streams packed tensors, evaluated overlay blocks, and
-    embedded module tensors via :func:`arah._io.write_safetensors`, verifies the file SHA-256
-    through a ``dir_fd`` opener, writes canonical ``manifest.json``
-    (``format = "arah-compiled-v1"``), fsyncs, and publishes the directory atomically without
-    clobbering.
+    Refuses existing paths (unless ``overwrite=True`` and ``dest_dir`` is an existing compiled
+    artifact directory) and always refuses symlinks. Streams packed tensors, evaluated overlay
+    blocks, and embedded module tensors via :func:`arah._io.write_safetensors`, verifies the
+    file SHA-256 through a ``dir_fd`` opener, writes canonical ``manifest.json``
+    (``format = "arah-compiled-v1"``), fsyncs, and publishes the directory atomically.
 
     When ``packed`` is ``None`` (for example after ``certify(plan, keep_packed=False)``),
     donor tensors are re-packed one at a time while streaming and every blob's dtype, shape,
@@ -1703,6 +2324,8 @@ def write_compiled(
         )
     if store is not None and not isinstance(store, Store):
         raise _comp_err(f"store must be a Store or None, got {type(store).__name__}")
+    if type(overwrite) is not bool:
+        raise _comp_err(f"overwrite must be a bool, got {overwrite!r}", path="overwrite")
 
     donor = plan.donor
     donor._check_open()
@@ -1924,7 +2547,6 @@ def write_compiled(
     tmp_name = f".{target_name}.arah-compiled-tmp-{secrets.token_hex(8)}"
     tmp_path = parent / tmp_name
     tmp_created = False
-    claimed = False
     any_ov_uc = any(
         ov.construction.contains_user_code
         for name in plan.active_names
@@ -1932,7 +2554,15 @@ def write_compiled(
     )
 
     try:
-        _refuse_existing(parent_fd, target_name, dest_path)
+        _check_existing_artifact_dir(
+            parent_fd,
+            target_name,
+            dest_path,
+            overwrite=overwrite,
+            expected_entries=frozenset({MANIFEST_FILE, WEIGHTS_FILE}),
+            expected_manifest_file=MANIFEST_FILE,
+            expected_format=FORMAT,
+        )
         os.mkdir(tmp_name, 0o755, dir_fd=parent_fd)
         tmp_created = True
         tmp_fd = os.open(tmp_name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
@@ -1977,27 +2607,19 @@ def write_compiled(
             overlay_cache.clear()
             os.close(tmp_fd)
 
-        # Atomic non-clobbering directory publish: mkdir atomically claims the name (failing
-        # EEXIST on any existing file, directory, or symlink), then os.replace swaps the
-        # fsynced staging dir onto the empty claim.
-        try:
-            os.mkdir(target_name, 0o755, dir_fd=parent_fd)
-        except FileExistsError:
-            _refuse_existing(parent_fd, target_name, dest_path)
-            raise _comp_err(
-                f"destination {dest_path} already exists",
-                code="compress.exists",
-                path=str(dest_path),
-            ) from None
-        claimed = True
-        os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-        claimed = False
+        _publish_staged_dir(
+            parent_fd,
+            parent,
+            tmp_name,
+            target_name,
+            dest_path,
+            overwrite=overwrite,
+            expected_entries=frozenset({MANIFEST_FILE, WEIGHTS_FILE}),
+            expected_manifest_file=MANIFEST_FILE,
+            expected_format=FORMAT,
+        )
         tmp_created = False
-        os.fsync(parent_fd)
     except BaseException as exc:
-        if claimed:
-            with contextlib.suppress(OSError):
-                os.rmdir(target_name, dir_fd=parent_fd)
         if tmp_created:
             shutil.rmtree(tmp_path, ignore_errors=True)
         if isinstance(exc, OSError) and not isinstance(exc, ArahError):
@@ -2133,6 +2755,7 @@ def read_compiled(
     verify: Literal["full", "header"] = "full",
     donors: DonorResolver | Mapping[str, Donor] | Sequence[Donor] | None = None,
     budget: EvalBudget | None = None,
+    allow_extra_files: Sequence[str] = (),
 ) -> CompiledArtifact:
     """Read and verify a compiled donor artifact directory written by :func:`write_compiled`.
 
@@ -2142,6 +2765,8 @@ def read_compiled(
     * ``verify="full"`` (default) additionally verifies the full ``weights.safetensors``
       SHA-256, verifies every packed tensor blob's digest against the manifest, and rebuilds
       every embedded :class:`~arah.Module` recipe bit-for-bit against its stored tensor.
+    * ``allow_extra_files`` optionally names plain sidecar filenames (e.g. ``config.json`` or
+      ``tokenizer.json``) permitted alongside ``manifest.json`` and ``weights.safetensors``.
     """
     if sys.byteorder != "little":
         raise UnsupportedPlatformError(
@@ -2152,6 +2777,7 @@ def read_compiled(
             f"verify must be 'full' or 'header', got {verify!r}",
             code="checkpoint.invalid",
         )
+    allowed_extra = _parse_allow_extra_files(allow_extra_files)
     dest_path = _parse_dest_dir(dest_dir, for_read=True)
     dir_fd = _open_artifact_dir_ro(dest_path)
     try:
@@ -2172,10 +2798,11 @@ def read_compiled(
                 path=str(dest_path),
             ) from None
 
-        names = sorted(e[0] for e in entries)
-        if names != sorted((MANIFEST_FILE, WEIGHTS_FILE)):
-            missing = sorted({MANIFEST_FILE, WEIGHTS_FILE} - set(names))
-            extra = sorted(set(names) - {MANIFEST_FILE, WEIGHTS_FILE})
+        required = {MANIFEST_FILE, WEIGHTS_FILE}
+        found_set = {e[0] for e in entries}
+        missing = sorted(required - found_set)
+        extra = sorted(found_set - required - allowed_extra)
+        if missing or extra:
             raise CheckpointError(
                 f"{dest_path} must hold exactly {MANIFEST_FILE} and {WEIGHTS_FILE}; "
                 f"missing {missing}, unexpected {extra}",
@@ -2183,6 +2810,8 @@ def read_compiled(
                 path=str(dest_path),
             )
         for ename, is_link, is_reg in entries:
+            if ename not in required:
+                continue
             if is_link or not is_reg:
                 raise CheckpointError(
                     f"{dest_path / ename} must be a regular file (not a symlink)",
@@ -2522,3 +3151,1056 @@ def commit_compiled(
         message=_reflog_subject(why_clean, root=False),
     )
     return commit_oid
+
+
+# --------------------------------------------------------------------------------------
+# export_plain_safetensors
+
+
+def _resolve_canonical_for_export(artifact: CompiledArtifact, name: str) -> str:
+    cur = name
+    seen: set[str] = {cur}
+    while True:
+        fmt = artifact.certificate.per_tensor[cur].format
+        if not isinstance(fmt, AliasOf):
+            return cur
+        nxt = fmt.name
+        if nxt in seen or nxt not in artifact.certificate.per_tensor:
+            raise _comp_err(
+                f"invalid AliasOf chain from {name!r} to {nxt!r}",
+                code="compress.export_unsupported",
+                path=name,
+            )
+        seen.add(nxt)
+        cur = nxt
+
+
+def export_plain_safetensors(
+    artifact: CompiledArtifact,
+    out_path: str | os.PathLike[str],
+    *,
+    overwrite: bool = False,
+) -> Path:
+    """Export a ``Keep``/``Cast``-only :class:`CompiledArtifact` to a plain ``.safetensors`` file.
+
+    Refuses artifacts containing quantized (``Int8Channel``, ``Int8Group``, ``Int4Group``),
+    ``LowRank``, or ``Drop`` tensors (``code="compress.export_unsupported"``). Uses
+    :meth:`CompiledArtifact.open_weights` to stream tensors without re-parsing the header per
+    tensor, writes to a sibling temporary file, fsyncs, and publishes atomically without
+    following symlinks.
+    """
+    if sys.byteorder != "little":
+        raise UnsupportedPlatformError(
+            f"arah compiled artifacts require a little-endian host; got {sys.byteorder}-endian"
+        )
+    if not isinstance(artifact, CompiledArtifact):
+        raise _comp_err(
+            f"export_plain_safetensors() requires a CompiledArtifact, got {type(artifact).__name__}"
+        )
+    if artifact.path is None:
+        raise _comp_err("CompiledArtifact has no directory path on disk")
+    if type(overwrite) is not bool:
+        raise _comp_err(f"overwrite must be a bool, got {overwrite!r}", path="overwrite")
+
+    dest_file = _parse_dest_dir(out_path, for_read=False)
+    parent = dest_file.parent
+    target_name = dest_file.name
+
+    # Validate every tensor format before touching the filesystem.
+    canon_of: dict[str, str] = {}
+    for name in sorted(artifact.certificate.per_tensor):
+        canon = _resolve_canonical_for_export(artifact, name)
+        canon_fmt = artifact.certificate.per_tensor[canon].format
+        if not isinstance(canon_fmt, (Keep, Cast)):
+            raise _comp_err(
+                f"export_plain_safetensors() supports only Keep/Cast (and AliasOf) tensors; "
+                f"tensor {name!r} uses {canon_fmt.kind!r}",
+                code="compress.export_unsupported",
+                path=name,
+                hint="export_plain_safetensors() is for Keep/Cast-only artifacts; use "
+                "load_compiled() for quantized, low-rank, or dropped artifacts",
+            )
+        canon_of[name] = canon
+
+    try:
+        parent_fd = os.open(parent, _DIR_FLAGS)
+    except FileNotFoundError:
+        raise _comp_err(
+            f"parent directory does not exist: {parent}",
+            code="compress.not_found",
+            path=str(parent),
+        ) from None
+    except NotADirectoryError:
+        raise _comp_err(
+            f"parent path is not a directory: {parent}",
+            code="compress.invalid",
+            path=str(parent),
+        ) from None
+    except OSError as exc:
+        raise _comp_err(f"cannot open parent directory {parent}: {exc}", path=str(parent)) from None
+
+    tmp_name = f".{target_name}.arah-export-tmp-{secrets.token_hex(8)}"
+    tmp_path = parent / tmp_name
+    tmp_created = False
+
+    try:
+        try:
+            st = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise _comp_err(
+                    f"destination {dest_file} is a symbolic link (refused)",
+                    code="compress.unsafe_path",
+                    path=str(dest_file),
+                )
+            if not overwrite:
+                raise _comp_err(
+                    f"destination {dest_file} already exists; pass overwrite=True to replace it",
+                    code="compress.exists",
+                    path=str(dest_file),
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise _comp_err(
+                    f"destination {dest_file} exists and is not a regular file",
+                    code="compress.exists",
+                    path=str(dest_file),
+                )
+
+        from arah.compress.runtime import _apply_overlays_full_f64, _parse_overlay_specs
+
+        with artifact.open_weights() as handle:
+            entries: list[_io.Entry] = []
+            tensor_meta: dict[str, _io.TensorMeta] = {}
+            cached_canon: list[tuple[str, torch.Tensor, str]] = []
+
+            def _effective_tensor(canon_name: str) -> tuple[torch.Tensor, str]:
+                if cached_canon and cached_canon[0][0] == canon_name:
+                    return cached_canon[0][1], cached_canon[0][2]
+                cached_canon.clear()
+                c_entry = artifact.certificate.per_tensor[canon_name]
+                c_fmt = c_entry.format
+                assert isinstance(c_fmt, (Keep, Cast))
+                pt = artifact.load_packed_from_handle(handle, canon_name, verify_digest=True)
+                t = pt._borrow("weight").clone()
+                if c_entry.overlays_count > 0:
+                    ov_specs = _parse_overlay_specs(artifact.overlays[canon_name])
+                    ov_blocks = artifact.load_overlays_from_handle(
+                        handle, canon_name, verify_digest=True
+                    )
+                    with exact_fp(user_code=False):
+                        base = (
+                            _apply_compute_dtype(
+                                t.to(torch.float64), c_fmt.compute_dtype, return_f64=False
+                            )
+                            if c_fmt.compute_dtype is not None
+                            else t
+                        )
+                        buf_f64 = _apply_overlays_full_f64(base, ov_specs, ov_blocks)
+                        if c_fmt.compute_dtype is not None:
+                            t = _apply_compute_dtype(buf_f64, c_fmt.compute_dtype, return_f64=False)
+                        else:
+                            t = buf_f64
+                elif c_fmt.compute_dtype is not None and t.dtype.is_floating_point:
+                    want_cd = dtype_from_name(c_fmt.compute_dtype)
+                    if t.dtype != want_cd:
+                        with exact_fp(user_code=False):
+                            t = _apply_compute_dtype(
+                                t.to(torch.float64), c_fmt.compute_dtype, return_f64=False
+                            )
+                dg = digest(t)
+                cached_canon.append((canon_name, t, dg))
+                return t, dg
+
+            for name in sorted(artifact.certificate.per_tensor):
+                canon_name = canon_of[name]
+                c_entry = artifact.certificate.per_tensor[canon_name]
+                c_fmt = c_entry.format
+                assert isinstance(c_fmt, (Keep, Cast))
+                bm = artifact.packed_tensors[canon_name]["weight"]
+                bm_dt = dtype_from_name(bm.dtype)
+                if c_entry.overlays_count == 0 and (
+                    c_fmt.compute_dtype is None
+                    or not bm_dt.is_floating_point
+                    or c_fmt.compute_dtype == bm.dtype
+                ):
+
+                    def _read_direct(cn: str = canon_name) -> torch.Tensor:
+                        t, _ = _effective_tensor(cn)
+                        return t
+
+                    entries.append((name, _read_direct, bm.digest))
+                    tensor_meta[name] = (bm_dt, bm.shape)
+                else:
+                    t_eff, dg_eff = _effective_tensor(canon_name)
+                    entries.append((name, functools.partial(_identity, t_eff), dg_eff))
+                    tensor_meta[name] = (t_eff.dtype, tuple(t_eff.shape))
+
+            for prefix, mod_spec in sorted(artifact.embedded_modules.items()):
+                for param_name, schema in sorted(mod_spec.parameter_schema.items()):
+                    tm = mod_spec.tensors[param_name]
+                    want_dt = dtype_from_name(schema["dtype"])
+                    want_sh = tuple(schema["shape"])
+
+                    def _read_emb(
+                        k: str = tm.key,
+                        dt: torch.dtype = want_dt,
+                        sh: tuple[int, ...] = want_sh,
+                        dg: str = tm.digest,
+                    ) -> torch.Tensor:
+                        return handle.read_tensor(
+                            k, expected_dtype=dt, expected_shape=sh, expected_digest=dg
+                        )
+
+                    for slot in (
+                        f"{prefix}.{param_name}",
+                        *(f"{prefix}.{a}" for a in schema["aliases"]),
+                    ):
+                        entries.append((slot, _read_emb, tm.digest))
+                        tensor_meta[slot] = (want_dt, want_sh)
+
+            opener = _dir_opener(parent_fd)
+            tmp_created = True
+            _io.write_safetensors(
+                tmp_path,
+                entries,
+                fail=_fail_artifact,
+                opener=opener,
+                meta=tensor_meta,
+            )
+            cached_canon.clear()
+
+        if not overwrite:
+            try:
+                os.link(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            except FileExistsError:
+                raise _comp_err(
+                    f"destination {dest_file} already exists; pass overwrite=True to replace it",
+                    code="compress.exists",
+                    path=str(dest_file),
+                ) from None
+            os.unlink(tmp_name, dir_fd=parent_fd)
+            tmp_created = False
+        else:
+            try:
+                st_now = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                st_now = None
+            if st_now is not None:
+                if stat.S_ISLNK(st_now.st_mode):
+                    raise _comp_err(
+                        f"destination {dest_file} became a symbolic link (refused)",
+                        code="compress.unsafe_path",
+                        path=str(dest_file),
+                    )
+                if not stat.S_ISREG(st_now.st_mode):
+                    raise _comp_err(
+                        f"destination {dest_file} exists and is not a regular file",
+                        code="compress.exists",
+                        path=str(dest_file),
+                    )
+            os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            tmp_created = False
+        os.fsync(parent_fd)
+        return dest_file
+    except BaseException as exc:
+        if tmp_created:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=parent_fd)
+        if isinstance(exc, OSError) and not isinstance(exc, ArahError):
+            raise _comp_err(f"cannot export safetensors to {dest_file}: {exc}") from exc
+        raise
+    finally:
+        os.close(parent_fd)
+
+
+# --------------------------------------------------------------------------------------
+# CompositeCompiledArtifact (multi-donor certified composite artifacts)
+
+
+_COMPONENT_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_COMPOSITE_COMP_KEYS = frozenset(
+    {
+        "subdir",
+        "donor_digest",
+        "manifest_digest",
+        "weights_sha256",
+        "donor_total_params",
+        "accounted_params",
+        "partition_exact",
+    }
+)
+_COMPOSITE_MANIFEST_KEYS = frozenset(
+    {
+        "format",
+        "arah_version",
+        "component_count",
+        "components",
+        "donor_digests",
+        "total_donor_params",
+        "accounted_params",
+        "partition_exact",
+        "environment",
+    }
+)
+
+
+def _check_component_name(name: object, where: str) -> str:
+    if (
+        type(name) is not str
+        or not _COMPONENT_NAME_RE.fullmatch(name)
+        or ".." in name
+        or name in (".", "..", COMPOSITE_MANIFEST_FILE, COMPOSITE_COMPONENTS_DIR)
+    ):
+        raise _fail_artifact(
+            where,
+            f"component name must match [A-Za-z0-9_][A-Za-z0-9_.-]* without '..', got {name!r}",
+        )
+    return name
+
+
+@dataclass(frozen=True, slots=True)
+class CompositeComponentMeta:
+    """Verified root-manifest metadata for one sub-artifact in a composite artifact."""
+
+    name: str
+    subdir: str
+    donor_digest: str
+    manifest_digest: str
+    weights_sha256: str
+    donor_total_params: int
+    accounted_params: int
+    partition_exact: bool
+
+    def __post_init__(self) -> None:
+        _check_component_name(self.name, "composite.component.name")
+        want_subdir = f"{COMPOSITE_COMPONENTS_DIR}/{self.name}"
+        if type(self.subdir) is not str or self.subdir != want_subdir:
+            raise _fail_artifact(
+                f"components[{self.name!r}].subdir",
+                f"expected {want_subdir!r}, got {self.subdir!r}",
+            )
+        _check_hex64(self.donor_digest, f"components[{self.name!r}].donor_digest")
+        _check_hex64(self.manifest_digest, f"components[{self.name!r}].manifest_digest")
+        _check_hex64(self.weights_sha256, f"components[{self.name!r}].weights_sha256")
+        if type(self.donor_total_params) is not int or self.donor_total_params < 0:
+            raise _fail_artifact(
+                f"components[{self.name!r}].donor_total_params",
+                f"must be a non-negative int, got {self.donor_total_params!r}",
+            )
+        if type(self.accounted_params) is not int or self.accounted_params < 0:
+            raise _fail_artifact(
+                f"components[{self.name!r}].accounted_params",
+                f"must be a non-negative int, got {self.accounted_params!r}",
+            )
+        if type(self.partition_exact) is not bool or not self.partition_exact:
+            raise _fail_artifact(
+                f"components[{self.name!r}].partition_exact",
+                "composite sub-artifact must have partition_exact=True",
+            )
+        if self.donor_total_params != self.accounted_params:
+            raise _fail_artifact(
+                f"components[{self.name!r}].accounted_params",
+                f"accounted_params ({self.accounted_params}) != donor_total_params "
+                f"({self.donor_total_params})",
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "subdir": self.subdir,
+            "donor_digest": self.donor_digest,
+            "manifest_digest": self.manifest_digest,
+            "weights_sha256": self.weights_sha256,
+            "donor_total_params": self.donor_total_params,
+            "accounted_params": self.accounted_params,
+            "partition_exact": self.partition_exact,
+        }
+
+    @classmethod
+    def from_json(cls, name: str, d: object) -> CompositeComponentMeta:
+        where = f"components[{name!r}]"
+        m = _io.exact(d, _COMPOSITE_COMP_KEYS, where, _fail_artifact)
+        return cls(
+            name=name,
+            subdir=m["subdir"],
+            donor_digest=m["donor_digest"],
+            manifest_digest=m["manifest_digest"],
+            weights_sha256=m["weights_sha256"],
+            donor_total_params=m["donor_total_params"],
+            accounted_params=m["accounted_params"],
+            partition_exact=m["partition_exact"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CompositeCompiledArtifact:
+    """Bundled multi-donor certified artifact containing ``M >= 2`` verified sub-artifacts."""
+
+    path: Path | None
+    format: str
+    arah_version: str
+    components: Mapping[str, CompiledArtifact]
+    component_meta: Mapping[str, CompositeComponentMeta]
+    donor_digests: tuple[str, ...]
+    total_donor_params: int
+    accounted_params: int
+    partition_exact: bool
+    environment: Mapping[str, str]
+    verified: Literal["full", "header"] = "full"
+
+    def __post_init__(self) -> None:
+        if self.path is not None and not isinstance(self.path, Path):
+            raise _fail_artifact("path", f"must be Path or None, got {type(self.path).__name__}")
+        if type(self.format) is not str or self.format != COMPOSITE_FORMAT:
+            raise _fail_artifact("format", f"must be {COMPOSITE_FORMAT!r}, got {self.format!r}")
+        if type(self.arah_version) is not str or not _VERSION_RE.fullmatch(self.arah_version):
+            raise _fail_artifact("arah_version", f"invalid version string {self.arah_version!r}")
+        if not isinstance(self.components, Mapping) or len(self.components) < 2:
+            raise _fail_artifact(
+                "components",
+                "CompositeCompiledArtifact requires at least 2 certified sub-artifacts",
+            )
+        if not isinstance(self.component_meta, Mapping) or set(self.component_meta) != set(
+            self.components
+        ):
+            raise _fail_artifact(
+                "component_meta",
+                "component_meta keys must match components exactly",
+            )
+        clean_comps: dict[str, CompiledArtifact] = {}
+        clean_meta: dict[str, CompositeComponentMeta] = {}
+        observed_donors: set[str] = set()
+        sum_donor = 0
+        sum_acc = 0
+        for cname in sorted(self.components):
+            _check_component_name(cname, "components")
+            art = self.components[cname]
+            meta = self.component_meta[cname]
+            if not isinstance(art, CompiledArtifact):
+                raise _fail_artifact(
+                    f"components[{cname!r}]",
+                    f"must be CompiledArtifact, got {type(art).__name__}",
+                )
+            if not isinstance(meta, CompositeComponentMeta):
+                raise _fail_artifact(
+                    f"component_meta[{cname!r}]",
+                    f"must be CompositeComponentMeta, got {type(meta).__name__}",
+                )
+            if meta.name != cname:
+                raise _fail_artifact(
+                    f"component_meta[{cname!r}]",
+                    f"meta.name {meta.name!r} disagrees with key {cname!r}",
+                )
+            art_donor = art.compile_record["donor_digest"]
+            if not hmac.compare_digest(meta.donor_digest, art_donor):
+                raise _fail_artifact(
+                    f"components[{cname!r}].donor_digest",
+                    "disagrees with sub-artifact compile_record.donor_digest",
+                )
+            if not hmac.compare_digest(meta.manifest_digest, art.manifest_digest):
+                raise _fail_artifact(
+                    f"components[{cname!r}].manifest_digest",
+                    "disagrees with sub-artifact manifest_digest",
+                )
+            if not hmac.compare_digest(meta.weights_sha256, art.weights_sha256):
+                raise _fail_artifact(
+                    f"components[{cname!r}].weights_sha256",
+                    "disagrees with sub-artifact weights_sha256",
+                )
+            if (
+                meta.donor_total_params != art.certificate.donor_total_params
+                or meta.accounted_params != art.certificate.accounted_params
+                or not art.certificate.partition_exact
+            ):
+                raise _fail_artifact(
+                    f"components[{cname!r}]",
+                    "parameter accounting disagrees with sub-artifact PartitionCertificate",
+                )
+            observed_donors.add(art_donor)
+            sum_donor += art.certificate.donor_total_params
+            sum_acc += art.certificate.accounted_params
+            clean_comps[cname] = art
+            clean_meta[cname] = meta
+
+        want_donors = tuple(sorted(observed_donors))
+        if type(self.donor_digests) is not tuple or self.donor_digests != want_donors:
+            raise _fail_artifact(
+                "donor_digests",
+                "must equal sorted unique donor digests across all components",
+            )
+        if type(self.total_donor_params) is not int or self.total_donor_params != sum_donor:
+            raise _fail_artifact(
+                "total_donor_params",
+                f"expected aggregate {sum_donor}, got {self.total_donor_params!r}",
+            )
+        if type(self.accounted_params) is not int or self.accounted_params != sum_acc:
+            raise _fail_artifact(
+                "accounted_params",
+                f"expected aggregate {sum_acc}, got {self.accounted_params!r}",
+            )
+        if (
+            type(self.partition_exact) is not bool
+            or not self.partition_exact
+            or self.accounted_params != self.total_donor_params
+        ):
+            raise _fail_artifact(
+                "partition_exact",
+                "composite artifact must satisfy exact aggregate partition accounting",
+            )
+        env_raw = (
+            dict(self.environment) if isinstance(self.environment, Mapping) else self.environment
+        )
+        env = _io.exact(env_raw, _ENV_KEYS, "environment", _fail_artifact)
+        for k, v in env.items():
+            if type(v) is not str:
+                raise _fail_artifact(f"environment.{k}", f"must be str, got {type(v).__name__}")
+        if self.verified not in ("full", "header"):
+            raise _fail_artifact("verified", f"must be 'full' or 'header', got {self.verified!r}")
+
+        object.__setattr__(self, "components", MappingProxyType(clean_comps))
+        object.__setattr__(self, "component_meta", MappingProxyType(clean_meta))
+        object.__setattr__(self, "environment", MappingProxyType(dict(env)))
+        try:
+            canonical_dumps(self.manifest_to_json())
+        except (CanonicalFormError, CanonicalTypeError) as exc:
+            raise _fail_artifact("composite_manifest", f"not canonical-JSON-able: {exc}") from None
+
+    def manifest_to_json(self) -> dict[str, Any]:
+        """Serialize the root composite manifest to canonical-JSON-compatible data."""
+        return {
+            "format": self.format,
+            "arah_version": self.arah_version,
+            "component_count": len(self.component_meta),
+            "components": {k: v.to_json() for k, v in self.component_meta.items()},
+            "donor_digests": list(self.donor_digests),
+            "total_donor_params": self.total_donor_params,
+            "accounted_params": self.accounted_params,
+            "partition_exact": self.partition_exact,
+            "environment": dict(self.environment),
+        }
+
+    @property
+    def composite_digest(self) -> str:
+        """Unified canonical SHA-256 digest covering the root manifest and all sub-artifacts."""
+        return canonical_digest(self.manifest_to_json())
+
+    @property
+    def digest(self) -> str:
+        """Alias for :attr:`composite_digest`."""
+        return self.composite_digest
+
+
+def _copy_verified_subartifact(src: CompiledArtifact, dst_dir: Path) -> CompiledArtifact:
+    """Safely copy an already-written :class:`CompiledArtifact` into ``dst_dir`` via dir_fd."""
+    if src.path is None:
+        raise _comp_err(
+            "CompiledArtifact component has no directory path on disk; write it first or pass "
+            "(plan, cert)",
+            code="compress.composite",
+        )
+    # Re-verify source before copying so corrupted sub-artifacts cannot enter a composite.
+    verified_src = read_compiled(src.path, verify="full")
+    if not hmac.compare_digest(verified_src.manifest_digest, src.manifest_digest):
+        raise _comp_err(
+            f"component artifact at {src.path} changed on disk before bundling",
+            code="compress.composite",
+            path=str(src.path),
+        )
+    os.mkdir(dst_dir, 0o755)
+    src_fd = _open_artifact_dir_ro(src.path)
+    dst_fd = os.open(dst_dir, _DIR_NOFOLLOW_FLAGS)
+    try:
+        opener = _dir_opener(dst_fd)
+        # Copy weights.safetensors in bounded chunks and verify sha256.
+        w_src = _open_reg_in_dir(src_fd, WEIGHTS_FILE, WEIGHTS_FILE)
+        try:
+            w_dst = opener(WEIGHTS_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                while True:
+                    chunk = os.read(w_src, _io.HASH_BUFFER)
+                    if not chunk:
+                        break
+                    mv = memoryview(chunk)
+                    while mv:
+                        written = os.write(w_dst, mv)
+                        mv = mv[written:]
+                os.fsync(w_dst)
+            finally:
+                os.close(w_dst)
+        finally:
+            os.close(w_src)
+        copied_sha = _io.file_sha256(dst_dir / WEIGHTS_FILE, opener=_dir_read_opener(dst_fd))
+        if not hmac.compare_digest(copied_sha, verified_src.weights_sha256):
+            raise _comp_err(
+                f"copied {WEIGHTS_FILE} sha256 mismatch for component at {src.path}",
+                code="compress.composite",
+            )
+        manifest_bytes = canonical_dumps(verified_src.manifest_to_json()).encode("utf-8")
+        _io.write_bytes(dst_dir / MANIFEST_FILE, manifest_bytes, opener=opener)
+        os.fsync(dst_fd)
+    finally:
+        os.close(dst_fd)
+        os.close(src_fd)
+    return CompiledArtifact(
+        path=dst_dir,
+        format=verified_src.format,
+        arah_version=verified_src.arah_version,
+        certificate=verified_src.certificate,
+        packed_tensors=verified_src.packed_tensors,
+        overlays=verified_src.overlays,
+        embedded_modules=verified_src.embedded_modules,
+        compile_record=verified_src.compile_record,
+        config_digest=verified_src.config_digest,
+        weights_sha256=verified_src.weights_sha256,
+        environment=verified_src.environment,
+        verified="full",
+    )
+
+
+def write_composite(
+    components: Mapping[str, CompiledArtifact | tuple[CompressionPlan, PartitionCertificate]],
+    dest_dir: str | os.PathLike[str],
+    *,
+    overwrite: bool = False,
+    allow_shared_donor: bool = False,
+) -> CompositeCompiledArtifact:
+    """Bundle ``M >= 2`` certified sub-artifacts from distinct donors under one root manifest.
+
+    Each entry in ``components`` maps a safe component name to either an already-written
+    :class:`CompiledArtifact` or a ``(CompressionPlan, PartitionCertificate)`` pair. Publishes
+    atomically into ``dest_dir`` holding ``composite_manifest.json`` and ``components/<name>/``.
+    """
+    if sys.byteorder != "little":
+        raise UnsupportedPlatformError(
+            f"arah composite artifacts require a little-endian host; got {sys.byteorder}-endian"
+        )
+    if not isinstance(components, Mapping) or len(components) < 2:
+        raise _comp_err(
+            "write_composite() requires a mapping of at least 2 certified components",
+            code="compress.composite",
+        )
+    if type(overwrite) is not bool:
+        raise _comp_err(f"overwrite must be a bool, got {overwrite!r}", path="overwrite")
+    if type(allow_shared_donor) is not bool:
+        raise _comp_err(
+            f"allow_shared_donor must be a bool, got {allow_shared_donor!r}",
+            path="allow_shared_donor",
+        )
+
+    dest_path = _parse_dest_dir(dest_dir, for_read=False)
+    sorted_names = sorted(components)
+    for cname in sorted_names:
+        try:
+            _check_component_name(cname, "components")
+        except CheckpointError as exc:
+            raise _comp_err(str(exc), code="compress.composite", path=str(cname)) from None
+        val = components[cname]
+        if isinstance(val, CompiledArtifact):
+            if val.path is None:
+                raise _comp_err(
+                    f"component {cname!r} CompiledArtifact must be written to disk first",
+                    code="compress.composite",
+                    path=cname,
+                )
+        elif (
+            isinstance(val, tuple)
+            and len(val) == 2
+            and isinstance(val[0], CompressionPlan)
+            and isinstance(val[1], PartitionCertificate)
+        ):
+            _validate_cert_against_plan(val[0], val[1])
+        else:
+            raise _comp_err(
+                f"components[{cname!r}] must be a CompiledArtifact or "
+                "(CompressionPlan, PartitionCertificate) pair",
+                code="compress.composite",
+                path=cname,
+            )
+
+    parent = dest_path.parent
+    target_name = dest_path.name
+    try:
+        parent_fd = os.open(parent, _DIR_FLAGS)
+    except FileNotFoundError:
+        raise _comp_err(
+            f"parent directory does not exist: {parent}",
+            code="compress.not_found",
+            path=str(parent),
+        ) from None
+    except NotADirectoryError:
+        raise _comp_err(
+            f"parent path is not a directory: {parent}",
+            code="compress.invalid",
+            path=str(parent),
+        ) from None
+    except OSError as exc:
+        raise _comp_err(f"cannot open parent directory {parent}: {exc}", path=str(parent)) from None
+
+    tmp_name = f".{target_name}.arah-composite-tmp-{secrets.token_hex(8)}"
+    tmp_path = parent / tmp_name
+    tmp_created = False
+
+    try:
+        _check_existing_artifact_dir(
+            parent_fd,
+            target_name,
+            dest_path,
+            overwrite=overwrite,
+            expected_entries=frozenset({COMPOSITE_MANIFEST_FILE, COMPOSITE_COMPONENTS_DIR}),
+            expected_manifest_file=COMPOSITE_MANIFEST_FILE,
+            expected_format=COMPOSITE_FORMAT,
+            allow_subdir=COMPOSITE_COMPONENTS_DIR,
+        )
+        os.mkdir(tmp_name, 0o755, dir_fd=parent_fd)
+        tmp_created = True
+        tmp_comps_dir = tmp_path / COMPOSITE_COMPONENTS_DIR
+        os.mkdir(tmp_comps_dir, 0o755)
+
+        written_comps: dict[str, CompiledArtifact] = {}
+        comp_meta: dict[str, CompositeComponentMeta] = {}
+        donor_digests_list: list[str] = []
+
+        for cname in sorted_names:
+            val = components[cname]
+            stage_comp_dir = tmp_comps_dir / cname
+            if isinstance(val, CompiledArtifact):
+                staged = _copy_verified_subartifact(val, stage_comp_dir)
+            else:
+                plan, cert = val
+                staged = write_compiled(plan, cert, stage_comp_dir)
+            donor_dg = staged.compile_record["donor_digest"]
+            donor_digests_list.append(donor_dg)
+            final_comp_path = dest_path / COMPOSITE_COMPONENTS_DIR / cname
+            rebound = CompiledArtifact(
+                path=final_comp_path,
+                format=staged.format,
+                arah_version=staged.arah_version,
+                certificate=staged.certificate,
+                packed_tensors=staged.packed_tensors,
+                overlays=staged.overlays,
+                embedded_modules=staged.embedded_modules,
+                compile_record=staged.compile_record,
+                config_digest=staged.config_digest,
+                weights_sha256=staged.weights_sha256,
+                environment=staged.environment,
+                verified="full",
+            )
+            written_comps[cname] = rebound
+            comp_meta[cname] = CompositeComponentMeta(
+                name=cname,
+                subdir=f"{COMPOSITE_COMPONENTS_DIR}/{cname}",
+                donor_digest=donor_dg,
+                manifest_digest=rebound.manifest_digest,
+                weights_sha256=rebound.weights_sha256,
+                donor_total_params=rebound.certificate.donor_total_params,
+                accounted_params=rebound.certificate.accounted_params,
+                partition_exact=rebound.certificate.partition_exact,
+            )
+
+        if not allow_shared_donor and len(set(donor_digests_list)) != len(donor_digests_list):
+            raise _comp_err(
+                "write_composite() requires sub-artifacts from distinct donors "
+                "(duplicate donor_digest detected); pass allow_shared_donor=True to override",
+                code="compress.composite",
+            )
+
+        total_donor = sum(m.donor_total_params for m in comp_meta.values())
+        total_acc = sum(m.accounted_params for m in comp_meta.values())
+        composite = CompositeCompiledArtifact(
+            path=dest_path,
+            format=COMPOSITE_FORMAT,
+            arah_version=arah.__version__,
+            components=written_comps,
+            component_meta=comp_meta,
+            donor_digests=tuple(sorted(set(donor_digests_list))),
+            total_donor_params=total_donor,
+            accounted_params=total_acc,
+            partition_exact=True,
+            environment=_io.environment(),
+            verified="full",
+        )
+        manifest_bytes = canonical_dumps(composite.manifest_to_json()).encode("utf-8")
+        if len(manifest_bytes) > MANIFEST_MAX_BYTES:
+            raise _comp_err(
+                f"{COMPOSITE_MANIFEST_FILE} exceeds MANIFEST_MAX_BYTES={MANIFEST_MAX_BYTES}",
+                code="compress.manifest_too_large",
+            )
+
+        tmp_fd = os.open(tmp_name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+        try:
+            _io.write_bytes(
+                tmp_path / COMPOSITE_MANIFEST_FILE,
+                manifest_bytes,
+                opener=_dir_opener(tmp_fd),
+            )
+            comps_fd = os.open(COMPOSITE_COMPONENTS_DIR, _DIR_NOFOLLOW_FLAGS, dir_fd=tmp_fd)
+            try:
+                os.fsync(comps_fd)
+            finally:
+                os.close(comps_fd)
+            os.fsync(tmp_fd)
+        finally:
+            os.close(tmp_fd)
+
+        _publish_staged_dir(
+            parent_fd,
+            parent,
+            tmp_name,
+            target_name,
+            dest_path,
+            overwrite=overwrite,
+            expected_entries=frozenset({COMPOSITE_MANIFEST_FILE, COMPOSITE_COMPONENTS_DIR}),
+            expected_manifest_file=COMPOSITE_MANIFEST_FILE,
+            expected_format=COMPOSITE_FORMAT,
+            allow_subdir=COMPOSITE_COMPONENTS_DIR,
+        )
+        tmp_created = False
+        return composite
+    except BaseException as exc:
+        if tmp_created:
+            shutil.rmtree(tmp_path, ignore_errors=True)
+        if isinstance(exc, OSError) and not isinstance(exc, ArahError):
+            raise _comp_err(f"cannot write composite artifact to {dest_path}: {exc}") from exc
+        raise
+    finally:
+        os.close(parent_fd)
+
+
+def read_composite(
+    dest_dir: str | os.PathLike[str],
+    *,
+    verify: Literal["full", "header"] = "full",
+    donors: DonorResolver | Mapping[str, Donor] | Sequence[Donor] | None = None,
+    budget: EvalBudget | None = None,
+    allow_extra_files: Sequence[str] = (),
+) -> CompositeCompiledArtifact:
+    """Read and verify a :class:`CompositeCompiledArtifact` written by :func:`write_composite`."""
+    if sys.byteorder != "little":
+        raise UnsupportedPlatformError(
+            f"arah composite artifacts require a little-endian host; got {sys.byteorder}-endian"
+        )
+    if type(verify) is not str or verify not in ("full", "header"):
+        raise CheckpointError(
+            f"verify must be 'full' or 'header', got {verify!r}",
+            code="checkpoint.invalid",
+        )
+    allowed_extra = _parse_allow_extra_files(allow_extra_files)
+    dest_path = _parse_dest_dir(dest_dir, for_read=True)
+    dir_fd = _open_artifact_dir_ro(dest_path)
+    try:
+        try:
+            with os.scandir(dir_fd) as it:
+                root_entries = [
+                    (
+                        e.name,
+                        e.is_symlink(),
+                        e.is_file(follow_symlinks=False),
+                        e.is_dir(follow_symlinks=False),
+                    )
+                    for e in it
+                ]
+        except OSError as exc:
+            raise CheckpointError(
+                f"cannot list composite artifact directory {dest_path}: {exc}",
+                code="checkpoint.invalid",
+                path=str(dest_path),
+            ) from None
+
+        required = {COMPOSITE_MANIFEST_FILE, COMPOSITE_COMPONENTS_DIR}
+        found_set = {e[0] for e in root_entries}
+        missing = sorted(required - found_set)
+        extra = sorted(found_set - required - allowed_extra)
+        if missing or extra:
+            raise CheckpointError(
+                f"{dest_path} must hold {COMPOSITE_MANIFEST_FILE} and {COMPOSITE_COMPONENTS_DIR}; "
+                f"missing {missing}, unexpected {extra}",
+                code="checkpoint.invalid",
+                path=str(dest_path),
+            )
+        for ename, is_link, is_reg, is_dir in root_entries:
+            if ename not in required:
+                continue
+            if is_link:
+                raise CheckpointError(
+                    f"{dest_path / ename} is a symlink (refused)",
+                    code="checkpoint.invalid",
+                    path=ename,
+                )
+            if ename == COMPOSITE_MANIFEST_FILE and not is_reg:
+                raise CheckpointError(
+                    f"{dest_path / ename} must be a regular file",
+                    code="checkpoint.invalid",
+                    path=ename,
+                )
+            if ename == COMPOSITE_COMPONENTS_DIR and not is_dir:
+                raise CheckpointError(
+                    f"{dest_path / ename} must be a directory",
+                    code="checkpoint.invalid",
+                    path=ename,
+                )
+
+        mfd = _open_reg_in_dir(dir_fd, COMPOSITE_MANIFEST_FILE, COMPOSITE_MANIFEST_FILE)
+        raw_manifest = _read_fd_exact(mfd, MANIFEST_MAX_BYTES, COMPOSITE_MANIFEST_FILE)
+        try:
+            text = raw_manifest.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CheckpointError(
+                f"{COMPOSITE_MANIFEST_FILE} is not valid UTF-8: {exc}",
+                code="checkpoint.invalid",
+                path=COMPOSITE_MANIFEST_FILE,
+            ) from None
+        try:
+            parsed = canonical_loads(text)
+        except (CanonicalFormError, CanonicalTypeError, RecursionError, ValueError) as exc:
+            raise CheckpointError(
+                f"{COMPOSITE_MANIFEST_FILE} is not valid canonical JSON: {exc}",
+                code="checkpoint.invalid",
+                path=COMPOSITE_MANIFEST_FILE,
+            ) from None
+
+        m = _io.exact(parsed, _COMPOSITE_MANIFEST_KEYS, "composite_manifest", _fail_artifact)
+        if type(m["format"]) is not str or m["format"] != COMPOSITE_FORMAT:
+            raise _fail_artifact("format", f"must be {COMPOSITE_FORMAT!r}, got {m['format']!r}")
+        if type(m["arah_version"]) is not str or not _VERSION_RE.fullmatch(m["arah_version"]):
+            raise _fail_artifact("arah_version", f"invalid version string {m['arah_version']!r}")
+        _check_version(m["arah_version"])
+        raw_comps = m["components"]
+        if type(raw_comps) is not dict or len(raw_comps) < 2:
+            raise _fail_artifact("components", "must be a JSON object with at least 2 components")
+        if type(m["component_count"]) is not int or m["component_count"] != len(raw_comps):
+            raise _fail_artifact("component_count", "disagrees with len(components)")
+        raw_donors = m["donor_digests"]
+        if type(raw_donors) is not list:
+            raise _fail_artifact("donor_digests", "must be a JSON list")
+
+        meta_map: dict[str, CompositeComponentMeta] = {}
+        for cname, cdict in sorted(raw_comps.items()):
+            _check_component_name(cname, "components")
+            meta_map[cname] = CompositeComponentMeta.from_json(cname, cdict)
+
+        try:
+            comps_fd = os.open(COMPOSITE_COMPONENTS_DIR, _DIR_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+        except OSError as exc:
+            raise CheckpointError(
+                f"cannot open {COMPOSITE_COMPONENTS_DIR}: {exc}",
+                code="checkpoint.invalid",
+                path=COMPOSITE_COMPONENTS_DIR,
+            ) from None
+        try:
+            with os.scandir(comps_fd) as it:
+                comp_dirs = [(e.name, e.is_symlink(), e.is_dir(follow_symlinks=False)) for e in it]
+        finally:
+            os.close(comps_fd)
+
+        found_comps = {c[0] for c in comp_dirs}
+        want_comps = set(meta_map)
+        if found_comps != want_comps:
+            raise CheckpointError(
+                f"{COMPOSITE_COMPONENTS_DIR} subdirs disagree with {COMPOSITE_MANIFEST_FILE}: "
+                f"missing {sorted(want_comps - found_comps)}, "
+                f"unexpected {sorted(found_comps - want_comps)}",
+                code="checkpoint.invalid",
+                path=COMPOSITE_COMPONENTS_DIR,
+            )
+        for cname, is_link, is_dir in comp_dirs:
+            if is_link or not is_dir:
+                raise CheckpointError(
+                    f"{COMPOSITE_COMPONENTS_DIR}/{cname} must be a regular directory "
+                    "(not a symlink)",
+                    code="checkpoint.invalid",
+                    path=f"{COMPOSITE_COMPONENTS_DIR}/{cname}",
+                )
+
+        loaded_comps: dict[str, CompiledArtifact] = {}
+        for cname in sorted(meta_map):
+            comp_path = dest_path / COMPOSITE_COMPONENTS_DIR / cname
+            loaded_comps[cname] = read_compiled(
+                comp_path, verify=verify, donors=donors, budget=budget
+            )
+
+        composite = CompositeCompiledArtifact(
+            path=dest_path,
+            format=m["format"],
+            arah_version=m["arah_version"],
+            components=loaded_comps,
+            component_meta=meta_map,
+            donor_digests=tuple(raw_donors),
+            total_donor_params=m["total_donor_params"],
+            accounted_params=m["accounted_params"],
+            partition_exact=m["partition_exact"],
+            environment=m["environment"],
+            verified=verify,
+        )
+        if canonical_dumps(composite.manifest_to_json()) != canonical_dumps(parsed):
+            raise _fail_artifact(
+                "composite_manifest", "composite manifest JSON is not in canonical form"
+            )
+        return composite
+    finally:
+        os.close(dir_fd)
+
+
+def build_composite_runtime(
+    factories: Mapping[str, Callable[[], nn.Module]],
+    composite: CompositeCompiledArtifact,
+    *,
+    device: str | torch.device = "cpu",
+    dtype: torch.dtype | None = None,
+    block_bytes: int | None = None,
+    init_buffers: Mapping[str, Callable[[nn.Module, torch.device], None]] | None = None,
+) -> dict[str, nn.Module]:
+    """Construct verified runtime ``nn.Module`` instances for every component in ``composite``.
+
+    Requires exact key match between ``factories`` and ``composite.components`` and builds each
+    sub-artifact via :func:`~arah.compress.runtime.build_runtime`.
+    """
+    from arah.compress.runtime import DEFAULT_BLOCK_BYTES, build_runtime
+
+    if not isinstance(composite, CompositeCompiledArtifact):
+        raise _comp_err(
+            f"composite must be a CompositeCompiledArtifact, got {type(composite).__name__}",
+            code="compress.composite",
+        )
+    if not isinstance(factories, Mapping):
+        raise _comp_err(
+            f"factories must be a mapping of component_name -> callable, "
+            f"got {type(factories).__name__}",
+            code="compress.composite",
+        )
+    want_names = set(composite.components)
+    got_names = set(factories)
+    if got_names != want_names:
+        missing = sorted(want_names - got_names)
+        extra = sorted(got_names - want_names)
+        raise _comp_err(
+            f"factories keys must match composite components exactly; "
+            f"missing {missing}, unexpected {extra}",
+            code="compress.composite",
+        )
+    if init_buffers is not None:
+        if not isinstance(init_buffers, Mapping):
+            raise _comp_err(
+                f"init_buffers must be a mapping or None, got {type(init_buffers).__name__}",
+                code="compress.composite",
+            )
+        extra_ib = sorted(set(init_buffers) - want_names)
+        if extra_ib:
+            raise _comp_err(
+                f"init_buffers references unknown component(s): {extra_ib}",
+                code="compress.composite",
+            )
+
+    blk = DEFAULT_BLOCK_BYTES if block_bytes is None else block_bytes
+    built: dict[str, nn.Module] = {}
+    for cname in sorted(composite.components):
+        ib = None if init_buffers is None else init_buffers.get(cname)
+        built[cname] = build_runtime(
+            factories[cname],
+            composite.components[cname],
+            device=device,
+            dtype=dtype,
+            block_bytes=blk,
+            init_buffers=ib,
+        )
+    return built

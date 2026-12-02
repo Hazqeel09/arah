@@ -67,6 +67,7 @@ import re
 import secrets
 import shutil
 import stat
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -447,6 +448,7 @@ def save(
     *,
     overwrite: bool = False,
     allow_unchecked: Sequence[str] = (),
+    allow_nonportable_class: bool = False,
 ) -> Manifest:
     """Write ``model`` as a checkpoint directory at ``path`` and return its manifest.
 
@@ -459,12 +461,17 @@ def save(
     ``path`` exists, unless ``overwrite=True`` and it is a checkpoint directory. Drift
     (:func:`arah.drift`) raises :class:`~arah.errors.DriftError`. Every allowed name is
     recorded in the manifest's ``unchecked_allowed``, so the checkpoint says what it does
-    not cover. See the module docstring for the atomic write, the path policy and the
-    memory profile.
+    not cover. Emits a :class:`UserWarning` when ``model``'s class qualname starts with
+    ``__main__:`` or contains ``<locals>`` unless ``allow_nonportable_class=True``. See the
+    module docstring for the atomic write, the path policy and the memory profile.
     """
     model = _unwrap(model)
     if type(overwrite) is not bool:
         raise CheckpointError(f"overwrite must be a bool, got {overwrite!r}")
+    if type(allow_nonportable_class) is not bool:
+        raise CheckpointError(
+            f"allow_nonportable_class must be a bool, got {allow_nonportable_class!r}"
+        )
     if isinstance(allow_unchecked, str | bytes) or not isinstance(allow_unchecked, Sequence):
         raise CheckpointError(
             f"allow_unchecked must be a sequence of names, got {type(allow_unchecked).__name__}"
@@ -529,6 +536,17 @@ def save(
         )
     manifest_fields, entries = _save_plan(model)
     manifest_fields["unchecked_allowed"] = tuple(sorted(allowed))
+    model_cls_name = manifest_fields["model_class"]
+    if not allow_nonportable_class and (
+        model_cls_name.startswith("__main__:") or "<locals>" in model_cls_name
+    ):
+        warnings.warn(
+            f"saving checkpoint for non-portable model class {model_cls_name!r} "
+            "(defined in __main__ or a local function scope); move the class to an "
+            "importable module or pass allow_nonportable_class=True to silence this warning",
+            UserWarning,
+            stacklevel=2,
+        )
     # The weights digest is 64 hex characters whatever it turns out to be, so the manifest's
     # size is known before anything is written: refuse a checkpoint load() would refuse.
     size = len(_manifest_bytes(Manifest(**manifest_fields, weights_sha256="0" * 64)))

@@ -108,6 +108,7 @@ __all__ = [
     "CandidateTable",
     "FormatSelection",
     "SelectionRule",
+    "WaterFillingResult",
     "candidate_table",
     "frontier",
     "hypervolume",
@@ -115,6 +116,7 @@ __all__ = [
     "module_sensitivity",
     "random_allocation",
     "select",
+    "water_filling_bit_allocation",
 ]
 
 CANDIDATE_TABLE_FORMAT = "arah-candidate-table-v1"
@@ -343,7 +345,10 @@ def _check_finite_float(
     else:
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise _err(f"{what} must be a finite float, got {v!r}", path=what)
-        val = float(v)
+        try:
+            val = float(v)
+        except OverflowError as exc:
+            raise _err(f"{what} overflows float64", code="compress.overflow", path=what) from exc
     if not math.isfinite(val):
         msg = f"{what} must be finite, got {v!r}"
         if strict_json:
@@ -3587,3 +3592,276 @@ def module_sensitivity(
         )
 
     return sensitivities
+
+
+# --------------------------------------------------------------------------------------
+# Exact AM-GM equal-distortion water-filling bit allocation
+
+
+@dataclass(frozen=True, slots=True)
+class WaterFillingResult:
+    """Exact AM-GM equal-distortion water-filling bit allocation across layers.
+
+    Solves ``min_{b} sum_i w_i 4^{-b_i}`` subject to ``(1/d) sum_i b_i = avg_bits`` and
+    ``min_bits <= b_i <= max_bits``. In the unconstrained interior, every layer receives
+    ``b_i* = avg_bits + 0.5 * log2(w_i / G(w))`` achieving the exact AM-GM distortion floor
+    ``d * G(w) * 4^{-avg_bits}``, where ``G(w) = (prod_j w_j)^{1/d}``.
+    """
+
+    bits: tuple[float, ...]
+    unconstrained_bits: tuple[float, ...]
+    bits_by_layer: Mapping[str, float]
+    avg_bits: float
+    min_bits: float
+    max_bits: float
+    geometric_mean_weight: float
+    arithmetic_mean_weight: float
+    am_gm_distortion_floor: float
+    allocated_distortion: float
+    uniform_distortion: float
+    distortion_ratio_vs_uniform: float
+    clipped: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "allocated_distortion": self.allocated_distortion,
+            "am_gm_distortion_floor": self.am_gm_distortion_floor,
+            "arithmetic_mean_weight": self.arithmetic_mean_weight,
+            "avg_bits": self.avg_bits,
+            "bits": list(self.bits),
+            "bits_by_layer": dict(self.bits_by_layer),
+            "clipped": self.clipped,
+            "distortion_ratio_vs_uniform": self.distortion_ratio_vs_uniform,
+            "geometric_mean_weight": self.geometric_mean_weight,
+            "max_bits": self.max_bits,
+            "min_bits": self.min_bits,
+            "unconstrained_bits": list(self.unconstrained_bits),
+            "uniform_distortion": self.uniform_distortion,
+        }
+
+
+def water_filling_bit_allocation(
+    layer_weights: Mapping[str, float] | Sequence[float],
+    avg_bits: float,
+    *,
+    min_bits: float = 2.0,
+    max_bits: float = 16.0,
+) -> WaterFillingResult:
+    """Compute exact AM-GM equal-distortion water-filling bit allocation across layers.
+
+    Parameters
+    ----------
+    layer_weights:
+        Strictly positive finite sensitivity weights ``w_i > 0`` (either a mapping
+        ``{layer_name: weight}`` or a non-empty sequence of weights).
+    avg_bits:
+        Target average bitwidth ``b_bar`` satisfying ``min_bits <= avg_bits <= max_bits``.
+    min_bits, max_bits:
+        Box constraints on per-layer bitwidth (``0 <= min_bits <= max_bits``).
+    """
+    names: list[str]
+    raw_weights: list[object]
+    if isinstance(layer_weights, Mapping):
+        if not layer_weights:
+            raise _err("layer_weights must be non-empty", path="layer_weights")
+        names = []
+        raw_weights = []
+        for k, v in layer_weights.items():
+            if type(k) is not str or not k:
+                raise _err(
+                    f"layer_weights keys must be non-empty strings, got {k!r}",
+                    path="layer_weights",
+                )
+            names.append(k)
+            raw_weights.append(v)
+    elif isinstance(layer_weights, (str, bytes, bytearray)) or not isinstance(
+        layer_weights, Sequence
+    ):
+        raise _err(
+            f"layer_weights must be a non-empty Mapping or Sequence of positive numbers, "
+            f"got {type(layer_weights).__name__}",
+            path="layer_weights",
+        )
+    else:
+        if len(layer_weights) == 0:
+            raise _err("layer_weights must be non-empty", path="layer_weights")
+        names = [str(i) for i in range(len(layer_weights))]
+        raw_weights = list(layer_weights)
+
+    weights: list[float] = []
+    for name, val in zip(names, raw_weights, strict=True):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise _err(
+                f"layer_weights[{name!r}] must be a positive finite real number, "
+                f"got {type(val).__name__}",
+                path="layer_weights",
+            )
+        try:
+            w = float(val)
+        except OverflowError as exc:
+            raise _err(
+                f"layer_weights[{name!r}] overflows float64",
+                code="compress.overflow",
+                path="layer_weights",
+            ) from exc
+        if not math.isfinite(w) or w <= 0.0:
+            raise _err(
+                f"layer_weights[{name!r}] must be finite and > 0, got {val!r}",
+                path="layer_weights",
+            )
+        weights.append(w)
+
+    for label, v in (("avg_bits", avg_bits), ("min_bits", min_bits), ("max_bits", max_bits)):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise _err(
+                f"{label} must be a finite real number, got {type(v).__name__}",
+                path=label,
+            )
+    try:
+        b_bar = float(avg_bits)
+        b_min = float(min_bits)
+        b_max = float(max_bits)
+    except OverflowError as exc:
+        raise _err(
+            "avg_bits, min_bits, or max_bits overflowed float64",
+            code="compress.overflow",
+            path="avg_bits",
+        ) from exc
+    if not (math.isfinite(b_bar) and math.isfinite(b_min) and math.isfinite(b_max)):
+        raise _err("avg_bits, min_bits, and max_bits must be finite", path="avg_bits")
+    if b_min < 0.0:
+        raise _err(f"min_bits must be >= 0, got {b_min!r}", path="min_bits")
+    if b_min > b_max:
+        raise _err(
+            f"min_bits ({b_min!r}) must be <= max_bits ({b_max!r})",
+            path="min_bits",
+        )
+    if b_bar < b_min or b_bar > b_max:
+        raise _err(
+            f"avg_bits ({b_bar!r}) must lie in [min_bits={b_min!r}, max_bits={b_max!r}]",
+            path="avg_bits",
+        )
+
+    d = len(weights)
+    log2_w = [math.log2(w) for w in weights]
+    mean_log2_w = _safe_fsum(log2_w, "mean log2 weight") / d
+    try:
+        g_mean_raw = 2.0**mean_log2_w
+    except OverflowError as exc:
+        raise _err("geometric_mean_weight overflows float64", code="compress.overflow") from exc
+    g_mean = _check_finite_result(g_mean_raw, "geometric_mean_weight")
+    a_mean = _check_finite_result(_safe_fsum(weights, "weight sum") / d, "arithmetic_mean_weight")
+
+    a_offsets = [0.5 * lw for lw in log2_w]
+    unconstrained = tuple(
+        _norm_zero(_check_finite_result(b_bar + 0.5 * (lw - mean_log2_w), "unconstrained_bits"))
+        for lw in log2_w
+    )
+
+    if b_min == b_max:
+        alloc = [b_min] * d
+        clipped = any(abs(u - b_min) > 1e-12 for u in unconstrained)
+    elif all(b_min <= u <= b_max for u in unconstrained):
+        alloc = list(unconstrained)
+        clipped = False
+    else:
+        clipped = True
+        target_sum = _check_finite_result(d * b_bar, "target bit sum")
+        lows = [b_min - a for a in a_offsets]
+        highs = [b_max - a for a in a_offsets]
+        bps = sorted(set(lows) | set(highs))
+
+        def _sum_at(mu: float) -> float:
+            return _safe_fsum(
+                (min(b_max, max(b_min, mu + a)) for a in a_offsets), "water-filling bit sum"
+            )
+
+        mu_star = bps[0]
+        if target_sum <= _sum_at(bps[0]):
+            mu_star = bps[0]
+        elif target_sum >= _sum_at(bps[-1]):
+            mu_star = bps[-1]
+        else:
+            # Binary search over the sorted breakpoints for the unique active interval.
+            lo_idx = 0
+            hi_idx = len(bps) - 1
+            while hi_idx - lo_idx > 1:
+                mid_idx = (lo_idx + hi_idx) // 2
+                if _sum_at(bps[mid_idx]) <= target_sum:
+                    lo_idx = mid_idx
+                else:
+                    hi_idx = mid_idx
+            s_lo = _sum_at(bps[lo_idx])
+            s_hi = _sum_at(bps[hi_idx])
+            if abs(target_sum - s_lo) <= 0.0:
+                mu_star = bps[lo_idx]
+            elif abs(target_sum - s_hi) <= 0.0:
+                mu_star = bps[hi_idx]
+            else:
+                mid_mu = 0.5 * (bps[lo_idx] + bps[hi_idx])
+                active_a: list[float] = []
+                n_lo = 0
+                n_hi = 0
+                for a, lo_i, hi_i in zip(a_offsets, lows, highs, strict=True):
+                    if mid_mu < lo_i:
+                        n_lo += 1
+                    elif mid_mu > hi_i:
+                        n_hi += 1
+                    else:
+                        active_a.append(a)
+                if active_a:
+                    mu_star = (
+                        target_sum - n_lo * b_min - n_hi * b_max - _safe_fsum(active_a, "active a")
+                    ) / len(active_a)
+                else:
+                    mu_star = mid_mu
+        alloc = [_norm_zero(min(b_max, max(b_min, mu_star + a))) for a in a_offsets]
+
+    try:
+        pow4_bar_raw = 4.0 ** (-b_bar)
+    except OverflowError as exc:
+        raise _err("4^{-avg_bits} overflows float64", code="compress.overflow") from exc
+    pow4_bar = _check_finite_result(pow4_bar_raw, "4^{-avg_bits}")
+    am_gm_floor = _norm_zero(_check_finite_result(d * g_mean * pow4_bar, "am_gm_distortion_floor"))
+    unif_dist = _norm_zero(
+        _check_finite_result(
+            _safe_fsum((w * pow4_bar for w in weights), "uniform_distortion"),
+            "uniform_distortion",
+        )
+    )
+    alloc_terms: list[float] = []
+    for w, b in zip(weights, alloc, strict=True):
+        try:
+            p4 = 4.0 ** (-b)
+        except OverflowError as exc:
+            raise _err("allocated_distortion overflows float64", code="compress.overflow") from exc
+        alloc_terms.append(_check_finite_result(w * p4, "allocated_distortion"))
+    alloc_dist = _norm_zero(
+        _check_finite_result(
+            _safe_fsum(alloc_terms, "allocated_distortion"),
+            "allocated_distortion",
+        )
+    )
+    ratio = _norm_zero(
+        _check_finite_result(alloc_dist / unif_dist, "distortion_ratio_vs_uniform")
+        if unif_dist > 0.0
+        else 1.0
+    )
+
+    bits_tuple = tuple(alloc)
+    by_layer = MappingProxyType(dict(zip(names, bits_tuple, strict=True)))
+    return WaterFillingResult(
+        bits=bits_tuple,
+        unconstrained_bits=unconstrained,
+        bits_by_layer=by_layer,
+        avg_bits=_norm_zero(b_bar),
+        min_bits=_norm_zero(b_min),
+        max_bits=_norm_zero(b_max),
+        geometric_mean_weight=_norm_zero(g_mean),
+        arithmetic_mean_weight=_norm_zero(a_mean),
+        am_gm_distortion_floor=am_gm_floor,
+        allocated_distortion=alloc_dist,
+        uniform_distortion=unif_dist,
+        distortion_ratio_vs_uniform=ratio,
+        clipped=clipped,
+    )

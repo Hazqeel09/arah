@@ -2032,14 +2032,22 @@ class Store:
 
         return _blame(self, name, index, rev=rev)
 
-    def fsck(self, *, full: bool = True) -> FsckReport:
+    def fsck(
+        self,
+        *,
+        full: bool | None = None,
+        quick: bool | None = None,
+    ) -> FsckReport:
         """Verify this store's integrity without modifying anything on disk.
 
+        Accepts either ``full=...`` (default ``True``) or ``quick=...`` (matching
+        ``arah fsck --quick``, where ``quick=True`` maps to ``full=False``). Conflicting
+        values for ``full`` and ``quick`` raise :class:`~arah.errors.StoreError`.
         See :func:`arah.store.fsck.fsck`.
         """
         from arah.store.fsck import fsck as _fsck
 
-        return _fsck(self, full=full)
+        return _fsck(self, full=full, quick=quick)
 
     def commits(self, rev: str = "HEAD", *, limit: int | None = None) -> Iterator[Commit]:
         """Walk first-parent commits starting at ``rev`` (see :func:`arah.history.commits`)."""

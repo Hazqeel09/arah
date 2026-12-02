@@ -112,6 +112,7 @@ its entries are covered by tests.
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 import types
 import weakref
@@ -137,9 +138,9 @@ from arah.edit.tracking import (
     _present_grads,
     _remove_entries,
 )
-from arah.errors import CertificationError
+from arah.errors import CertificationError, UnsupportedPlatformError
 from arah.module import _loose_tensor_items, _unwrap
-from arah.tensor_id import digest
+from arah.tensor_id import _check_supported, byte_chunks, digest, dtype_name
 
 __all__ = ["BLIND_SPOTS", "TrainingFreeVerdict", "Verdict", "certify_training_free"]
 
@@ -148,6 +149,7 @@ Verdict = Literal[
 ]
 
 _EVIDENCE_VERSION = "arah-training-free-v2"
+_FAST_HASH_VERSION = "arah-tensor-blake2b-v1"
 
 BLIND_SPOTS: tuple[str, ...] = (
     "C++ extensions and custom kernels that compute gradients or update tensors outside "
@@ -197,7 +199,9 @@ class TrainingFreeVerdict:
     * ``engine_calls``: backward passes the autograd engine ran, on any thread, through
       ``torch.autograd._engine_run_backward``; ``engine_calls_other_threads``: how many of
       them ran on a thread other than the caller's;
-    * ``model_optimizer_steps``: the steps of optimizers that hold a tensor of the model.
+    * ``model_optimizer_steps``: the steps of optimizers that hold a tensor of the model;
+    * ``fast_hash``: whether snapshots used lossless full-buffer BLAKE2b-256 instead of
+      SHA-256 (``False`` by default; zero additional blind spots).
     """
 
     verdict: Verdict
@@ -212,6 +216,7 @@ class TrainingFreeVerdict:
     engine_calls: int
     engine_calls_other_threads: int
     model_optimizer_steps: int
+    fast_hash: bool = False
 
     @property
     def gradient_label(self) -> Literal["detected", "unknown"]:
@@ -399,18 +404,57 @@ def _stored_tensors(model: nn.Module) -> list[tuple[str, torch.Tensor]]:
     return out
 
 
-def _snapshot(model: nn.Module) -> _Snapshot:
+def _fast_digest(t: torch.Tensor) -> str:
+    """100% lossless full-tensor BLAKE2b-256 content digest over raw tensor bytes.
+
+    Covers every element in canonical C (row-major) little-endian byte order with zero
+    subsampling and zero dependence on ``data_ptr()``, ``_version``, device, or strides.
+    Contiguous CPU tensors without lazy conj/neg flags are hashed in a single zero-copy
+    ``memoryview`` update; non-contiguous, GPU, or lazy-view tensors stream bounded
+    contiguous chunks via :func:`~arah.tensor_id.byte_chunks` so large non-contiguous
+    tensors are never materialized in full.
+    """
+    if sys.byteorder != "little":
+        raise UnsupportedPlatformError(
+            f"arah tensor digests require a little-endian host; this host is {sys.byteorder}-endian"
+        )
+    _check_supported(t)
+    header = canonical_dumps([_FAST_HASH_VERSION, dtype_name(t.dtype), list(t.shape), "le"])
+    h = hashlib.blake2b(digest_size=32)
+    h.update(header.encode("utf-8"))
+    h.update(b"\n")
+    if t.numel() == 0:
+        return h.hexdigest()
+    x = t.detach()
+    if x.device.type == "cpu" and x.is_contiguous() and not x.is_conj() and not x.is_neg():
+        flat = x.reshape(1) if x.dim() == 0 else x.view(-1)
+        if flat.stride(-1) != 1:
+            flat = flat.clone(memory_format=torch.contiguous_format)
+        if flat.is_complex():
+            flat = torch.view_as_real(flat)
+        h.update(memoryview(flat.view(torch.uint8).numpy()))
+    else:
+        for chunk in byte_chunks(t):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _snapshot(model: nn.Module, *, fast_hash: bool = False) -> _Snapshot:
     """One digest pass over the stored tensors; drift is derived from the same digests."""
     tensors = _stored_tensors(model)
     digests: dict[str, str] = {}
     by_id: dict[int, str] = {}
+    hasher = _fast_digest if fast_hash else digest
     for n, t in tensors:
         d = by_id.get(id(t))
         if d is None:
-            d = by_id[id(t)] = digest(t)
+            d = by_id[id(t)] = hasher(t)
         digests[n] = d
+    # Keep full=True in both modes; pass precomputed SHA-256 digests when fast_hash=False
+    # (rec.value_digest is always SHA-256, so BLAKE2b digests cannot be substituted there).
     drift: dict[str, str] = {
-        e.name: e.reason for e in _drift_report(model, full=True, digests=by_id)
+        e.name: e.reason
+        for e in _drift_report(model, full=True, digests=None if fast_hash else by_id)
     }
     params = dict(model.named_parameters())
     grads: dict[str, tuple[torch.Tensor, int]] = {}
@@ -439,7 +483,12 @@ def _hook_params(model: nn.Module, counts: _GradCounts, entries: _Entries) -> No
 # --------------------------------------------------------------------------- certify
 
 
-def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> TrainingFreeVerdict:
+def certify_training_free(
+    run: Callable[[], object],
+    *,
+    model: nn.Module,
+    fast_hash: bool = False,
+) -> TrainingFreeVerdict:
     """Run ``run()`` once and certify, from measurements, whether it trained ``model``.
 
     The meters are installed only for the duration of the call and removed on every exit.
@@ -449,8 +498,13 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
     An exception from ``run``, ``KeyboardInterrupt`` included, propagates unchanged, and no
     verdict is returned. ``run``'s return value is ignored. ``torch.compile`` wrappers are
     unwrapped. ``training_free.torch_changed`` is raised, before ``run`` is called, if the
-    installed torch no longer has the engine entry arah wraps. See the module docstring for
-    what is measured, the verdicts and :data:`BLIND_SPOTS`.
+    installed torch no longer has the engine entry arah wraps.
+
+    By default (``fast_hash=False``), before/after snapshots stream a full SHA-256
+    :func:`~arah.tensor_id.digest` over every stored tensor. Opting into ``fast_hash=True``
+    streams a 100% lossless full-buffer ``hashlib.blake2b`` (256-bit) digest over raw tensor
+    ``memoryview`` bytes (with bounded chunked streaming for non-contiguous or non-CPU
+    tensors), covering every element with zero blind spots and identical value-based semantics.
     """
     if not callable(run):
         raise CertificationError(
@@ -464,8 +518,13 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
             path="model",
             hint="pass the model whose stored weights the run may change",
         )
+    if type(fast_hash) is not bool:
+        raise CertificationError(
+            f"fast_hash must be a bool, got {fast_hash!r}",
+            path="fast_hash",
+        )
     model = _unwrap(model)
-    before = _snapshot(model)
+    before = _snapshot(model, fast_hash=fast_hash)
 
     counts = _GradCounts()
     entries: _Entries = {}
@@ -486,8 +545,17 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
         _drop_step_hook(steps)
         _engine_release(engine)
 
-    after = _snapshot(model)
-    return _verdict(model, before, after, steps, meter, engine, counts.tensor_hook_events)
+    after = _snapshot(model, fast_hash=fast_hash)
+    return _verdict(
+        model,
+        before,
+        after,
+        steps,
+        meter,
+        engine,
+        counts.tensor_hook_events,
+        fast_hash=fast_hash,
+    )
 
 
 def _verdict(
@@ -498,6 +566,8 @@ def _verdict(
     meter: _Meter,
     engine: _EngineCounter,
     hook_events: int,
+    *,
+    fast_hash: bool = False,
 ) -> TrainingFreeVerdict:
     names = set(before.digests) | set(after.digests)
     changed = {n for n in names if before.digests.get(n) != after.digests.get(n)}
@@ -524,7 +594,8 @@ def _verdict(
     else:
         verdict = "fitted-at-inference" if events else "no-training-observed"
 
-    evidence = {
+    blind_spots = BLIND_SPOTS
+    evidence: dict[str, Any] = {
         "version": _EVIDENCE_VERSION,
         "torch": torch.__version__,
         "model": type(model).__qualname__,
@@ -538,10 +609,12 @@ def _verdict(
         "hook_events": hook_events,
         "grads_changed": list(grads_changed),
         "weights_changed": list(weights_changed),
-        "blind_spots": list(BLIND_SPOTS),
+        "blind_spots": list(blind_spots),
         "before": {"digests": before.digests, "drift": before.drift},
         "after": {"digests": after.digests, "drift": after.drift},
     }
+    if fast_hash:
+        evidence["fast_hash"] = True
     evidence_digest = hashlib.sha256(canonical_dumps(evidence).encode("utf-8")).hexdigest()
     return TrainingFreeVerdict(
         verdict,
@@ -549,11 +622,12 @@ def _verdict(
         meter.backward_calls,
         meter.grad_calls,
         weights_changed,
-        BLIND_SPOTS,
+        blind_spots,
         evidence_digest,
         hook_events,
         grads_changed,
         engine.calls,
         engine.other_threads,
         steps.model_steps,
+        fast_hash,
     )

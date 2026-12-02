@@ -1043,6 +1043,20 @@ class PartitionCertificate:
         object.__setattr__(self, "per_tensor", MappingProxyType(clean_pt))
         object.__setattr__(self, "per_module", MappingProxyType(clean_pm))
 
+    @property
+    def active_tensors(self) -> tuple[str, ...]:
+        """Sorted names of non-dropped tensors in :attr:`per_tensor`."""
+        return tuple(
+            name for name, entry in self.per_tensor.items() if not isinstance(entry.format, Drop)
+        )
+
+    @property
+    def dropped_tensors(self) -> tuple[str, ...]:
+        """Sorted names of ``Drop`` tensors in :attr:`per_tensor`."""
+        return tuple(
+            name for name, entry in self.per_tensor.items() if isinstance(entry.format, Drop)
+        )
+
     def to_json(self) -> dict[str, Any]:
         """Serialize to canonical-JSON-compatible dict."""
         return {

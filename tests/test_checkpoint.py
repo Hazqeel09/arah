@@ -1497,3 +1497,51 @@ def test_load_deeply_nested_json_raises_checkpoint_error(tmp_path: Path) -> None
     _write_manifest(tmp_path / "c2", d)
     with pytest.raises(CheckpointError, match="not a readable safetensors file"):
         load(Net(), tmp_path / "c2")
+
+
+def test_save_warns_on_nonportable_classes_and_can_silence(tmp_path: Path) -> None:
+    import warnings
+
+    # Module-level importable class emits no warning.
+    with warnings.catch_warnings(record=True) as caught_ok:
+        warnings.simplefilter("always")
+        save(Net(), tmp_path / "portable")
+    assert not [w for w in caught_ok if issubclass(w.category, UserWarning)]
+
+    # Local function-scoped class (<locals>) warns unless allow_nonportable_class=True.
+    class LocalNet(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = weight(eye(2), why="local identity", author="alice")
+
+    with pytest.warns(UserWarning, match=r"non-portable.*<locals>"):
+        save(LocalNet(), tmp_path / "local_warn")
+
+    with warnings.catch_warnings(record=True) as caught_silenced:
+        warnings.simplefilter("always")
+        save(LocalNet(), tmp_path / "local_silent", allow_nonportable_class=True)
+    assert not [w for w in caught_silenced if issubclass(w.category, UserWarning)]
+
+    # __main__-scoped class warns unless allow_nonportable_class=True.
+    MainNet = type(
+        "MainNet",
+        (arah.Module,),
+        {
+            "__module__": "__main__",
+            "__qualname__": "MainNet",
+            "__init__": lambda self: (
+                arah.Module.__init__(self),
+                setattr(self, "w", weight(eye(2), why="main identity", author="alice")),
+            )[-1],
+        },
+    )
+    with pytest.warns(UserWarning, match=r"non-portable.*__main__:MainNet"):
+        save(MainNet(), tmp_path / "main_warn")
+
+    with warnings.catch_warnings(record=True) as caught_main_silenced:
+        warnings.simplefilter("always")
+        save(MainNet(), tmp_path / "main_silent", allow_nonportable_class=True)
+    assert not [w for w in caught_main_silenced if issubclass(w.category, UserWarning)]
+
+    with pytest.raises(CheckpointError, match="allow_nonportable_class"):
+        save(Net(), tmp_path / "bad_flag", allow_nonportable_class="yes")  # type: ignore[arg-type]

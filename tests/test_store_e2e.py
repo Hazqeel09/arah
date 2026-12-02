@@ -339,3 +339,60 @@ def test_end_to_end_loop(tmp_path: Path) -> None:
         assert verify_commit(store, "main").ok
         assert verify_commit(store, c_overlay).ok
         assert store.fsck().ok
+
+
+def test_store_fsck_quick_flag_and_conflicts(tmp_path: Path) -> None:
+    import os
+
+    from arah.errors import StoreError
+    from arah.recipe import imported
+
+    class BlobNet(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            blob = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+            self.w = arah.weight(imported(blob, "test-source"), why="imported blob", author="alice")
+
+    with arah.Store.init(tmp_path) as store:
+        model = BlobNet()
+        arah.track(model, store)
+        with model.edit("initial imported blob", author="alice"):
+            pass
+
+        assert store.fsck().ok
+        assert store.fsck(quick=True).ok
+        assert store.fsck(quick=False).ok
+        assert store.fsck(full=True, quick=False).ok
+        assert store.fsck(full=False, quick=True).ok
+
+        # Conflicting quick/full combinations are rejected.
+        with pytest.raises(StoreError) as exc_both_true:
+            store.fsck(full=True, quick=True)
+        assert exc_both_true.value.code == "store.invalid"
+
+        with pytest.raises(StoreError) as exc_both_false:
+            store.fsck(full=False, quick=False)
+        assert exc_both_false.value.code == "store.invalid"
+
+        with pytest.raises(StoreError) as exc_bad_type:
+            store.fsck(quick=1)  # type: ignore[arg-type]
+        assert exc_bad_type.value.code == "store.invalid"
+
+        # Flip one payload byte inside the stored tensor safetensors file:
+        # quick=True skips payload re-hashing, full/quick=False catches the mismatch.
+        tensor_root = tmp_path / ".arah" / "objects" / "tensor"
+        blobs = list(tensor_root.rglob("*.safetensors"))
+        assert len(blobs) >= 1
+        target = blobs[0]
+        raw = bytearray(target.read_bytes())
+        raw[-1] ^= 0xFF
+        os.chmod(target, 0o600)
+        target.write_bytes(bytes(raw))
+        os.chmod(target, 0o444)
+
+        assert store.fsck(quick=True).ok
+        assert store.fsck(full=False).ok
+        bad_full = store.fsck(quick=False)
+        assert not bad_full.ok
+        bad_default = store.fsck()
+        assert not bad_default.ok
