@@ -16,11 +16,17 @@ from arah.errors import FeedbackError
 from arah.eval.shift import linear_smoother_null_r2
 from arah.fb.solvers import (
     ExactRationalFitResult,
+    MultinomialIRLSResult,
     NullSpaceFitResult,
     RidgeFitResult,
+    RLDAFitResult,
     exact_rational_ridge_fit,
+    multinomial_irls_fit,
     null_space_fit,
     ridge_fit,
+    rlda_fit,
+    rlda_from_sufficient_stats,
+    stream_ridge_fit,
 )
 
 
@@ -643,3 +649,342 @@ def test_null_space_fit_all_1e200_and_tikhonov_jacobi_up_basis_large_lam() -> No
 
     runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert runtime_warns == [], f"Unexpected RuntimeWarnings: {runtime_warns}"
+
+
+def test_ridge_fit_chunked_primal_gram_and_dual_gram_match_svd() -> None:
+    rng = np.random.default_rng(4242)
+
+    # 1. Tall matrix (n > 4*d) exercises Chunked Primal Gram fast path
+    n_tall, d_tall, k_out = 260, 12, 3
+    x_tall = rng.normal(size=(n_tall, d_tall))
+    w_true = rng.normal(size=(d_tall, k_out))
+    b_true = np.array([[0.8, -1.2, 0.3]])
+    y_tall = x_tall @ w_true + b_true + 0.15 * rng.normal(size=(n_tall, k_out))
+
+    for fit_intercept in (False, True):
+        grid = [1e-3, 1e-1, 1.0, 10.0, 100.0]
+        res = ridge_fit(
+            torch.from_numpy(x_tall),
+            torch.from_numpy(y_tall),
+            lambdas=grid,
+            auto_loo=True,
+            fit_intercept=fit_intercept,
+            chunk_size=64,
+        )
+        assert res.solver_branch == "primal"
+        assert res.loo_mse is not None
+        assert res.gcv_mse is not None
+
+        # Compare directly against explicit SVD reference
+        xm = x_tall.mean(axis=0, keepdims=True) if fit_intercept else np.zeros((1, d_tall))
+        ym = y_tall.mean(axis=0, keepdims=True) if fit_intercept else np.zeros((1, k_out))
+        xc, yc = x_tall - xm, y_tall - ym
+        u, s, vt = np.linalg.svd(xc, full_matrices=False)
+        lam = res.best_lambda
+        filt = (s * s) / (s * s + lam)
+        w_ref = vt.T @ ((s / (s * s + lam))[:, None] * (u.T @ yc))
+        h_diag = (u * u) @ filt + (1.0 / n_tall if fit_intercept else 0.0)
+        y_hat = xc @ w_ref
+        loo_ref = float(np.mean(((yc - y_hat) / (1.0 - h_diag)[:, None]) ** 2))
+        train_ref = float(np.mean((yc - y_hat) ** 2))
+
+        np.testing.assert_allclose(res.weights.numpy(), w_ref, rtol=1e-9, atol=1e-10)
+        assert res.train_mse == pytest.approx(train_ref, rel=1e-9, abs=1e-12)
+        assert res.loo_mse == pytest.approx(loo_ref, rel=1e-9, abs=1e-12)
+        if fit_intercept:
+            assert res.intercept is not None
+            b_ref = (ym - xm @ w_ref).reshape(k_out)
+            np.testing.assert_allclose(res.intercept.numpy(), b_ref, rtol=1e-9, atol=1e-10)
+
+    # Tall float32 tensor input (large aspect ratio, chunked without full float64 SVD copy)
+    x_f32 = torch.from_numpy(rng.normal(size=(4096, 32)).astype(np.float32))
+    y_f32 = x_f32 @ torch.randn(32, 2) + 0.1 * torch.randn(4096, 2)
+    res_big = ridge_fit(x_f32, y_f32, auto_loo=True, fit_intercept=True, chunk_size=512)
+    assert res_big.solver_branch == "primal"
+    assert res_big.loo_mse is not None
+    assert res_big.loo_mse < 0.05
+
+    # 2. Wide matrix (d > 4*n) exercises Dual Gram fast path
+    n_wide, d_wide = 24, 200
+    x_wide = rng.normal(size=(n_wide, d_wide))
+    y_wide = rng.normal(size=(n_wide, 2))
+    for fit_intercept in (False, True):
+        grid_w = [0.5, 5.0, 50.0]
+        res_w = ridge_fit(
+            x_wide,
+            y_wide,
+            lambdas=grid_w,
+            auto_loo=True,
+            fit_intercept=fit_intercept,
+        )
+        assert res_w.solver_branch == "dual_woodbury"
+        assert res_w.loo_mse is not None
+
+        # Compare against exact Woodbury dual reference
+        xm = x_wide.mean(axis=0, keepdims=True) if fit_intercept else np.zeros((1, d_wide))
+        ym = y_wide.mean(axis=0, keepdims=True) if fit_intercept else np.zeros((1, 2))
+        xc, yc = x_wide - xm, y_wide - ym
+        lam = res_w.best_lambda
+        k_mat = xc @ xc.T + lam * np.eye(n_wide)
+        w_ref_w = xc.T @ np.linalg.solve(k_mat, yc)
+        np.testing.assert_allclose(res_w.weights.numpy(), w_ref_w, rtol=1e-9, atol=1e-10)
+        ref_loo_w = _brute_force_loo_mse(x_wide, y_wide, lam, fit_intercept)
+        assert res_w.loo_mse == pytest.approx(ref_loo_w, rel=1e-9, abs=1e-11)
+
+    # Extreme scales on BOTH tall chunked primal Gram and wide dual Gram (zero RuntimeWarnings)
+    with warnings.catch_warnings(record=True) as caught_g:
+        warnings.simplefilter("always")
+        for scale in (1e200, 1e-200):
+            r_t = ridge_fit(
+                x_tall[:80, :4] * scale, y_tall[:80, 0], auto_loo=True, fit_intercept=True
+            )
+            assert torch.isfinite(r_t.weights).all()
+            assert r_t.loo_mse is not None
+            assert math.isfinite(r_t.loo_mse)
+            r_w = ridge_fit(x_wide[:8, :64] * scale, y_wide[:8, 0], auto_loo=True)
+            assert torch.isfinite(r_w.weights).all()
+            assert r_w.loo_mse is not None
+            assert math.isfinite(r_w.loo_mse)
+    assert [w for w in caught_g if issubclass(w.category, RuntimeWarning)] == []
+
+
+def test_stream_ridge_fit_2pass_loo_and_1pass_gcv() -> None:
+    rng = np.random.default_rng(777)
+    n, d, k = 300, 15, 2
+    x = rng.normal(size=(n, d)) + 5.0  # large mean offset tests Chan parallel centering
+    w_true = rng.normal(size=(d, k))
+    b_true = np.array([[2.0, -3.5]])
+    y = x @ w_true + b_true + 0.2 * rng.normal(size=(n, k))
+    grid = [1e-3, 1e-1, 1.0, 10.0, 100.0]
+
+    # 1. auto_loo=True: strictly 2 passes, matches in-memory ridge_fit bit-accurately
+    pass_count_2 = 0
+
+    def factory_2pass() -> list[tuple[np.ndarray, np.ndarray]]:
+        nonlocal pass_count_2
+        pass_count_2 += 1
+        # Deliberately uneven chunk sizes
+        splits = [0, 37, 100, 189, 250, 300]
+        return [(x[splits[i] : splits[i + 1]], y[splits[i] : splits[i + 1]]) for i in range(5)]
+
+    res_stream = stream_ridge_fit(factory_2pass, lambdas=grid, fit_intercept=True, auto_loo=True)
+    res_mem = ridge_fit(x, y, lambdas=grid, fit_intercept=True, auto_loo=True, chunk_size=50)
+    assert pass_count_2 == 2
+    assert res_stream.best_lambda == pytest.approx(res_mem.best_lambda, rel=1e-12)
+    assert res_stream.loo_mse == pytest.approx(res_mem.loo_mse, rel=1e-10)
+    assert res_stream.train_mse == pytest.approx(res_mem.train_mse, rel=1e-10)
+    np.testing.assert_allclose(res_stream.weights.numpy(), res_mem.weights.numpy(), rtol=1e-10)
+    assert res_stream.intercept is not None
+    assert res_mem.intercept is not None
+    np.testing.assert_allclose(res_stream.intercept.numpy(), res_mem.intercept.numpy(), rtol=1e-10)
+    assert canonical_dumps(res_stream.to_json())
+
+    # 2. auto_loo=False: strictly 1-pass GCV (factory invoked ONCE!) + custom dtype
+    pass_count_1 = 0
+
+    def factory_1pass() -> list[tuple[torch.Tensor, torch.Tensor]]:
+        nonlocal pass_count_1
+        pass_count_1 += 1
+        return [
+            (torch.from_numpy(x[:150]), torch.from_numpy(y[:150, 0])),
+            (torch.from_numpy(x[150:]), torch.from_numpy(y[150:, 0])),
+        ]
+
+    res_gcv = stream_ridge_fit(
+        factory_1pass,
+        lambdas=grid,
+        fit_intercept=True,
+        auto_loo=False,
+        dtype=torch.float32,
+    )
+    assert pass_count_1 == 1
+    assert res_gcv.loo_mse is None
+    assert res_gcv.gcv_mse is not None
+    assert math.isfinite(res_gcv.gcv_mse)
+    assert res_gcv.weights.dtype == torch.float32
+    assert res_gcv.intercept is not None
+    assert res_gcv.intercept.dtype == torch.float32
+    assert res_gcv.train_mse < 0.1
+
+    # Strict validation errors
+    with pytest.raises(FeedbackError):
+        stream_ridge_fit("not_callable")  # type: ignore[arg-type]
+    with pytest.raises(FeedbackError):
+        stream_ridge_fit(lambda: [])
+    with pytest.raises(FeedbackError):
+        stream_ridge_fit(factory_1pass, dtype=torch.int64)
+
+
+def test_rlda_fit_and_sufficient_stats_exact_equivalence() -> None:
+    rng = np.random.default_rng(1989)
+    # Correlated 3-class Gaussian mixture with imbalanced class counts
+    d = 6
+    a_cov = rng.normal(size=(d, d))
+    cov_true = a_cov @ a_cov.T + 0.5 * np.eye(d)
+    chol = np.linalg.cholesky(cov_true)
+    means_true = np.array(
+        [
+            [2.0, -1.0, 0.5, 0.0, 1.0, -0.5],
+            [-2.0, 1.5, -0.5, 1.0, -1.0, 0.5],
+            [0.0, -1.5, 2.0, -1.5, 0.5, 1.5],
+        ]
+    )
+    counts_true = [120, 80, 60]
+    labels_map = [-10, 0, 7]  # non-contiguous class labels
+    xs = []
+    ys = []
+    for idx, (cnt, lbl) in enumerate(zip(counts_true, labels_map, strict=True)):
+        xs.append(rng.normal(size=(cnt, d)) @ chol.T + means_true[idx])
+        ys.append(np.full(cnt, lbl, dtype=np.int64))
+    x_all = np.vstack(xs)
+    y_all = np.concatenate(ys)
+
+    # 1. Exact equivalence between rlda_fit and rlda_from_sufficient_stats
+    gram_total = x_all.T @ x_all
+    class_sums = np.vstack([x_all[y_all == lbl].sum(axis=0) for lbl in labels_map])
+    class_counts = np.array(counts_true, dtype=np.int64)
+
+    for gamma in (0.0, 0.35, 1.0):
+        res_direct = rlda_fit(x_all, y_all, lambdas=[0.05], shrink_gamma=gamma, auto_loo=False)
+        res_stats = rlda_from_sufficient_stats(
+            gram_total,
+            class_sums,
+            class_counts,
+            lam=0.05,
+            shrink_gamma=gamma,
+            classes=labels_map,
+        )
+        assert isinstance(res_direct, RLDAFitResult)
+        assert res_direct.classes == (-10, 0, 7)
+        assert res_stats.classes == (-10, 0, 7)
+        np.testing.assert_allclose(
+            res_direct.weights.numpy(), res_stats.weights.numpy(), rtol=1e-10, atol=1e-11
+        )
+        np.testing.assert_allclose(
+            res_direct.bias.numpy(), res_stats.bias.numpy(), rtol=1e-10, atol=1e-11
+        )
+        assert res_direct.weights.requires_grad is False
+
+    # 2. Auto-LOO achieves high accuracy and selects optimal regularization cleanly
+    res_auto = rlda_fit(x_all, y_all, auto_loo=True)
+    assert res_auto.train_accuracy is not None
+    assert res_auto.train_accuracy > 0.90
+    assert res_auto.loo_accuracy is not None
+    assert res_auto.loo_accuracy > 0.88
+    assert res_auto.loo_nll is not None
+    assert math.isfinite(res_auto.loo_nll)
+    preds = res_auto.predict(x_all).numpy()
+    assert float(np.mean(preds == y_all)) == pytest.approx(res_auto.train_accuracy)
+    assert canonical_dumps(res_auto.to_json())
+
+    # 3. Strict validation errors
+    with pytest.raises(FeedbackError):
+        rlda_fit(x_all, np.zeros(len(y_all), dtype=np.int64))  # single class
+    with pytest.raises(FeedbackError):
+        rlda_fit(x_all, y_all, shrink_gamma=1.5)
+    with pytest.raises(FeedbackError):
+        rlda_from_sufficient_stats(
+            np.zeros((d, d)), class_sums, class_counts, lam=0.1
+        )  # indefinite S_w = 0 - S_b < 0
+
+
+def test_multinomial_irls_fit_monotonic_nll_and_global_kkt_optimum() -> None:
+    rng = np.random.default_rng(1992)
+    n, d = 180, 5
+    x = rng.normal(size=(n, d))
+
+    for k_cls in (2, 4):
+        w_gen = rng.normal(scale=1.5, size=(d, k_cls))
+        b_gen = rng.normal(scale=0.5, size=(k_cls,))
+        logits_true = x @ w_gen + b_gen
+        y = np.argmax(logits_true + 0.3 * rng.normal(size=(n, k_cls)), axis=1)
+
+        for fit_intercept in (True, False):
+            res = multinomial_irls_fit(
+                x, y, lam=0.5, max_iter=80, tol=1e-8, fit_intercept=fit_intercept
+            )
+            assert isinstance(res, MultinomialIRLSResult)
+            assert res.weights.requires_grad is False
+            assert res.converged is True
+            assert res.grad_norm <= 1e-7
+            assert res.train_accuracy > 0.80
+            assert len(res.objective_history) >= 2
+            # Strictly monotonically non-increasing objective at EVERY step!
+            for t in range(len(res.objective_history) - 1):
+                assert res.objective_history[t + 1] <= res.objective_history[t] + 1e-12
+
+            # Verify global optimum: random perturbation strictly increases convex objective!
+            probs = res.predict_proba(x).numpy()
+            np.testing.assert_allclose(probs.sum(axis=1), np.ones(n), rtol=1e-12)
+            w_opt = res.weights.numpy()
+            b_opt = res.bias.numpy() if res.bias is not None else np.zeros(k_cls)
+            pert = 0.05 * rng.normal(size=w_opt.shape)
+            pert -= pert.mean(axis=1, keepdims=True)
+            w_bad = w_opt + pert
+            z_bad = x @ w_bad + (b_opt[None, :] if fit_intercept else 0.0)
+            z_bad -= z_bad.max(axis=1, keepdims=True)
+            lp_bad = z_bad - np.log(np.exp(z_bad).sum(axis=1, keepdims=True))
+            obj_bad = float(-np.sum(lp_bad[np.arange(n), y]) + 0.5 * 0.5 * np.sum(w_bad**2))
+            assert obj_bad > res.final_objective
+            assert canonical_dumps(res.to_json())
+
+    # Strict validation errors
+    with pytest.raises(FeedbackError):
+        multinomial_irls_fit(x, np.ones(n, dtype=np.int64))  # single class
+    with pytest.raises(FeedbackError):
+        multinomial_irls_fit(x, np.arange(n) % 2, lam=-1.0)
+    with pytest.raises(FeedbackError):
+        multinomial_irls_fit(x, np.arange(n) % 2, max_iter=0)
+    with pytest.raises(FeedbackError):
+        multinomial_irls_fit(x, np.arange(n) % 2, tol=0.0)
+
+
+def test_null_space_fit_norm_amplification_and_inconsistent_keys() -> None:
+    # K_preserve spans e0 ([1, 0, 0]^T) -> null space is span(e1, e2)
+    k_pres = np.array([[1.0], [0.0], [0.0]], dtype=np.float64)
+
+    # Key 0: purely in null space [0, 1, 0] -> ratio == 1.0
+    # Key 1: angle theta = 0.1 rad from e0 -> [cos(0.1), sin(0.1), 0], ratio == 1 / sin^2(0.1)
+    theta = 0.1
+    k_edit = np.array(
+        [
+            [0.0, math.cos(theta)],
+            [1.0, math.sin(theta)],
+            [0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    r_target = np.array([[1.0, 2.0], [-1.0, 0.5]], dtype=np.float64)
+    res = null_space_fit(k_edit, r_target, k_pres, lam=1.0, eps=1e-10)
+    expected_ratio_1 = 1.0 / (math.sin(theta) ** 2)
+    assert res.norm_amplification_ratio == pytest.approx(expected_ratio_1, rel=1e-10)
+    assert res.norm_amplification_ratio_mean == pytest.approx(
+        0.5 * (1.0 + expected_ratio_1), rel=1e-10
+    )
+    assert res.inconsistent_key_indices == ()
+    assert canonical_dumps(res.to_json())
+
+    # Inconsistent key detection:
+    # Key 0: in range(K_preserve) (k_perp=0) AND r_0 != 0 -> INCONSISTENT (index 0)
+    # Key 1: in null space -> consistent
+    # Key 2: in range(K_preserve) (k_perp=0) AND r_2 == 0 -> consistent (0 == 0)
+    k_edit_inc = np.array(
+        [
+            [2.0, 0.0, 3.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    r_target_inc = np.array(
+        [
+            [1.0, 2.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    res_inc = null_space_fit(k_edit_inc, r_target_inc, k_pres, lam=1.0, eps=1e-10)
+    assert res_inc.inconsistent_key_indices == (0,)
+    assert math.isinf(res_inc.norm_amplification_ratio)
+    assert math.isinf(res_inc.norm_amplification_ratio_mean)
+    assert canonical_dumps(res_inc.to_json())

@@ -18,8 +18,10 @@ from arah.edit.algebra import (
     CompositionResult,
     ConflictDiagnosis,
     EditOp,
+    LowRankUpdateOp,
     ProjectOutOp,
     PruneMaskOp,
+    Rank1CrossInterference,
     Rank1UpdateOp,
     ScaleOp,
     WriteKeyOp,
@@ -379,7 +381,7 @@ class TestStrictValidation:
     @pytest.mark.parametrize("bad_json", [[1, 2], None, "not-a-dict", 42])
     @pytest.mark.parametrize(
         "op_cls",
-        [AddOp, ScaleOp, Rank1UpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp],
+        [AddOp, ScaleOp, Rank1UpdateOp, LowRankUpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp],
     )
     def test_from_json_rejects_non_mapping(self, op_cls: type[Any], bad_json: object) -> None:
         with pytest.raises(TransactionError, match="mapping"):
@@ -666,3 +668,154 @@ class TestBehavioralPatchComposition:
         assert res_conflict.diagnosis.downstream_behavioral_interference is False
         assert res_conflict.diagnosis.overlapping_parameters == ("fc1.weight", "fc2.weight")
         assert _bit_equal(model.fc1.weight, snap)
+
+
+class TestV11AlgebraUpgrades:
+    def test_low_rank_update_op_threshold_math_json_and_bit_exact_recipe(self) -> None:
+        # 4x4 matrix: compression threshold is mn/(m+n) = 16/8 = 2.0
+        # r=1 -> param_ratio = 0.5 < 1 (ACCEPTED)
+        b_r1 = [[1.0], [-2.0], [0.5], [3.0]]
+        a_r1 = [[0.25, -0.5, 1.0, 2.0]]
+        op_r1 = LowRankUpdateOp("w", factor_b=b_r1, factor_a=a_r1, alpha=1.5)
+        assert op_r1.rank == 1
+        assert op_r1.target_shape == (4, 4)
+        assert op_r1.param_ratio == pytest.approx(0.5)
+
+        w = torch.eye(4, dtype=torch.float64)
+        out = apply_edit_op(w, op_r1)
+        expected = w + 1.5 * (
+            torch.tensor(b_r1, dtype=torch.float64) @ torch.tensor(a_r1, dtype=torch.float64)
+        )
+        assert torch.allclose(out, expected, atol=1e-14, rtol=0.0)
+        inv = op_r1.inverse()
+        assert torch.allclose(apply_edit_op(out, inv), w, atol=1e-14, rtol=0.0)
+
+        # r=2 on 4x4 -> r*(m+n) = 16 == m*n -> REJECTED by default!
+        b_r2 = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [-1.0, 0.5]]
+        a_r2 = [[1.0, 0.0, -1.0, 2.0], [0.5, 1.0, 0.0, -0.5]]
+        with pytest.raises(TransactionError, match="compression threshold"):
+            LowRankUpdateOp("w", factor_b=b_r2, factor_a=a_r2)
+
+        # Explicitly allowing overparameterized rank succeeds & round-trips JSON cleanly
+        op_over = LowRankUpdateOp(
+            "w", factor_b=b_r2, factor_a=a_r2, alpha=0.5, allow_overparameterized=True
+        )
+        assert op_over.param_ratio == pytest.approx(1.0)
+        assert edit_op_from_json(op_over.to_json()) == op_over
+
+        # 6x8 matrix: mn/(m+n) = 48/14 = 3.428 -> r=3 accepted, r=4 rejected
+        rng = np.random.default_rng(7)
+        op_r3 = LowRankUpdateOp(
+            "w", factor_b=rng.normal(size=(6, 3)), factor_a=rng.normal(size=(3, 8))
+        )
+        assert op_r3.rank == 3
+        assert op_r3.param_ratio < 1.0
+        with pytest.raises(TransactionError, match="compression threshold"):
+            LowRankUpdateOp("w", factor_b=rng.normal(size=(6, 4)), factor_a=rng.normal(size=(4, 8)))
+
+        # Canonical JSON round-trip & digest stability
+        reg = Region.parse((slice(0, 4), slice(0, 4)), (6, 6))
+        op_reg = LowRankUpdateOp("w", factor_b=b_r1, factor_a=a_r1, alpha=-0.0, region=reg)
+        rebuilt = edit_op_from_json(op_reg.to_json())
+        assert rebuilt == op_reg
+        assert rebuilt.content_digest == op_reg.content_digest
+        assert canonical_dumps(rebuilt.to_json()) == canonical_dumps(op_reg.to_json())
+
+        # compile_edit_recipe bit-exact materialization across all float dtypes
+        base_vals = [
+            [-1.0, 2.0, 0.0, -0.5],
+            [0.5, -1.5, 3.0, 1.0],
+            [2.0, 0.0, -4.0, 0.25],
+            [-0.25, 1.0, -1.0, 2.5],
+        ]
+        base = Literal(base_vals)
+        for dtype in (torch.float64, torch.float32, torch.float16, torch.bfloat16):
+            spec = TensorSpec(shape=(4, 4), dtype=dtype)
+            w_t = torch.tensor(base_vals, dtype=dtype)
+            mat = compile_edit_recipe(base, spec, [op_r1], why="lr-test", author="t").materialize()
+            applied = apply_edit_op(w_t, op_r1)
+            assert _bit_equal(mat, applied), f"bit mismatch for LowRankUpdateOp in {dtype}"
+
+        # Inner rank mismatch & shape mismatch rejected
+        with pytest.raises(TransactionError, match="inner rank mismatch"):
+            LowRankUpdateOp("w", factor_b=[[1.0, 2.0]], factor_a=[[1.0, 2.0, 3.0]])
+        with pytest.raises(TransactionError, match="does not match"):
+            apply_edit_op(torch.zeros((3, 4), dtype=torch.float64), op_r1)
+
+    def test_project_out_op_shape_error_explains_d_out_vs_d_in_axes(self) -> None:
+        w = torch.zeros((3, 5), dtype=torch.float64)  # d_out=3, d_in=5
+        # Passing (d_in=5, k=1) basis with axis=0 explains expected (d_out, k)=(3, k) vs axis=1
+        op_wrong_ax0 = ProjectOutOp("w", basis=[[1.0], [0.0], [0.0], [0.0], [0.0]], axis=0)
+        with pytest.raises(TransactionError) as exc0:
+            apply_edit_op(w, op_wrong_ax0)
+        msg0 = str(exc0.value)
+        assert "(d_out, k)=(3, k)" in msg0
+        assert "axis=1" in msg0
+        assert "(d_in, k)=(5, k)" in msg0
+
+        # Passing (d_out=3, k=1) basis with axis=1 explains expected (d_in, k)=(5, k) vs axis=0
+        op_wrong_ax1 = ProjectOutOp("w", basis=[[1.0], [0.0], [0.0]], axis=1)
+        with pytest.raises(TransactionError) as exc1:
+            apply_edit_op(w, op_wrong_ax1)
+        msg1 = str(exc1.value)
+        assert "(d_in, k)=(5, k)" in msg1
+        assert "axis=0" in msg1
+        assert "(d_out, k)=(3, k)" in msg1
+
+    def test_compose_patches_sequential_rank1_cross_interference_diagnostic(self) -> None:
+        w1 = torch.eye(3, dtype=torch.float64)
+        w2 = torch.eye(3, dtype=torch.float64)
+        model = _TwoLayerNet(w1, w2)
+
+        k1 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+        k2_orth = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64)
+
+        # 1. Orthogonal rank-1 patches -> exact zero cross-interference
+        p_orth_1 = BehavioralPatch(
+            patch_id="r1_k1",
+            ops=(Rank1UpdateOp("fc1.weight", u=[2.0, 0.0, 0.0], v=[1.0, 0.0, 0.0], alpha=1.0),),
+            target_contract_fn=lambda m: bool(abs(float(m(k1)[0, 0]) - 3.0) < 1e-9),
+            preserve_contract_fn=lambda m: True,
+        )
+        p_orth_2 = BehavioralPatch(
+            patch_id="r1_k2_orth",
+            ops=(Rank1UpdateOp("fc1.weight", u=[0.0, 1.0, 0.0], v=[0.0, 1.0, 0.0], alpha=2.0),),
+            target_contract_fn=lambda m: bool(abs(float(m(k2_orth)[0, 1]) - 3.0) < 1e-9),
+            preserve_contract_fn=lambda m: True,
+        )
+        res_orth = compose_patches(model, [p_orth_1, p_orth_2])
+        assert res_orth.status == "composed_clean"
+        assert len(res_orth.rank1_interferences) == 1
+        intf0 = res_orth.rank1_interferences[0]
+        assert isinstance(intf0, Rank1CrossInterference)
+        assert intf0.cross_inner_product == 0.0
+        assert intf0.scaled_interference == 0.0
+        assert intf0.output_drift_norm == 0.0
+        assert canonical_dumps(res_orth.to_json())
+
+        # 2. Non-orthogonal sequential rank-1 edits: alpha_2 * <u_2, k_1> = 0.5 * (0.8 * 1.0) = 0.4
+        p_write_k1 = BehavioralPatch(
+            patch_id="write_k1",
+            ops=(WriteKeyOp("fc1.weight", key=[1.0, 0.0, 0.0], value=[4.0, 0.0, 0.0], lam=0.0),),
+            target_contract_fn=lambda m: bool(abs(float(m(k1)[0, 0]) - 4.0) < 1e-6),
+            preserve_contract_fn=lambda m: True,
+        )
+        p_interfering = BehavioralPatch(
+            patch_id="rank1_cross",
+            ops=(Rank1UpdateOp("fc1.weight", u=[3.0, 4.0, 0.0], v=[0.8, 0.6, 0.0], alpha=0.5),),
+            target_contract_fn=lambda m: bool(abs(float(m(k2_orth)[0, 0]) - 0.9) < 1e-6),
+            preserve_contract_fn=lambda m: True,
+        )
+        res_conf = compose_patches(model, [p_write_k1, p_interfering], try_reordering=False)
+        assert res_conf.status == "conflict_requires_router_or_joint_solve"
+        assert res_conf.diagnosis is not None
+        assert len(res_conf.diagnosis.rank1_interferences) == 1
+        diag_intf = res_conf.diagnosis.rank1_interferences[0]
+        assert diag_intf.earlier_patch_id == "write_k1"
+        assert diag_intf.later_patch_id == "rank1_cross"
+        assert diag_intf.cross_inner_product == pytest.approx(0.8)
+        assert diag_intf.scaled_interference == pytest.approx(0.4)
+        assert diag_intf.cosine_similarity == pytest.approx(0.8)
+        # ||DeltaW_2 k_1||_2 = |0.4| * ||[3, 4, 0]||_2 = 0.4 * 5 = 2.0
+        assert diag_intf.output_drift_norm == pytest.approx(2.0)
+        assert canonical_dumps(res_conf.to_json())

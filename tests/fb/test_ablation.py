@@ -455,6 +455,16 @@ def test_ablation_strict_validation_errors() -> None:
         ulp_stability_spectrum(model, lambda m: m(x), n_probes=True)  # type: ignore[arg-type]
     with pytest.raises(FeedbackError):
         ulp_stability_spectrum(model, lambda m: torch.tensor([float("nan"), 1.0]), n_probes=2)
+    # 0-argument callable rejected with clear hint for Callable[[nn.Module], Any]
+    with pytest.raises(FeedbackError) as exc_zero_arg:
+        ulp_stability_spectrum(model, lambda: model(x))  # type: ignore[arg-type,misc]
+    assert exc_zero_arg.value.code == "fb.invalid"
+    assert exc_zero_arg.value.hint is not None
+    assert "lambda m: m(x)" in exc_zero_arg.value.hint
+    # 2-required-argument callable also rejected cleanly
+    with pytest.raises(FeedbackError) as exc_two_arg:
+        ulp_stability_spectrum(model, lambda m, inp: m(inp))  # type: ignore[arg-type,misc]
+    assert exc_two_arg.value.code == "fb.invalid"
 
 
 def test_fb_lazy_exports_and_off_posix_safety() -> None:

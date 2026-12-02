@@ -1,6 +1,7 @@
-"""Closed-form gradient-free weight solvers: Woodbury/SVD ridge regression with exact PRESS/LOO
-regularization selection, AlphaEdit null-space-projected updates, and exact dyadic-rational
-Bareiss fitting in Q.
+"""Closed-form gradient-free weight solvers: Woodbury/SVD/Gram & streaming ridge regression with
+exact PRESS/LOO regularization selection, Friedman (1989) Regularized LDA, Böhning (1992)
+single-Cholesky multinomial MM-IRLS, AlphaEdit null-space-projected updates, and exact
+dyadic-rational Bareiss fitting in Q.
 
 All solvers run strictly under ``torch.no_grad()`` (zero autograd / backpropagation), return
 frozen dataclasses with canonical JSON ``to_json()``, and are off-POSIX safe (zero imports of
@@ -11,7 +12,7 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Literal
@@ -29,11 +30,17 @@ from arah.tensor_id import dtype_name
 
 __all__ = [
     "ExactRationalFitResult",
+    "MultinomialIRLSResult",
     "NullSpaceFitResult",
+    "RLDAFitResult",
     "RidgeFitResult",
     "exact_rational_ridge_fit",
+    "multinomial_irls_fit",
     "null_space_fit",
     "ridge_fit",
+    "rlda_fit",
+    "rlda_from_sufficient_stats",
+    "stream_ridge_fit",
 ]
 
 _SUPPORTED_TARGET_DTYPES: frozenset[torch.dtype] = frozenset(
@@ -337,6 +344,7 @@ class RidgeFitResult:
     solver_branch: Literal["primal", "dual_woodbury"]
     candidate_lambdas: tuple[float, ...]
     candidate_loo_mses: tuple[float | None, ...]
+    gcv_mse: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -344,6 +352,7 @@ class RidgeFitResult:
             "candidate_lambdas": list(self.candidate_lambdas),
             "candidate_loo_mses": list(self.candidate_loo_mses),
             "effective_dof": self.effective_dof,
+            "gcv_mse": self.gcv_mse,
             "hat_diag_max": self.hat_diag_max,
             "intercept": None if self.intercept is None else self.intercept.tolist(),
             "loo_mse": self.loo_mse,
@@ -591,6 +600,1068 @@ def _report_orig_lambda(lam_scaled: float, x_scale: float) -> float:
     return _canonical_zero(math.exp(log_orig))
 
 
+def _safe_ratio(a: float, b: float) -> float:
+    """Compute ``a / b`` safely for ``0 <= a <= b`` without underflow RuntimeWarnings."""
+    if a == 0.0 or b == 0.0:
+        return 0.0
+    log_r = math.log(a) - math.log(b)
+    if log_r < -745.0:
+        return 0.0
+    return math.exp(log_r)
+
+
+def _safe_div_scale(arr: NDArray[np.float64], scale: float) -> NDArray[np.float64]:
+    """Divide ``arr`` by positive ``scale >= max(|arr|)`` with zero NumPy warnings."""
+    if scale == 0.0:
+        return np.zeros_like(arr)
+    with np.errstate(under="ignore"):
+        return arr / scale
+
+
+def _compute_gcv_mse(train_mse: float, eff_dof: float, n: int) -> float | None:
+    """Compute Generalized Cross-Validation score ``train_mse / (1 - eff_dof / n)^2``."""
+    if not math.isfinite(train_mse):
+        return None
+    denom = 1.0 - (eff_dof / float(n))
+    if denom <= 1e-12:
+        return None
+    if train_mse == 0.0:
+        return 0.0
+    log_gcv = math.log(train_mse) - 2.0 * math.log(denom)
+    if log_gcv > _LOG_MAX_F64:
+        return None
+    if log_gcv < -745.0:
+        return 0.0
+    return _canonical_zero(math.exp(log_gcv))
+
+
+def _gram_inv_eig_factors(
+    eigvals: NDArray[np.float64],
+    eig_max: float,
+    x_scale: float,
+    n: int,
+    d: int,
+    *,
+    lam_orig: float | None,
+    lam_scaled: float | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute Tikhonov filters ``filt_j = eig_j / (eig_j + lam_s)`` and inverse scaled
+    eigenvalues ``inv_j = 1 / (eig_j + lam_s)`` stably in scaled/log space."""
+    r = eigvals.size
+    if r == 0 or x_scale == 0.0 or eig_max == 0.0:
+        z = np.zeros(r, dtype=np.float64)
+        return z, z.copy()
+
+    tol_eig = max(n, d) * _F64_EPS * eig_max
+    filt = np.zeros(r, dtype=np.float64)
+    inv_eig = np.zeros(r, dtype=np.float64)
+
+    if lam_scaled is not None:
+        if lam_scaled == 0.0:
+            active = eigvals > tol_eig
+            filt[active] = 1.0
+            inv_eig[active] = 1.0 / eigvals[active]
+            return filt, inv_eig
+        active = eigvals > 0.0
+        denom = eigvals[active] + lam_scaled
+        filt[active] = eigvals[active] / denom
+        inv_eig[active] = 1.0 / denom
+        return filt, inv_eig
+
+    assert lam_orig is not None
+    if lam_orig == 0.0:
+        active = eigvals > tol_eig
+        filt[active] = 1.0
+        inv_eig[active] = 1.0 / eigvals[active]
+        return filt, inv_eig
+
+    log_lam_s = math.log(lam_orig) - 2.0 * math.log(x_scale)
+    for j in range(r):
+        ej = float(eigvals[j])
+        if ej <= 0.0:
+            continue
+        log_e = math.log(ej)
+        diff = log_lam_s - log_e
+        if diff > 709.0:
+            filt[j] = 0.0
+        elif diff < -709.0:
+            filt[j] = 1.0
+        else:
+            filt[j] = 1.0 / (1.0 + math.exp(diff))
+        log_den = float(np.logaddexp(log_e, log_lam_s))
+        neg_log_den = -log_den
+        if neg_log_den > _LOG_MAX_F64:
+            inv_eig[j] = math.inf
+        elif neg_log_den < -745.0:
+            inv_eig[j] = 0.0
+        else:
+            inv_eig[j] = math.exp(neg_log_den)
+    return filt, inv_eig
+
+
+def _gram_weight_factors(
+    eigvals: NDArray[np.float64],
+    eig_max: float,
+    x_scale: float,
+    y_scale: float,
+    n: int,
+    d: int,
+    *,
+    lam_orig: float | None,
+    lam_scaled: float | None,
+) -> NDArray[np.float64]:
+    """Compute ``(y_scale / x_scale) / (eig_j + lam_s)`` stably in log space for Gram solvers."""
+    r = eigvals.size
+    if r == 0 or x_scale == 0.0 or eig_max == 0.0 or y_scale == 0.0:
+        return np.zeros(r, dtype=np.float64)
+
+    tol_eig = max(n, d) * _F64_EPS * eig_max
+    log_yx = math.log(y_scale) - math.log(x_scale)
+    factors = np.zeros(r, dtype=np.float64)
+
+    if lam_scaled is not None:
+        if lam_scaled == 0.0:
+            for j in range(r):
+                ej = float(eigvals[j])
+                if ej <= tol_eig:
+                    continue
+                log_f = log_yx - math.log(ej)
+                if log_f > _LOG_MAX_F64:
+                    factors[j] = math.inf
+                elif log_f < -745.0:
+                    factors[j] = 0.0
+                else:
+                    factors[j] = math.exp(log_f)
+            return factors
+        for j in range(r):
+            ej = float(eigvals[j])
+            if ej <= 0.0:
+                continue
+            log_f = log_yx - math.log(ej + lam_scaled)
+            if log_f > _LOG_MAX_F64:
+                factors[j] = math.inf
+            elif log_f < -745.0:
+                factors[j] = 0.0
+            else:
+                factors[j] = math.exp(log_f)
+        return factors
+
+    assert lam_orig is not None
+    if lam_orig == 0.0:
+        for j in range(r):
+            ej = float(eigvals[j])
+            if ej <= tol_eig:
+                continue
+            log_f = log_yx - math.log(ej)
+            if log_f > _LOG_MAX_F64:
+                factors[j] = math.inf
+            elif log_f < -745.0:
+                factors[j] = 0.0
+            else:
+                factors[j] = math.exp(log_f)
+        return factors
+
+    log_lam_s = math.log(lam_orig) - 2.0 * math.log(x_scale)
+    for j in range(r):
+        ej = float(eigvals[j])
+        if ej <= 0.0:
+            continue
+        log_den = float(np.logaddexp(math.log(ej), log_lam_s))
+        log_f = log_yx - log_den
+        if log_f > _LOG_MAX_F64:
+            factors[j] = math.inf
+        elif log_f < -745.0:
+            factors[j] = 0.0
+        else:
+            factors[j] = math.exp(log_f)
+    return factors
+
+
+def _inspect_in_memory_dims(
+    X: Any,
+    Y: Any,
+) -> tuple[int, int, int, bool, bool]:
+    """Inspect ``(n, d, k, y_was_1d, supports_chunking)`` without forcing a full float64 copy
+    for large ``torch.Tensor`` or ``np.ndarray`` inputs."""
+    if isinstance(X, torch.Tensor):
+        if X.dtype == torch.bool or X.is_complex():
+            raise FeedbackError(
+                f"X must be real numeric (not bool/complex), got {X.dtype}",
+                code="fb.invalid",
+            )
+        if X.ndim != 2 or X.shape[0] < 1 or X.shape[1] < 1:
+            raise FeedbackError(
+                f"X must be a 2-D matrix with >= 1 row and >= 1 col(s), got shape {tuple(X.shape)}",
+                code="fb.invalid",
+            )
+        n, d = int(X.shape[0]), int(X.shape[1])
+        x_chunkable = True
+    elif isinstance(X, np.ndarray):
+        if X.dtype == np.bool_ or X.dtype.kind not in {"i", "u", "f"}:
+            raise FeedbackError(
+                f"X must contain finite real numeric values, got dtype {X.dtype}",
+                code="fb.invalid",
+            )
+        if X.ndim != 2 or X.shape[0] < 1 or X.shape[1] < 1:
+            raise FeedbackError(
+                f"X must be a 2-D matrix with >= 1 row and >= 1 col(s), got shape {X.shape}",
+                code="fb.invalid",
+            )
+        n, d = int(X.shape[0]), int(X.shape[1])
+        x_chunkable = True
+    else:
+        return -1, -1, -1, False, False
+
+    if isinstance(Y, torch.Tensor):
+        if Y.dtype == torch.bool or Y.is_complex():
+            raise FeedbackError(
+                f"Y must be real numeric (not bool/complex), got {Y.dtype}",
+                code="fb.invalid",
+            )
+        if Y.ndim == 1:
+            if int(Y.shape[0]) != n:
+                raise FeedbackError(
+                    f"Y length ({int(Y.shape[0])}) must match X rows ({n})",
+                    code="fb.invalid",
+                )
+            return n, d, 1, True, x_chunkable
+        if Y.ndim == 2:
+            if int(Y.shape[0]) != n or int(Y.shape[1]) < 1:
+                raise FeedbackError(
+                    f"Y shape {tuple(Y.shape)} must have {n} rows and >= 1 column",
+                    code="fb.invalid",
+                )
+            return n, d, int(Y.shape[1]), False, x_chunkable
+        raise FeedbackError(f"Y must be 1-D or 2-D, got shape {tuple(Y.shape)}", code="fb.invalid")
+
+    if isinstance(Y, np.ndarray):
+        if Y.dtype == np.bool_ or Y.dtype.kind not in {"i", "u", "f"}:
+            raise FeedbackError(
+                f"Y must contain finite real numeric values, got dtype {Y.dtype}",
+                code="fb.invalid",
+            )
+        if Y.ndim == 1:
+            if int(Y.shape[0]) != n:
+                raise FeedbackError(
+                    f"Y length ({int(Y.shape[0])}) must match X rows ({n})",
+                    code="fb.invalid",
+                )
+            return n, d, 1, True, x_chunkable
+        if Y.ndim == 2:
+            if int(Y.shape[0]) != n or int(Y.shape[1]) < 1:
+                raise FeedbackError(
+                    f"Y shape {Y.shape} must have {n} rows and >= 1 column",
+                    code="fb.invalid",
+                )
+            return n, d, int(Y.shape[1]), False, x_chunkable
+        raise FeedbackError(f"Y must be 1-D or 2-D, got shape {Y.shape}", code="fb.invalid")
+
+    return -1, -1, -1, False, False
+
+
+def _solve_ridge_primal_gram(
+    batch_iter_factory: Callable[[], Iterable[tuple[Any, Any]]],
+    *,
+    lambdas: float | Sequence[float] | None,
+    auto_loo: bool,
+    fit_intercept: bool,
+    gcv_one_pass: bool = False,
+    target_dtype: torch.dtype = torch.float64,
+) -> RidgeFitResult:
+    """Chunked / out-of-core primal Gram ridge solver.
+
+    Accumulates exact centered or uncentered sufficient statistics ``G = X^T X`` (``d x d``)
+    and ``B = X^T Y`` (``d x k``) in mini-batch chunks using Chan's parallel covariance update
+    with dynamic scale normalization so peak RAM stays ``O(d^2 + chunk_size * d)``.
+
+    * When ``gcv_one_pass=True`` (``stream_ridge_fit(..., auto_loo=False)``), runs strictly
+      ONE pass over ``batch_iter_factory()`` and selects/evaluates via exact 1-pass GCV.
+    * Otherwise, runs a second chunked pass to compute exact streaming PRESS / LOO
+      (``h_ii = sum_j (x_i @ v_j)^2 / (eig_j + lam)``) without storing the ``N x N`` hat matrix.
+    """
+    n_total = 0
+    d_dim: int | None = None
+    k_dim: int | None = None
+    y_was_1d_flag: bool | None = None
+    x_scale = 0.0
+    y_scale = 0.0
+    x_mean_s: NDArray[np.float64] | None = None
+    y_mean_s: NDArray[np.float64] | None = None
+    g_s: NDArray[np.float64] | None = None
+    b_s: NDArray[np.float64] | None = None
+    yy_s: NDArray[np.float64] | None = None
+
+    with torch.no_grad():
+        # --- Pass 1: accumulate exact Gram sufficient statistics in chunks ---
+        for batch_idx, pair in enumerate(batch_iter_factory()):
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise FeedbackError(
+                    f"batch {batch_idx} must be a 2-tuple (X_batch, Y_batch)",
+                    code="fb.invalid",
+                )
+            xb_raw, yb_raw = pair
+            xb = _as_2d_matrix(xb_raw, f"X_batch[{batch_idx}]")
+            m, d_cur = int(xb.shape[0]), int(xb.shape[1])
+            yb, y1d_cur = _as_targets(yb_raw, f"Y_batch[{batch_idx}]", m)
+            k_cur = int(yb.shape[1])
+
+            if d_dim is None:
+                d_dim = d_cur
+                k_dim = k_cur
+                y_was_1d_flag = y1d_cur
+                x_mean_s = np.zeros(d_dim, dtype=np.float64)
+                y_mean_s = np.zeros(k_dim, dtype=np.float64)
+                g_s = np.zeros((d_dim, d_dim), dtype=np.float64)
+                b_s = np.zeros((d_dim, k_dim), dtype=np.float64)
+                yy_s = np.zeros(k_dim, dtype=np.float64)
+            else:
+                if d_cur != d_dim:
+                    raise FeedbackError(
+                        f"batch {batch_idx} feature dim ({d_cur}) does not match initial ({d_dim})",
+                        code="fb.invalid",
+                    )
+                if k_cur != k_dim or y1d_cur != y_was_1d_flag:
+                    raise FeedbackError(
+                        f"batch {batch_idx} target shape inconsistent with initial batches",
+                        code="fb.invalid",
+                    )
+
+            assert x_mean_s is not None
+            assert y_mean_s is not None
+            assert g_s is not None
+            assert b_s is not None
+            assert yy_s is not None
+
+            cx = float(np.max(np.abs(xb)))
+            cy = float(np.max(np.abs(yb)))
+            if cx > x_scale:
+                rx = _safe_ratio(x_scale, cx)
+                rx2 = 0.0 if rx == 0.0 else (0.0 if 2.0 * math.log(rx) < -745.0 else rx * rx)
+                x_mean_s = x_mean_s * rx
+                g_s = g_s * rx2
+                b_s = b_s * rx
+                x_scale = cx
+            if cy > y_scale:
+                ry = _safe_ratio(y_scale, cy)
+                ry2 = 0.0 if ry == 0.0 else (0.0 if 2.0 * math.log(ry) < -745.0 else ry * ry)
+                y_mean_s = y_mean_s * ry
+                b_s = b_s * ry
+                yy_s = yy_s * ry2
+                y_scale = cy
+
+            xs_b = _safe_div_scale(xb, x_scale)
+            ys_b = _safe_div_scale(yb, y_scale)
+
+            if not fit_intercept:
+                g_s += xs_b.T @ xs_b
+                b_s += xs_b.T @ ys_b
+                yy_s += np.sum(ys_b * ys_b, axis=0)
+                n_total += m
+            else:
+                mx_b = np.mean(xs_b, axis=0)
+                my_b = np.mean(ys_b, axis=0)
+                xc_b = xs_b - mx_b[None, :]
+                yc_b = ys_b - my_b[None, :]
+                g_b = xc_b.T @ xc_b
+                b_b = xc_b.T @ yc_b
+                yy_b = np.sum(yc_b * yc_b, axis=0)
+                if n_total == 0:
+                    x_mean_s = mx_b
+                    y_mean_s = my_b
+                    g_s = g_b
+                    b_s = b_b
+                    yy_s = yy_b
+                    n_total = m
+                else:
+                    n_new = n_total + m
+                    dx = mx_b - x_mean_s
+                    dy = my_b - y_mean_s
+                    w_chan = (float(n_total) * float(m)) / float(n_new)
+                    x_mean_s = x_mean_s + (float(m) / float(n_new)) * dx
+                    y_mean_s = y_mean_s + (float(m) / float(n_new)) * dy
+                    g_s += g_b + w_chan * np.outer(dx, dx)
+                    b_s += b_b + w_chan * np.outer(dx, dy)
+                    yy_s += yy_b + w_chan * (dy * dy)
+                    n_total = n_new
+
+        if n_total == 0 or d_dim is None or k_dim is None or y_was_1d_flag is None:
+            raise FeedbackError("batch_iter_factory yielded zero batches", code="fb.invalid")
+        assert x_mean_s is not None
+        assert y_mean_s is not None
+        assert g_s is not None
+        assert b_s is not None
+        assert yy_s is not None
+
+        n, d, k = n_total, d_dim, k_dim
+        y_was_1d = y_was_1d_flag
+
+        # Symmetrize G_s and eigendecompose in descending order
+        g_sym = 0.5 * (g_s + g_s.T)
+        if x_scale == 0.0 or float(np.max(np.abs(g_sym))) == 0.0:
+            eigvals = np.zeros(d, dtype=np.float64)
+            v_mat = np.eye(d, dtype=np.float64)
+        else:
+            raw_eigs, raw_v = np.linalg.eigh(g_sym)
+            eigvals = np.maximum(raw_eigs[::-1], 0.0).copy()
+            v_mat = np.ascontiguousarray(raw_v[:, ::-1], dtype=np.float64)
+
+        eig_max = float(eigvals[0]) if eigvals.size > 0 else 0.0
+        tol_eig = max(n, d) * _F64_EPS * eig_max if eig_max > 0.0 else 0.0
+        if eig_max > 0.0:
+            eigvals[eigvals <= tol_eig] = 0.0
+        eig_max = float(eigvals[0]) if eigvals.size > 0 else 0.0
+        vtb_scaled = v_mat.T @ b_s  # shape (d, k)
+
+        # Build candidate lambda grid
+        use_scaled_grid = False
+        eval_lams_scaled: list[float] | None = None
+        if lambdas is None:
+            if x_scale == 0.0 or eig_max == 0.0:
+                eval_lams = [1.0]
+            else:
+                use_scaled_grid = True
+                if auto_loo or gcv_one_pass:
+                    eval_lams_scaled = [
+                        _canonical_zero(float(v))
+                        for v in np.geomspace(1e-6 * eig_max, 1e2 * eig_max, num=25).tolist()
+                    ]
+                else:
+                    eval_lams_scaled = [_canonical_zero(1e-4 * eig_max)]
+                eval_lams = [_report_orig_lambda(ls, x_scale) for ls in eval_lams_scaled]
+        else:
+            cand_lams = _check_lambda_grid(lambdas)
+            eval_lams = cand_lams if (auto_loo or gcv_one_pass) else [cand_lams[0]]
+
+        m_cands = len(eval_lams)
+        filts = np.zeros((m_cands, d), dtype=np.float64)
+        inv_eigs = np.zeros((m_cands, d), dtype=np.float64)
+        for idx, lam_rep in enumerate(eval_lams):
+            lam_sc = (
+                eval_lams_scaled[idx]
+                if (use_scaled_grid and eval_lams_scaled is not None)
+                else None
+            )
+            lam_or = None if use_scaled_grid else lam_rep
+            f_vec, inv_vec = _gram_inv_eig_factors(
+                eigvals,
+                eig_max,
+                x_scale,
+                n,
+                d,
+                lam_orig=lam_or,
+                lam_scaled=lam_sc,
+            )
+            filts[idx] = f_vec
+            inv_eigs[idx] = inv_vec
+
+        # --- Branch A: Strictly 1-pass GCV selection (no second data pass) ---
+        if gcv_one_pass:
+            yy_total_s = float(math.fsum(yy_s.tolist()))
+            vtb_row_sq = np.sum(vtb_scaled * vtb_scaled, axis=1)  # shape (d,)
+            best_idx = 0
+            best_gcv_scaled = math.inf
+            best_train_mse = 0.0
+            best_gcv_mse: float | None = None
+            best_eff_dof = 0.0
+            best_filt = filts[0]
+            any_valid_gcv = False
+
+            for idx in range(m_cands):
+                f_vec = filts[idx]
+                inv_vec = inv_eigs[idx]
+                eff_d = _canonical_zero(
+                    min(float(n), math.fsum(f_vec.tolist()) + (1.0 if fit_intercept else 0.0))
+                )
+                if y_scale == 0.0:
+                    tr_mse_s = 0.0
+                    tr_mse = 0.0
+                else:
+                    # ||Y_s - X_s W_s||_F^2 = ||Y_s||_F^2 - sum_j inv_j (2 - filt_j) ||(V^T B)_j||^2
+                    valid_inv = np.isfinite(inv_vec)
+                    explained_s = float(
+                        math.fsum(
+                            (inv_vec[valid_inv] * (2.0 - f_vec[valid_inv]) * vtb_row_sq[valid_inv])
+                            .ravel()
+                            .tolist()
+                        )
+                    )
+                    tr_rss_s = max(0.0, yy_total_s - explained_s)
+                    tr_mse_s = tr_rss_s / float(n * k)
+                    tr_mse = _canonical_zero((y_scale * tr_mse_s) * y_scale)
+                gcv_s = _compute_gcv_mse(tr_mse_s, eff_d, n)
+                gcv_orig = (
+                    0.0
+                    if (gcv_s == 0.0 or y_scale == 0.0)
+                    else (None if gcv_s is None else _canonical_zero((y_scale * gcv_s) * y_scale))
+                )
+                if gcv_orig is not None and not math.isfinite(gcv_orig):
+                    gcv_orig = None
+                if gcv_s is not None and gcv_s < best_gcv_scaled:
+                    any_valid_gcv = True
+                    best_gcv_scaled = gcv_s
+                    best_idx = idx
+                    best_train_mse = tr_mse
+                    best_gcv_mse = gcv_orig
+                    best_eff_dof = eff_d
+                    best_filt = f_vec
+                elif not any_valid_gcv and idx == 0:
+                    best_train_mse = tr_mse
+                    best_gcv_mse = gcv_orig
+                    best_eff_dof = eff_d
+                    best_filt = f_vec
+
+            if not math.isfinite(best_train_mse):
+                raise FeedbackError("stream_ridge_fit MSE overflowed float64", code="fb.overflow")
+
+            best_lam = eval_lams[best_idx]
+            best_lam_sc = (
+                eval_lams_scaled[best_idx]
+                if (use_scaled_grid and eval_lams_scaled is not None)
+                else None
+            )
+            best_lam_or = None if use_scaled_grid else best_lam
+            loo_mse_out: float | None = None
+            cand_loos_out: list[float | None] = [None] * m_cands
+            hat_diag_max_out = _canonical_zero(min(1.0, best_eff_dof / float(n)))
+            train_mse_out = best_train_mse
+            eff_dof_out = best_eff_dof
+            gcv_mse_out = best_gcv_mse
+            filt_star = best_filt
+        else:
+            # --- Pass 2: exact streaming PRESS / LOO without storing H ---
+            # Precompute V-space coefficient matrices C_m = inv_eigs[m] * (V^T B_s) for all lambdas.
+            c_mats = np.zeros((m_cands, d, k), dtype=np.float64)
+            inv_finite_mask = np.all(np.isfinite(inv_eigs), axis=1)
+            for idx in range(m_cands):
+                if inv_finite_mask[idx] and y_scale > 0.0:
+                    c_mats[idx] = inv_eigs[idx, :, None] * vtb_scaled
+
+            # Safe inv_eigs for matmul (replace inf with 0 for invalid candidates)
+            inv_eigs_safe = np.where(np.isfinite(inv_eigs), inv_eigs, 0.0)
+            train_rss = np.zeros(m_cands, dtype=np.float64)
+            loo_rss = np.zeros(m_cands, dtype=np.float64)
+            hat_max = np.zeros(m_cands, dtype=np.float64)
+            singular_flags = ~inv_finite_mask
+            loo_overflow_flags = np.zeros(m_cands, dtype=np.bool_)
+
+            n_pass2 = 0
+            intercept_h = (1.0 / float(n)) if fit_intercept else 0.0
+
+            for batch_idx, pair in enumerate(batch_iter_factory()):
+                if not isinstance(pair, tuple) or len(pair) != 2:
+                    raise FeedbackError(
+                        f"pass 2 batch {batch_idx} must be a 2-tuple (X_batch, Y_batch)",
+                        code="fb.invalid",
+                    )
+                xb_raw, yb_raw = pair
+                xb = _as_2d_matrix(xb_raw, f"X_batch[{batch_idx}]")
+                m = int(xb.shape[0])
+                yb, _ = _as_targets(yb_raw, f"Y_batch[{batch_idx}]", m)
+                if int(xb.shape[1]) != d or int(yb.shape[1]) != k:
+                    raise FeedbackError(
+                        f"pass 2 batch {batch_idx} shape mismatch with pass 1",
+                        code="fb.invalid",
+                    )
+                n_pass2 += m
+
+                xs_b = _safe_div_scale(xb, x_scale)
+                ys_b = _safe_div_scale(yb, y_scale)
+                xc_s = (xs_b - x_mean_s[None, :]) if fit_intercept else xs_b
+                yc_s = (ys_b - y_mean_s[None, :]) if fit_intercept else ys_b
+
+                # Project chunk into eigenbasis ONCE across all M candidate lambdas
+                z_chunk = xc_s @ v_mat  # shape (m, d)
+                h_chunk = (z_chunk * z_chunk) @ inv_eigs_safe.T  # shape (m, M)
+                if fit_intercept:
+                    h_chunk = h_chunk + intercept_h
+                h_chunk = np.clip(h_chunk, 0.0, 1.0)
+
+                chunk_h_max = np.max(h_chunk, axis=0)
+                hat_max = np.maximum(hat_max, chunk_h_max)
+                singular_flags |= chunk_h_max >= 1.0 - 1e-12
+
+                if y_scale > 0.0:
+                    for idx in range(m_cands):
+                        if not inv_finite_mask[idx]:
+                            continue
+                        y_hat_s = z_chunk @ c_mats[idx]
+                        res_s = yc_s - y_hat_s
+                        train_rss[idx] += float(np.sum(res_s * res_s))
+                        if not singular_flags[idx] and not loo_overflow_flags[idx]:
+                            denom = 1.0 - h_chunk[:, idx]
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                loo_res = res_s / denom[:, None]
+                                sq_sum = float(np.sum(loo_res * loo_res))
+                            if math.isfinite(sq_sum):
+                                loo_rss[idx] += sq_sum
+                            else:
+                                loo_overflow_flags[idx] = True
+
+            if n_pass2 != n:
+                raise FeedbackError(
+                    f"pass 2 sample count ({n_pass2}) does not match pass 1 ({n})",
+                    code="fb.invalid",
+                )
+
+            cand_loos_out = []
+            best_idx_opt: int | None = None
+            best_loo_scaled = math.inf
+            best_train_mse_val = 0.0
+            best_loo_mse_val: float | None = None
+            best_hat_max_val = 0.0
+            best_loo_ovf = False
+            any_loo_overflow = False
+
+            nk = float(n * k)
+            for idx in range(m_cands):
+                if y_scale == 0.0:
+                    tr_mse = 0.0
+                    loo_s: float | None = None if singular_flags[idx] else 0.0
+                    loo_orig: float | None = None if singular_flags[idx] else 0.0
+                    ovf = False
+                else:
+                    tr_mse_s = train_rss[idx] / nk
+                    tr_mse = _canonical_zero((y_scale * tr_mse_s) * y_scale)
+                    if singular_flags[idx]:
+                        loo_s = None
+                        loo_orig = None
+                        ovf = False
+                    elif loo_overflow_flags[idx] or not math.isfinite(loo_rss[idx]):
+                        loo_s = None
+                        loo_orig = None
+                        ovf = True
+                    else:
+                        loo_s = _canonical_zero(loo_rss[idx] / nk)
+                        loo_orig = _canonical_zero((y_scale * loo_s) * y_scale)
+                        if not math.isfinite(loo_orig):
+                            loo_orig = None
+                            ovf = True
+                        else:
+                            ovf = False
+                if ovf:
+                    any_loo_overflow = True
+                cand_loos_out.append(loo_orig)
+                if auto_loo:
+                    if loo_s is not None and not ovf and loo_s < best_loo_scaled:
+                        best_loo_scaled = loo_s
+                        best_idx_opt = idx
+                        best_train_mse_val = tr_mse
+                        best_loo_mse_val = loo_orig
+                        best_hat_max_val = _canonical_zero(float(hat_max[idx]))
+                        best_loo_ovf = ovf
+                else:
+                    best_idx_opt = 0
+                    best_train_mse_val = tr_mse
+                    best_loo_mse_val = loo_orig
+                    best_hat_max_val = _canonical_zero(float(hat_max[idx]))
+                    best_loo_ovf = ovf
+
+            if best_idx_opt is None:
+                if any_loo_overflow:
+                    raise FeedbackError(
+                        "LOO MSE overflowed float64 for all candidate lambdas",
+                        code="fb.overflow",
+                    )
+                raise FeedbackError(
+                    "all candidate lambdas produced singular LOO leverage (H_ii >= 1.0)",
+                    code="fb.singular",
+                    hint="provide strictly positive lambdas or set auto_loo=False",
+                )
+
+            if (
+                not math.isfinite(best_train_mse_val)
+                or best_loo_ovf
+                or (best_loo_mse_val is not None and not math.isfinite(best_loo_mse_val))
+            ):
+                raise FeedbackError("ridge_fit MSE overflowed float64", code="fb.overflow")
+
+            best_idx = best_idx_opt
+            best_lam = eval_lams[best_idx]
+            best_lam_sc = (
+                eval_lams_scaled[best_idx]
+                if (use_scaled_grid and eval_lams_scaled is not None)
+                else None
+            )
+            best_lam_or = None if use_scaled_grid else best_lam
+            filt_star = filts[best_idx]
+            train_mse_out = best_train_mse_val
+            loo_mse_out = best_loo_mse_val
+            hat_diag_max_out = best_hat_max_val
+            eff_dof_out = _canonical_zero(
+                min(float(n), math.fsum(filt_star.tolist()) + (1.0 if fit_intercept else 0.0))
+            )
+            gcv_mse_out = _compute_gcv_mse(train_mse_out, eff_dof_out, n)
+
+        # Recover primal weights W = V diag((y_scale / x_scale) / (eig + lam_s)) (V^T B_s) stably
+        w_factors = _gram_weight_factors(
+            eigvals,
+            eig_max,
+            x_scale,
+            y_scale,
+            n,
+            d,
+            lam_orig=best_lam_or,
+            lam_scaled=best_lam_sc,
+        )
+        scaled_coeff = np.zeros_like(vtb_scaled)
+        for j in range(d):
+            fj = float(w_factors[j])
+            if fj == 0.0:
+                continue
+            if not math.isfinite(fj):
+                if bool(np.any(vtb_scaled[j] != 0.0)):
+                    raise FeedbackError(
+                        "ridge_fit weights overflowed float64",
+                        code="fb.overflow",
+                    )
+                continue
+            scaled_coeff[j] = fj * vtb_scaled[j]
+
+        w_np = _safe_matmul(v_mat, scaled_coeff)
+        if not bool(np.all(np.isfinite(w_np))):
+            raise FeedbackError("ridge_fit weights overflowed float64", code="fb.overflow")
+        w_np = np.where(w_np == 0.0, 0.0, w_np)
+
+        intercept_tensor: torch.Tensor | None = None
+        if fit_intercept:
+            x_mean_orig = _safe_scale(x_mean_s.reshape(1, d), x_scale)
+            y_mean_orig = _safe_scale(y_mean_s.reshape(1, k), y_scale)
+            if not (
+                bool(np.all(np.isfinite(x_mean_orig))) and bool(np.all(np.isfinite(y_mean_orig)))
+            ):
+                raise FeedbackError("ridge_fit intercept overflowed float64", code="fb.overflow")
+            b_np = (y_mean_orig - _safe_matmul(x_mean_orig, w_np)).reshape(k)
+            if not bool(np.all(np.isfinite(b_np))):
+                raise FeedbackError("ridge_fit intercept overflowed float64", code="fb.overflow")
+            b_np = np.where(b_np == 0.0, 0.0, b_np)
+            intercept_f64 = torch.from_numpy(b_np.reshape(()) if y_was_1d else b_np.copy()).to(
+                torch.float64
+            )
+            intercept_tensor = intercept_f64.to(target_dtype)
+            if not bool(torch.isfinite(intercept_tensor).all().item()):
+                raise FeedbackError(
+                    f"ridge_fit intercept overflowed target dtype {target_dtype}",
+                    code="fb.overflow",
+                )
+
+        f_sq = math.fsum((filt_star * filt_star).tolist()) + (1.0 if fit_intercept else 0.0)
+        null_r2 = _canonical_zero(min(1.0, f_sq / float(n)))
+
+        w_out = w_np.reshape(d) if y_was_1d else w_np
+        weights_tensor = torch.from_numpy(w_out.copy()).to(torch.float64).to(target_dtype)
+        if not bool(torch.isfinite(weights_tensor).all().item()):
+            raise FeedbackError(
+                f"ridge_fit weights overflowed target dtype {target_dtype}",
+                code="fb.overflow",
+            )
+
+    branch: Literal["primal", "dual_woodbury"] = "primal" if n >= d else "dual_woodbury"
+    return RidgeFitResult(
+        weights=weights_tensor,
+        intercept=intercept_tensor,
+        best_lambda=_canonical_zero(best_lam),
+        train_mse=train_mse_out,
+        loo_mse=loo_mse_out,
+        effective_dof=eff_dof_out,
+        null_r2_floor=null_r2,
+        hat_diag_max=hat_diag_max_out,
+        n_samples=n,
+        n_features=d,
+        n_targets=k,
+        solver_branch=branch,
+        candidate_lambdas=tuple(_canonical_zero(v) for v in eval_lams),
+        candidate_loo_mses=tuple(cand_loos_out),
+        gcv_mse=gcv_mse_out,
+    )
+
+
+def _solve_ridge_dual_gram(
+    x_arr: NDArray[np.float64],
+    y_arr: NDArray[np.float64],
+    y_was_1d: bool,
+    *,
+    lambdas: float | Sequence[float] | None,
+    auto_loo: bool,
+    fit_intercept: bool,
+) -> RidgeFitResult:
+    """Dual Gram fast path for wide matrices (``d > 4 * n``): solves via ``eigh(X @ X.T)``
+    (``n x n``) and recovers exact primal weights and exact PRESS/LOO without forming ``V^T``."""
+    n, d = int(x_arr.shape[0]), int(x_arr.shape[1])
+    k = int(y_arr.shape[1])
+
+    with torch.no_grad():
+        if fit_intercept:
+            x_mean = _safe_col_mean(x_arr)
+            y_mean = _safe_col_mean(y_arr)
+            x_work = x_arr - x_mean
+            y_work = y_arr - y_mean
+            if not (bool(np.all(np.isfinite(x_work))) and bool(np.all(np.isfinite(y_work)))):
+                raise FeedbackError(
+                    "centering X or Y overflowed float64",
+                    code="fb.overflow",
+                )
+        else:
+            x_mean = None
+            y_mean = None
+            x_work = x_arr
+            y_work = y_arr
+
+        x_scale = float(np.max(np.abs(x_work)))
+        if x_scale == 0.0:
+            x_scaled = np.zeros_like(x_work)
+            u = np.eye(n, dtype=np.float64)
+            eigvals = np.zeros(n, dtype=np.float64)
+            s_scaled = np.zeros(n, dtype=np.float64)
+        else:
+            x_scaled = _safe_div_scale(x_work, x_scale)
+            k_gram = x_scaled @ x_scaled.T  # shape (n, n)
+            k_gram = 0.5 * (k_gram + k_gram.T)
+            raw_eigs, raw_u = np.linalg.eigh(k_gram)
+            eigvals = np.maximum(raw_eigs[::-1], 0.0).copy()
+            u = np.ascontiguousarray(raw_u[:, ::-1], dtype=np.float64)
+
+            if fit_intercept and eigvals.size > 0:
+                eig_raw_max = float(eigvals[0])
+                eigvals[n - 1] = 0.0
+                if eig_raw_max > 0.0:
+                    null_tol = max(n, d) * _F64_EPS * eig_raw_max
+                    ones_unit = np.full(n, 1.0 / math.sqrt(float(n)), dtype=np.float64)
+                    align = np.abs(u.T @ ones_unit)
+                    centering_null = (eigvals <= null_tol) & (align > 1e-8)
+                    if bool(np.any(centering_null)):
+                        eigvals[centering_null] = 0.0
+            eig_raw_max2 = float(eigvals[0]) if eigvals.size > 0 else 0.0
+            if eig_raw_max2 > 0.0:
+                eigvals[eigvals <= max(n, d) * _F64_EPS * eig_raw_max2] = 0.0
+            s_scaled = np.sqrt(eigvals)
+
+        eig_max = float(eigvals[0]) if eigvals.size > 0 else 0.0
+        s_scaled_max = float(s_scaled[0]) if s_scaled.size > 0 else 0.0
+        y_scale = float(np.max(np.abs(y_work)))
+        if y_scale == 0.0:
+            y_work_unit = np.zeros_like(y_work)
+            uty_scaled = np.zeros((n, k), dtype=np.float64)
+        else:
+            y_work_unit = _safe_div_scale(y_work, y_scale)
+            uty_scaled = u.T @ y_work_unit
+
+        use_scaled_grid = False
+        eval_lams_scaled: list[float] | None = None
+        if lambdas is None:
+            if x_scale == 0.0 or eig_max == 0.0:
+                eval_lams = [1.0]
+            else:
+                use_scaled_grid = True
+                if auto_loo:
+                    eval_lams_scaled = [
+                        _canonical_zero(float(v))
+                        for v in np.geomspace(1e-6 * eig_max, 1e2 * eig_max, num=25).tolist()
+                    ]
+                else:
+                    eval_lams_scaled = [_canonical_zero(1e-4 * eig_max)]
+                eval_lams = [_report_orig_lambda(ls, x_scale) for ls in eval_lams_scaled]
+        else:
+            cand_lams = _check_lambda_grid(lambdas)
+            eval_lams = cand_lams if auto_loo else [cand_lams[0]]
+
+        cand_loos: list[float | None] = []
+        best_idx: int | None = None
+        best_loo_scaled = math.inf
+        best_pack: (
+            tuple[
+                NDArray[np.float64],
+                NDArray[np.float64],
+                float,
+                float | None,
+                float | None,
+                float,
+                bool,
+            ]
+            | None
+        ) = None
+        any_loo_overflow = False
+
+        for idx, lam_rep in enumerate(eval_lams):
+            lam_sc = (
+                eval_lams_scaled[idx]
+                if (use_scaled_grid and eval_lams_scaled is not None)
+                else None
+            )
+            lam_or = None if use_scaled_grid else lam_rep
+            pack = _evaluate_ridge_candidate(
+                u,
+                s_scaled,
+                s_scaled_max,
+                x_scale,
+                y_scale,
+                uty_scaled,
+                y_work_unit,
+                lam_orig=lam_or,
+                lam_scaled=lam_sc,
+                fit_intercept=fit_intercept,
+                n_features=d,
+            )
+            loo_val = pack[3]
+            loo_scaled_val = pack[4]
+            if pack[6]:
+                any_loo_overflow = True
+            cand_loos.append(loo_val)
+            if auto_loo:
+                if loo_scaled_val is not None and loo_scaled_val < best_loo_scaled:
+                    best_loo_scaled = loo_scaled_val
+                    best_idx = idx
+                    best_pack = pack
+            else:
+                best_idx = 0
+                best_pack = pack
+
+        if best_idx is None or best_pack is None:
+            if any_loo_overflow:
+                raise FeedbackError(
+                    "LOO MSE overflowed float64 for all candidate lambdas",
+                    code="fb.overflow",
+                )
+            raise FeedbackError(
+                "all candidate lambdas produced singular LOO leverage (H_ii >= 1.0)",
+                code="fb.singular",
+                hint="provide strictly positive lambdas or set auto_loo=False",
+            )
+
+        best_lam = eval_lams[best_idx]
+        best_lam_sc = (
+            eval_lams_scaled[best_idx]
+            if (use_scaled_grid and eval_lams_scaled is not None)
+            else None
+        )
+        best_lam_or = None if use_scaled_grid else best_lam
+        filt_star, _, train_mse, loo_mse, _, hat_diag_max, loo_ovf = best_pack
+
+        if (
+            not math.isfinite(train_mse)
+            or loo_ovf
+            or (loo_mse is not None and not math.isfinite(loo_mse))
+        ):
+            raise FeedbackError("ridge_fit MSE overflowed float64", code="fb.overflow")
+
+        # Recover primal weights W = X_s^T U diag((y_scale / x_scale) / (eig + lam_s)) U^T Y_s
+        dual_factors = _gram_weight_factors(
+            eigvals,
+            eig_max,
+            x_scale,
+            y_scale,
+            n,
+            d,
+            lam_orig=best_lam_or,
+            lam_scaled=best_lam_sc,
+        )
+        alpha_u = np.zeros_like(uty_scaled)
+        for j in range(n):
+            fj = float(dual_factors[j])
+            if fj == 0.0:
+                continue
+            if not math.isfinite(fj):
+                if bool(np.any(uty_scaled[j] != 0.0)):
+                    raise FeedbackError(
+                        "ridge_fit weights overflowed float64",
+                        code="fb.overflow",
+                    )
+                continue
+            alpha_u[j] = fj * uty_scaled[j]
+
+        dual_coeff = _safe_matmul(u, alpha_u)
+        w_np = _safe_matmul(x_scaled.T, dual_coeff)
+        if not bool(np.all(np.isfinite(w_np))):
+            raise FeedbackError("ridge_fit weights overflowed float64", code="fb.overflow")
+        w_np = np.where(w_np == 0.0, 0.0, w_np)
+
+        intercept_tensor: torch.Tensor | None = None
+        if fit_intercept:
+            assert x_mean is not None
+            assert y_mean is not None
+            b_np = (y_mean - _safe_matmul(x_mean, w_np)).reshape(k)
+            if not bool(np.all(np.isfinite(b_np))):
+                raise FeedbackError("ridge_fit intercept overflowed float64", code="fb.overflow")
+            b_np = np.where(b_np == 0.0, 0.0, b_np)
+            intercept_tensor = torch.from_numpy(b_np.reshape(()) if y_was_1d else b_np.copy()).to(
+                torch.float64
+            )
+
+        eff_dof = _canonical_zero(
+            min(float(n), math.fsum(filt_star.tolist()) + (1.0 if fit_intercept else 0.0))
+        )
+        gcv_mse = _compute_gcv_mse(train_mse, eff_dof, n)
+
+        if n <= _MAX_EXACT_HAT_N:
+            h_mat = (u * filt_star[None, :]) @ u.T
+            if fit_intercept:
+                h_mat = h_mat + (1.0 / float(n))
+            null_r2 = _canonical_zero(min(1.0, linear_smoother_null_r2(h_mat)))
+        else:
+            f_sq = math.fsum((filt_star * filt_star).tolist()) + (1.0 if fit_intercept else 0.0)
+            null_r2 = _canonical_zero(min(1.0, f_sq / float(n)))
+
+        w_out = w_np.reshape(d) if y_was_1d else w_np
+        weights_tensor = torch.from_numpy(w_out.copy()).to(torch.float64)
+
+    return RidgeFitResult(
+        weights=weights_tensor,
+        intercept=intercept_tensor,
+        best_lambda=_canonical_zero(best_lam),
+        train_mse=train_mse,
+        loo_mse=loo_mse,
+        effective_dof=eff_dof,
+        null_r2_floor=null_r2,
+        hat_diag_max=hat_diag_max,
+        n_samples=n,
+        n_features=d,
+        n_targets=k,
+        solver_branch="dual_woodbury",
+        candidate_lambdas=tuple(_canonical_zero(v) for v in eval_lams),
+        candidate_loo_mses=tuple(cand_loos),
+        gcv_mse=gcv_mse,
+    )
+
+
+def stream_ridge_fit(
+    batch_iter_factory: Callable[[], Iterable[tuple[Any, Any]]],
+    *,
+    lambdas: float | Sequence[float] | None = None,
+    fit_intercept: bool = True,
+    auto_loo: bool = True,
+    dtype: torch.dtype | None = None,
+) -> RidgeFitResult:
+    """Out-of-core mini-batch streaming ridge solver accepting a callable returning an iterable
+    of ``(X_batch, Y_batch)`` chunks without ever materializing the full ``(N, d)`` matrix.
+
+    * ``auto_loo=True``: runs 2 streaming passes (Pass 1 accumulates ``G = X^T X`` and
+      ``B = X^T Y`` via Chan's block algorithm; Pass 2 computes exact streaming PRESS/LOO
+      ``h_ii = sum_j (x_i @ v_j)^2 / (eig_j + lam)`` without storing the ``N x N`` hat matrix).
+    * ``auto_loo=False``: runs strictly 1 pass over ``batch_iter_factory()`` and selects/scores
+      regularization via exact 1-pass Generalized Cross-Validation (GCV).
+    """
+    if not callable(batch_iter_factory):
+        raise FeedbackError(
+            f"batch_iter_factory must be callable, got {type(batch_iter_factory).__name__}",
+            code="fb.invalid",
+        )
+    _check_bool(fit_intercept, "fit_intercept")
+    _check_bool(auto_loo, "auto_loo")
+    out_dtype = torch.float64 if dtype is None else dtype
+    if not isinstance(out_dtype, torch.dtype) or out_dtype not in _SUPPORTED_TARGET_DTYPES:
+        raise FeedbackError(
+            f"dtype must be None or one of float64, float32, float16, bfloat16; got {dtype!r}",
+            code="fb.invalid",
+        )
+    return _solve_ridge_primal_gram(
+        batch_iter_factory,
+        lambdas=lambdas,
+        auto_loo=auto_loo,
+        fit_intercept=fit_intercept,
+        gcv_one_pass=not auto_loo,
+        target_dtype=out_dtype,
+    )
+
+
 def ridge_fit(
     X: Any,
     Y: Any,
@@ -598,21 +1669,73 @@ def ridge_fit(
     lambdas: float | Sequence[float] | None = None,
     auto_loo: bool = True,
     fit_intercept: bool = False,
+    chunk_size: int = 2048,
 ) -> RidgeFitResult:
-    """Closed-form float64 SVD/Woodbury ridge regression with exact PRESS/LOO selection.
+    """Closed-form float64 ridge regression with exact PRESS/LOO selection.
 
-    Automatically operates in dimension ``min(n, d)`` via thin SVD (mathematically equivalent to
-    primal ``(X^T X + lam I)^{-1} X^T Y`` when ``n >= d`` and Woodbury dual
-    ``X^T (X X^T + lam I)^{-1} Y`` when ``n < d``). Reuses
-    :func:`arah.eval.shift.loo_leverage_residuals` and
-    :func:`arah.eval.shift.linear_smoother_null_r2`.
+    Automatically dispatches across three algebraically equivalent exact solvers:
+
+    * **Chunked Primal Gram** (``n > 4 * d``): accumulates ``G = X^T X`` and ``B = X^T Y``
+      in chunks of ``chunk_size`` rows without allocating a full ``(N, d)`` float64 SVD copy,
+      eigendecomposes ``G``, and computes exact streaming PRESS/LOO in a second chunked pass.
+    * **Dual Gram** (``d > 4 * n``): eigendecomposes the ``n x n`` dual Gram matrix
+      ``X X^T`` and recovers exact primal weights and LOO PRESS without forming ``V^T``.
+    * **Thin SVD** (balanced aspect ratios): operates in dimension ``min(n, d)``.
     """
     _check_bool(auto_loo, "auto_loo")
     _check_bool(fit_intercept, "fit_intercept")
+    c_size = _check_pos_int(chunk_size, "chunk_size")
+
+    # Fast zero-copy dimension inspection for tensor/ndarray inputs so tall (n > 4*d) matrices
+    # never allocate a full (N, d) float64 copy before chunked primal Gram accumulation.
+    n_insp, d_insp, _, _y1d_insp, chunkable = _inspect_in_memory_dims(X, Y)
+    if chunkable and n_insp > 4 * d_insp:
+
+        def _chunk_factory() -> Iterable[tuple[Any, Any]]:
+            for start in range(0, n_insp, c_size):
+                end = min(start + c_size, n_insp)
+                yield (X[start:end], Y[start:end])
+
+        return _solve_ridge_primal_gram(
+            _chunk_factory,
+            lambdas=lambdas,
+            auto_loo=auto_loo,
+            fit_intercept=fit_intercept,
+            gcv_one_pass=False,
+            target_dtype=torch.float64,
+        )
+
     x_arr = _as_2d_matrix(X, "X")
     n, d = int(x_arr.shape[0]), int(x_arr.shape[1])
     y_arr, y_was_1d = _as_targets(Y, "Y", n)
     k = int(y_arr.shape[1])
+
+    if n > 4 * d:
+        y_src: Any = y_arr[:, 0] if y_was_1d else y_arr
+
+        def _arr_chunk_factory() -> Iterable[tuple[Any, Any]]:
+            for start in range(0, n, c_size):
+                end = min(start + c_size, n)
+                yield (x_arr[start:end], y_src[start:end])
+
+        return _solve_ridge_primal_gram(
+            _arr_chunk_factory,
+            lambdas=lambdas,
+            auto_loo=auto_loo,
+            fit_intercept=fit_intercept,
+            gcv_one_pass=False,
+            target_dtype=torch.float64,
+        )
+
+    if d > 4 * n:
+        return _solve_ridge_dual_gram(
+            x_arr,
+            y_arr,
+            y_was_1d,
+            lambdas=lambdas,
+            auto_loo=auto_loo,
+            fit_intercept=fit_intercept,
+        )
 
     with torch.no_grad():
         if fit_intercept:
@@ -815,6 +1938,7 @@ def ridge_fit(
         eff_dof = _canonical_zero(
             min(float(n), math.fsum(filt_star.tolist()) + (1.0 if fit_intercept else 0.0))
         )
+        gcv_mse = _compute_gcv_mse(train_mse, eff_dof, n)
 
         # Reuse arah.eval.shift.linear_smoother_null_r2 directly for moderate n; exact spectral
         # identity tr(H^T H)/n for very large n to keep memory bounded.
@@ -846,6 +1970,7 @@ def ridge_fit(
         solver_branch=branch,
         candidate_lambdas=tuple(_canonical_zero(v) for v in eval_lams),
         candidate_loo_mses=tuple(cand_loos),
+        gcv_mse=gcv_mse,
     )
 
 
@@ -869,6 +1994,9 @@ class NullSpaceFitResult:
     d_in: int
     n_edit_keys: int
     n_preserve_keys: int
+    norm_amplification_ratio: float = 1.0
+    norm_amplification_ratio_mean: float = 1.0
+    inconsistent_key_indices: tuple[int, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -878,9 +2006,12 @@ class NullSpaceFitResult:
             "edit_relative_residual": self.edit_relative_residual,
             "edit_residual_fro": self.edit_residual_fro,
             "eps": self.eps,
+            "inconsistent_key_indices": list(self.inconsistent_key_indices),
             "lam": self.lam,
             "n_edit_keys": self.n_edit_keys,
             "n_preserve_keys": self.n_preserve_keys,
+            "norm_amplification_ratio": self.norm_amplification_ratio,
+            "norm_amplification_ratio_mean": self.norm_amplification_ratio_mean,
             "null_projection_rank": self.null_projection_rank,
             "preserve_drift_fro": self.preserve_drift_fro,
             "preserve_drift_max": self.preserve_drift_max,
@@ -1252,6 +2383,42 @@ def null_space_fit(
                 hint="increase lam, reduce edit scope, or collect more null-space dimensions",
             )
 
+        # Per-key norm amplification ratio ||k||^2 / ||k_perp||^2 and inconsistent-key detection
+        # (detecting when k_perp == 0 yet target residual r != 0).
+        key_amp_ratios: list[float] = []
+        inconsistent_keys: list[int] = []
+        for j in range(m_edit):
+            kj = k_e[:, j]
+            rj_nonzero = float(np.max(np.abs(r_t[:, j]))) > 0.0
+            sj = float(np.max(np.abs(kj)))
+            if sj == 0.0:
+                if rj_nonzero:
+                    inconsistent_keys.append(j)
+                    key_amp_ratios.append(math.inf)
+                else:
+                    key_amp_ratios.append(1.0)
+                continue
+            ku = _safe_div_scale(kj, sj)
+            ku_sq = float(math.fsum((ku * ku).tolist()))
+            if null_rank > 0:
+                kp_u = u_null.T @ ku
+                kp_sq = float(math.fsum((kp_u * kp_u).tolist()))
+            else:
+                kp_sq = 0.0
+            if kp_sq <= (1e-12 * 1e-12) * ku_sq:
+                if rj_nonzero:
+                    inconsistent_keys.append(j)
+                key_amp_ratios.append(math.inf)
+            else:
+                key_amp_ratios.append(max(1.0, ku_sq / kp_sq))
+
+        if any(math.isinf(v) for v in key_amp_ratios):
+            amp_ratio_max = math.inf
+            amp_ratio_mean = math.inf
+        else:
+            amp_ratio_max = _canonical_zero(max(key_amp_ratios))
+            amp_ratio_mean = _canonical_zero(math.fsum(key_amp_ratios) / float(len(key_amp_ratios)))
+
         dw_tensor = torch.from_numpy(delta_w_np.copy()).to(torch.float64)
 
     return NullSpaceFitResult(
@@ -1268,6 +2435,9 @@ def null_space_fit(
         d_in=d_in,
         n_edit_keys=m_edit,
         n_preserve_keys=m_pres,
+        norm_amplification_ratio=amp_ratio_max,
+        norm_amplification_ratio_mean=amp_ratio_mean,
+        inconsistent_key_indices=tuple(inconsistent_keys),
     )
 
 
@@ -1682,4 +2852,874 @@ def exact_rational_ridge_fit(
         n_features=d,
         n_targets=k,
         certificate_digest=cert_digest,
+    )
+
+
+# ----------------------------------------- 4. Friedman (1989) Regularized LDA (RLDA)
+
+
+def _as_class_labels(
+    values: object, name: str, expected_rows: int
+) -> tuple[NDArray[np.int64], tuple[int, ...]]:
+    """Validate 1-D integer class labels with >= 2 distinct classes; return ``(y_idx, classes)``."""
+    arr = _to_f64_array(values, name)
+    if arr.ndim != 1 or int(arr.shape[0]) != expected_rows:
+        raise FeedbackError(
+            f"{name} must be a 1-D array of length {expected_rows}, got shape {arr.shape}",
+            code="fb.invalid",
+        )
+    if not bool(np.all(np.floor(arr) == arr)):
+        raise FeedbackError(
+            f"{name} must contain integer class labels, got non-integer values",
+            code="fb.invalid",
+        )
+    y_int = arr.astype(np.int64)
+    uniq = np.unique(y_int)
+    if uniq.size < 2:
+        raise FeedbackError(
+            f"{name} must contain at least 2 distinct classes, got {int(uniq.size)}",
+            code="fb.invalid",
+        )
+    classes = tuple(int(c) for c in uniq.tolist())
+    y_idx = np.searchsorted(uniq, y_int).astype(np.int64)
+    return y_idx, classes
+
+
+def _check_gamma_grid(shrink_gamma: object) -> list[float]:
+    if isinstance(shrink_gamma, bool | np.bool_):
+        raise FeedbackError("shrink_gamma must not be bool", code="fb.invalid")
+    if isinstance(shrink_gamma, int | float | np.integer | np.floating):
+        g = _check_finite_float(shrink_gamma, "shrink_gamma")
+        if not (0.0 <= g <= 1.0):
+            raise FeedbackError(f"shrink_gamma must lie in [0, 1], got {g!r}", code="fb.invalid")
+        return [g]
+    if isinstance(shrink_gamma, str | bytes) or not isinstance(shrink_gamma, Sequence | np.ndarray):
+        raise FeedbackError(
+            f"shrink_gamma must be a float in [0, 1] or sequence of floats, "
+            f"got {type(shrink_gamma).__name__}",
+            code="fb.invalid",
+        )
+    if isinstance(shrink_gamma, np.ndarray) and shrink_gamma.ndim != 1:
+        raise FeedbackError(
+            f"shrink_gamma ndarray must be 1-D, got shape {shrink_gamma.shape}",
+            code="fb.invalid",
+        )
+    out: list[float] = []
+    for i, v in enumerate(shrink_gamma):
+        g = _check_finite_float(v, f"shrink_gamma[{i}]")
+        if not (0.0 <= g <= 1.0):
+            raise FeedbackError(
+                f"shrink_gamma[{i}] must lie in [0, 1], got {g!r}", code="fb.invalid"
+            )
+        out.append(g)
+    if not out:
+        raise FeedbackError("shrink_gamma must be non-empty", code="fb.invalid")
+    return out
+
+
+def _log_softmax_f64(logits: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Numerically stable row-wise log-softmax in float64."""
+    row_max = np.max(logits, axis=1, keepdims=True)
+    shifted = logits - row_max
+    log_sum = np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
+    return shifted - log_sum
+
+
+@dataclass(frozen=True)
+class RLDAFitResult:
+    """Closed-form Friedman (1989) Regularized Linear Discriminant Analysis classifier."""
+
+    weights: torch.Tensor
+    bias: torch.Tensor
+    classes: tuple[int, ...]
+    class_counts: tuple[int, ...]
+    class_priors: tuple[float, ...]
+    best_lambda: float
+    best_shrink_gamma: float
+    train_accuracy: float | None
+    train_nll: float | None
+    loo_accuracy: float | None
+    loo_nll: float | None
+    n_samples: int
+    n_features: int
+    n_classes: int
+
+    def predict_logits(self, X: Any) -> torch.Tensor:
+        """Compute discriminant logits ``X @ W + b`` under ``torch.no_grad()``."""
+        x_arr = _as_2d_matrix(X, "X")
+        if int(x_arr.shape[1]) != self.n_features:
+            raise FeedbackError(
+                f"X has {int(x_arr.shape[1])} features, expected {self.n_features}",
+                code="fb.invalid",
+            )
+        with torch.no_grad():
+            x_t = torch.from_numpy(x_arr).to(torch.float64)
+            return x_t @ self.weights + self.bias
+
+    def predict(self, X: Any) -> torch.Tensor:
+        """Return predicted class labels under ``torch.no_grad()``."""
+        with torch.no_grad():
+            logits = self.predict_logits(X)
+            idx = torch.argmax(logits, dim=1)
+            cls_t = torch.tensor(self.classes, dtype=torch.int64)
+            return cls_t[idx]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "best_lambda": self.best_lambda,
+            "best_shrink_gamma": self.best_shrink_gamma,
+            "bias": self.bias.tolist(),
+            "class_counts": list(self.class_counts),
+            "class_priors": list(self.class_priors),
+            "classes": list(self.classes),
+            "loo_accuracy": self.loo_accuracy,
+            "loo_nll": self.loo_nll,
+            "n_classes": self.n_classes,
+            "n_features": self.n_features,
+            "n_samples": self.n_samples,
+            "train_accuracy": self.train_accuracy,
+            "train_nll": self.train_nll,
+            "weights": self.weights.tolist(),
+        }
+
+
+def _solve_rlda_weights_from_eigs(
+    eigs_g: NDArray[np.float64],
+    v_g: NDArray[np.float64],
+    means: NDArray[np.float64],
+    priors: NDArray[np.float64],
+    lam: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Solve ``W = (Sigma_reg)^{-1} M^T`` and ``b_k = ln(pi_k) - 0.5 mu_k^T w_k``."""
+    d = int(eigs_g.size)
+    e_max = float(np.max(eigs_g)) if d > 0 else 0.0
+    if lam == 0.0:
+        tol = max(d, 1) * _F64_EPS * e_max
+        if e_max == 0.0 or bool(np.any(eigs_g <= tol)):
+            raise FeedbackError(
+                "within-class covariance is singular with lam=0.0",
+                code="fb.singular",
+                hint="provide strictly positive lam > 0 or positive shrink_gamma",
+            )
+        inv_e = 1.0 / eigs_g
+    else:
+        inv_e = 1.0 / (eigs_g + lam)
+
+    mt_proj = v_g.T @ means.T  # shape (D, C)
+    w_np = v_g @ (inv_e[:, None] * mt_proj)
+    if not bool(np.all(np.isfinite(w_np))):
+        raise FeedbackError("RLDA weights overflowed float64", code="fb.overflow")
+    w_np = np.where(w_np == 0.0, 0.0, w_np)
+
+    quad = np.sum(means.T * w_np, axis=0)  # shape (C,)
+    b_np = np.log(priors) - 0.5 * quad
+    if not bool(np.all(np.isfinite(b_np))):
+        raise FeedbackError("RLDA bias overflowed float64", code="fb.overflow")
+    b_np = np.where(b_np == 0.0, 0.0, b_np)
+    return w_np, b_np
+
+
+def rlda_from_sufficient_stats(
+    gram_total: Any,
+    class_sums: Any,
+    class_counts: Any,
+    *,
+    lam: float = 1e-2,
+    shrink_gamma: float = 0.0,
+    classes: Sequence[int] | None = None,
+) -> RLDAFitResult:
+    """Closed-form Friedman (1989) RLDA directly from lossless streaming sufficient statistics.
+
+    Accepts ``gram_total = X^T X`` (shape ``(D, D)``), ``class_sums[k] = sum_{y_i = k} x_i``
+    (shape ``(C, D)``), and ``class_counts[k] = n_k`` (shape ``(C,)``). Computes pooled
+    within-class scatter ``S_w = G - sum_k n_k mu_k mu_k^T``, normalizes to pooled covariance
+    ``Sigma_w = S_w / dof``, applies Friedman diagonal shrinkage
+    ``(1 - gamma) Sigma_w + gamma diag(Sigma_w) + lam I``, and solves
+    ``W = Sigma_{w,reg}^{-1} M^T``, ``b_k = ln(pi_k) - 0.5 mu_k^T w_k`` in float64.
+    """
+    g_arr = _as_2d_matrix(gram_total, "gram_total")
+    d = int(g_arr.shape[0])
+    if int(g_arr.shape[1]) != d:
+        raise FeedbackError(
+            f"gram_total must be square (D, D), got shape {g_arr.shape}",
+            code="fb.invalid",
+        )
+    g_max = float(np.max(np.abs(g_arr)))
+    asym = float(np.max(np.abs(g_arr - g_arr.T)))
+    if asym > 1e-6 * max(1.0, g_max):
+        raise FeedbackError(
+            f"gram_total must be symmetric (max |G - G^T| = {asym:.3e})",
+            code="fb.invalid",
+        )
+    g_sym = 0.5 * (g_arr + g_arr.T)
+
+    s_arr = _as_2d_matrix(class_sums, "class_sums")
+    c_num = int(s_arr.shape[0])
+    if c_num < 2:
+        raise FeedbackError(
+            f"class_sums must have at least 2 classes, got {c_num}",
+            code="fb.invalid",
+        )
+    if int(s_arr.shape[1]) != d:
+        raise FeedbackError(
+            f"class_sums columns ({int(s_arr.shape[1])}) must match gram_total dim ({d})",
+            code="fb.invalid",
+        )
+
+    cnt_f64 = _to_f64_array(class_counts, "class_counts")
+    if cnt_f64.ndim != 1 or int(cnt_f64.shape[0]) != c_num:
+        raise FeedbackError(
+            f"class_counts must be 1-D of length {c_num}, got shape {cnt_f64.shape}",
+            code="fb.invalid",
+        )
+    if not bool(np.all(np.floor(cnt_f64) == cnt_f64)) or bool(np.any(cnt_f64 < 1.0)):
+        raise FeedbackError(
+            "class_counts must contain positive integers >= 1",
+            code="fb.invalid",
+        )
+    counts_i = cnt_f64.astype(np.int64)
+    n_total = int(np.sum(counts_i))
+
+    lam_f = _check_nonneg_float(lam, "lam")
+    gamma_f = _check_gamma_grid(shrink_gamma)[0]
+
+    if classes is None:
+        cls_tuple = tuple(range(c_num))
+    else:
+        if isinstance(classes, str | bytes) or not isinstance(classes, Sequence):
+            raise FeedbackError("classes must be a sequence of ints or None", code="fb.invalid")
+        if len(classes) != c_num:
+            raise FeedbackError(
+                f"classes length ({len(classes)}) must match n_classes ({c_num})",
+                code="fb.invalid",
+            )
+        cls_list: list[int] = []
+        for idx, cv in enumerate(classes):
+            if isinstance(cv, bool | np.bool_) or not isinstance(cv, int | np.integer):
+                raise FeedbackError(
+                    f"classes[{idx}] must be an int, got {type(cv).__name__}",
+                    code="fb.invalid",
+                )
+            cls_list.append(int(cv))
+        if len(set(cls_list)) != c_num:
+            raise FeedbackError("classes must contain distinct integers", code="fb.invalid")
+        cls_tuple = tuple(cls_list)
+
+    with torch.no_grad():
+        priors = cnt_f64 / float(n_total)
+        means = s_arr / cnt_f64[:, None]  # shape (C, D)
+        scatter_between = (means * cnt_f64[:, None]).T @ means
+        s_w = g_sym - scatter_between
+        s_w = 0.5 * (s_w + s_w.T)
+
+        dof = float(n_total - c_num) if n_total > c_num else float(n_total)
+        cov_w = s_w / dof
+        eigs_raw, v_raw = np.linalg.eigh(cov_w)
+        e_max = float(np.max(eigs_raw)) if eigs_raw.size > 0 else 0.0
+        e_min = float(np.min(eigs_raw)) if eigs_raw.size > 0 else 0.0
+        if e_min < -1e-5 * max(1.0, abs(e_max)):
+            raise FeedbackError(
+                f"sufficient statistics imply indefinite within-class covariance "
+                f"(min_eig={e_min:.3e}, max_eig={e_max:.3e})",
+                code="fb.invalid",
+            )
+        eigs_psd = np.maximum(eigs_raw, 0.0)
+        cov_psd = (v_raw * eigs_psd[None, :]) @ v_raw.T
+        cov_psd = 0.5 * (cov_psd + cov_psd.T)
+
+        if gamma_f == 0.0:
+            cov_reg = cov_psd
+        elif gamma_f == 1.0:
+            cov_reg = np.diag(np.diag(cov_psd))
+        else:
+            cov_reg = (1.0 - gamma_f) * cov_psd + gamma_f * np.diag(np.diag(cov_psd))
+        cov_reg = 0.5 * (cov_reg + cov_reg.T)
+        eigs_g, v_g = np.linalg.eigh(cov_reg)
+        eigs_g = np.maximum(eigs_g, 0.0)
+
+        w_np, b_np = _solve_rlda_weights_from_eigs(eigs_g, v_g, means, priors, lam_f)
+        w_t = torch.from_numpy(w_np.copy()).to(torch.float64)
+        b_t = torch.from_numpy(b_np.copy()).to(torch.float64)
+
+    return RLDAFitResult(
+        weights=w_t,
+        bias=b_t,
+        classes=cls_tuple,
+        class_counts=tuple(int(c) for c in counts_i.tolist()),
+        class_priors=tuple(_canonical_zero(float(p)) for p in priors.tolist()),
+        best_lambda=_canonical_zero(lam_f),
+        best_shrink_gamma=_canonical_zero(gamma_f),
+        train_accuracy=None,
+        train_nll=None,
+        loo_accuracy=None,
+        loo_nll=None,
+        n_samples=n_total,
+        n_features=d,
+        n_classes=c_num,
+    )
+
+
+def _rlda_loo_score(
+    x_tilde: NDArray[np.float64],
+    m_tilde: NDArray[np.float64],
+    d_tilde: NDArray[np.float64],
+    y_idx: NDArray[np.int64],
+    counts: NDArray[np.int64],
+    eigs_g: NDArray[np.float64],
+    gamma: float,
+    lam: float,
+    dof: float,
+) -> tuple[float | None, float | None]:
+    """Vectorized Sherman-Morrison LOO cross-entropy and accuracy in the eigenbasis of
+    ``(1 - gamma) Sigma_w + gamma diag(Sigma_w)``."""
+    n = int(x_tilde.shape[0])
+    c_num = int(m_tilde.shape[0])
+    d = int(eigs_g.size)
+    e_max = float(np.max(eigs_g)) if d > 0 else 0.0
+    if lam == 0.0:
+        tol = max(d, 1) * _F64_EPS * e_max
+        if e_max == 0.0 or bool(np.any(eigs_g <= tol)):
+            return None, None
+        inv_e = 1.0 / eigs_g
+    else:
+        inv_e = 1.0 / (eigs_g + lam)
+
+    valid_mask = counts[y_idx] >= 2
+    if not bool(np.any(valid_mask)):
+        return None, None
+
+    x_v = x_tilde[valid_mask]
+    d_v = d_tilde[valid_mask]
+    y_v = y_idx[valid_mask]
+    n_v = int(x_v.shape[0])
+    cnt_v = counts[y_v].astype(np.float64)
+    alpha_v = cnt_v / (cnt_v - 1.0)  # n_c / (n_c - 1)
+
+    d_r = d_v * inv_e[None, :]  # (n_v, D)
+    g_v = np.sum(d_v * d_r, axis=1)  # d_i^T Sigma_reg^{-1} d_i
+    coeff_v = ((1.0 - gamma) * alpha_v) / dof
+    s_v = coeff_v * g_v  # Sherman-Morrison leverage
+    if bool(np.any(s_v >= 1.0 - 1e-12)):
+        return None, None
+
+    x_r = x_v * inv_e[None, :]
+    m_r = m_tilde * inv_e[None, :]
+    x_norm = np.sum(x_v * x_r, axis=1)  # (n_v,)
+    m_norm = np.sum(m_tilde * m_r, axis=1)  # (C,)
+    xm = x_r @ m_tilde.T  # (n_v, C)
+    mahal_base = np.maximum(0.0, x_norm[:, None] - 2.0 * xm + m_norm[None, :])
+
+    # p_ik = (x_i - mu_k)^T Sigma_reg^{-1} d_i
+    xd = np.sum(x_v * d_r, axis=1)  # (n_v,)
+    md = d_r @ m_tilde.T  # (n_v, C)
+    p_ik = xd[:, None] - md
+    kappa_v = coeff_v / (1.0 - s_v)
+    mahal_loo = mahal_base + kappa_v[:, None] * (p_ik * p_ik)
+
+    # Exact formula for own class k = y_i: x_i - mu_c^{(-i)} = alpha_i * d_i
+    own_mahal = (alpha_v * alpha_v) * (g_v / (1.0 - s_v))
+    rows = np.arange(n_v)
+    mahal_loo[rows, y_v] = own_mahal
+
+    # LOO class priors pi_k^{(-i)}
+    log_priors = np.broadcast_to(
+        np.log(counts.astype(np.float64) / float(n - 1))[None, :], (n_v, c_num)
+    ).copy()
+    log_priors[rows, y_v] = np.log((cnt_v - 1.0) / float(n - 1))
+
+    loo_logits = log_priors - 0.5 * mahal_loo
+    if not bool(np.all(np.isfinite(loo_logits))):
+        return None, None
+    log_probs = _log_softmax_f64(loo_logits)
+    loo_nll = _canonical_zero(float(-np.mean(log_probs[rows, y_v])))
+    loo_preds = np.argmax(loo_logits, axis=1)
+    loo_acc = _canonical_zero(float(np.mean(loo_preds == y_v)))
+    return loo_nll, loo_acc
+
+
+def rlda_fit(
+    X: Any,
+    y: Any,
+    *,
+    lambdas: float | Sequence[float] | None = None,
+    shrink_gamma: float | Sequence[float] | None = None,
+    auto_loo: bool = True,
+) -> RLDAFitResult:
+    """Exact Friedman (1989) Regularized Linear Discriminant Analysis with fast closed-form
+    Sherman-Morrison LOO hyperparameter selection over ``(shrink_gamma, lam)``.
+
+    Zero autograd / zero backpropagation; runs entirely in float64 under ``torch.no_grad()``.
+    """
+    _check_bool(auto_loo, "auto_loo")
+    x_arr = _as_2d_matrix(X, "X")
+    n, d = int(x_arr.shape[0]), int(x_arr.shape[1])
+    y_idx, classes = _as_class_labels(y, "y", n)
+    c_num = len(classes)
+
+    with torch.no_grad():
+        counts = np.bincount(y_idx, minlength=c_num).astype(np.int64)
+        cnt_f64 = counts.astype(np.float64)
+        priors = cnt_f64 / float(n)
+
+        means = np.zeros((c_num, d), dtype=np.float64)
+        s_w = np.zeros((d, d), dtype=np.float64)
+        for c_i in range(c_num):
+            xc = x_arr[y_idx == c_i]
+            mu_c = _safe_col_mean(xc).reshape(d)
+            means[c_i] = mu_c
+            diff = xc - mu_c[None, :]
+            if not bool(np.all(np.isfinite(diff))):
+                raise FeedbackError(
+                    "centering class features overflowed float64", code="fb.overflow"
+                )
+            s_w += diff.T @ diff
+
+        s_w = 0.5 * (s_w + s_w.T)
+        dof = float(n - c_num) if n > c_num else float(n)
+        cov_w = s_w / dof
+        diag_cov_w = np.diag(np.diag(cov_w))
+        s_bar = max(float(np.trace(cov_w)) / float(d), 1e-6)
+
+        if shrink_gamma is None:
+            gamma_grid = [0.0, 0.25, 0.5, 0.75, 1.0] if auto_loo else [0.0]
+        else:
+            cand_gammas = _check_gamma_grid(shrink_gamma)
+            gamma_grid = cand_gammas if auto_loo else [cand_gammas[0]]
+
+        if lambdas is None:
+            if auto_loo:
+                lam_grid = [
+                    _canonical_zero(float(v))
+                    for v in np.geomspace(1e-4 * s_bar, 1e2 * s_bar, num=9).tolist()
+                ]
+            else:
+                lam_grid = [_canonical_zero(1e-2 * s_bar)]
+        else:
+            cand_lams = _check_lambda_grid(lambdas)
+            lam_grid = cand_lams if auto_loo else [cand_lams[0]]
+
+        best_gamma = gamma_grid[0]
+        best_lam = lam_grid[0]
+        best_eigs_g: NDArray[np.float64] | None = None
+        best_v_g: NDArray[np.float64] | None = None
+        best_loo_nll: float | None = None
+        best_loo_acc: float | None = None
+
+        can_loo = bool(np.any(counts >= 2)) and n > 2
+        if auto_loo and can_loo:
+            best_score = math.inf
+            best_acc_tie = -1.0
+            for g_val in gamma_grid:
+                if g_val == 0.0:
+                    cov_g = cov_w
+                elif g_val == 1.0:
+                    cov_g = diag_cov_w
+                else:
+                    cov_g = (1.0 - g_val) * cov_w + g_val * diag_cov_w
+                cov_g = 0.5 * (cov_g + cov_g.T)
+                eigs_g, v_g = np.linalg.eigh(cov_g)
+                eigs_g = np.maximum(eigs_g, 0.0)
+
+                x_tilde = x_arr @ v_g
+                m_tilde = means @ v_g
+                d_tilde = x_tilde - m_tilde[y_idx]
+
+                for l_val in lam_grid:
+                    loo_nll, loo_acc = _rlda_loo_score(
+                        x_tilde, m_tilde, d_tilde, y_idx, counts, eigs_g, g_val, l_val, dof
+                    )
+                    if loo_nll is None or loo_acc is None:
+                        continue
+                    if (loo_nll < best_score - 1e-12) or (
+                        abs(loo_nll - best_score) <= 1e-12 and loo_acc > best_acc_tie
+                    ):
+                        best_score = loo_nll
+                        best_acc_tie = loo_acc
+                        best_gamma = g_val
+                        best_lam = l_val
+                        best_eigs_g = eigs_g
+                        best_v_g = v_g
+                        best_loo_nll = loo_nll
+                        best_loo_acc = loo_acc
+
+        if best_eigs_g is None or best_v_g is None:
+            if best_gamma == 0.0:
+                cov_g = cov_w
+            elif best_gamma == 1.0:
+                cov_g = diag_cov_w
+            else:
+                cov_g = (1.0 - best_gamma) * cov_w + best_gamma * diag_cov_w
+            cov_g = 0.5 * (cov_g + cov_g.T)
+            best_eigs_g, best_v_g = np.linalg.eigh(cov_g)
+            best_eigs_g = np.maximum(best_eigs_g, 0.0)
+            if can_loo:
+                x_tilde = x_arr @ best_v_g
+                m_tilde = means @ best_v_g
+                d_tilde = x_tilde - m_tilde[y_idx]
+                best_loo_nll, best_loo_acc = _rlda_loo_score(
+                    x_tilde,
+                    m_tilde,
+                    d_tilde,
+                    y_idx,
+                    counts,
+                    best_eigs_g,
+                    best_gamma,
+                    best_lam,
+                    dof,
+                )
+
+        w_np, b_np = _solve_rlda_weights_from_eigs(best_eigs_g, best_v_g, means, priors, best_lam)
+        logits = x_arr @ w_np + b_np[None, :]
+        log_probs = _log_softmax_f64(logits)
+        train_nll = _canonical_zero(float(-np.mean(log_probs[np.arange(n), y_idx])))
+        train_acc = _canonical_zero(float(np.mean(np.argmax(logits, axis=1) == y_idx)))
+
+        w_t = torch.from_numpy(w_np.copy()).to(torch.float64)
+        b_t = torch.from_numpy(b_np.copy()).to(torch.float64)
+
+    return RLDAFitResult(
+        weights=w_t,
+        bias=b_t,
+        classes=classes,
+        class_counts=tuple(int(c) for c in counts.tolist()),
+        class_priors=tuple(_canonical_zero(float(p)) for p in priors.tolist()),
+        best_lambda=_canonical_zero(best_lam),
+        best_shrink_gamma=_canonical_zero(best_gamma),
+        train_accuracy=train_acc,
+        train_nll=train_nll,
+        loo_accuracy=best_loo_acc,
+        loo_nll=best_loo_nll,
+        n_samples=n,
+        n_features=d,
+        n_classes=c_num,
+    )
+
+
+# ----------------------------------------- 5. Böhning (1992) Single-Cholesky Multinomial MM-IRLS
+
+
+@dataclass(frozen=True)
+class MultinomialIRLSResult:
+    """Closed-form Böhning (1992) single-Cholesky multinomial MM-IRLS classifier."""
+
+    weights: torch.Tensor
+    bias: torch.Tensor | None
+    classes: tuple[int, ...]
+    lam: float
+    n_iter: int
+    converged: bool
+    final_objective: float
+    final_nll: float
+    train_accuracy: float
+    grad_norm: float
+    objective_history: tuple[float, ...]
+    n_samples: int
+    n_features: int
+    n_classes: int
+
+    def predict_logits(self, X: Any) -> torch.Tensor:
+        """Compute class logits ``X @ W (+ b)`` under ``torch.no_grad()``."""
+        x_arr = _as_2d_matrix(X, "X")
+        if int(x_arr.shape[1]) != self.n_features:
+            raise FeedbackError(
+                f"X has {int(x_arr.shape[1])} features, expected {self.n_features}",
+                code="fb.invalid",
+            )
+        with torch.no_grad():
+            x_t = torch.from_numpy(x_arr).to(torch.float64)
+            logits = x_t @ self.weights
+            if self.bias is not None:
+                logits = logits + self.bias
+            return logits
+
+    def predict_proba(self, X: Any) -> torch.Tensor:
+        """Compute calibrated softmax class probabilities under ``torch.no_grad()``."""
+        with torch.no_grad():
+            return torch.softmax(self.predict_logits(X), dim=1)
+
+    def predict(self, X: Any) -> torch.Tensor:
+        """Return predicted class labels under ``torch.no_grad()``."""
+        with torch.no_grad():
+            idx = torch.argmax(self.predict_logits(X), dim=1)
+            cls_t = torch.tensor(self.classes, dtype=torch.int64)
+            return cls_t[idx]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "bias": None if self.bias is None else self.bias.tolist(),
+            "classes": list(self.classes),
+            "converged": self.converged,
+            "final_nll": self.final_nll,
+            "final_objective": self.final_objective,
+            "grad_norm": self.grad_norm,
+            "lam": self.lam,
+            "n_classes": self.n_classes,
+            "n_features": self.n_features,
+            "n_iter": self.n_iter,
+            "n_samples": self.n_samples,
+            "objective_history": list(self.objective_history),
+            "train_accuracy": self.train_accuracy,
+            "weights": self.weights.tolist(),
+        }
+
+
+def multinomial_irls_fit(
+    X: Any,
+    y: Any,
+    *,
+    lam: float = 1.0,
+    max_iter: int = 25,
+    tol: float = 1e-6,
+    fit_intercept: bool = True,
+) -> MultinomialIRLSResult:
+    """Exact Böhning (1992) zero-autograd single-Cholesky multinomial MM-IRLS solver.
+
+    Minimizes the strictly convex L2-regularized multinomial negative log-likelihood
+
+    ``J(W) = -sum_i log softmax(X_aug W)_{i, y_i} + (lam / 2) ||W_weights||_F^2``
+
+    subject to the exact zero-sum symmetry constraint ``sum_c W_{:, c} = 0``. Using Böhning's
+    uniform global Hessian majorizer ``diag(p) - p p^T <= (1/2)(I_K - (1/K) 1 1^T)`` on the
+    zero-sum subspace, the majorizer decouples into ONE shared ``P x P`` SPD matrix
+    ``H_0 = (1/2) X_aug^T X_aug + Lambda`` factorized ONCE via Cholesky, guaranteeing
+    monotonically non-increasing objective at every closed-form Newton-MM step.
+    """
+    lam_f = _check_nonneg_float(lam, "lam")
+    iters = _check_pos_int(max_iter, "max_iter")
+    tol_f = _check_pos_float(tol, "tol")
+    _check_bool(fit_intercept, "fit_intercept")
+
+    x_arr = _as_2d_matrix(X, "X")
+    n, d = int(x_arr.shape[0]), int(x_arr.shape[1])
+    y_idx, classes = _as_class_labels(y, "y", n)
+    k_cls = len(classes)
+
+    with torch.no_grad():
+        if fit_intercept:
+            x_aug = np.concatenate([x_arr, np.ones((n, 1), dtype=np.float64)], axis=1)
+            p_dim = d + 1
+        else:
+            x_aug = x_arr
+            p_dim = d
+
+        # Accumulate X_aug^T X_aug cleanly (chunked for large N to bound temporary memory)
+        gram = np.zeros((p_dim, p_dim), dtype=np.float64)
+        chunk = 4096
+        for start in range(0, n, chunk):
+            xb = x_aug[start : min(start + chunk, n)]
+            with np.errstate(over="ignore", invalid="ignore"):
+                gram += xb.T @ xb
+        if not bool(np.all(np.isfinite(gram))):
+            raise FeedbackError(
+                "multinomial_irls_fit Gram matrix X^T X overflowed float64",
+                code="fb.overflow",
+            )
+
+        h0 = 0.5 * (0.5 * (gram + gram.T))
+        if lam_f > 0.0:
+            for j in range(d):
+                h0[j, j] += lam_f
+        if not bool(np.all(np.isfinite(h0))):
+            raise FeedbackError(
+                "multinomial_irls_fit majorizer matrix overflowed float64",
+                code="fb.overflow",
+            )
+
+        # ONE Cholesky factorization reused across all MM-IRLS iterations
+        h0_t = torch.from_numpy(np.ascontiguousarray(h0, dtype=np.float64))
+        chol_l, info = torch.linalg.cholesky_ex(h0_t)
+        if int(info.item()) != 0:
+            raise FeedbackError(
+                "multinomial_irls_fit majorizer (1/2 X^T X + lam I) is not positive definite",
+                code="fb.singular",
+                hint="pass strictly positive lam > 0 or remove collinear features",
+            )
+
+        y_onehot = np.zeros((n, k_cls), dtype=np.float64)
+        y_onehot[np.arange(n), y_idx] = 1.0
+        rows = np.arange(n)
+
+        def _eval_obj_and_grad(
+            w_cur: NDArray[np.float64],
+        ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64]]:
+            with np.errstate(over="ignore", invalid="ignore"):
+                z_mat = x_aug @ w_cur
+            if not bool(np.all(np.isfinite(z_mat))):
+                raise FeedbackError(
+                    "multinomial_irls_fit logits overflowed float64",
+                    code="fb.overflow",
+                )
+            log_p = _log_softmax_f64(z_mat)
+            probs = np.exp(log_p)
+            data_nll = float(-math.fsum(log_p[rows, y_idx].tolist()))
+            w_reg_part = w_cur[:d]
+            reg_pen = 0.5 * lam_f * float(math.fsum((w_reg_part * w_reg_part).ravel().tolist()))
+            obj = _canonical_zero(data_nll + reg_pen)
+            if not math.isfinite(obj):
+                raise FeedbackError(
+                    "multinomial_irls_fit objective overflowed float64",
+                    code="fb.overflow",
+                )
+            grad = x_aug.T @ (probs - y_onehot)
+            if lam_f > 0.0:
+                grad[:d] += lam_f * w_reg_part
+            grad -= np.mean(grad, axis=1, keepdims=True)
+            return obj, data_nll, grad, z_mat
+
+        w_cur = np.zeros((p_dim, k_cls), dtype=np.float64)
+        obj_cur, data_nll_cur, grad_cur, logits_cur = _eval_obj_and_grad(w_cur)
+        grad_norm = _safe_fro_norm(grad_cur)
+        history: list[float] = [obj_cur]
+        converged = grad_norm <= tol_f
+        n_iter_done = 0
+
+        if not converged:
+            prev_grad: NDArray[np.float64] | None = None
+            prev_s: NDArray[np.float64] | None = None
+            prev_dir: NDArray[np.float64] | None = None
+            prev_g_dot_s = 0.0
+
+            for _ in range(iters):
+                grad_t = torch.from_numpy(np.ascontiguousarray(grad_cur, dtype=np.float64))
+                # Preconditioned Böhning MM step using the SINGLE precomputed Cholesky factor
+                s_mm = -torch.cholesky_solve(grad_t, chol_l).numpy()
+                s_mm -= np.mean(s_mm, axis=1, keepdims=True)
+                if not bool(np.all(np.isfinite(s_mm))):
+                    raise FeedbackError(
+                        "multinomial_irls_fit Newton-MM step overflowed float64",
+                        code="fb.overflow",
+                    )
+
+                g_dot_s = float(-math.fsum((grad_cur * s_mm).ravel().tolist()))
+                # Preconditioned Polak-Ribière+ direction over the Böhning preconditioner
+                search_dir = s_mm
+                if (
+                    prev_grad is not None
+                    and prev_s is not None
+                    and prev_dir is not None
+                    and prev_g_dot_s > 0.0
+                ):
+                    diff_g = grad_cur - prev_grad
+                    beta_pr = float(-math.fsum((diff_g * s_mm).ravel().tolist())) / prev_g_dot_s
+                    if math.isfinite(beta_pr) and beta_pr > 0.0:
+                        cand_dir = s_mm + beta_pr * prev_dir
+                        cand_dir -= np.mean(cand_dir, axis=1, keepdims=True)
+                        if float(-math.fsum((grad_cur * cand_dir).ravel().tolist())) > 0.0:
+                            search_dir = cand_dir
+
+                g_dot_d = float(-math.fsum((grad_cur * search_dir).ravel().tolist()))
+                eta = 1.0
+                if g_dot_d > 0.0:
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        dz = x_aug @ search_dir
+                        p_cur = np.exp(_log_softmax_f64(logits_cur))
+                        mean_dz = np.sum(p_cur * dz, axis=1, keepdims=True)
+                        var_dz = np.sum(p_cur * ((dz - mean_dz) ** 2), axis=1)
+                        curv_data = float(math.fsum(var_dz.tolist()))
+                        dir_w = search_dir[:d]
+                        curv_reg = lam_f * float(math.fsum((dir_w * dir_w).ravel().tolist()))
+                        curv_total = curv_data + curv_reg
+                    if math.isfinite(curv_total) and curv_total > 0.0:
+                        eta = min(64.0, max(1e-4, g_dot_d / curv_total))
+
+                # Monotone safeguard: accept accelerated step whenever it achieves at least the
+                # guaranteed Böhning MM decrease; otherwise fall back to exact Böhning step s_mm.
+                target_obj = obj_cur - 0.5 * max(0.0, g_dot_s)
+                accepted_step = False
+                for scale_try in (eta, 0.5 * eta):
+                    w_acc = w_cur + scale_try * search_dir
+                    w_acc -= np.mean(w_acc, axis=1, keepdims=True)
+                    try:
+                        obj_acc, data_nll_acc, grad_acc, logits_acc = _eval_obj_and_grad(w_acc)
+                    except FeedbackError:
+                        obj_acc = math.inf
+                    if (
+                        obj_acc <= target_obj + 1e-12 * max(1.0, abs(obj_cur))
+                        and obj_acc <= obj_cur
+                    ):
+                        w_next, obj_next, data_nll_next, grad_next, logits_next = (
+                            w_acc,
+                            obj_acc,
+                            data_nll_acc,
+                            grad_acc,
+                            logits_acc,
+                        )
+                        accepted_step = True
+                        break
+
+                if not accepted_step:
+                    search_dir = s_mm
+                    w_next = w_cur + s_mm
+                    w_next -= np.mean(w_next, axis=1, keepdims=True)
+                    obj_next, data_nll_next, grad_next, logits_next = _eval_obj_and_grad(w_next)
+
+                if obj_next > obj_cur:
+                    # Machine-epsilon plateau at the global optimum
+                    if obj_next - obj_cur <= 1e-11 * max(1.0, abs(obj_cur)):
+                        converged = True
+                        break
+                    # Safeguard: halving backtracks strictly if extreme float ill-conditioning hits
+                    alpha_bt = 0.5
+                    accepted = False
+                    while alpha_bt >= 1e-6:
+                        w_try = w_cur + alpha_bt * s_mm
+                        w_try -= np.mean(w_try, axis=1, keepdims=True)
+                        obj_try, data_nll_try, grad_try, logits_try = _eval_obj_and_grad(w_try)
+                        if obj_try <= obj_cur:
+                            w_next, obj_next, data_nll_next, grad_next, logits_next = (
+                                w_try,
+                                obj_try,
+                                data_nll_try,
+                                grad_try,
+                                logits_try,
+                            )
+                            accepted = True
+                            break
+                        alpha_bt *= 0.5
+                    if not accepted:
+                        converged = True
+                        break
+
+                prev_grad = grad_cur
+                prev_s = s_mm
+                prev_dir = search_dir
+                prev_g_dot_s = g_dot_s
+
+                w_cur = w_next
+                obj_cur = obj_next
+                data_nll_cur = data_nll_next
+                grad_cur = grad_next
+                logits_cur = logits_next
+                grad_norm = _safe_fro_norm(grad_cur)
+                n_iter_done += 1
+                history.append(obj_cur)
+                if grad_norm <= tol_f:
+                    converged = True
+                    break
+
+        w_feat = np.where(w_cur[:d] == 0.0, 0.0, w_cur[:d])
+        w_t = torch.from_numpy(w_feat.copy()).to(torch.float64)
+        b_t: torch.Tensor | None = None
+        if fit_intercept:
+            b_arr = np.where(w_cur[d] == 0.0, 0.0, w_cur[d])
+            b_t = torch.from_numpy(b_arr.copy()).to(torch.float64)
+
+        final_nll = _canonical_zero(data_nll_cur / float(n))
+        train_acc = _canonical_zero(float(np.mean(np.argmax(logits_cur, axis=1) == y_idx)))
+
+    return MultinomialIRLSResult(
+        weights=w_t,
+        bias=b_t,
+        classes=classes,
+        lam=_canonical_zero(lam_f),
+        n_iter=n_iter_done,
+        converged=converged,
+        final_objective=obj_cur,
+        final_nll=final_nll,
+        train_accuracy=train_acc,
+        grad_norm=grad_norm,
+        objective_history=tuple(history),
+        n_samples=n,
+        n_features=d,
+        n_classes=k_cls,
     )
