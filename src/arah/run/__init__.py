@@ -30,11 +30,15 @@ if TYPE_CHECKING:
         EpochAction,
         EpochRecord,
         NextAction,
+        ParetoCommitMode,
         Pathway,
         RunLimits,
         RunSummary,
+        UCB1EditPrior,
+        UCB1RegretReport,
         submodular_greedy_bound,
     )
+    from arah.src_comp.mcp_server import run_authoring_loop
 
 __all__ = [
     "DEFAULT_EDIT_FAMILIES",
@@ -48,12 +52,16 @@ __all__ = [
     "EpochBrief",
     "EpochRecord",
     "NextAction",
+    "ParetoCommitMode",
     "Pathway",
     "RunLimits",
     "RunSummary",
+    "UCB1EditPrior",
+    "UCB1RegretReport",
     "bisect_regression",
     "bisect_store_commits",
     "build_epoch_brief",
+    "run_authoring_loop",
     "submodular_greedy_bound",
 ]
 
@@ -66,9 +74,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EpochAction": ("arah.run.loop", "EpochAction"),
     "EpochRecord": ("arah.run.loop", "EpochRecord"),
     "NextAction": ("arah.run.loop", "NextAction"),
+    "ParetoCommitMode": ("arah.run.loop", "ParetoCommitMode"),
     "Pathway": ("arah.run.loop", "Pathway"),
     "RunLimits": ("arah.run.loop", "RunLimits"),
     "RunSummary": ("arah.run.loop", "RunSummary"),
+    "UCB1EditPrior": ("arah.run.loop", "UCB1EditPrior"),
+    "UCB1RegretReport": ("arah.run.loop", "UCB1RegretReport"),
+    "run_authoring_loop": ("arah.src_comp.mcp_server", "run_authoring_loop"),
     "submodular_greedy_bound": ("arah.run.loop", "submodular_greedy_bound"),
     # brief
     "BriefAction": ("arah.run.brief", "BriefAction"),

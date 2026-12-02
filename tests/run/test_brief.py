@@ -364,3 +364,91 @@ def test_build_epoch_brief_validation_and_deterministic_nested_dict_order() -> N
     )
     assert brief_a.to_markdown() == brief_b.to_markdown()
     assert canonical_dumps(brief_a.to_json()) == canonical_dumps(brief_b.to_json())
+
+
+def test_epoch_brief_failure_and_arch_bottleneck_summaries_compat_and_leak_guard() -> None:
+    import numpy as np
+
+    from arah.arch.diagnostics import diagnose_architecture_bottlenecks
+    from arah.arch.shootout import make_bert_encoder_spec
+    from arah.fb.failure_analysis import analyze_failures
+
+    run = _sample_run()
+
+    # 1. v1 to_json() backwards compatibility: omitted when None
+    base_brief = build_epoch_brief(run)
+    base_json = base_brief.to_json()
+    assert "failure_summary" not in base_json
+    assert "architecture_bottleneck_summary" not in base_json
+    assert base_brief.render_prompt() == base_brief.to_markdown()
+
+    # 2. Accepts FailureAnalysisReport and ArchitectureBottleneckReport objects cleanly
+    fa_rep = analyze_failures(
+        np.array([[0.95, 0.05], [0.92, 0.08], [0.90, 0.10], [0.94, 0.06], [0.1, 0.9], [0.1, 0.9]]),
+        np.array([1, 1, 1, 0, 1, 1]),
+        features=np.array([[1.0], [2.0], [3.0], [4.0], [5.0], [6.0]]),
+    )
+    bert = make_bert_encoder_spec(d_model=16, n_layers=1, n_heads=2, d_ff=32)
+    arch_rep = diagnose_architecture_bottlenecks(bert)
+
+    enriched = build_epoch_brief(
+        run,
+        failure_summary=fa_rep,
+        architecture_bottleneck_summary=arch_rep,
+    )
+    assert enriched.failure_summary is not None
+    assert "primary_mode=" in enriched.failure_summary
+    assert enriched.architecture_bottleneck_summary == arch_rep.brief_summary
+    ej = enriched.to_json()
+    assert ej["failure_summary"] == enriched.failure_summary
+    assert ej["architecture_bottleneck_summary"] == arch_rep.brief_summary
+
+    md = enriched.to_markdown()
+    prompt = enriched.render_prompt()
+    assert md == prompt
+    assert "- Failure summary:" in md
+    assert "- Architecture bottlenecks:" in md
+    assert "attention_efficiency" in md
+
+    # 3. Also accepts safe strings and mappings
+    str_brief = build_epoch_brief(
+        run,
+        failure_summary="primary_mode=model_fault, levers=rlda_fit",
+        architecture_bottleneck_summary={
+            "primary_bottleneck": "capacity_rank_starved",
+            "prescribed_mutations": ["widen_bottleneck", "insert_solved_residual"],
+        },
+    )
+    assert str_brief.failure_summary == "primary_mode=model_fault, levers=rlda_fit"
+    assert str_brief.architecture_bottleneck_summary == (
+        "primary=capacity_rank_starved; prescribed=widen_bottleneck,insert_solved_residual"
+    )
+
+    # 4. Strict leak screening while search is open (strings, dicts, and reports)
+    for field_name, bad_val in (
+        ("failure_summary", "leaked raw_gate_scores = 0.95"),
+        ("failure_summary", {"primary_mode": "model_fault", "raw_gate_score": 0.91}),
+        (
+            "failure_summary",
+            {"primary_mode": "model_fault", "prescribed_levers": ["holdout score"]},
+        ),
+        ("architecture_bottleneck_summary", "contains mean-gate-score=0.88"),
+        (
+            "architecture_bottleneck_summary",
+            {"brief_summary": "ok", "nested": {"gate_delta": 0.3}},
+        ),
+    ):
+        with pytest.raises(RunnerError) as exc_lk:
+            build_epoch_brief(run, **{field_name: bad_val})
+        assert exc_lk.value.code == "run.leak", (field_name, bad_val)
+
+    # 5. Allowed once search is closed
+    run.close_search(reason="done")
+    closed_brief = build_epoch_brief(
+        run,
+        failure_summary="post-hoc raw_gate_score=0.91",
+        architecture_bottleneck_summary="post-hoc gate_delta=0.25",
+    )
+    assert closed_brief.search_closed is True
+    assert closed_brief.failure_summary == "post-hoc raw_gate_score=0.91"
+    assert closed_brief.architecture_bottleneck_summary == "post-hoc gate_delta=0.25"

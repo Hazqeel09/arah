@@ -228,9 +228,11 @@ def test_mcp_server_initialize_list_and_all_nine_builtin_tools() -> None:
             "arah_walsh_hadamard_epistasis",
             "arah_stress_test_regimes",
             "arah_compile_lqr_circuit",
+            "arah_diagnose_architecture",
+            "arah_propose_architecture_mutations",
         ]
     )
-    assert len(expected_tools) == 22
+    assert len(expected_tools) == 24
     assert tool_names == expected_tools
 
     def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
@@ -512,7 +514,7 @@ def test_src_comp_off_posix_and_lazy_import_isolation() -> None:
         "assert 'arah.store' not in sys.modules\n"
         "assert sys.modules.get('fcntl') is None\n"
         "srv = ArahMCPServer(procedure_library=ProcedureLibrary())\n"
-        "assert len(srv.list_tools()) == 22\n"
+        "assert len(srv.list_tools()) == 24\n"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-c", code],
@@ -860,11 +862,15 @@ def test_run_authoring_loop_autonomous_autopilot_with_guardrails_and_ucb1() -> N
     )
     chosen_families: list[str] = []
     seen_brief_notes: list[str] = []
+    seen_failure_summaries: list[str | None] = []
+    seen_brief_markdowns: list[str] = []
 
     def _exec(spec: Any, brief: EpochBrief) -> dict[str, Any]:
         fam = str(spec["edit_family"])
         chosen_families.append(fam)
         seen_brief_notes.append(brief.notes)
+        seen_failure_summaries.append(brief.failure_summary)
+        seen_brief_markdowns.append(brief.to_markdown())
         if fam == "rlda_fit":
             return {
                 "edit_family": fam,
@@ -899,7 +905,9 @@ def test_run_authoring_loop_autonomous_autopilot_with_guardrails_and_ucb1() -> N
     assert chosen_families == ["rlda_fit", "multinomial_irls_fit"]
     assert "ridge_fit" not in chosen_families
     assert "block_raw_mse_ridge_data_starved_clf" in seen_brief_notes[0]
-    assert "Failure summary:" in seen_brief_notes[0]
+    assert seen_failure_summaries[0] is not None
+    assert "primary_mode=model_fault" in seen_failure_summaries[0]
+    assert "Failure summary:" in seen_brief_markdowns[0]
 
     # 2. If ALL candidate families are blocked by guardrails, Autopilot stops cleanly
     pre = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="all_bad")
@@ -935,7 +943,7 @@ def test_run_authoring_loop_autonomous_autopilot_with_guardrails_and_ucb1() -> N
 
 def test_mcp_server_all_ten_new_v11_tools_end_to_end() -> None:
     server = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())
-    assert len(server.list_tools()) == 22
+    assert len(server.list_tools()) == 24
 
     def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
         resp = server.handle_request(
@@ -1428,3 +1436,164 @@ def test_run_authoring_loop_leak_screening_active_branch_and_exhaustion_stop() -
     assert ex_calls == ["fallback_non_prior"]  # tried ONCE, never retried until max_epochs=5!
     assert sum_ex.stop_reason == "all_procedures_exhausted"
     assert len(sum_ex.epochs) == 1
+
+
+def test_mcp_architecture_copilot_tools_and_dos_caps() -> None:
+    import numpy as np
+    import torch
+
+    from arah.arch.diagnostics import diagnose_architecture_bottlenecks
+    from arah.arch.shootout import make_bert_encoder_spec
+    from arah.arch.spec import ArchSpec, build_module
+    from arah.errors import RunnerError
+
+    server = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())
+    assert len(server.list_tools()) == 24
+
+    def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        assert "result" in resp, f"tool {name} failed: {resp}"
+        assert resp["result"]["isError"] is False
+        out = resp["result"]["structuredContent"]
+        assert json.dumps(out, allow_nan=False)
+        return out
+
+    bert = make_bert_encoder_spec(d_model=16, n_layers=1, n_heads=2, d_ff=32)
+    bert_json = bert.to_json()
+
+    # 1. arah_diagnose_architecture with nonlinear residuals + unstable Euler SSM eigenvalues
+    rng = np.random.default_rng(7)
+    x_feat = rng.normal(size=(48, 8))
+    resid = np.maximum(0.0, x_feat[:, 0]) * 2.0 + np.abs(x_feat[:, 1])
+    acts = rng.normal(size=(48, 16))
+    diag = _call(
+        "arah_diagnose_architecture",
+        {
+            "spec": bert_json,
+            "activations": {"block0": acts.tolist()},
+            "features": x_feat.tolist(),
+            "residuals": resid.tolist(),
+            "ssm_eigenvalues": [[-25.0, 0.0], [-2.0, 1.0]],
+            "ssm_dt": 0.2,
+            "ssm_discretization": "euler",
+            "target_preset": "rtx_5060_8gb_16gb_ram",
+        },
+        701,
+    )
+    kinds = {b["kind"] for b in diag["bottlenecks"]}
+    assert "recurrence_instability" in kinds
+    assert "attention_efficiency" in kinds
+    assert diag["spec_digest"] == bert.digest
+
+    # 2. arah_propose_architecture_mutations with supplied bottleneck_report JSON
+    props_from_rep = _call(
+        "arah_propose_architecture_mutations",
+        {"spec": bert_json, "bottleneck_report": diag, "max_proposals": 4},
+        702,
+    )
+    assert props_from_rep["n_proposals"] >= 2
+    for prop in props_from_rep["proposals"]:
+        cand_spec = ArchSpec.from_json(prop["candidate_spec"])
+        mod = build_module(cand_spec, seed=0)
+        y = mod({"tokens": torch.randn(2, 4, 16)})
+        assert torch.isfinite(y).all()
+        assert isinstance(prop["constructor_recipe"], dict)
+
+    # 3. arah_propose_architecture_mutations auto-diagnosing without bottleneck_report
+    props_auto = _call(
+        "arah_propose_architecture_mutations",
+        {
+            "spec": bert_json,
+            "features": x_feat.tolist(),
+            "residuals": resid.tolist(),
+            "max_proposals": 3,
+        },
+        703,
+    )
+    assert props_auto["n_proposals"] >= 1
+    assert props_auto["spec_digest"] == bert.digest
+
+    # 4. Strict MCP DoS caps (max_proposals > 10, rows > 4096, dim > 512, too many nodes)
+    for req_id, tool_name, bad_args in (
+        (
+            710,
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "max_proposals": 11},
+        ),
+        (
+            711,
+            "arah_diagnose_architecture",
+            {"spec": bert_json, "activations": [[1.0] for _ in range(4097)]},
+        ),
+        (
+            712,
+            "arah_diagnose_architecture",
+            {"spec": bert_json, "features": [[0.0] * 513] * 4, "residuals": [0.0] * 4},
+        ),
+        (
+            713,
+            "arah_diagnose_architecture",
+            {"spec": bert_json, "ssm_eigenvalues": [-1.0] * 513},
+        ),
+    ):
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": bad_args},
+            }
+        )
+        assert "error" in resp, (req_id, resp)
+        assert resp["error"]["code"] == -32602, resp
+
+    # 5. run_authoring_loop arch_bottleneck_report wiring + leak screening + fast_hash routing
+    arch_rep = diagnose_architecture_bottlenecks(bert)
+    seen_arch_sums: list[str | None] = []
+    seen_prompts: list[str] = []
+    run = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=50))
+    tiny_model = torch.nn.Linear(2, 2)
+
+    def _copilot(brief: EpochBrief) -> dict[str, Any]:
+        seen_arch_sums.append(brief.architecture_bottleneck_summary)
+        seen_prompts.append(brief.render_prompt())
+        return {"action": "stop", "reason": "inspected"}
+
+    summary = run_authoring_loop(
+        run,
+        _copilot,
+        lambda _s, _b: {},
+        arch_bottleneck_report=arch_rep,
+        model=tiny_model,
+        fast_hash=True,
+    )
+    assert summary.search_closed is True
+    assert seen_arch_sums == [arch_rep.brief_summary]
+    assert "Architecture bottlenecks:" in seen_prompts[0]
+
+    # Direct AuthoringRun.certify_step_training_free(..., fast_hash=True)
+    run_fh = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=50))
+    verdict = run_fh.certify_step_training_free(
+        lambda: tiny_model(torch.ones(1, 2)),
+        model=tiny_model,
+        fast_hash=True,
+    )
+    assert verdict.verdict == "no-training-observed"
+
+    # Leak screening on arch_bottleneck_report while search is open
+    run_leak = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=50))
+    with pytest.raises(RunnerError) as exc_arch_leak:
+        run_authoring_loop(
+            run_leak,
+            lambda _b: {"action": "stop"},
+            lambda _s, _b: {},
+            arch_bottleneck_report={"brief_summary": "leaked holdout_scores=0.99"},
+        )
+    assert exc_arch_leak.value.code == "run.leak"

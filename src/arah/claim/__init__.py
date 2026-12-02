@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from arah.claim.artifact import (
         ArtifactClaim,
         bind_artifact_claim,
+        check_artifact_claim,
         verify_artifact_claim,
     )
     from arah.claim.certify import (
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
         hybrid_precision_drift,
         verify_weight_gap,
     )
+    from arah.claims import Claim, Exactness, Status
 
 __all__ = [
     "ALLOWED_STANDARD_AXIOMS",
@@ -110,6 +112,8 @@ __all__ = [
     "CapabilityRegistry",
     "CapabilityRevalidation",
     "CapabilityState",
+    "Claim",
+    "Exactness",
     "FamilyCertItem",
     "FamilyCertificationResult",
     "FloatLayer",
@@ -128,6 +132,7 @@ __all__ = [
     "RenderedReport",
     "ReportGuard",
     "RevalidationPlan",
+    "Status",
     "SubULPReport",
     "TheoremAuditReceipt",
     "TheoremLinkStatus",
@@ -140,6 +145,7 @@ __all__ = [
     "certify_claim_family",
     "certify_real_layer",
     "certify_topk_margin",
+    "check_artifact_claim",
     "check_sub_ulp_stagnation",
     "compile_and_verify_protocol",
     "double_rounding_bound",
@@ -163,8 +169,12 @@ __all__ = [
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "Claim": ("arah.claims", "Claim"),
+    "Exactness": ("arah.claims", "Exactness"),
+    "Status": ("arah.claims", "Status"),
     "ArtifactClaim": ("arah.claim.artifact", "ArtifactClaim"),
     "bind_artifact_claim": ("arah.claim.artifact", "bind_artifact_claim"),
+    "check_artifact_claim": ("arah.claim.artifact", "check_artifact_claim"),
     "verify_artifact_claim": ("arah.claim.artifact", "verify_artifact_claim"),
     "FamilyCertItem": ("arah.claim.certify", "FamilyCertItem"),
     "FamilyCertificationResult": ("arah.claim.certify", "FamilyCertificationResult"),

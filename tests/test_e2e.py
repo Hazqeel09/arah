@@ -165,12 +165,19 @@ def test_public_api_surface() -> None:
             "CertifiedShortcutRouter",
             "Claim",
             "CommitLimits",
+            "DatasetRef",
             "DriftEntry",
             "EvalBudget",
             "Exactness",
+            "ExposureLedger",
             "Harness",
             "HoldoutGuard",
+            "LQRCircuit",
+            "LadderGate",
             "LeanTheoremAdapter",
+            "LosslessSpeculativeDecoder",
+            "LowRankUpdateOp",
+            "LyapunovStabilityContract",
             "Manifest",
             "Module",
             "Overlay",
@@ -184,36 +191,53 @@ def test_public_api_surface() -> None:
             "SourceError",
             "Status",
             "Store",
+            "TRMPBlock",
             "TargetError",
+            "TraceEvent",
+            "TraceSession",
             "Transaction",
+            "UCB1EditPrior",
             "VerifyReport",
             "WeightDecl",
             "WeightRecord",
             "XferError",
             "__version__",
             "aliases",
+            "analyze_failures",
             "approximate",
             "arch",
             "audit",
+            "audit_loop_self_correction",
+            "audit_task_vector_merge",
             "author",
             "bench",
             "bisect_regression",
             "buffer",
+            "build_composite_runtime",
+            "build_concept_manifold",
             "cap",
+            "carve_sublayers",
             "cast",
             "certify_standalone_subprocess",
             "certify_training_free",
+            "check_artifact_claim",
             "check_contract",
             "checkout",
             "claim",
             "compare_arms",
             "compare_donors",
+            "compare_payoff_matrix",
             "compile_and_verify_protocol",
+            "compile_lqr_circuit",
             "compose_patches",
             "compress",
+            "compute_multiplier_report",
+            "construct_whitened_patch_filters",
             "decompile_mod_add_circuit",
+            "diagnose_architecture_bottlenecks",
             "diagnose_capacity",
             "diagnose_readout_vs_reasoning",
+            "diagnose_stochastic_sampling",
             "diagnose_three_axis_bottleneck",
             "digest",
             "donor",
@@ -227,24 +251,44 @@ def test_public_api_surface() -> None:
             "exact_rational_ridge_fit",
             "export_cyclonedx_ml_bom",
             "export_in_toto_statement",
+            "export_plain_safetensors",
             "fb",
+            "fit_bezier_simplex",
+            "fit_bradley_terry",
             "fit_causal_interface",
             "fit_procrustes_map",
+            "fit_shared_canonical_probe",
+            "fit_temperature_oof",
             "fold_self_gated_amplification",
+            "gptq_compensate_block",
             "ground_donors",
             "imprint_trajectory_into_layers",
+            "item_digest",
+            "items_digest",
             "load",
             "locate_causal_regions",
+            "lyapunov_stability_analysis",
             "minimum_live_buffer_schedule",
+            "moe_routing_capacity_audit",
+            "multinomial_irls_fit",
             "null_space_fit",
+            "optimal_correlated_fusion",
             "plan_step_aware_precision",
+            "preflight_budget",
+            "preflight_cheating_screen",
             "preview_edit",
             "probe_noise_scaling",
             "profile_model_on_target",
+            "project_to_concept_manifold",
+            "propose_architecture_mutations",
+            "read_composite",
+            "read_trace",
             "recipe",
             "records",
             "revert",
+            "reweight_subset_mass",
             "ridge_fit",
+            "rlda_fit",
             "rotate_residual_block",
             "run",
             "run_architecture_shootout",
@@ -252,23 +296,35 @@ def test_public_api_surface() -> None:
             "run_benchmark_suite",
             "run_cegis",
             "save",
+            "self_normalized_eprocess",
+            "solve_residual_block",
+            "spectral_initialize_student",
             "speculative",
+            "speculative_decoding_plan",
             "src_comp",
+            "ssm_stability_diagnostic",
             "stream_layers",
             "stream_moe_block",
+            "stream_ridge_fit",
+            "stress_test_regimes",
             "switch",
             "tgt",
+            "trace",
+            "trace_calls",
             "trace_reach",
             "track",
             "ulp_stability_spectrum",
             "untrack",
             "verify",
             "verify_contract_claim",
+            "water_filling_bit_allocation",
             "weight",
             "with_budget",
+            "write_composite",
             "xfer",
         ]
     )
+    assert arah.__version__ == "1.1.0"
     assert sorted(arah.__all__) == expected
     assert arah.__all__ == sorted(arah.__all__)
     assert dir(arah) == arah.__all__
@@ -278,6 +334,150 @@ def test_public_api_surface() -> None:
     with pytest.raises(AttributeError):
         _ = arah.does_not_exist  # type: ignore[attr-defined]
     assert eye(2).__class__.__module__.startswith("arah.recipe")
+
+    # Verify every subpackage exposes all new v1.1 public exports cleanly
+    subpkg_v11: dict[str, tuple[str, ...]] = {
+        "donor": (
+            "BezierSimplexManifold",
+            "CorrelatedFusionResult",
+            "GatedSpecialistResult",
+            "ManifoldEnsembleResult",
+            "MoERoutingCapacityReport",
+            "TaskVectorMergeAudit",
+            "audit_task_vector_merge",
+            "evaluate_manifold_ensemble",
+            "fit_bezier_simplex",
+            "moe_routing_capacity_audit",
+            "optimal_correlated_fusion",
+            "reweight_subset_mass",
+            "sample_manifold_weights",
+        ),
+        "compress": (
+            "COMPOSITE_COMPONENTS_DIR",
+            "COMPOSITE_FORMAT",
+            "COMPOSITE_MANIFEST_FILE",
+            "ArtifactWeightsHandle",
+            "CompositeCompiledArtifact",
+            "CompositeComponentMeta",
+            "DiagonalHessianQuantBound",
+            "GPTQBlockResult",
+            "OutlierInflationResult",
+            "WaterFillingResult",
+            "build_composite_runtime",
+            "codebook_pigeonhole_floor",
+            "diagonal_hessian_quant_ceiling",
+            "export_plain_safetensors",
+            "gptq_compensate_block",
+            "outlier_mse_inflation_wall",
+            "read_composite",
+            "water_filling_bit_allocation",
+            "write_composite",
+        ),
+        "fb": (
+            "CheatingScreenReport",
+            "FailureAnalysisReport",
+            "FailureDetector",
+            "FailureMode",
+            "FailureSlice",
+            "MultinomialIRLSResult",
+            "PatchFilterBank",
+            "RLDAFitResult",
+            "ResidualBlockSolution",
+            "SolvedResidualBlock",
+            "analyze_failures",
+            "construct_whitened_patch_filters",
+            "multinomial_irls_fit",
+            "preflight_cheating_screen",
+            "rlda_fit",
+            "rlda_from_sufficient_stats",
+            "solve_residual_block",
+            "stream_ridge_fit",
+        ),
+        "edit": ("LowRankUpdateOp", "Rank1CrossInterference"),
+        "eval": (
+            "BradleyTerryResult",
+            "CVPublicBlendResult",
+            "DatasetRef",
+            "DecisionLinkageReport",
+            "DecisionLinkageStatus",
+            "ExposureLedger",
+            "LadderDiagnostics",
+            "LadderGate",
+            "LadderStepResult",
+            "LyapunovStabilityContract",
+            "LyapunovStabilityReport",
+            "PayoffMatrixComparison",
+            "RegimeStressReport",
+            "TemperatureCalibrationResult",
+            "blend_cv_and_public",
+            "check_decision_linkage",
+            "compare_payoff_matrix",
+            "fit_bradley_terry",
+            "fit_temperature_oof",
+            "item_digest",
+            "items_digest",
+            "lyapunov_stability_analysis",
+            "oof_leakage_bias_floor",
+            "self_normalized_eprocess",
+            "stress_test_regimes",
+        ),
+        "claim": ("Claim", "Exactness", "Status", "check_artifact_claim"),
+        "bench": ("HoldoutVerdict",),
+        "tgt": (
+            "PreflightBudgetReport",
+            "SpeculativeDecodingPlan",
+            "preflight_budget",
+            "speculative_decoding_plan",
+        ),
+        "cap": (
+            "ComputeMultiplierReport",
+            "PowerLawLossFit",
+            "SamplingVerdict",
+            "StochasticSamplingDiagnosis",
+            "compute_multiplier_report",
+            "diagnose_stochastic_sampling",
+        ),
+        "run": ("ParetoCommitMode", "UCB1EditPrior", "UCB1RegretReport", "run_authoring_loop"),
+        "arch": (
+            "ArchitectureBottleneckReport",
+            "ArchitectureProposal",
+            "BottleneckFinding",
+            "BottleneckFindingKind",
+            "CarvingResult",
+            "LoopSelfCorrectionReport",
+            "LosslessSpeculativeDecoder",
+            "ProposalMutationKind",
+            "SSMDiscretization",
+            "SSMStabilityReport",
+            "SpeculativeDecodeResult",
+            "SublayerImportance",
+            "TRMPBlock",
+            "TRMPTrace",
+            "audit_loop_self_correction",
+            "carve_sublayers",
+            "diagnose_architecture_bottlenecks",
+            "propose_architecture_mutations",
+            "ssm_stability_diagnostic",
+        ),
+        "xfer": (
+            "ConceptManifold",
+            "ManifoldProjectionResult",
+            "SharedCanonicalProbe",
+            "SharedProbeTransferResult",
+            "SpectralInitResult",
+            "build_concept_manifold",
+            "fit_shared_canonical_probe",
+            "manifolds",
+            "project_to_concept_manifold",
+            "spectral_initialize_student",
+        ),
+        "src_comp": ("LQRCircuit", "LQRCompileResult", "compile_lqr_circuit"),
+    }
+    for pkg_name, syms in subpkg_v11.items():
+        pkg = getattr(arah, pkg_name)
+        for sym in syms:
+            assert sym in pkg.__all__, (pkg_name, sym)
+            assert getattr(pkg, sym) is not None, (pkg_name, sym)
 
 
 def test_import_arah_does_not_import_store_or_fcntl() -> None:
@@ -304,7 +504,7 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "'arah.donor.transplant', 'arah.donor.growth', 'arah.donor.merge', "
         "'arah.compress.artifact', 'arah.compress.certificate', 'arah.compress.plan', "
         "'arah.compress.runtime', 'arah.compress.pareto', "
-        "'arah.meter', 'arah.reach', 'arah.training_free')]\n"
+        "'arah.meter', 'arah.reach', 'arah.trace', 'arah.training_free')]\n"
         "assert not bad, bad\n"
         "for name in ('Store', 'edit', 'donor', 'compress', 'eval', 'claim', 'fb', 'cap', 'run', "
         "'bench', 'tgt', 'arch', 'xfer', 'src_comp', 'BenchError', 'TargetError', 'ArchError', "
@@ -368,6 +568,59 @@ def test_import_arah_does_not_import_store_or_fcntl() -> None:
         "_ = arah.ArahMCPServer\n"
         "_ = arah.compile_and_verify_protocol\n"
         "_ = arah.AuthoringRun\n"
+        "_ = arah.eval\n"
+        "_ = arah.bench\n"
+        "_ = arah.tgt\n"
+        "_ = arah.trace\n"
+        "_ = arah.trace_calls\n"
+        "_ = arah.read_trace\n"
+        "_ = arah.TraceEvent\n"
+        "_ = arah.TraceSession\n"
+        "_ = arah.DatasetRef\n"
+        "_ = arah.ExposureLedger\n"
+        "_ = arah.item_digest\n"
+        "_ = arah.items_digest\n"
+        "_ = arah.stream_ridge_fit\n"
+        "_ = arah.rlda_fit\n"
+        "_ = arah.multinomial_irls_fit\n"
+        "_ = arah.solve_residual_block\n"
+        "_ = arah.construct_whitened_patch_filters\n"
+        "_ = arah.analyze_failures\n"
+        "_ = arah.preflight_cheating_screen\n"
+        "_ = arah.diagnose_architecture_bottlenecks\n"
+        "_ = arah.propose_architecture_mutations\n"
+        "_ = arah.carve_sublayers\n"
+        "_ = arah.TRMPBlock\n"
+        "_ = arah.LosslessSpeculativeDecoder\n"
+        "_ = arah.ssm_stability_diagnostic\n"
+        "_ = arah.audit_loop_self_correction\n"
+        "_ = arah.build_concept_manifold\n"
+        "_ = arah.project_to_concept_manifold\n"
+        "_ = arah.spectral_initialize_student\n"
+        "_ = arah.fit_shared_canonical_probe\n"
+        "_ = arah.compile_lqr_circuit\n"
+        "_ = arah.LQRCircuit\n"
+        "_ = arah.LyapunovStabilityContract\n"
+        "_ = arah.lyapunov_stability_analysis\n"
+        "_ = arah.fit_temperature_oof\n"
+        "_ = arah.stress_test_regimes\n"
+        "_ = arah.fit_bradley_terry\n"
+        "_ = arah.compare_payoff_matrix\n"
+        "_ = arah.LadderGate\n"
+        "_ = arah.self_normalized_eprocess\n"
+        "_ = arah.check_artifact_claim\n"
+        "_ = arah.preflight_budget\n"
+        "_ = arah.speculative_decoding_plan\n"
+        "_ = arah.diagnose_stochastic_sampling\n"
+        "_ = arah.compute_multiplier_report\n"
+        "_ = arah.UCB1EditPrior\n"
+        "_ = arah.gptq_compensate_block\n"
+        "_ = arah.water_filling_bit_allocation\n"
+        "_ = arah.reweight_subset_mass\n"
+        "_ = arah.optimal_correlated_fusion\n"
+        "_ = arah.fit_bezier_simplex\n"
+        "_ = arah.moe_routing_capacity_audit\n"
+        "_ = arah.LowRankUpdateOp\n"
         "assert 'arah.store' not in sys.modules\n"
         "try:\n"
         "    _ = arah.Store\n"
