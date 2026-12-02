@@ -14,7 +14,7 @@ import copy
 import hashlib
 import math
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
@@ -38,12 +38,24 @@ from arah.region import Region
 __all__ = [
     "ControlComparisonResult",
     "ControlVerdict",
+    "DecisionLinkageReport",
+    "DecisionLinkageStatus",
+    "RegimeStressReport",
+    "check_decision_linkage",
     "evaluate_edit_against_controls",
     "matched_random_overlay",
+    "stress_test_regimes",
     "whole_model_controls",
 ]
 
 ControlVerdict = Literal["beat_controls", "no_fix_found", "not_significant", "inconclusive"]
+DecisionLinkageStatus = Literal[
+    "fortified_improved",
+    "fortified_non_inferior",
+    "cosmetic_only",
+    "regressed",
+    "no_change",
+]
 
 _CONTROL_INVALID = "eval.control_invalid"
 _MAX_SEED = (1 << 63) - 1
@@ -603,4 +615,532 @@ def evaluate_edit_against_controls(
         mechanical_edit_eprocess=mech_eproc,
         beats_mechanical_edit=beats_mech,
         stability=stability,
+    )
+
+
+# ----------------------------------------- Section 3: Regime Stress-Tests & Decision Linkage
+
+
+def _index_rows(x: Any, indices: Sequence[int]) -> Any:
+    if isinstance(x, np.ndarray):
+        return x[np.asarray(indices, dtype=np.intp)]
+    if isinstance(x, torch.Tensor):
+        return x[torch.as_tensor(list(indices), dtype=torch.long, device=x.device)]
+    return [x[i] for i in indices]
+
+
+def _sample_count(x: Any) -> int:
+    if isinstance(x, np.ndarray):
+        if x.ndim not in (1, 2):
+            raise EvalError(
+                f"X ndarray must be 1-D or 2-D, got {x.ndim}-D with shape {x.shape}",
+                code=_CONTROL_INVALID,
+            )
+        return int(x.shape[0])
+    if isinstance(x, torch.Tensor):
+        if x.ndim < 1:
+            raise EvalError("X tensor must have at least 1 dimension", code=_CONTROL_INVALID)
+        return int(x.shape[0])
+    if isinstance(x, str | bytes) or not isinstance(x, Sequence):
+        raise EvalError(
+            f"X must be a sequence, ndarray, or torch.Tensor, got {type(x).__name__}",
+            code=_CONTROL_INVALID,
+        )
+    return len(x)
+
+
+def _to_pred_array(raw: Any, expected_n: int, label: str) -> np.ndarray[Any, np.dtype[np.float64]]:
+    if isinstance(raw, torch.Tensor):
+        arr = raw.detach().cpu().numpy()
+    else:
+        if isinstance(raw, str | bytes):
+            raise EvalError(
+                f"{label} must return numeric predictions, got {type(raw).__name__}",
+                code=_CONTROL_INVALID,
+            )
+        arr = np.asarray(raw)
+    if arr.dtype == np.bool_ or arr.dtype.kind not in ("i", "u", "f"):
+        raise EvalError(
+            f"{label} returned non-numeric dtype {arr.dtype}",
+            code=_CONTROL_INVALID,
+        )
+    out = arr.astype(np.float64, copy=False)
+    if out.ndim == 0:
+        if expected_n == 1:
+            out = out.reshape(1)
+        else:
+            raise EvalError(
+                f"{label} returned scalar for batch size {expected_n}",
+                code=_CONTROL_INVALID,
+            )
+    if out.ndim not in (1, 2) or int(out.shape[0]) != expected_n:
+        raise EvalError(
+            f"{label} returned shape {out.shape}, expected leading dimension {expected_n}",
+            code=_CONTROL_INVALID,
+        )
+    if not bool(np.all(np.isfinite(out))):
+        raise EvalError(f"{label} returned non-finite predictions (NaN/Inf)", code=_CONTROL_INVALID)
+    return out
+
+
+def _default_regime_metric(
+    y_true: np.ndarray[Any, np.dtype[np.float64]],
+    y_pred: np.ndarray[Any, np.dtype[np.float64]],
+) -> float:
+    is_discrete = bool(np.all(np.equal(np.floor(y_true), y_true))) and (
+        len(np.unique(y_true)) <= max(2, min(20, int(y_true.size) // 2 + 1))
+    )
+    if is_discrete:
+        if y_pred.ndim == 2:
+            pred_cls = np.argmax(y_pred, axis=1).astype(np.float64)
+            return _canonical_zero(float(np.mean(pred_cls == y_true)))
+        unique_y = set(y_true.tolist())
+        if unique_y.issubset({0.0, 1.0}):
+            if bool(np.all((y_pred >= 0.0) & (y_pred <= 1.0))):
+                pred_cls = (y_pred >= 0.5).astype(np.float64)
+            else:
+                pred_cls = (y_pred >= 0.0).astype(np.float64)
+            return _canonical_zero(float(np.mean(pred_cls == y_true)))
+        return _canonical_zero(float(np.mean(np.rint(y_pred) == y_true)))
+    pred_1d = y_pred[:, 0] if y_pred.ndim == 2 else y_pred
+    rmse = float(np.sqrt(np.mean((pred_1d - y_true) ** 2)))
+    return _canonical_zero(-rmse)
+
+
+@dataclass(frozen=True)
+class RegimeStressReport:
+    """Pipeline regime stress-test report auditing pure-inductive ablation, class-prior skew,
+    singleton (batch-size-1) fallback, and row-order permutation invariance."""
+
+    n_samples: int
+    seed: int
+    skew_factor: float
+    atol: float
+    baseline_score: float
+    inductive_score: float | None
+    transductive_gap: float | None
+    max_inductive_pred_diff: float | None
+    transductive_over_reliance: bool
+    skewed_score: float
+    skew_score_drop: float
+    skew_pred_drift: float
+    singleton_supported: bool
+    singleton_score: float | None
+    singleton_max_diff: float | None
+    singleton_consistent: bool
+    singleton_error: str | None
+    order_invariant: bool
+    order_max_diff: float
+    permuted_score: float
+    brittle_flags: tuple[str, ...]
+    is_brittle: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "atol": self.atol,
+            "baseline_score": self.baseline_score,
+            "brittle_flags": list(self.brittle_flags),
+            "inductive_score": self.inductive_score,
+            "is_brittle": self.is_brittle,
+            "max_inductive_pred_diff": self.max_inductive_pred_diff,
+            "n_samples": self.n_samples,
+            "order_invariant": self.order_invariant,
+            "order_max_diff": self.order_max_diff,
+            "permuted_score": self.permuted_score,
+            "seed": self.seed,
+            "singleton_consistent": self.singleton_consistent,
+            "singleton_error": self.singleton_error,
+            "singleton_max_diff": self.singleton_max_diff,
+            "singleton_score": self.singleton_score,
+            "singleton_supported": self.singleton_supported,
+            "skew_factor": self.skew_factor,
+            "skew_pred_drift": self.skew_pred_drift,
+            "skew_score_drop": self.skew_score_drop,
+            "skewed_score": self.skewed_score,
+            "transductive_gap": self.transductive_gap,
+            "transductive_over_reliance": self.transductive_over_reliance,
+        }
+
+
+def stress_test_regimes(
+    predict_fn: Callable[[Any], Any],
+    X: Any,
+    y: Sequence[float] | np.ndarray[Any, Any],
+    *,
+    inductive_predict_fn: Callable[[Any], Any] | None = None,
+    skew_factor: float = 3.0,
+    seed: int = 0,
+    atol: float = 1e-6,
+    score_drop_tol: float = 0.05,
+    metric_fn: Callable[
+        [np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]]], float
+    ]
+    | None = None,
+) -> RegimeStressReport:
+    """Stress-test ``predict_fn`` across four deployment-failure regimes:
+
+    1. **Pure-inductive ablation** (comparing ``predict_fn`` against ``inductive_predict_fn``
+       or singleton evaluation to catch transductive over-reliance);
+    2. **Class-prior / target-prior skew** (resampling at ``skew_factor`` odds shift to catch
+       prior-coupled post-processing and batch threshold drift);
+    3. **Singleton (batch-size-1) fallback** (evaluating each row individually to catch
+       batch-norm/batch-ranking crashes or drift);
+    4. **Row-order permutation invariance** (verifying ``predict_fn(X[perm])`` matches
+       ``predict_fn(X)[perm]`` within ``atol``).
+    """
+    if not callable(predict_fn):
+        raise EvalError(
+            f"predict_fn must be callable, got {type(predict_fn).__name__}",
+            code=_CONTROL_INVALID,
+        )
+    if inductive_predict_fn is not None and not callable(inductive_predict_fn):
+        raise EvalError(
+            "inductive_predict_fn must be callable or None, "
+            f"got {type(inductive_predict_fn).__name__}",
+            code=_CONTROL_INVALID,
+        )
+    if metric_fn is not None and not callable(metric_fn):
+        raise EvalError(
+            f"metric_fn must be callable or None, got {type(metric_fn).__name__}",
+            code=_CONTROL_INVALID,
+        )
+    s = _check_seed(seed)
+    sf = _finite_float(skew_factor, "skew_factor")
+    if sf <= 1.0:
+        raise EvalError(f"skew_factor must be > 1.0, got {sf!r}", code=_CONTROL_INVALID)
+    tol = _finite_float(atol, "atol")
+    if tol < 0.0:
+        raise EvalError(f"atol must be >= 0, got {tol!r}", code=_CONTROL_INVALID)
+    drop_tol = _finite_float(score_drop_tol, "score_drop_tol")
+    if drop_tol < 0.0:
+        raise EvalError(f"score_drop_tol must be >= 0, got {drop_tol!r}", code=_CONTROL_INVALID)
+
+    y_list = _float_sequence(y, "y")
+    n = len(y_list)
+    if n < 2:
+        raise EvalError(
+            f"stress_test_regimes requires at least 2 samples, got {n}",
+            code=_CONTROL_INVALID,
+        )
+    n_x = _sample_count(X)
+    if n_x != n:
+        raise EvalError(f"X sample count ({n_x}) must equal y length ({n})", code=_CONTROL_INVALID)
+    y_arr = np.asarray(y_list, dtype=np.float64)
+
+    def _score(
+        yt: np.ndarray[Any, np.dtype[np.float64]], yp: np.ndarray[Any, np.dtype[np.float64]]
+    ) -> float:
+        if metric_fn is not None:
+            return _finite_float(metric_fn(yt, yp), "metric_fn result")
+        return _default_regime_metric(yt, yp)
+
+    base_preds = _to_pred_array(predict_fn(X), n, "predict_fn(X)")
+    base_score = _score(y_arr, base_preds)
+
+    # (d) Row-order permutation invariance
+    perm_rng = np.random.default_rng(_derive_seed(s, "regime_perm"))
+    perm = perm_rng.permutation(n)
+    if bool(np.array_equal(perm, np.arange(n))):
+        perm = np.roll(perm, 1)
+    perm_preds = _to_pred_array(
+        predict_fn(_index_rows(X, perm.tolist())), n, "predict_fn(X_permuted)"
+    )
+    inv_perm = np.argsort(perm)
+    unpermuted_preds = perm_preds[inv_perm]
+    order_max_diff = _canonical_zero(float(np.max(np.abs(unpermuted_preds - base_preds))))
+    order_invariant = order_max_diff <= tol
+    permuted_score = _score(y_arr, unpermuted_preds)
+
+    # (c) Singleton / batch-size-1 fallback
+    singleton_supported = True
+    singleton_error: str | None = None
+    singleton_score: float | None = None
+    singleton_max_diff: float | None = None
+    singleton_consistent = False
+    singleton_preds: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    try:
+        rows_out: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+        for i in range(n):
+            p_i = _to_pred_array(predict_fn(_index_rows(X, [i])), 1, f"predict_fn(X[{i}:{i + 1}])")
+            rows_out.append(p_i)
+        singleton_preds = np.concatenate(rows_out, axis=0)
+        if singleton_preds.shape != base_preds.shape:
+            raise ValueError(
+                f"singleton stacked shape {singleton_preds.shape} != batch shape {base_preds.shape}"
+            )
+        singleton_score = _score(y_arr, singleton_preds)
+        singleton_max_diff = _canonical_zero(float(np.max(np.abs(singleton_preds - base_preds))))
+        singleton_consistent = singleton_max_diff <= tol
+    except Exception as exc:
+        singleton_supported = False
+        singleton_error = f"{type(exc).__name__}: {exc}"
+        singleton_consistent = False
+
+    # (a) Pure-inductive ablation
+    ind_score: float | None = None
+    trans_gap: float | None = None
+    max_ind_diff: float | None = None
+    if inductive_predict_fn is not None:
+        ind_preds = _to_pred_array(inductive_predict_fn(X), n, "inductive_predict_fn(X)")
+        if ind_preds.shape != base_preds.shape:
+            raise EvalError(
+                f"inductive_predict_fn output shape {ind_preds.shape} does not match "
+                f"predict_fn output shape {base_preds.shape}",
+                code=_CONTROL_INVALID,
+            )
+        ind_score = _score(y_arr, ind_preds)
+        trans_gap = _canonical_zero(base_score - ind_score)
+        max_ind_diff = _canonical_zero(float(np.max(np.abs(base_preds - ind_preds))))
+    elif singleton_supported and singleton_score is not None and singleton_max_diff is not None:
+        ind_score = singleton_score
+        trans_gap = _canonical_zero(base_score - singleton_score)
+        max_ind_diff = singleton_max_diff
+
+    trans_over_reliance = (
+        (trans_gap is not None and trans_gap > drop_tol)
+        or (max_ind_diff is not None and max_ind_diff > tol)
+        or (inductive_predict_fn is None and not singleton_supported)
+    )
+
+    # (b) Class-prior / target-prior skew
+    skew_rng = np.random.default_rng(_derive_seed(s, "regime_skew"))
+    unique_vals = np.unique(y_arr)
+    if unique_vals.size >= 2 and unique_vals.size <= max(2, min(20, n // 2 + 1)):
+        target_cls = float(unique_vals[-1])
+        weights = np.where(y_arr == target_cls, sf, 1.0)
+    else:
+        med_y = float(np.median(y_arr))
+        weights = np.where(y_arr >= med_y, sf, 1.0)
+    probs = weights / float(np.sum(weights))
+    skew_idx = skew_rng.choice(n, size=n, replace=True, p=probs).tolist()
+    skew_preds = _to_pred_array(predict_fn(_index_rows(X, skew_idx)), n, "predict_fn(X_skewed)")
+    skew_y = y_arr[np.asarray(skew_idx, dtype=np.intp)]
+    skewed_score = _score(skew_y, skew_preds)
+    skew_score_drop = _canonical_zero(base_score - skewed_score)
+    expected_skew_preds = base_preds[np.asarray(skew_idx, dtype=np.intp)]
+    skew_pred_drift = _canonical_zero(float(np.max(np.abs(skew_preds - expected_skew_preds))))
+
+    flags: list[str] = []
+    if not order_invariant:
+        flags.append("order_dependent")
+    if not singleton_supported:
+        flags.append("singleton_crash")
+    elif not singleton_consistent:
+        flags.append("batch_dependent_predictions")
+    if skew_pred_drift > tol:
+        flags.append("prior_skew_pred_drift")
+    if skew_score_drop > drop_tol:
+        flags.append("prior_skew_degradation")
+    if trans_over_reliance:
+        flags.append("transductive_over_reliance")
+
+    return RegimeStressReport(
+        n_samples=n,
+        seed=s,
+        skew_factor=sf,
+        atol=tol,
+        baseline_score=base_score,
+        inductive_score=ind_score,
+        transductive_gap=trans_gap,
+        max_inductive_pred_diff=max_ind_diff,
+        transductive_over_reliance=trans_over_reliance,
+        skewed_score=skewed_score,
+        skew_score_drop=skew_score_drop,
+        skew_pred_drift=skew_pred_drift,
+        singleton_supported=singleton_supported,
+        singleton_score=singleton_score,
+        singleton_max_diff=singleton_max_diff,
+        singleton_consistent=singleton_consistent,
+        singleton_error=singleton_error,
+        order_invariant=order_invariant,
+        order_max_diff=order_max_diff,
+        permuted_score=permuted_score,
+        brittle_flags=tuple(flags),
+        is_brittle=bool(flags),
+    )
+
+
+def _scalar_or_mean_sequence(
+    value: float | Sequence[float] | np.ndarray[Any, Any],
+    name: str,
+    expected_len: int,
+) -> tuple[float, list[float] | None]:
+    if isinstance(value, int | float | np.integer | np.floating) and not isinstance(
+        value, bool | np.bool_
+    ):
+        return _finite_float(value, name), None
+    seq = _float_sequence(value, name)
+    if len(seq) != expected_len:
+        raise EvalError(
+            f"{name} length ({len(seq)}) must equal action length ({expected_len})",
+            code=_CONTROL_INVALID,
+        )
+    return _exact_mean(seq), seq
+
+
+@dataclass(frozen=True)
+class DecisionLinkageReport:
+    """Decision-linkage and fortified non-inferiority audit linking surrogate losses to
+    actual downstream discrete action changes."""
+
+    n_items: int
+    n_divergent: int
+    action_divergence_rate: float
+    zero_behavioral_change: bool
+    cosmetic_loss_improvement: bool
+    fortified_non_inferior: bool
+    status: DecisionLinkageStatus
+    parent_loss: float | None = None
+    candidate_loss: float | None = None
+    loss_delta: float | None = None
+    parent_score: float | None = None
+    candidate_score: float | None = None
+    score_delta: float | None = None
+    divergent_score_delta: float | None = None
+    non_inferiority_margin: float = 0.0
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "action_divergence_rate": self.action_divergence_rate,
+            "candidate_loss": self.candidate_loss,
+            "candidate_score": self.candidate_score,
+            "cosmetic_loss_improvement": self.cosmetic_loss_improvement,
+            "divergent_score_delta": self.divergent_score_delta,
+            "fortified_non_inferior": self.fortified_non_inferior,
+            "loss_delta": self.loss_delta,
+            "n_divergent": self.n_divergent,
+            "n_items": self.n_items,
+            "non_inferiority_margin": self.non_inferiority_margin,
+            "parent_loss": self.parent_loss,
+            "parent_score": self.parent_score,
+            "score_delta": self.score_delta,
+            "status": self.status,
+            "zero_behavioral_change": self.zero_behavioral_change,
+        }
+
+
+def check_decision_linkage(
+    parent_actions: Sequence[Any] | np.ndarray[Any, Any],
+    candidate_actions: Sequence[Any] | np.ndarray[Any, Any],
+    *,
+    parent_loss: float | Sequence[float] | np.ndarray[Any, Any] | None = None,
+    candidate_loss: float | Sequence[float] | np.ndarray[Any, Any] | None = None,
+    candidate_scores: float | Sequence[float] | np.ndarray[Any, Any] | None = None,
+    parent_scores: float | Sequence[float] | np.ndarray[Any, Any] | None = None,
+    non_inferiority_margin: float = 0.0,
+) -> DecisionLinkageReport:
+    """Compute exact action divergence rate between ``parent_actions`` and
+    ``candidate_actions``, flagging zero-behavioral-change surrogate/NLL improvements and
+    auditing fortified non-inferiority."""
+    for arr_val, arr_name in (
+        (parent_actions, "parent_actions"),
+        (candidate_actions, "candidate_actions"),
+    ):
+        if isinstance(arr_val, str | bytes) or not isinstance(arr_val, Sequence | np.ndarray):
+            raise EvalError(
+                f"{arr_name} must be a 1-D sequence or array, got {type(arr_val).__name__}",
+                code=_CONTROL_INVALID,
+            )
+        if isinstance(arr_val, np.ndarray) and arr_val.ndim != 1:
+            raise EvalError(
+                f"{arr_name} must be 1-D, got shape {arr_val.shape}",
+                code=_CONTROL_INVALID,
+            )
+
+    p_acts = (
+        parent_actions.tolist() if isinstance(parent_actions, np.ndarray) else list(parent_actions)
+    )
+    c_acts = (
+        candidate_actions.tolist()
+        if isinstance(candidate_actions, np.ndarray)
+        else list(candidate_actions)
+    )
+    n = len(p_acts)
+    if n == 0:
+        raise EvalError("parent_actions must be non-empty", code=_CONTROL_INVALID)
+    if len(c_acts) != n:
+        raise EvalError(
+            f"parent_actions length ({n}) must equal candidate_actions length ({len(c_acts)})",
+            code=_CONTROL_INVALID,
+        )
+    if (parent_loss is None) != (candidate_loss is None):
+        raise EvalError(
+            "parent_loss and candidate_loss must either both be provided or both be None",
+            code=_CONTROL_INVALID,
+        )
+    if (parent_scores is None) != (candidate_scores is None):
+        raise EvalError(
+            "parent_scores and candidate_scores must either both be provided or both be None",
+            code=_CONTROL_INVALID,
+        )
+    margin = _finite_float(non_inferiority_margin, "non_inferiority_margin")
+    if margin < 0.0:
+        raise EvalError(
+            f"non_inferiority_margin must be >= 0, got {margin!r}",
+            code=_CONTROL_INVALID,
+        )
+
+    divergent_indices = [
+        i for i, (pa, ca) in enumerate(zip(p_acts, c_acts, strict=True)) if pa != ca
+    ]
+    n_div = len(divergent_indices)
+    div_rate = _canonical_zero(n_div / n)
+    zero_beh = n_div == 0
+
+    p_loss_mean: float | None = None
+    c_loss_mean: float | None = None
+    loss_delta: float | None = None
+    loss_improved: bool | None = None
+    loss_non_inf: bool | None = None
+    if parent_loss is not None and candidate_loss is not None:
+        p_loss_mean, _ = _scalar_or_mean_sequence(parent_loss, "parent_loss", n)
+        c_loss_mean, _ = _scalar_or_mean_sequence(candidate_loss, "candidate_loss", n)
+        loss_delta = _canonical_zero(c_loss_mean - p_loss_mean)
+        loss_improved = c_loss_mean < p_loss_mean
+        loss_non_inf = c_loss_mean <= p_loss_mean + margin
+
+    p_score_mean: float | None = None
+    c_score_mean: float | None = None
+    score_delta: float | None = None
+    score_improved: bool | None = None
+    score_non_inf: bool | None = None
+    div_score_delta: float | None = None
+    if parent_scores is not None and candidate_scores is not None:
+        p_score_mean, p_seq = _scalar_or_mean_sequence(parent_scores, "parent_scores", n)
+        c_score_mean, c_seq = _scalar_or_mean_sequence(candidate_scores, "candidate_scores", n)
+        score_delta = _canonical_zero(c_score_mean - p_score_mean)
+        score_improved = c_score_mean > p_score_mean
+        score_non_inf = c_score_mean >= p_score_mean - margin
+        if p_seq is not None and c_seq is not None and divergent_indices:
+            div_score_delta = _exact_mean([c_seq[i] - p_seq[i] for i in divergent_indices])
+
+    cosmetic = zero_beh and bool(loss_improved)
+    if score_non_inf is False or loss_non_inf is False:
+        fortified = False
+        status: DecisionLinkageStatus = "regressed"
+    else:
+        fortified = True
+        if zero_beh:
+            status = "cosmetic_only" if cosmetic else "no_change"
+        elif score_improved is True or (score_improved is None and loss_improved is True):
+            status = "fortified_improved"
+        else:
+            status = "fortified_non_inferior"
+
+    return DecisionLinkageReport(
+        n_items=n,
+        n_divergent=n_div,
+        action_divergence_rate=div_rate,
+        zero_behavioral_change=zero_beh,
+        cosmetic_loss_improvement=cosmetic,
+        fortified_non_inferior=fortified,
+        status=status,
+        parent_loss=p_loss_mean,
+        candidate_loss=c_loss_mean,
+        loss_delta=loss_delta,
+        parent_score=p_score_mean,
+        candidate_score=c_score_mean,
+        score_delta=score_delta,
+        divergent_score_delta=div_score_delta,
+        non_inferiority_margin=margin,
     )

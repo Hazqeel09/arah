@@ -22,6 +22,9 @@ from arah.eval.tiers import (
     HoldoutDecision,
     HoldoutGuard,
     HoldoutReceipt,
+    LadderDiagnostics,
+    LadderGate,
+    LadderStepResult,
     TierItem,
     TierSplit,
     certification_power,
@@ -1313,3 +1316,226 @@ def test_holdout_guard_rejects_post_query0_forged_non_holdout_panels_and_allows_
     with pytest.raises(HoldoutError) as ei_budget:
         g3.evaluate(0.9, config_digest="legit-3")
     assert ei_budget.value.code == "eval.holdout_exposed"
+
+
+# --- v11-3: Directory check, Two-Phase HoldoutGuard & LadderGate -------------------------
+
+
+def test_holdout_guard_rejects_existing_directory_ledger_target_upfront(tmp_path: Path) -> None:
+    items = _make_items(8)
+    ids = [it.digest for it in items]
+    ref = DatasetRef.of("dir_holdout", "holdout", ids)
+    existing_dir = tmp_path / "already_a_dir"
+    existing_dir.mkdir()
+
+    ledger = ExposureLedger()
+    with pytest.raises(HoldoutError) as ei:
+        HoldoutGuard(ref, ids, threshold=0.5, ledger=ledger, ledger_target=existing_dir)
+    assert ei.value.code == "eval.holdout_invalid_ledger"
+    # Upfront rejection must not mutate passed-in ledger
+    assert ledger.to_json()["events"] == []
+
+    with pytest.raises(HoldoutError) as ei2:
+        HoldoutGuard.from_file(existing_dir, ref, ids, threshold=0.5)
+    assert ei2.value.code == "eval.holdout_invalid_ledger"
+
+
+def test_holdout_guard_two_phase_cross_process_reserve_abort_commit(tmp_path: Path) -> None:
+    items = _make_items(60)
+    ids = [it.digest for it in items]
+    ref = DatasetRef.of("two_phase_holdout", "holdout", ids)
+    ledger_path = tmp_path / "two_phase.jsonl"
+
+    # Anchor before any decisions so committed label can reach "held-out"
+    init = ExposureLedger()
+    init.register(ref, ids)
+    anchor = init.save(ledger_path)
+
+    donor = _DonorExposure(
+        exposed="claimed-none",
+        training_cutoff="2025-12-31",
+        evidence="post-cutoff benchmark",
+    )
+
+    g_a = HoldoutGuard.from_file(
+        ledger_path,
+        ref,
+        ids,
+        threshold=0.80,
+        digest=anchor,
+        max_queries=1,
+        donor_exposure=donor,
+        earliest_item_date="2026-03-01",
+    )
+    g_b = HoldoutGuard.from_file(
+        ledger_path,
+        ref,
+        ids,
+        threshold=0.80,
+        digest=anchor,
+        max_queries=1,
+        donor_exposure=donor,
+        earliest_item_date="2026-03-01",
+    )
+
+    # 1. Worker A reserves the sole query slot
+    res_a = g_a.reserve("cfg-worker-a")
+    assert g_a.pending_reservations == 1
+    assert g_a.remaining_queries == 0
+    assert g_b.pending_reservations == 1
+    assert g_b.remaining_queries == 0
+
+    # 2. Worker B (and direct evaluate) cannot reserve/spend while Worker A holds the slot
+    with pytest.raises(HoldoutError) as ei_b:
+        g_b.reserve("cfg-worker-b")
+    assert ei_b.value.code == "eval.holdout_exposed"
+    with pytest.raises(HoldoutError) as ei_eval:
+        g_b.evaluate(0.9, config_digest="cfg-sneak")
+    assert ei_eval.value.code == "eval.holdout_exposed"
+
+    # 3. Worker A crashes pre-scoring -> abort_uninspected releases slot WITHOUT burning budget!
+    g_a.abort_uninspected(res_a, reason="worker_oom_pre_scoring")
+    assert g_a.pending_reservations == 0
+    assert g_a.queries_used == 0
+    assert g_a.remaining_queries == 1
+    assert g_b.remaining_queries == 1
+    assert g_a.reservations[res_a]["status"] == "aborted"
+    assert g_a.reservations[res_a]["reason"] == "worker_oom_pre_scoring"
+
+    # Aborting again or committing an aborted reservation is refused
+    with pytest.raises(HoldoutError) as ei_reabort:
+        g_a.abort_uninspected(res_a, reason="duplicate")
+    assert ei_reabort.value.code == "eval.holdout_reservation_state"
+    with pytest.raises(HoldoutError) as ei_commit_aborted:
+        g_a.commit_reservation(res_a, 0.9)
+    assert ei_commit_aborted.value.code == "eval.holdout_reservation_state"
+
+    # 4. Worker B now reserves cleanly; invalid score does NOT corrupt reservation
+    res_b = g_b.reserve("cfg-worker-b")
+    with pytest.raises(HoldoutError):
+        g_b.commit_reservation(res_b, float("nan"))
+    assert g_b.pending_reservations == 1
+
+    # 5. Worker B commits atomically via file-locked ledger persistence with artifact_digest
+    art_dig = "a" * 64
+    dec = g_b.commit_reservation(res_b, 0.87, artifact_digest=art_dig)
+    assert dec.passed is True
+    assert dec.verdict == "pass"
+    assert dec.exposure_label == "held-out"
+    assert dec.config_digest == "cfg-worker-b"
+    assert dec.artifact_digest == art_dig
+    assert g_b.pending_reservations == 0
+    assert g_b.queries_used == 1
+    assert g_b.remaining_queries == 0
+    assert canonical_loads(canonical_dumps(dec.to_json())) == dec.to_json()
+
+    # 6. Subprocess opening same file sees spent budget and refuses new reserve!
+    sub_code = (
+        "from arah.errors import HoldoutError\n"
+        "from arah.eval.tiers import HoldoutGuard\n"
+        "from arah.meter import DatasetRef\n"
+        f"ids = {ids!r}\n"
+        "ref = DatasetRef.of('two_phase_holdout', 'holdout', ids)\n"
+        f"g = HoldoutGuard.from_file({str(ledger_path)!r}, ref, ids, "
+        f"threshold=0.8, digest={anchor!r})\n"
+        "assert g.queries_used == 1\n"
+        "assert g.remaining_queries == 0\n"
+        "try:\n"
+        "    g.reserve('cfg-proc2')\n"
+        "except HoldoutError as e:\n"
+        "    assert e.code == 'eval.holdout_exposed'\n"
+        "else:\n"
+        "    raise AssertionError('expected HoldoutError')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", sub_code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+
+    # 7. from_file creates missing file cleanly when create_if_missing=True, refuses when False
+    missing_path = tmp_path / "fresh_auto.jsonl"
+    with pytest.raises(HoldoutError) as ei_miss:
+        HoldoutGuard.from_file(missing_path, ref, ids, threshold=0.5, create_if_missing=False)
+    assert ei_miss.value.code == "eval.holdout_invalid_ledger"
+
+    g_new = HoldoutGuard.from_file(missing_path, ref, ids, threshold=0.5, create_if_missing=True)
+    assert missing_path.exists()
+    r_new = g_new.reserve("cfg-new")
+    d_new = g_new.commit_reservation(r_new, 0.75)
+    assert d_new.passed is True
+
+
+def test_ladder_gate_budget_adaptive_ceiling_and_shakeup_floor() -> None:
+    gate = LadderGate(
+        baseline_score=0.50,
+        score_range=0.30,
+        step_size=0.10,
+        n_public=200,
+        n_private=600,
+        sigma=0.25,
+        epsilon=0.05,
+    )
+    assert gate.max_updates == 3
+    assert gate.updates_used == 0
+    assert gate.remaining_updates == 3
+    assert gate.log_max_candidates == pytest.approx(200 * 0.05**2 / (2.0 * 0.25**2))
+    assert gate.max_candidates == pytest.approx(math.exp(gate.log_max_candidates))
+    assert gate.shakeup_variance_floor == pytest.approx(0.25**2 * (1.0 / 200.0 + 1.0 / 600.0))
+    assert gate.shakeup_harmonic_floor == pytest.approx(4.0 * 0.25**2 / 800.0)
+    assert gate.shakeup_variance_floor >= gate.shakeup_harmonic_floor
+
+    # Sub-threshold gain (< eta=0.10) does NOT update reported best or burn update budget
+    r1 = gate.submit(0.58, config_digest="sub-1")
+    assert isinstance(r1, LadderStepResult)
+    assert r1.improved is False
+    assert r1.public_reported_best == pytest.approx(0.50)
+    assert r1.updates_used == 0
+
+    # Three genuine step improvements consume full budget k = floor(0.30 / 0.10) = 3
+    r2 = gate.submit(0.60, config_digest="sub-2")
+    assert r2.improved is True
+    assert r2.public_reported_best == pytest.approx(0.60)
+    assert r2.updates_used == 1
+
+    r3 = gate.submit(0.72, config_digest="sub-3")
+    assert r3.improved is True
+    assert r3.updates_used == 2
+
+    r4 = gate.submit(0.85, config_digest="sub-4")
+    assert r4.improved is True
+    assert r4.updates_used == 3
+    assert r4.budget_exhausted is True
+    assert r4.remaining_updates == 0
+
+    # Fourth improvement exceeds floor(B / eta) -> HoldoutError("eval.ladder_budget_exhausted")
+    with pytest.raises(HoldoutError) as ei:
+        gate.submit(0.99, config_digest="sub-5")
+    assert ei.value.code == "eval.ladder_budget_exhausted"
+
+    diag = gate.diagnostics()
+    assert isinstance(diag, LadderDiagnostics)
+    assert diag.updates_used == 3
+    assert diag.max_updates == 3
+    assert diag.n_submissions == 4
+    assert diag.adaptive_budget_exceeded is False
+    assert canonical_loads(canonical_dumps(diag.to_json())) == diag.to_json()
+    assert canonical_loads(canonical_dumps(r4.to_json())) == r4.to_json()
+
+    # Lower-is-better & adaptive_budget_exceeded detection
+    low_gate = LadderGate(
+        baseline_score=1.0,
+        score_range=0.5,
+        step_size=0.25,
+        n_public=50,
+        sigma=0.5,
+        epsilon=0.05,
+        higher_is_better=False,
+        enforce_budget=False,
+    )
+    # log_max_candidates = 50 * 0.0025 / 0.5 = 0.25 -> max_candidates ~ 1.284
+    s1 = low_gate.submit(0.70, config_digest="loss-1")
+    assert s1.improved is True
+    s2 = low_gate.submit(0.40, config_digest="loss-2")
+    assert s2.improved is True
+    # 3rd improvement suppressed (enforce_budget=False) and M_max exceeded
+    s3 = low_gate.submit(0.10, config_digest="loss-3")
+    assert s3.improved is False
+    assert low_gate.diagnostics().adaptive_budget_exceeded is True

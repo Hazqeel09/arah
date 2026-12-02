@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ArtifactClaim",
     "bind_artifact_claim",
+    "check_artifact_claim",
     "verify_artifact_claim",
 ]
 
@@ -714,3 +715,36 @@ def verify_artifact_claim(
             )
 
     return True
+
+
+def check_artifact_claim(
+    artifact_claim: ArtifactClaim,
+    artifact_payload: Any,
+    *,
+    shipped_config_digest: str | None = None,
+    reach_report: ReachReport | None = None,
+    aliases: Mapping[str, Sequence[str]] | None = None,
+    control_receipts: Mapping[str, Any] | None = None,
+) -> bool:
+    """Boolean companion to :func:`verify_artifact_claim` returning ``False`` on tamper or
+    mismatch instead of raising :class:`~arah.errors.ClaimError`.
+
+    Raises :class:`~arah.errors.ClaimError` only if ``artifact_claim`` is not an
+    :class:`ArtifactClaim`.
+    """
+    if not isinstance(artifact_claim, ArtifactClaim):
+        raise ClaimError(
+            f"artifact_claim must be an ArtifactClaim, got {type(artifact_claim).__name__}",
+            code="claim.invalid",
+        )
+    try:
+        return verify_artifact_claim(
+            artifact_claim,
+            artifact_payload,
+            shipped_config_digest=shipped_config_digest,
+            reach_report=reach_report,
+            aliases=aliases,
+            control_receipts=control_receipts,
+        )
+    except ClaimError:
+        return False

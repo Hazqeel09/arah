@@ -25,14 +25,19 @@ from arah.meter import DatasetRef, ExposureLedger, items_digest
 
 __all__ = [
     "BestOfKSampleSandwich",
+    "CVPublicBlendResult",
     "CalibrationClaimSummary",
     "CalibrationPanelResult",
     "PanelSummary",
     "PanelVerdict",
     "SolvabilityCaptureSummary",
     "SolvabilityDiagnosis",
+    "TemperatureCalibrationResult",
     "best_of_k_diminishing_returns_ceiling",
     "best_of_k_sample_sandwich",
+    "blend_cv_and_public",
+    "fit_temperature_oof",
+    "oof_leakage_bias_floor",
     "summarize_calibration",
     "summarize_panel",
     "summarize_solvability_and_capture",
@@ -273,15 +278,19 @@ class PanelSummary:
     min_power_n: int
     exposed_items: int = 0
     effective_selection_k: int = 1
+    exposure_allows_generalization: bool = False
+    claimability_reason: str = "untracked_exposure"
 
     def to_json(self) -> dict[str, Any]:
         return {
             "can_claim_generalization": self.can_claim_generalization,
+            "claimability_reason": self.claimability_reason,
             "deflated_mean_delta_dist_free": self.deflated_mean_delta_dist_free,
             "deflated_mean_delta_subgaussian": self.deflated_mean_delta_subgaussian,
             "deltas": list(self.deltas),
             "effective_selection_k": self.effective_selection_k,
             "exposed_items": self.exposed_items,
+            "exposure_allows_generalization": self.exposure_allows_generalization,
             "exposure_label": self.exposure_label,
             "floor": self.floor,
             "floor_violations": list(self.floor_violations),
@@ -575,7 +584,12 @@ def summarize_panel(
         deflated_df = None
         deflated_sg = None
 
-    can_claim_gen = (exposed_items == 0) and (effective_k <= 1) and role_allows_gen
+    exposure_allows_gen = (
+        (exposed_items == 0)
+        and (effective_k <= 1)
+        and role_allows_gen
+        and (exposure_label not in ("untracked", "session-unverified", "reused-tainted"))
+    )
 
     # Honest verdict resolution
     if floor_violations:
@@ -601,6 +615,24 @@ def summarize_panel(
             verdict = "regressed" if loo_stable else "inconclusive"
         else:
             verdict = "no_effect"
+
+    can_claim_gen = exposure_allows_gen and (n >= req_n) and (verdict == "improved")
+    if can_claim_gen:
+        claimability_reason = "claimable"
+    elif exposed_items > 0 or exposure_label == "reused-tainted":
+        claimability_reason = "reused_tainted"
+    elif effective_k > 1:
+        claimability_reason = "selection_tainted"
+    elif not role_allows_gen:
+        claimability_reason = "non_evaluation_role"
+    elif exposure_label == "untracked":
+        claimability_reason = "untracked_exposure"
+    elif exposure_label == "session-unverified":
+        claimability_reason = "session_unverified_exposure"
+    elif n < req_n:
+        claimability_reason = "underpowered"
+    else:
+        claimability_reason = "verdict_not_improved"
 
     return PanelSummary(
         n_items=n,
@@ -628,6 +660,8 @@ def summarize_panel(
         min_power_n=req_n,
         exposed_items=exposed_items,
         effective_selection_k=effective_k,
+        exposure_allows_generalization=exposure_allows_gen,
+        claimability_reason=claimability_reason,
     )
 
 
@@ -742,6 +776,11 @@ class SolvabilityCaptureSummary:
     noisy_scorer_regret_ceiling: float | None
     strict_identification_margin: float | None
     diagnosis: SolvabilityDiagnosis
+    verifier_tpr: float | None = None
+    verifier_fpr: float | None = None
+    verifier_posterior: float | None = None
+    verifier_posterior_lift: float | None = None
+    verifier_helps: bool | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -766,6 +805,11 @@ class SolvabilityCaptureSummary:
             "strict_identification_margin": self.strict_identification_margin,
             "threshold": self.threshold,
             "total_shortfall": self.total_shortfall,
+            "verifier_fpr": self.verifier_fpr,
+            "verifier_helps": self.verifier_helps,
+            "verifier_posterior": self.verifier_posterior,
+            "verifier_posterior_lift": self.verifier_posterior_lift,
+            "verifier_tpr": self.verifier_tpr,
         }
 
 
@@ -778,9 +822,12 @@ def summarize_solvability_and_capture(
     item_ids: Sequence[str] | None = None,
     max_score: float = 1.0,
     scorer_eps: float | None = None,
+    verifier_tpr: float | None = None,
+    verifier_fpr: float | None = None,
 ) -> SolvabilityCaptureSummary:
     """Decompose Best-of-K performance into generator ceiling gap, selector regret,
-    generator spread, conditional selector capture, and noisy-scorer 2*eps bounds."""
+    generator spread, conditional selector capture, noisy-scorer 2*eps bounds, and optional
+    imperfect-verifier Bayes posterior lift."""
     oracle = _float_sequence(oracle_scores, "oracle_scores", non_empty=True)
     selected = _float_sequence(selected_scores, "selected_scores", non_empty=True)
     random = _float_sequence(random_scores, "random_scores", non_empty=True)
@@ -794,6 +841,20 @@ def summarize_solvability_and_capture(
     thresh = _finite_float(threshold, "threshold")
     m_score = _finite_float(max_score, "max_score")
     eps = None if scorer_eps is None else _nonneg_float(scorer_eps, "scorer_eps")
+    if (verifier_tpr is None) != (verifier_fpr is None):
+        raise EvalError(
+            "verifier_tpr and verifier_fpr must either both be provided or both be None",
+            code="eval.invalid",
+        )
+    v_tpr: float | None = None
+    v_fpr: float | None = None
+    if verifier_tpr is not None and verifier_fpr is not None:
+        v_tpr = _finite_float(verifier_tpr, "verifier_tpr")
+        v_fpr = _finite_float(verifier_fpr, "verifier_fpr")
+        if not (0.0 <= v_tpr <= 1.0):
+            raise EvalError(f"verifier_tpr must lie in [0, 1], got {v_tpr!r}", code="eval.invalid")
+        if not (0.0 <= v_fpr <= 1.0):
+            raise EvalError(f"verifier_fpr must lie in [0, 1], got {v_fpr!r}", code="eval.invalid")
     ids = _check_item_ids(item_ids, n)
 
     # Enforce exact barrier hypotheses: selected_i <= oracle_i <= max_score and random_i <= oracle_i
@@ -920,6 +981,18 @@ def summarize_solvability_and_capture(
     else:
         diagnosis = "selector_saturated"
 
+    # Imperfect Verifier Bayes Posterior Lift:
+    # P(valid | pass) = (p * alpha) / (p * alpha + (1 - p) * beta), verifier_helps = (fpr < tpr).
+    v_posterior: float | None = None
+    v_lift: float | None = None
+    v_helps: bool | None = None
+    if v_tpr is not None and v_fpr is not None:
+        v_helps = v_fpr < v_tpr
+        p_pass = solv_rate * v_tpr + (1.0 - solv_rate) * v_fpr
+        if p_pass > 0.0:
+            v_posterior = _canonical_zero(min(1.0, max(0.0, (solv_rate * v_tpr) / p_pass)))
+            v_lift = _canonical_zero(v_posterior - solv_rate)
+
     return SolvabilityCaptureSummary(
         n_items=n,
         threshold=thresh,
@@ -942,6 +1015,11 @@ def summarize_solvability_and_capture(
         noisy_scorer_regret_ceiling=noisy_bound,
         strict_identification_margin=ident_margin,
         diagnosis=diagnosis,
+        verifier_tpr=v_tpr,
+        verifier_fpr=v_fpr,
+        verifier_posterior=v_posterior,
+        verifier_posterior_lift=v_lift,
+        verifier_helps=v_helps,
     )
 
 
@@ -1004,8 +1082,16 @@ def _exact_spearman(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     return _canonical_zero(min(1.0, max(-1.0, rho)))
 
 
-def _exact_ece(confidences: Sequence[float], outcomes: Sequence[float], n_bins: int) -> float:
-    """Exact equal-width Expected Calibration Error on [0, 1] with ``n_bins`` bins."""
+def _binned_calibration_stats(
+    confidences: Sequence[float], outcomes: Sequence[float], n_bins: int
+) -> tuple[float, float, float, float, bool]:
+    """Compute exact equal-width ``(ece, brier_score, brier_refinement, brier_calibration,
+    ece_cal2_sandwich_ok)`` on ``[0, 1]`` with ``n_bins`` bins.
+
+    Satisfies the exact Murphy-Sanders algebraic identity
+    ``brier_score = brier_refinement + brier_calibration`` (both nonnegative) and the
+    exact Jensen/boundedness sandwich ``ece^2 <= brier_calibration <= ece``.
+    """
     n = len(confidences)
     bins: dict[int, tuple[list[float], list[float]]] = {}
     for c, y in zip(confidences, outcomes, strict=True):
@@ -1016,16 +1102,60 @@ def _exact_ece(confidences: Sequence[float], outcomes: Sequence[float], n_bins: 
         else:
             bucket[0].append(c)
             bucket[1].append(y)
-    terms = [
-        (len(cs) / n) * abs(_exact_mean(cs) - _exact_mean(ys))
-        for cs, ys in (bins[idx] for idx in sorted(bins))
-    ]
-    return _canonical_zero(math.fsum(terms))
+
+    ece_terms: list[float] = []
+    cal2_terms: list[float] = []
+    ref_terms: list[float] = []
+    brier_terms: list[float] = []
+    for idx in sorted(bins):
+        cs, ys = bins[idx]
+        w = len(cs) / n
+        mc = _exact_mean(cs)
+        my = _exact_mean(ys)
+        diff = mc - my
+        ece_terms.append(w * abs(diff))
+        cal2_terms.append(w * (diff * diff))
+        for c, y in zip(cs, ys, strict=True):
+            brier_terms.append((c - y) * (c - y))
+            u = (c - mc) - (y - my)
+            ref_terms.append(u * u)
+
+    ece = _canonical_zero(math.fsum(ece_terms))
+    cal2 = _canonical_zero(math.fsum(cal2_terms))
+    brier_score = _canonical_zero(math.fsum(brier_terms) / n)
+    brier_refinement = _canonical_zero(math.fsum(ref_terms) / n)
+    tol = 1e-12
+    sandwich_ok = (ece * ece - tol <= cal2) and (cal2 <= ece + tol)
+    return ece, brier_score, brier_refinement, cal2, sandwich_ok
+
+
+def _exact_ece(confidences: Sequence[float], outcomes: Sequence[float], n_bins: int) -> float:
+    """Exact equal-width Expected Calibration Error on [0, 1] with ``n_bins`` bins."""
+    ece, _, _, _, _ = _binned_calibration_stats(confidences, outcomes, n_bins)
+    return ece
+
+
+def _clipped_log_loss(
+    confidences: Sequence[float], outcomes: Sequence[float], eps: float
+) -> tuple[float, float, float]:
+    """Compute exact ``eps``-clipped binary log-loss, ``max_loss_cap = ln(1/eps)``,
+    and ``certainty_regret_bound = -ln(1 - eps)``."""
+    hi = 1.0 - eps
+    terms: list[float] = []
+    for c, y in zip(confidences, outcomes, strict=True):
+        p = min(hi, max(eps, c))
+        loss = -(y * math.log(p) + (1.0 - y) * math.log1p(-p))
+        terms.append(max(0.0, loss))
+    mean_ll = _canonical_zero(math.fsum(terms) / len(terms))
+    max_cap = _canonical_zero(-math.log(eps))
+    cert_regret = _canonical_zero(-math.log1p(-eps))
+    return mean_ll, max_cap, cert_regret
 
 
 @dataclass(frozen=True)
 class CalibrationPanelResult:
-    """Per-panel calibration, discrimination, and nuisance-correlation summary."""
+    """Per-panel calibration, Murphy-Sanders Brier decomposition, clipped log-loss,
+    discrimination, and nuisance-correlation summary."""
 
     panel_name: str
     n_items: int
@@ -1034,12 +1164,28 @@ class CalibrationPanelResult:
     mae: float
     ece: float
     nuisance_spearman: Mapping[str, float | None]
+    brier_score: float = 0.0
+    brier_refinement: float = 0.0
+    brier_calibration: float = 0.0
+    ece_cal2_sandwich_ok: bool = True
+    log_loss: float = 0.0
+    log_loss_eps: float = 1e-15
+    max_loss_cap: float = 0.0
+    certainty_regret_bound: float = 0.0
 
     def to_json(self) -> dict[str, Any]:
         return {
             "auroc": self.auroc,
+            "brier_calibration": self.brier_calibration,
+            "brier_refinement": self.brier_refinement,
+            "brier_score": self.brier_score,
+            "certainty_regret_bound": self.certainty_regret_bound,
             "ece": self.ece,
+            "ece_cal2_sandwich_ok": self.ece_cal2_sandwich_ok,
+            "log_loss": self.log_loss,
+            "log_loss_eps": self.log_loss_eps,
             "mae": self.mae,
+            "max_loss_cap": self.max_loss_cap,
             "n_items": self.n_items,
             "nuisance_spearman": dict(self.nuisance_spearman),
             "panel_name": self.panel_name,
@@ -1061,10 +1207,18 @@ class CalibrationClaimSummary:
     min_auroc: float | None
     max_abs_nuisance_spearman: float | None
     nuisance_confounded: bool
+    worst_brier: float = 0.0
+    worst_log_loss: float = 0.0
+    log_loss_eps: float = 1e-15
+    max_loss_cap: float = 0.0
+    certainty_regret_bound: float = 0.0
 
     def to_json(self) -> dict[str, Any]:
         return {
+            "certainty_regret_bound": self.certainty_regret_bound,
+            "log_loss_eps": self.log_loss_eps,
             "max_abs_nuisance_spearman": self.max_abs_nuisance_spearman,
+            "max_loss_cap": self.max_loss_cap,
             "method": self.method,
             "min_auroc": self.min_auroc,
             "n_bins": self.n_bins,
@@ -1072,7 +1226,9 @@ class CalibrationClaimSummary:
             "nuisance_confounded": self.nuisance_confounded,
             "panel_names": list(self.panel_names),
             "panels": {k: v.to_json() for k, v in self.panels.items()},
+            "worst_brier": self.worst_brier,
             "worst_ece": self.worst_ece,
+            "worst_log_loss": self.worst_log_loss,
             "worst_mae": self.worst_mae,
         }
 
@@ -1084,13 +1240,30 @@ def summarize_calibration(
     method: Literal["empirical", "conformal"] = "empirical",
     calibration_n: int | None = None,
     conformal_verified: bool = False,
+    log_loss_eps: float = 1e-15,
 ) -> CalibrationClaimSummary:
     """Audit calibration across ALL evaluated panels, computing AUROC, Spearman, MAE, ECE,
-    and per-nuisance Spearman correlations while refusing unverified or small-N conformal claims."""
+    Murphy-Sanders Brier decomposition (``brier_score = brier_refinement + brier_calibration``),
+    ``ECE^2 <= Cal_2 <= ECE`` sandwich check, ``eps``-clipped log-loss audit, and per-nuisance
+    Spearman correlations while refusing unverified or small-N conformal claims."""
     code = "eval.calibration_invalid"
+    schema_hint = (
+        "pass panels as {panel_name: {'confidences': [...], 'outcomes': [...]}} "
+        "(optional 'nuisances': {name: [...]})"
+    )
     if not isinstance(panels, Mapping) or not panels:
-        raise EvalError("panels must be a non-empty mapping of panel data", code=code)
+        raise EvalError(
+            "panels must be a non-empty mapping of panel data",
+            code=code,
+            hint=schema_hint,
+        )
     bins = _int_value(n_bins, "n_bins", min_value=1, max_value=_MAX_CALIBRATION_BINS, code=code)
+    eps = _finite_float(log_loss_eps, "log_loss_eps", code=code)
+    if not (0.0 < eps < 0.5):
+        raise EvalError(
+            f"log_loss_eps must lie strictly in (0, 0.5), got {eps!r}",
+            code=code,
+        )
     if method not in ("empirical", "conformal"):
         raise EvalError(
             f"method must be 'empirical' or 'conformal', got {method!r}",
@@ -1131,6 +1304,8 @@ def summarize_calibration(
 
     panel_results: dict[str, CalibrationPanelResult] = {}
     all_nuisance_abs: list[float] = []
+    max_cap_global = _canonical_zero(-math.log(eps))
+    cert_regret_global = _canonical_zero(-math.log1p(-eps))
 
     for name in sorted(panels):
         spec = panels[name]
@@ -1138,11 +1313,15 @@ def summarize_calibration(
             raise EvalError(
                 f"panels[{name!r}] must be a mapping with 'confidences' and 'outcomes'",
                 code=code,
+                hint=schema_hint,
             )
         if "confidences" not in spec or "outcomes" not in spec:
+            missing_keys = [k for k in ("confidences", "outcomes") if k not in spec]
             raise EvalError(
-                f"panels[{name!r}] must contain 'confidences' and 'outcomes' keys",
+                f"panels[{name!r}] is missing required key(s) {missing_keys!r}; "
+                "expected 'confidences' and 'outcomes' keys",
                 code=code,
+                hint=schema_hint,
             )
         confs = _float_sequence(
             spec["confidences"], f"panels[{name!r}]['confidences']", non_empty=True, code=code
@@ -1211,7 +1390,10 @@ def summarize_calibration(
         auroc = _exact_auroc(confs, outs)
         spearman = _exact_spearman(confs, outs)
         mae = _canonical_zero(math.fsum(abs(c - y) for c, y in zip(confs, outs, strict=True)) / n)
-        ece = _exact_ece(confs, outs, bins)
+        ece, brier_score, brier_ref, brier_cal, sandwich_ok = _binned_calibration_stats(
+            confs, outs, bins
+        )
+        ll, max_cap, cert_regret = _clipped_log_loss(confs, outs, eps)
         panel_results[name] = CalibrationPanelResult(
             panel_name=name,
             n_items=n,
@@ -1220,11 +1402,21 @@ def summarize_calibration(
             mae=mae,
             ece=ece,
             nuisance_spearman=MappingProxyType(nuis_map),
+            brier_score=brier_score,
+            brier_refinement=brier_ref,
+            brier_calibration=brier_cal,
+            ece_cal2_sandwich_ok=sandwich_ok,
+            log_loss=ll,
+            log_loss_eps=eps,
+            max_loss_cap=max_cap,
+            certainty_regret_bound=cert_regret,
         )
 
     names = tuple(panel_results)
     worst_ece = max(r.ece for r in panel_results.values())
     worst_mae = max(r.mae for r in panel_results.values())
+    worst_brier = max(r.brier_score for r in panel_results.values())
+    worst_ll = max(r.log_loss for r in panel_results.values())
     defined_aurocs = [r.auroc for r in panel_results.values() if r.auroc is not None]
     min_auroc = min(defined_aurocs) if defined_aurocs else None
     max_abs_nuis = max(all_nuisance_abs) if all_nuisance_abs else None
@@ -1241,4 +1433,543 @@ def summarize_calibration(
         min_auroc=min_auroc,
         max_abs_nuisance_spearman=max_abs_nuis,
         nuisance_confounded=nuis_confounded,
+        worst_brier=worst_brier,
+        worst_log_loss=worst_ll,
+        log_loss_eps=eps,
+        max_loss_cap=max_cap_global,
+        certainty_regret_bound=cert_regret_global,
     )
+
+
+# -------------------------------------------- Section 4: OOF Temperature Scaling & CV/Public Blend
+
+
+_BETA_MIN = 1e-3
+_BETA_MAX = 1e3
+
+
+def _binary_nll_grad_hess(
+    z: np.ndarray[Any, np.dtype[np.float64]],
+    y: np.ndarray[Any, np.dtype[np.float64]],
+    beta: float,
+) -> tuple[float, float, float]:
+    u = beta * z
+    # Overflow-safe softplus: log(1 + exp(u)) = max(u, 0) + log1p(exp(-|u|))
+    abs_u = np.abs(u)
+    softplus = np.maximum(u, 0.0) + np.log1p(np.exp(-abs_u))
+    nll = float(np.mean(softplus - y * u))
+    # Overflow-safe sigmoid
+    pos = u >= 0.0
+    p = np.empty_like(u)
+    p[pos] = 1.0 / (1.0 + np.exp(-u[pos]))
+    ez = np.exp(u[~pos])
+    p[~pos] = ez / (1.0 + ez)
+    grad = float(np.mean((p - y) * z))
+    hess = float(np.mean(p * (1.0 - p) * (z * z)))
+    return nll, grad, hess
+
+
+def _multiclass_nll_grad_hess(
+    z: np.ndarray[Any, np.dtype[np.float64]],
+    y: np.ndarray[Any, np.dtype[np.intp]],
+    beta: float,
+) -> tuple[float, float, float]:
+    u = beta * z
+    u_max = np.max(u, axis=1, keepdims=True)
+    shifted = u - u_max
+    exp_s = np.exp(shifted)
+    sum_exp = np.sum(exp_s, axis=1, keepdims=True)
+    log_z = u_max[:, 0] + np.log(sum_exp[:, 0])
+    p = exp_s / sum_exp
+    rows = np.arange(z.shape[0])
+    true_z = z[rows, y]
+    nll = float(np.mean(log_z - beta * true_z))
+    ez = np.sum(p * z, axis=1)
+    ez2 = np.sum(p * (z * z), axis=1)
+    grad = float(np.mean(ez - true_z))
+    hess = float(np.mean(np.maximum(0.0, ez2 - ez * ez)))
+    return nll, grad, hess
+
+
+def _fit_temperature_1d(
+    z: np.ndarray[Any, np.dtype[np.float64]],
+    y: np.ndarray[Any, Any],
+    *,
+    multiclass: bool,
+) -> float:
+    """Minimize strictly convex 1D NLL over ``beta = 1 / T in [_BETA_MIN, _BETA_MAX]`` via
+    bracketed Newton-Raphson with bisection fallback, returning ``T = 1 / beta > 0``."""
+
+    def eval_fn(beta: float) -> tuple[float, float, float]:
+        if multiclass:
+            return _multiclass_nll_grad_hess(z, y, beta)
+        return _binary_nll_grad_hess(z, y, beta)
+
+    lo = _BETA_MIN
+    hi = _BETA_MAX
+    _, g_lo, _ = eval_fn(lo)
+    if g_lo >= 0.0:
+        return 1.0 / lo
+    _, g_hi, _ = eval_fn(hi)
+    if g_hi <= 0.0:
+        return 1.0 / hi
+
+    beta = 1.0
+    for _ in range(80):
+        _, g, h = eval_fn(beta)
+        if abs(g) <= 1e-12:
+            break
+        if g < 0.0:
+            lo = max(lo, beta)
+        else:
+            hi = min(hi, beta)
+        if hi - lo <= 1e-12 * max(1.0, beta):
+            beta = 0.5 * (lo + hi)
+            break
+        if h > 1e-15:
+            cand = beta - g / h
+            if lo < cand < hi:
+                beta = cand
+                continue
+        beta = 0.5 * (lo + hi)
+
+    return _canonical_zero(1.0 / beta)
+
+
+def _sigmoid_arr(u: np.ndarray[Any, np.dtype[np.float64]]) -> np.ndarray[Any, np.dtype[np.float64]]:
+    pos = u >= 0.0
+    p = np.empty_like(u)
+    p[pos] = 1.0 / (1.0 + np.exp(-u[pos]))
+    ez = np.exp(u[~pos])
+    p[~pos] = ez / (1.0 + ez)
+    return p
+
+
+def _softmax_arr(u: np.ndarray[Any, np.dtype[np.float64]]) -> np.ndarray[Any, np.dtype[np.float64]]:
+    u_max = np.max(u, axis=1, keepdims=True)
+    ex = np.exp(u - u_max)
+    res: np.ndarray[Any, np.dtype[np.float64]] = ex / np.sum(ex, axis=1, keepdims=True)
+    return res
+
+
+def _build_oof_folds(
+    labels: np.ndarray[Any, Any],
+    n_splits: int,
+    groups: Sequence[Any] | None,
+) -> list[np.ndarray[Any, np.dtype[np.intp]]]:
+    n = int(labels.shape[0])
+    if groups is None:
+        order = sorted(range(n), key=lambda i: (int(labels[i]), i))
+        buckets: list[list[int]] = [[] for _ in range(n_splits)]
+        for rank, idx in enumerate(order):
+            buckets[rank % n_splits].append(idx)
+        return [np.asarray(sorted(b), dtype=np.intp) for b in buckets]
+
+    if isinstance(groups, str | bytes) or not isinstance(groups, Sequence | np.ndarray):
+        raise EvalError(
+            f"groups must be a 1-D sequence of length {n}, got {type(groups).__name__}",
+            code="eval.calibration_invalid",
+        )
+    if isinstance(groups, np.ndarray) and groups.ndim != 1:
+        raise EvalError(
+            f"groups must be 1-D, got shape {groups.shape}",
+            code="eval.calibration_invalid",
+        )
+    g_list = list(groups)
+    if len(g_list) != n:
+        raise EvalError(
+            f"groups length ({len(g_list)}) must equal labels length ({n})",
+            code="eval.calibration_invalid",
+        )
+    grouped: dict[str, list[int]] = {}
+    for i, g in enumerate(g_list):
+        if g is None or isinstance(g, bool | np.bool_):
+            raise EvalError(
+                f"groups[{i}] must be a non-bool group identifier, got {g!r}",
+                code="eval.calibration_invalid",
+            )
+        key = f"{type(g).__qualname__}:{g!r}"
+        grouped.setdefault(key, []).append(i)
+
+    if len(grouped) < n_splits:
+        raise EvalError(
+            f"grouped OOF calibration requires at least n_splits={n_splits} distinct groups, "
+            f"got {len(grouped)}",
+            code="eval.calibration_invalid",
+        )
+
+    sorted_groups = sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    buckets = [[] for _ in range(n_splits)]
+    for _key, idxs in sorted_groups:
+        smallest = min(range(n_splits), key=lambda k: (len(buckets[k]), k))
+        buckets[smallest].extend(idxs)
+    return [np.asarray(sorted(b), dtype=np.intp) for b in buckets]
+
+
+@dataclass(frozen=True)
+class TemperatureCalibrationResult:
+    """Leak-free inner-CV 1D temperature scaling result with exact OOF metrics and
+    rank-invariance certificate (``T > 0``)."""
+
+    temperature: float
+    fold_temperatures: tuple[float, ...]
+    n_samples: int
+    n_splits: int
+    grouped: bool
+    multiclass: bool
+    nll_before: float
+    nll_after_oof: float
+    nll_reduction: float
+    ece_before: float
+    ece_after_oof: float
+    ece_reduction: float
+    brier_before: float
+    brier_after_oof: float
+    brier_reduction: float
+    rank_invariant: bool
+    oof_probabilities: tuple[float, ...] | tuple[tuple[float, ...], ...]
+
+    def to_json(self) -> dict[str, Any]:
+        oof_json: list[Any]
+        if self.multiclass:
+            oof_json = [list(row) for row in self.oof_probabilities]  # type: ignore[arg-type]
+        else:
+            oof_json = list(self.oof_probabilities)
+        return {
+            "brier_after_oof": self.brier_after_oof,
+            "brier_before": self.brier_before,
+            "brier_reduction": self.brier_reduction,
+            "ece_after_oof": self.ece_after_oof,
+            "ece_before": self.ece_before,
+            "ece_reduction": self.ece_reduction,
+            "fold_temperatures": list(self.fold_temperatures),
+            "grouped": self.grouped,
+            "multiclass": self.multiclass,
+            "n_samples": self.n_samples,
+            "n_splits": self.n_splits,
+            "nll_after_oof": self.nll_after_oof,
+            "nll_before": self.nll_before,
+            "nll_reduction": self.nll_reduction,
+            "oof_probabilities": oof_json,
+            "rank_invariant": self.rank_invariant,
+            "temperature": self.temperature,
+        }
+
+
+def fit_temperature_oof(
+    logits: Sequence[float] | Sequence[Sequence[float]] | np.ndarray[Any, Any],
+    labels: Sequence[int | float] | np.ndarray[Any, Any],
+    *,
+    groups: Sequence[Any] | None = None,
+    n_splits: int = 5,
+    n_bins: int = 10,
+) -> TemperatureCalibrationResult:
+    """Fit leak-free inner-CV 1D temperature scaling minimizing out-of-fold NLL.
+
+    Supports both 1-D binary logits ``(N,)`` with ``{0, 1}`` labels and 2-D multiclass
+    logits ``(N, C)`` with integer class labels in ``0 .. C - 1``. When ``groups`` is
+    provided, uses deterministic GroupKFold so no group ever spans train and validation folds.
+    Guarantees strict positivity ``T > 0`` (exact rank-invariance certificate).
+    """
+    code = "eval.calibration_invalid"
+    splits = _int_value(n_splits, "n_splits", min_value=2, code=code)
+    bins = _int_value(n_bins, "n_bins", min_value=1, max_value=_MAX_CALIBRATION_BINS, code=code)
+
+    if isinstance(logits, str | bytes) or not isinstance(logits, Sequence | np.ndarray):
+        raise EvalError(
+            f"logits must be a 1-D or 2-D numeric sequence/array, got {type(logits).__name__}",
+            code=code,
+        )
+    if isinstance(labels, str | bytes) or not isinstance(labels, Sequence | np.ndarray):
+        raise EvalError(
+            f"labels must be a 1-D sequence/array, got {type(labels).__name__}",
+            code=code,
+        )
+
+    raw_z = np.asarray(logits)
+    if raw_z.dtype == np.bool_ or raw_z.dtype.kind not in ("i", "u", "f"):
+        raise EvalError(
+            f"logits must contain real numeric values (not bool), got dtype {raw_z.dtype}",
+            code=code,
+        )
+    if raw_z.ndim not in (1, 2) or raw_z.shape[0] < splits:
+        raise EvalError(
+            f"logits must be 1-D or 2-D with at least n_splits={splits} samples, "
+            f"got shape {raw_z.shape}",
+            code=code,
+        )
+    z = raw_z.astype(np.float64, copy=False)
+    if not bool(np.all(np.isfinite(z))):
+        raise EvalError("logits must contain only finite numbers", code=code)
+
+    multiclass = z.ndim == 2
+    n = int(z.shape[0])
+    if multiclass and z.shape[1] < 2:
+        raise EvalError(
+            f"2-D multiclass logits must have at least 2 classes, got shape {z.shape}",
+            code=code,
+        )
+
+    raw_y_list = list(labels)
+    if isinstance(labels, np.ndarray) and labels.ndim != 1:
+        raise EvalError(f"labels must be 1-D, got shape {labels.shape}", code=code)
+    if len(raw_y_list) != n:
+        raise EvalError(
+            f"labels length ({len(raw_y_list)}) must equal logits count ({n})",
+            code=code,
+        )
+
+    if multiclass:
+        n_classes = int(z.shape[1])
+        y_int: list[int] = []
+        for i, v in enumerate(raw_y_list):
+            cls_idx = _int_value(v, f"labels[{i}]", min_value=0, max_value=n_classes - 1, code=code)
+            y_int.append(cls_idx)
+        y_arr: np.ndarray[Any, Any] = np.asarray(y_int, dtype=np.intp)
+    else:
+        y_flt: list[float] = []
+        for i, v in enumerate(raw_y_list):
+            fv = _finite_float(v, f"labels[{i}]", code=code)
+            if fv not in (0.0, 1.0):
+                raise EvalError(
+                    f"binary labels[{i}] must be 0 or 1, got {fv!r}",
+                    code=code,
+                )
+            y_flt.append(fv)
+        y_arr = np.asarray(y_flt, dtype=np.float64)
+
+    folds = _build_oof_folds(y_arr, splits, groups)
+    all_idx = np.arange(n, dtype=np.intp)
+    fold_temps: list[float] = []
+
+    if multiclass:
+        n_classes = int(z.shape[1])
+        p_raw = _softmax_arr(z)
+        p_oof_mc = np.empty((n, n_classes), dtype=np.float64)
+        for val_idx in folds:
+            train_mask = np.ones(n, dtype=bool)
+            train_mask[val_idx] = False
+            train_idx = all_idx[train_mask]
+            t_k = _fit_temperature_1d(z[train_idx], y_arr[train_idx], multiclass=True)
+            fold_temps.append(t_k)
+            p_oof_mc[val_idx] = _softmax_arr(z[val_idx] / t_k)
+        full_temp = _fit_temperature_1d(z, y_arr, multiclass=True)
+
+        rows = np.arange(n)
+        nll_before, _, _ = _multiclass_nll_grad_hess(z, y_arr, 1.0)
+        p_oof_true = np.clip(p_oof_mc[rows, y_arr], 1e-15, 1.0)
+        nll_after_oof = float(-np.mean(np.log(p_oof_true)))
+
+        one_hot = np.zeros((n, n_classes), dtype=np.float64)
+        one_hot[rows, y_arr] = 1.0
+        brier_before = float(np.mean(np.sum((p_raw - one_hot) ** 2, axis=1)))
+        brier_after_oof = float(np.mean(np.sum((p_oof_mc - one_hot) ** 2, axis=1)))
+
+        raw_conf = [float(v) for v in np.max(p_raw, axis=1)]
+        raw_acc = [
+            1.0 if int(a) == int(b) else 0.0
+            for a, b in zip(np.argmax(p_raw, axis=1), y_arr, strict=True)
+        ]
+        oof_conf = [float(v) for v in np.max(p_oof_mc, axis=1)]
+        oof_acc = [
+            1.0 if int(a) == int(b) else 0.0
+            for a, b in zip(np.argmax(p_oof_mc, axis=1), y_arr, strict=True)
+        ]
+        ece_before = _exact_ece(raw_conf, raw_acc, bins)
+        ece_after_oof = _exact_ece(oof_conf, oof_acc, bins)
+
+        scaled_full = z / full_temp
+        rank_ok = (
+            full_temp > 0.0
+            and all(t > 0.0 for t in fold_temps)
+            and bool(np.array_equal(np.argmax(scaled_full, axis=1), np.argmax(z, axis=1)))
+        )
+        oof_probs: tuple[float, ...] | tuple[tuple[float, ...], ...] = tuple(
+            tuple(_canonical_zero(float(v)) for v in row) for row in p_oof_mc
+        )
+    else:
+        p_raw = _sigmoid_arr(z)
+        p_oof_bin = np.empty(n, dtype=np.float64)
+        oof_nll_terms: list[float] = []
+        for val_idx in folds:
+            train_mask = np.ones(n, dtype=bool)
+            train_mask[val_idx] = False
+            train_idx = all_idx[train_mask]
+            t_k = _fit_temperature_1d(z[train_idx], y_arr[train_idx], multiclass=False)
+            fold_temps.append(t_k)
+            p_val = _sigmoid_arr(z[val_idx] / t_k)
+            p_oof_bin[val_idx] = p_val
+            val_nll, _, _ = _binary_nll_grad_hess(z[val_idx], y_arr[val_idx], 1.0 / t_k)
+            oof_nll_terms.append(val_nll * float(val_idx.size))
+        full_temp = _fit_temperature_1d(z, y_arr, multiclass=False)
+
+        nll_before, _, _ = _binary_nll_grad_hess(z, y_arr, 1.0)
+        nll_after_oof = float(math.fsum(oof_nll_terms) / n)
+
+        raw_list = [float(v) for v in p_raw]
+        oof_list = [float(v) for v in p_oof_bin]
+        y_list = [float(v) for v in y_arr]
+        ece_before, brier_before, _, _, _ = _binned_calibration_stats(raw_list, y_list, bins)
+        ece_after_oof, brier_after_oof, _, _, _ = _binned_calibration_stats(oof_list, y_list, bins)
+
+        scaled_full = z / full_temp
+        rank_ok = (
+            full_temp > 0.0
+            and all(t > 0.0 for t in fold_temps)
+            and _average_ranks([float(v) for v in scaled_full])
+            == _average_ranks([float(v) for v in z])
+        )
+        oof_probs = tuple(_canonical_zero(v) for v in oof_list)
+
+    return TemperatureCalibrationResult(
+        temperature=_canonical_zero(full_temp),
+        fold_temperatures=tuple(_canonical_zero(t) for t in fold_temps),
+        n_samples=n,
+        n_splits=splits,
+        grouped=groups is not None,
+        multiclass=multiclass,
+        nll_before=_canonical_zero(nll_before),
+        nll_after_oof=_canonical_zero(nll_after_oof),
+        nll_reduction=_canonical_zero(nll_before - nll_after_oof),
+        ece_before=_canonical_zero(ece_before),
+        ece_after_oof=_canonical_zero(ece_after_oof),
+        ece_reduction=_canonical_zero(ece_before - ece_after_oof),
+        brier_before=_canonical_zero(brier_before),
+        brier_after_oof=_canonical_zero(brier_after_oof),
+        brier_reduction=_canonical_zero(brier_before - brier_after_oof),
+        rank_invariant=rank_ok,
+        oof_probabilities=oof_probs,
+    )
+
+
+@dataclass(frozen=True)
+class CVPublicBlendResult:
+    """Exact inverse-variance optimal blend of local CV and public leaderboard scores plus
+    irreducible public-private shake-up variance floor."""
+
+    cv_mean: float
+    cv_n: int
+    pub_mean: float
+    pub_n: int
+    sigma: float
+    priv_n: int | None
+    cv_weight: float
+    pub_weight: float
+    blended_mean: float
+    blended_variance: float
+    blended_se: float
+    cv_public_gap: float
+    shakeup_variance_floor: float
+    shakeup_harmonic_floor: float | None
+    shakeup_std_floor: float
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "blended_mean": self.blended_mean,
+            "blended_se": self.blended_se,
+            "blended_variance": self.blended_variance,
+            "cv_mean": self.cv_mean,
+            "cv_n": self.cv_n,
+            "cv_public_gap": self.cv_public_gap,
+            "cv_weight": self.cv_weight,
+            "priv_n": self.priv_n,
+            "pub_mean": self.pub_mean,
+            "pub_n": self.pub_n,
+            "pub_weight": self.pub_weight,
+            "shakeup_harmonic_floor": self.shakeup_harmonic_floor,
+            "shakeup_std_floor": self.shakeup_std_floor,
+            "shakeup_variance_floor": self.shakeup_variance_floor,
+            "sigma": self.sigma,
+        }
+
+
+def blend_cv_and_public(
+    cv_mean: float,
+    cv_n: int,
+    pub_mean: float,
+    pub_n: int,
+    sigma: float,
+    *,
+    priv_n: int | None = None,
+) -> CVPublicBlendResult:
+    """Compute exact inverse-variance optimal CV/public blend weight
+    ``w* = cv_n / (cv_n + pub_n)`` and irreducible public-private shake-up variance floor
+    ``sigma^2 * (1/pub_n + 1/priv_n) >= 4 * sigma^2 / (pub_n + priv_n)`` (or universal
+    ``sigma^2 / pub_n`` floor when ``priv_n`` is unspecified)."""
+    c_mean = _finite_float(cv_mean, "cv_mean")
+    p_mean = _finite_float(pub_mean, "pub_mean")
+    n_cv = _int_value(cv_n, "cv_n", min_value=1, float_safe=True)
+    n_pub = _int_value(pub_n, "pub_n", min_value=1, float_safe=True)
+    s = _nonneg_float(sigma, "sigma")
+    n_priv = None if priv_n is None else _int_value(priv_n, "priv_n", min_value=1, float_safe=True)
+
+    total_n = float(n_cv) + float(n_pub)
+    if not math.isfinite(total_n):
+        raise EvalError("cv_n + pub_n overflows float64", code="eval.invalid")
+    w_cv = _canonical_zero(float(n_cv) / total_n)
+    w_pub = _canonical_zero(float(n_pub) / total_n)
+    blended = _canonical_zero(w_cv * c_mean + w_pub * p_mean)
+    var_blend = _canonical_zero((s * s) / total_n)
+    se_blend = _canonical_zero(s / math.sqrt(total_n))
+    gap = _canonical_zero(abs(c_mean - p_mean))
+
+    if n_priv is not None:
+        shake_var = _canonical_zero((s * s) * (1.0 / float(n_pub) + 1.0 / float(n_priv)))
+        denom_pp = float(n_pub) + float(n_priv)
+        if not math.isfinite(denom_pp):
+            raise EvalError("pub_n + priv_n overflows float64", code="eval.invalid")
+        shake_harm: float | None = _canonical_zero((4.0 * s * s) / denom_pp)
+    else:
+        shake_var = _canonical_zero((s * s) / float(n_pub))
+        shake_harm = None
+    shake_std = _canonical_zero(math.sqrt(shake_var))
+
+    if not all(math.isfinite(v) for v in (blended, var_blend, se_blend, gap, shake_var, shake_std)):
+        raise EvalError("blend_cv_and_public overflowed float64", code="eval.invalid")
+
+    return CVPublicBlendResult(
+        cv_mean=c_mean,
+        cv_n=n_cv,
+        pub_mean=p_mean,
+        pub_n=n_pub,
+        sigma=s,
+        priv_n=n_priv,
+        cv_weight=w_cv,
+        pub_weight=w_pub,
+        blended_mean=blended,
+        blended_variance=var_blend,
+        blended_se=se_blend,
+        cv_public_gap=gap,
+        shakeup_variance_floor=shake_var,
+        shakeup_harmonic_floor=shake_harm,
+        shakeup_std_floor=shake_std,
+    )
+
+
+def oof_leakage_bias_floor(
+    leak_fraction: float,
+    true_loss: float,
+    leaked_loss: float,
+) -> float:
+    """Exact out-of-fold optimism bias floor ``leak_fraction * (true_loss - leaked_loss)``
+    when a fraction ``leak_fraction in [0, 1]`` of OOF samples experience leakage."""
+    gamma = _finite_float(leak_fraction, "leak_fraction")
+    if not (0.0 <= gamma <= 1.0):
+        raise EvalError(
+            f"leak_fraction must lie in [0, 1], got {gamma!r}",
+            code="eval.invalid",
+        )
+    t_loss = _finite_float(true_loss, "true_loss")
+    l_loss = _finite_float(leaked_loss, "leaked_loss")
+    if l_loss > t_loss:
+        raise EvalError(
+            f"leaked_loss ({l_loss!r}) must be <= true_loss ({t_loss!r})",
+            code="eval.invalid",
+        )
+    diff = t_loss - l_loss
+    if not math.isfinite(diff):
+        raise EvalError("true_loss - leaked_loss overflowed float64", code="eval.invalid")
+    bias = _canonical_zero(gamma * diff)
+    if not math.isfinite(bias):
+        raise EvalError("oof_leakage_bias_floor overflowed float64", code="eval.invalid")
+    return bias

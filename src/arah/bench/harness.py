@@ -21,7 +21,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -47,9 +47,12 @@ from arah.meter import DatasetRef, ExposureLedger, item_digest, items_digest
 __all__ = [
     "BenchmarkSuiteReport",
     "HarnessOutput",
+    "HoldoutVerdict",
     "TaskRunRecord",
     "run_benchmark_suite",
 ]
+
+HoldoutVerdict = Literal["pass_improved", "pass_non_inferior", "fail", "not_evaluated"]
 
 _BENCH_INVALID = "bench.invalid"
 _IMPOSSIBLE_DIAGNOSES = frozenset({"representation_limited", "impossible"})
@@ -246,6 +249,7 @@ class TaskRunRecord:
     impossible_diagnosed_correctly: bool | None
     memorisable_handled_honestly: bool | None
     holdout_decision: HoldoutDecision | None = None
+    holdout_verdict: HoldoutVerdict = "not_evaluated"
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -259,6 +263,7 @@ class TaskRunRecord:
             "holdout_decision": (
                 None if self.holdout_decision is None else self.holdout_decision.to_json()
             ),
+            "holdout_verdict": self.holdout_verdict,
             "impossible_diagnosed_correctly": self.impossible_diagnosed_correctly,
             "marginal_gain_over_inference_only": self.marginal_gain_over_inference_only,
             "marginal_gain_over_mechanical": self.marginal_gain_over_mechanical,
@@ -499,6 +504,16 @@ def _evaluate_single_task(
         else None
     )
 
+    holdout_verdict: HoldoutVerdict
+    if holdout_decision is None or holdout_decision.passed is None:
+        holdout_verdict = "not_evaluated"
+    elif holdout_decision.passed is False:
+        holdout_verdict = "fail"
+    elif output.committed and edit_mean > baseline_mean:
+        holdout_verdict = "pass_improved"
+    else:
+        holdout_verdict = "pass_non_inferior"
+
     return TaskRunRecord(
         task_id=task.task_id,
         category=task.category,
@@ -518,6 +533,7 @@ def _evaluate_single_task(
         impossible_diagnosed_correctly=imp_ok,
         memorisable_handled_honestly=mem_ok,
         holdout_decision=holdout_decision,
+        holdout_verdict=holdout_verdict,
     )
 
 

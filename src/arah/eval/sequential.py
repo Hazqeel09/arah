@@ -51,6 +51,7 @@ __all__ = [
     "multifidelity_cv_gate",
     "paired_eb_eprocess",
     "right_censoring_diagnostic",
+    "self_normalized_eprocess",
     "smith_cascade_order",
     "stability_gate",
     "voi_stopping_bound",
@@ -169,10 +170,12 @@ class EProcessState:
     horizon: Literal["anytime-valid"] = "anytime-valid"
     log_e_value: float = 0.0
     max_log_e_value: float = 0.0
+    bound_touch_warning: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
             "alpha": self.alpha,
+            "bound_touch_warning": self.bound_touch_warning,
             "e_value": self.e_value,
             "horizon": self.horizon,
             "log_e_value": self.log_e_value,
@@ -199,10 +202,12 @@ class EProcessResult:
     stopping_time: int | None = None
     log_e_value: float = 0.0
     max_log_e_value: float = 0.0
+    bound_touch_warning: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
             "alpha": self.alpha,
+            "bound_touch_warning": self.bound_touch_warning,
             "e_value": self.e_value,
             "history": list(self.history),
             "horizon": self.horizon,
@@ -301,6 +306,17 @@ class EProcess:
         self._max_e_value = 1.0
         self._stopping_time: int | None = None
         self._history: list[float] = []
+        self._min_d: float | None = None
+        self._max_d: float | None = None
+
+    def _bound_touch_warning(self) -> bool:
+        """True when sample extrema match ``low`` or ``high`` within ``1e-12`` on ``n >= 4``
+        non-constant samples — flagging potential data-dependent bound leakage."""
+        if self._n < 4 or self._min_d is None or self._max_d is None:
+            return False
+        if self._max_d <= self._min_d:
+            return False
+        return abs(self._min_d - self._low) <= 1e-12 or abs(self._max_d - self._high) <= 1e-12
 
     def _predictable_stats(self) -> tuple[float, float]:
         """Prior-anchored predictable mean and variance from ``x_1 .. x_{t-1}``."""
@@ -364,6 +380,10 @@ class EProcess:
 
         # Welford update AFTER computing predictable factor
         self._n += 1
+        if self._min_d is None or d < self._min_d:
+            self._min_d = d
+        if self._max_d is None or d > self._max_d:
+            self._max_d = d
         delta_w = x - self._mean_x
         self._mean_x += delta_w / self._n
         delta_w2 = x - self._mean_x
@@ -404,6 +424,7 @@ class EProcess:
             horizon="anytime-valid",
             log_e_value=(self._log_e + self._log_e_comp) + 0.0,
             max_log_e_value=self._max_log_e + 0.0,
+            bound_touch_warning=self._bound_touch_warning(),
         )
 
     def result(self, *, record_history: bool | None = None) -> EProcessResult:
@@ -420,6 +441,7 @@ class EProcess:
             stopping_time=self._stopping_time,
             log_e_value=(self._log_e + self._log_e_comp) + 0.0,
             max_log_e_value=self._max_log_e + 0.0,
+            bound_touch_warning=self._bound_touch_warning(),
         )
 
 
@@ -469,6 +491,137 @@ def paired_eb_eprocess(
     )
     proc.update_many(deltas)
     return proc.result(record_history=record_history)
+
+
+def self_normalized_eprocess(
+    deltas: Sequence[float],
+    *,
+    alpha: float = 0.05,
+    scale_prior: float = 1.0,
+    mu0: float = 0.0,
+    c: float = 0.75,
+    record_history: bool = True,
+) -> EProcessResult:
+    """Unbounded / heavy-tailed Catoni-style self-normalized sequential e-process.
+
+    Requires NO caller-supplied ``[low, high]`` bounds: at each step ``t``, computes a
+    strictly predictable robust scale ``s_t`` (anchored at ``scale_prior`` and updated via
+    online two-heap running median of ``|d_1 - mu0|, ..., |d_{t-1} - mu0|``), maps the
+    centered observation through the smooth odd self-normalized influence function
+    ``phi(y) = y / sqrt(1 + y^2) in (-1, 1)``, and applies strictly predictable GRAPA
+    betting ``gamma_t in [0, c]``.
+
+    Valid under arbitrary optional stopping (Ville's inequality) for unbounded count,
+    continuous, and heavy-tailed paired differences (even Cauchy with infinite variance).
+    """
+    a = _open_unit_float(alpha, "alpha")
+    s_prior = _positive_float(scale_prior, "scale_prior")
+    m0 = _finite_float(mu0, "mu0")
+    c_cap = _open_unit_float(c, "c")
+    if not isinstance(record_history, bool):
+        raise _invalid(f"record_history must be a bool, got {type(record_history).__name__}")
+    vals = _float_sequence(deltas, "deltas", non_empty=False)
+
+    threshold = 1.0 / a
+    log_threshold = -math.log(a)
+
+    # Two-heap online median of |x_1..x_{t-1}| in O(n log n)
+    lo_heap: list[float] = []  # max-heap via negated values
+    hi_heap: list[float] = []  # min-heap
+    sum_phi = 0.0
+    sum_phi2 = 0.25  # prior variance anchor on [-1, 1]
+    log_e = 0.0
+    log_e_comp = 0.0
+    max_log_e = 0.0
+    e_val = 1.0
+    max_e_val = 1.0
+    stopping_time: int | None = None
+    history: list[float] = []
+
+    for t, raw_d in enumerate(vals):
+        x = (raw_d - m0) + 0.0
+        if not math.isfinite(x):
+            raise _invalid(f"deltas[{t}] - mu0 overflowed float64")
+
+        if t == 0:
+            s_t = s_prior
+        else:
+            if len(lo_heap) > len(hi_heap):
+                med = -lo_heap[0]
+            else:
+                a_m = -lo_heap[0]
+                b_m = hi_heap[0]
+                med = a_m + 0.5 * (b_m - a_m)
+            # Gaussian consistency factor ~1.4826, overflow-safe
+            rob = sys.float_info.max if med > sys.float_info.max / 1.4826 else 1.4826 * med
+            w_prior = 1.0 / (t + 1)
+            w_obs = t / (t + 1)
+            s_t = w_prior * s_prior + w_obs * rob
+            if not (math.isfinite(s_t) and s_t > 0.0):
+                s_t = s_prior
+
+        # Overflow-safe y = x / s_t and phi(y) = y / sqrt(1 + y^2) in (-1, 1)
+        ax = abs(x)
+        if ax == 0.0:
+            phi = 0.0
+        elif ax > 1e150 * s_t:
+            phi = math.copysign(1.0, x)
+        else:
+            y = x / s_t
+            phi = y / math.hypot(1.0, y)
+
+        mu_p = sum_phi / (t + 1)
+        v_p = sum_phi2 / (t + 1)
+        gamma = 0.0 if mu_p <= 0.0 else min(c_cap, mu_p / (v_p + mu_p * mu_p))
+        inc = math.log1p(gamma * phi)
+
+        # Neumaier compensated summation
+        new_log = log_e + inc
+        if abs(log_e) >= abs(inc):
+            log_e_comp += (log_e - new_log) + inc
+        else:
+            log_e_comp += (inc - new_log) + log_e
+        log_e = new_log
+
+        cur_log_e = (log_e + log_e_comp) + 0.0
+        e_val = _safe_exp(cur_log_e)
+        if cur_log_e > max_log_e:
+            max_log_e = cur_log_e
+        if e_val > max_e_val:
+            max_e_val = e_val
+        crossed = e_val >= threshold if math.isfinite(threshold) else cur_log_e >= log_threshold
+        if stopping_time is None and crossed:
+            stopping_time = t + 1
+        if record_history:
+            history.append(e_val)
+
+        # Update predictable statistics AFTER computing step t factor
+        if not lo_heap or ax <= -lo_heap[0]:
+            heapq.heappush(lo_heap, -ax)
+        else:
+            heapq.heappush(hi_heap, ax)
+        if len(lo_heap) > len(hi_heap) + 1:
+            heapq.heappush(hi_heap, -heapq.heappop(lo_heap))
+        elif len(hi_heap) > len(lo_heap):
+            heapq.heappush(lo_heap, -heapq.heappop(hi_heap))
+        sum_phi += phi
+        sum_phi2 += phi * phi
+
+    rejected = max_e_val >= threshold if math.isfinite(threshold) else max_log_e >= log_threshold
+    return EProcessResult(
+        e_value=e_val,
+        max_e_value=max_e_val,
+        n_obs=len(vals),
+        alpha=a,
+        rejected=rejected,
+        method="self_normalized",
+        horizon="anytime-valid",
+        history=tuple(history) if record_history else (),
+        stopping_time=stopping_time,
+        log_e_value=(log_e + log_e_comp) + 0.0,
+        max_log_e_value=max_log_e + 0.0,
+        bound_touch_warning=False,
+    )
 
 
 def combine_evalues_mixture(

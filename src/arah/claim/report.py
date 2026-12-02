@@ -45,10 +45,31 @@ __all__ = [
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _RECORD_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 _ANY_PLACEHOLDER_RE = re.compile(r"\{\{record:([^}]*)\}\}")
+_LITERAL_ESCAPE_RE = re.compile(r"\{\{literal:([^}]*)\}\}")
+_INLINE_CODE_RE = re.compile(r"(?:``[^`\n]+``|`[^`\n]+`)")
 _VALID_PLACEHOLDER_RE = re.compile(r"^([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)$")
 _LEDGER_VERIFIED_TOKEN = object()
 _ALLOW_LEDGER_VERIFIED: contextvars.ContextVar[object | None] = contextvars.ContextVar(
     "arah_ledger_allow_verified", default=None
+)
+
+_IDENT_UNIT_LOOKAHEAD = (
+    r"(?![.\-]\d"
+    r"|\s*%"
+    r"|\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|"
+    r"db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)(?![A-Za-z0-9_])"
+    r"|/\d|[eE][+\-\u2212]?\d)"
+)
+_BENIGN_IDENTIFIER_RE = re.compile(
+    r"(?:"
+    r"\b(?:v|version[\s\-]+)\d+(?:[.\-]\d+)*(?:(?:a|b|rc|dev|post)\d*)?"
+    + _IDENT_UNIT_LOOKAHEAD
+    + r"\b"
+    r"|\b(?:model|arm|stage|wave|tier|phase|section|table|figure|fig\.?|step|layer|"
+    r"block|head|epoch|task|split|fold|seed)"
+    r"[\s\-]+(?:0(?![.\d])|[1-9]\d*(?:\.\d+)*)" + _IDENT_UNIT_LOOKAHEAD + r"\b"
+    r")",
+    re.IGNORECASE,
 )
 
 # Bare hand-typed metric numbers (floats including leading/trailing dot, percentages,
@@ -90,12 +111,117 @@ _KW_COMPETITIVE_RE = re.compile(r"\bcompetitive(?:ness)?\b", re.IGNORECASE)
 _KW_SUPERIOR_RE = re.compile(r"\bsuperior(?:ity)?\b", re.IGNORECASE)
 
 _EXPOSURE_SEP_RE = re.compile(r"[\s_\-\u2010-\u2015]+")
-_HELD_OUT_LABELS = frozenset({"held-out", "sealed-holdout", "sealed-held-out"})
-_SEALED_HOLDOUT_LABELS = frozenset({"sealed-holdout", "sealed-held-out"})
+_HELD_OUT_LABELS = frozenset({"held-out", "sealed-holdout", "sealed-held-out", "one-shot-sealed"})
+_SEALED_HOLDOUT_LABELS = frozenset({"sealed-holdout", "sealed-held-out", "one-shot-sealed"})
+_STRONG_EXPOSURE_LABELS = frozenset(
+    {
+        "held-out",
+        "fresh-to-author",
+        "one-shot-sealed",
+        "sealed-holdout",
+        "sealed-held-out",
+    }
+)
 
 
 def _normalize_exposure_label(label: str) -> str:
     return _EXPOSURE_SEP_RE.sub("-", label.strip().lower())
+
+
+def _exposure_tier_rank(normalized_label: str) -> int:
+    if normalized_label in _SEALED_HOLDOUT_LABELS:
+        return 3
+    if normalized_label == "held-out":
+        return 2
+    if normalized_label == "fresh-to-author":
+        return 1
+    return 0
+
+
+def _verify_exposure_receipt(exposure_label: str, exposure_receipt: Any) -> bool:
+    """Verify whether ``exposure_receipt`` (e.g. :class:`~arah.eval.tiers.HoldoutDecision`,
+    :class:`~arah.eval.tiers.HoldoutReceipt`, :class:`~arah.meter.RoleLabel`,
+    :class:`~arah.meter.ExposureLedger`, or :class:`~arah.eval.panels.PanelSummary`) substantiates
+    ``exposure_label``.
+
+    Without an ``exposure_receipt``, strong sealed/fresh tiers (``held-out``, ``fresh-to-author``,
+    ``one-shot-sealed``, ``sealed-holdout``) ALWAYS return ``False`` so self-declared strings are
+    never mistaken for ledger-verified exposure.
+    """
+    norm_label = _normalize_exposure_label(exposure_label)
+    req_rank = _exposure_tier_rank(norm_label)
+    if exposure_receipt is None:
+        return False
+
+    from arah.eval.panels import PanelSummary
+    from arah.eval.tiers import HoldoutDecision, HoldoutReceipt
+    from arah.meter import ExposureLedger, RoleLabel
+
+    if isinstance(exposure_receipt, HoldoutReceipt):
+        if exposure_receipt.audit_mode:
+            return False
+        exposure_receipt = exposure_receipt.decision
+
+    if isinstance(exposure_receipt, HoldoutDecision):
+        rcpt_norm = _normalize_exposure_label(exposure_receipt.exposure_label)
+        if rcpt_norm in _HELD_OUT_LABELS:
+            rcpt_rank = 3
+        elif rcpt_norm == "fresh-to-author":
+            rcpt_rank = 1
+        else:
+            rcpt_rank = 0
+        return rcpt_rank > 0 and rcpt_rank >= req_rank
+
+    if isinstance(exposure_receipt, RoleLabel):
+        if (
+            exposure_receipt.retracted
+            or exposure_receipt.exposed_items > 0
+            or exposure_receipt.provenance != "loaded"
+        ):
+            return False
+        if exposure_receipt.label == "held-out" and exposure_receipt.anchored:
+            rcpt_rank = 3 if exposure_receipt.role == "holdout" else 2
+        elif exposure_receipt.label == "fresh-to-author":
+            rcpt_rank = 1
+        else:
+            rcpt_rank = 0
+        return rcpt_rank > 0 and rcpt_rank >= req_rank
+
+    if isinstance(exposure_receipt, ExposureLedger):
+        if exposure_receipt.provenance != "loaded":
+            return False
+        max_rank = 0
+        for lab in exposure_receipt.labels():
+            if lab.retracted or lab.exposed_items > 0:
+                continue
+            if lab.label == "held-out" and lab.anchored:
+                max_rank = max(max_rank, 3 if lab.role == "holdout" else 2)
+            elif lab.label == "fresh-to-author":
+                max_rank = max(max_rank, 1)
+        if max_rank == 0:
+            # Loaded ledger with at least one unexposed registered eval/holdout panel
+            with exposure_receipt._lock:
+                for ref, _items in exposure_receipt._panels.values():
+                    if (
+                        ref.role in ("evaluation", "holdout")
+                        and exposure_receipt.exposure(ref).exposed_items == 0
+                    ):
+                        max_rank = 1
+                        break
+        return max_rank > 0 and max_rank >= req_rank
+
+    if isinstance(exposure_receipt, PanelSummary):
+        if not exposure_receipt.exposure_allows_generalization:
+            return False
+        sum_norm = _normalize_exposure_label(exposure_receipt.exposure_label)
+        rcpt_rank = _exposure_tier_rank(sum_norm)
+        return rcpt_rank > 0 and rcpt_rank >= req_rank
+
+    raise ClaimError(
+        f"unsupported exposure_receipt type {type(exposure_receipt).__name__}",
+        code="claim.invalid",
+        hint="pass a HoldoutDecision, HoldoutReceipt, RoleLabel, ExposureLedger, or PanelSummary",
+    )
 
 
 WSP12_REQUIRED_ITEMS: tuple[str, ...] = (
@@ -219,6 +345,7 @@ class LedgerRecord:
     capability_state: CapabilityState | None = None
     capability: str | None = None
     cited_weights: tuple[str, ...] = ()
+    exposure_verified: bool = False
 
     def __post_init__(self) -> None:
         rid = _req_str(self.record_id, "LedgerRecord.record_id")
@@ -279,6 +406,19 @@ class LedgerRecord:
         for idx, w in enumerate(self.cited_weights):
             weights.append(_req_str(w, f"LedgerRecord.cited_weights[{idx}]"))
 
+        if type(self.exposure_verified) is not bool:
+            raise ClaimError(
+                f"LedgerRecord.exposure_verified must be a bool, got "
+                f"{type(self.exposure_verified).__name__}",
+                code="claim.invalid",
+            )
+        if self.exposure_verified and _ALLOW_LEDGER_VERIFIED.get() is not _LEDGER_VERIFIED_TOKEN:
+            raise ClaimError(
+                "LedgerRecord cannot be constructed directly with exposure_verified=True; "
+                "pass an exposure_receipt to LedgerRecord.from_artifact_claim() or "
+                "LedgerRecord.from_verified_claim()",
+                code="claim.unverified_record",
+            )
         object.__setattr__(self, "values", _freeze_json_value(copied_vals))
         object.__setattr__(self, "status", st)
         object.__setattr__(self, "capability_state", cap_state)
@@ -291,6 +431,7 @@ class LedgerRecord:
         artifact_claim: ArtifactClaim,
         *,
         exposure_label: str,
+        exposure_receipt: Any = None,
         capability_state: CapabilityState | None = None,
         capability: str | None = None,
         registry: CapabilityRegistry | None = None,
@@ -301,6 +442,8 @@ class LedgerRecord:
                 f"artifact_claim must be ArtifactClaim, got {type(artifact_claim).__name__}",
                 code="claim.invalid",
             )
+        _req_str(exposure_label, "exposure_label")
+        exp_verified = _verify_exposure_receipt(exposure_label, exposure_receipt)
         resolved_cap_state = _resolve_verified_capability_state(
             capability, capability_state, registry
         )
@@ -320,6 +463,7 @@ class LedgerRecord:
                 capability_state=resolved_cap_state,
                 capability=capability,
                 cited_weights=artifact_claim.cited_weights,
+                exposure_verified=exp_verified,
             )
         finally:
             _ALLOW_LEDGER_VERIFIED.reset(reset)
@@ -332,6 +476,7 @@ class LedgerRecord:
         *,
         values: Mapping[str, Any],
         exposure_label: str,
+        exposure_receipt: Any = None,
         artifact_digest: str | None = None,
         capability: str | None = None,
         capability_state: CapabilityState | None = None,
@@ -358,6 +503,8 @@ class LedgerRecord:
             derived_status = claim.real_layer.status
             digest = claim.canonical_digest() if artifact_digest is None else artifact_digest
 
+        _req_str(exposure_label, "exposure_label")
+        exp_verified = _verify_exposure_receipt(exposure_label, exposure_receipt)
         resolved_cap_state = _resolve_verified_capability_state(
             capability, capability_state, registry
         )
@@ -375,6 +522,7 @@ class LedgerRecord:
                 cited_weights=(
                     tuple(cited_weights) if is_seq else cited_weights  # type: ignore[arg-type]
                 ),
+                exposure_verified=exp_verified,
             )
         finally:
             _ALLOW_LEDGER_VERIFIED.reset(reset)
@@ -386,6 +534,7 @@ class LedgerRecord:
             "values": canonical_loads(canonical_dumps(_thaw_json_value(self.values))),
             "status": self.status.value,
             "exposure_label": self.exposure_label,
+            "exposure_verified": self.exposure_verified,
             "capability_state": (
                 None if self.capability_state is None else self.capability_state.value
             ),
@@ -395,9 +544,18 @@ class LedgerRecord:
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> LedgerRecord:
-        if not isinstance(data, Mapping) or set(data) != _LEDGER_KEYS:
+        allowed_keys = _LEDGER_KEYS | {"exposure_verified"}
+        if not isinstance(data, Mapping) or (
+            set(data) != _LEDGER_KEYS and set(data) != allowed_keys
+        ):
             raise ClaimError(
-                f"LedgerRecord JSON must have exact keys {sorted(_LEDGER_KEYS)}",
+                f"LedgerRecord JSON must have exact keys {sorted(_LEDGER_KEYS)} "
+                "(plus optional 'exposure_verified')",
+                code="claim.invalid",
+            )
+        if "exposure_verified" in data and type(data["exposure_verified"]) is not bool:
+            raise ClaimError(
+                "LedgerRecord.exposure_verified must be a bool in JSON",
                 code="claim.invalid",
             )
         raw_weights = data["cited_weights"]
@@ -421,6 +579,7 @@ class LedgerRecord:
             capability_state=cap_state,
             capability=data["capability"],
             cited_weights=tuple(raw_weights),
+            exposure_verified=False,
         )
 
 
@@ -628,6 +787,9 @@ class ReportGuard:
 
     def _audit_unlinked_numbers(self, text: str, *, where: str) -> None:
         stripped = _ANY_PLACEHOLDER_RE.sub(" __BOUND__ ", text)
+        stripped = _LITERAL_ESCAPE_RE.sub(" __LITERAL__ ", stripped)
+        stripped = _INLINE_CODE_RE.sub(" __CODE__ ", stripped)
+        stripped = _BENIGN_IDENTIFIER_RE.sub(" __IDENT__ ", stripped)
         match = _UNLINKED_NUMBER_RE.search(stripped)
         if match is not None:
             raise ClaimError(
@@ -737,6 +899,7 @@ class ReportGuard:
         declared_claims: Sequence[str] = (),
         require_wsp12: bool = False,
         wsp12_metadata: Mapping[str, Any] | None = None,
+        require_verified_exposure: bool = False,
     ) -> RenderedReport:
         """Render ``template`` from bound ledger records and run all report-guard audits."""
         if type(template) is not str:
@@ -757,31 +920,57 @@ class ReportGuard:
                 )
         if type(require_wsp12) is not bool:
             raise ClaimError("require_wsp12 must be a bool", code="claim.invalid")
+        if type(require_verified_exposure) is not bool:
+            raise ClaimError("require_verified_exposure must be a bool", code="claim.invalid")
 
-        # 1. Unlinked-number audit BEFORE substitution (placeholders are stripped safely)
+        # 1. Unlinked-number audit BEFORE substitution (exempting bound placeholders, inline
+        # code spans, explicit {{literal:...}} escapes, and version/arm/model identifiers)
         self._audit_unlinked_numbers(template, where="template")
         for idx, claim_line in enumerate(declared_claims):
             self._audit_unlinked_numbers(claim_line, where=f"declared_claims[{idx}]")
 
-        # 2. Resolve every {{record:<id>.<field_path>}} placeholder strictly
+        # 2. Resolve every {{record:<id>.<field_path>}} placeholder strictly, then strip
+        # {{literal:...}} wrappers to their literal text in rendered output.
         bindings: dict[str, Any] = {}
         cited_order: list[str] = []
 
         def _sub(match: re.Match[str]) -> str:
             return self._resolve_placeholder(match.group(1), bindings, cited_order)
 
-        rendered_text = _ANY_PLACEHOLDER_RE.sub(_sub, template)
-        rendered_claims = [_ANY_PLACEHOLDER_RE.sub(_sub, line) for line in declared_claims]
+        rendered_text = _LITERAL_ESCAPE_RE.sub(r"\1", _ANY_PLACEHOLDER_RE.sub(_sub, template))
+        rendered_claims = [
+            _LITERAL_ESCAPE_RE.sub(r"\1", _ANY_PLACEHOLDER_RE.sub(_sub, line))
+            for line in declared_claims
+        ]
 
-        # 3. Overstatement audit against cited records & registry
+        # 3. Overstatement audit against cited records & registry (keeping unwrapped literal
+        # text visible so overstatement keywords cannot hide inside {{literal:...}})
         cited_records = [self._records[rid] for rid in cited_order]
         combined_prose = "\n".join(
             [
-                _ANY_PLACEHOLDER_RE.sub(" ", template),
-                *(_ANY_PLACEHOLDER_RE.sub(" ", line) for line in declared_claims),
+                _LITERAL_ESCAPE_RE.sub(r"\1", _ANY_PLACEHOLDER_RE.sub(" ", template)),
+                *(
+                    _LITERAL_ESCAPE_RE.sub(r"\1", _ANY_PLACEHOLDER_RE.sub(" ", line))
+                    for line in declared_claims
+                ),
             ]
         )
         self._audit_overstatement(combined_prose, cited_records)
+        if require_verified_exposure:
+            unverified_strong = [
+                r.record_id
+                for r in cited_records
+                if _normalize_exposure_label(r.exposure_label) in _STRONG_EXPOSURE_LABELS
+                and not r.exposure_verified
+            ]
+            if unverified_strong:
+                raise ClaimError(
+                    f"report cites strong exposure label(s) without verified exposure_receipt "
+                    f"on record(s) {unverified_strong!r}",
+                    code="claim.report_overstated",
+                    hint="pass a verified HoldoutDecision or loaded ExposureLedger as "
+                    "exposure_receipt when creating LedgerRecord",
+                )
 
         # 4. WSP-12 disclosure checklist audit
         audit: WSP12AuditResult | None = None

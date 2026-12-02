@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -17,10 +18,15 @@ from arah.eval.panels import (
     BestOfKSampleSandwich,
     CalibrationClaimSummary,
     CalibrationPanelResult,
+    CVPublicBlendResult,
     PanelSummary,
     SolvabilityCaptureSummary,
+    TemperatureCalibrationResult,
     best_of_k_diminishing_returns_ceiling,
     best_of_k_sample_sandwich,
+    blend_cv_and_public,
+    fit_temperature_oof,
+    oof_leakage_bias_floor,
     summarize_calibration,
     summarize_panel,
     summarize_solvability_and_capture,
@@ -54,12 +60,17 @@ class TestSummarizePanel:
         assert summary.floor_violations == ()
         assert summary.deflated_mean_delta_dist_free is None
         assert summary.deflated_mean_delta_subgaussian is None
-        assert summary.can_claim_generalization is True
+        # Untracked panel (no durable ExposureLedger) cannot claim generalization!
+        assert summary.exposure_label == "untracked"
+        assert summary.exposure_allows_generalization is False
+        assert summary.can_claim_generalization is False
+        assert summary.claimability_reason == "untracked_exposure"
         assert summary.verdict == "improved"
 
         # Canonical JSON serialization must succeed
         dumped = canonical_dumps(summary.to_json())
         assert '"verdict":"improved"' in dumped
+        assert '"claimability_reason":"untracked_exposure"' in dumped
 
     def test_single_item_82pct_driver_detected(self) -> None:
         base = [0.0] * 10
@@ -154,7 +165,7 @@ class TestSummarizePanel:
         assert collapsed.deflated_mean_delta_subgaussian <= 0.0
         assert collapsed.verdict == "inconclusive"
 
-    def test_exposure_ledger_blocks_generalization_and_deflates(self) -> None:
+    def test_exposure_ledger_blocks_generalization_and_deflates(self, tmp_path: Path) -> None:
         digests = [item_digest(f"doc-{i}".encode()) for i in range(15)]
         ref = DatasetRef.of("eval_panel", "evaluation", digests)
         ledger = ExposureLedger()
@@ -162,16 +173,35 @@ class TestSummarizePanel:
 
         base = [0.2] * 15
         cand = [0.5] * 15
-        clean = summarize_panel(
+        # In-memory session ledger is "session-unverified" -> cannot claim generalization!
+        session_clean = summarize_panel(
             base,
             cand,
             item_ids=digests,
             min_power_n=10,
             exposure_ledger=ledger,
         )
-        assert clean.can_claim_generalization is True
-        assert clean.exposure_label == "session-unverified"
-        assert clean.deflated_mean_delta_dist_free is None
+        assert session_clean.can_claim_generalization is False
+        assert session_clean.exposure_allows_generalization is False
+        assert session_clean.exposure_label == "session-unverified"
+        assert session_clean.claimability_reason == "session_unverified_exposure"
+        assert session_clean.deflated_mean_delta_dist_free is None
+
+        # Persisted & loaded ledger with powered improved verdict CAN claim generalization!
+        ledger_path = tmp_path / "exp_clean.jsonl"
+        ledger.save(ledger_path)
+        loaded_ledger = ExposureLedger.load(ledger_path)
+        loaded_clean = summarize_panel(
+            base,
+            cand,
+            item_ids=digests,
+            min_power_n=10,
+            exposure_ledger=loaded_ledger,
+        )
+        assert loaded_clean.exposure_label == "fresh-to-author"
+        assert loaded_clean.exposure_allows_generalization is True
+        assert loaded_clean.can_claim_generalization is True
+        assert loaded_clean.claimability_reason == "claimable"
 
         # Expose items via a selection decision with 8 candidates
         ledger.query(
@@ -191,7 +221,9 @@ class TestSummarizePanel:
             noise_sigma=0.05,
         )
         assert exposed.can_claim_generalization is False
+        assert exposed.exposure_allows_generalization is False
         assert exposed.exposure_label == "reused-tainted"
+        assert exposed.claimability_reason == "reused_tainted"
         assert exposed.deflated_mean_delta_dist_free == pytest.approx(0.3 - 0.05 * math.sqrt(7))
         assert exposed.deflated_mean_delta_subgaussian == pytest.approx(
             0.3 - 0.05 * math.sqrt(2.0 * math.log(8))
@@ -259,7 +291,9 @@ class TestSummarizePanel:
                 [0.1] * 4, [0.2] * 4, item_ids=other, exposure_ledger=led, dataset_ref=ref
             )
 
-    def test_dataset_ref_length_ledger_requirement_and_role_enforcement(self) -> None:
+    def test_dataset_ref_length_ledger_requirement_and_role_enforcement(
+        self, tmp_path: Path
+    ) -> None:
         digests = [item_digest(f"ref-{i}".encode()) for i in range(6)]
         eval_ref = DatasetRef.of("eval_set", "evaluation", digests)
         holdout_ref = DatasetRef.of("holdout_set", "holdout", digests)
@@ -272,22 +306,45 @@ class TestSummarizePanel:
         assert exc_no_ledger.value.code == "eval.invalid"
 
         # dataset_ref length mismatch must be rejected even when item_ids is omitted
-        led_eval = ExposureLedger()
-        led_eval.register(eval_ref, digests)
+        led_eval_raw = ExposureLedger()
+        led_eval_raw.register(eval_ref, digests)
+        eval_path = tmp_path / "eval_role.jsonl"
+        led_eval_raw.save(eval_path)
+        led_eval = ExposureLedger.load(eval_path)
         with pytest.raises(EvalError) as exc_len:
             summarize_panel(
                 [0.2] * 4, [0.5] * 4, min_power_n=2, exposure_ledger=led_eval, dataset_ref=eval_ref
             )
         assert exc_len.value.code == "eval.invalid"
 
-        # Evaluation and holdout roles allow generalization when unexposed
+        # Evaluation and holdout roles allow generalization when loaded, unexposed, powered & better
         s_eval = summarize_panel(
             [0.2] * 6, [0.5] * 6, min_power_n=5, exposure_ledger=led_eval, dataset_ref=eval_ref
         )
         assert s_eval.can_claim_generalization is True
+        assert s_eval.exposure_allows_generalization is True
+        assert s_eval.claimability_reason == "claimable"
 
-        led_holdout = ExposureLedger()
-        led_holdout.register(holdout_ref, digests)
+        # Underpowered or non-improved loaded evaluation panel CANNOT claim generalization!
+        s_under = summarize_panel(
+            [0.2] * 6, [0.5] * 6, min_power_n=10, exposure_ledger=led_eval, dataset_ref=eval_ref
+        )
+        assert s_under.exposure_allows_generalization is True
+        assert s_under.can_claim_generalization is False
+        assert s_under.claimability_reason == "underpowered"
+
+        s_reg = summarize_panel(
+            [0.5] * 6, [0.2] * 6, min_power_n=5, exposure_ledger=led_eval, dataset_ref=eval_ref
+        )
+        assert s_reg.exposure_allows_generalization is True
+        assert s_reg.can_claim_generalization is False
+        assert s_reg.claimability_reason == "verdict_not_improved"
+
+        led_holdout_raw = ExposureLedger()
+        led_holdout_raw.register(holdout_ref, digests)
+        ho_path = tmp_path / "holdout_role.jsonl"
+        led_holdout_raw.save(ho_path)
+        led_holdout = ExposureLedger.load(ho_path)
         s_holdout = summarize_panel(
             [0.2] * 6,
             [0.5] * 6,
@@ -297,10 +354,13 @@ class TestSummarizePanel:
         )
         assert s_holdout.can_claim_generalization is True
 
-        # Calibration and selection roles NEVER allow generalization claims
-        for non_eval_ref in (cal_ref, sel_ref):
-            led = ExposureLedger()
-            led.register(non_eval_ref, digests)
+        # Calibration and selection roles NEVER allow generalization claims (even loaded)
+        for idx, non_eval_ref in enumerate((cal_ref, sel_ref)):
+            led_raw = ExposureLedger()
+            led_raw.register(non_eval_ref, digests)
+            p = tmp_path / f"non_eval_{idx}.jsonl"
+            led_raw.save(p)
+            led = ExposureLedger.load(p)
             s_non_eval = summarize_panel(
                 [0.2] * 6,
                 [0.5] * 6,
@@ -309,6 +369,7 @@ class TestSummarizePanel:
                 dataset_ref=non_eval_ref,
             )
             assert s_non_eval.can_claim_generalization is False
+            assert s_non_eval.claimability_reason == "non_evaluation_role"
 
             # Even without passing dataset_ref explicitly, registered non-eval panel blocks claim
             s_by_ids = summarize_panel(
@@ -319,6 +380,7 @@ class TestSummarizePanel:
                 exposure_ledger=led,
             )
             assert s_by_ids.can_claim_generalization is False
+            assert s_by_ids.claimability_reason == "non_evaluation_role"
 
     def test_top_contributor_share_overflow_and_exact_mean_precision(self) -> None:
         # Near-cancelling deltas that overflow top_contributor_share to inf must raise EvalError
@@ -361,13 +423,22 @@ class TestSummarizePanel:
         s_neg = summarize_panel([0.0, 0.0], [-1e308, -1e308], min_power_n=1)
         assert s_neg.median_delta == -1e308
 
-    def test_exposure_ledger_proper_subset_of_non_eval_panel_blocks_generalization(self) -> None:
+    def test_exposure_ledger_proper_subset_of_non_eval_panel_blocks_generalization(
+        self, tmp_path: Path
+    ) -> None:
         digs = [item_digest(f"sub-{i}".encode()) for i in range(10)]
         disjoint = [item_digest(f"disj-{i}".encode()) for i in range(6)]
         for role in ("selection", "calibration"):
-            led = ExposureLedger()
+            led_raw = ExposureLedger()
             non_eval_ref = DatasetRef.of(f"{role}_full", role, digs)
-            led.register(non_eval_ref, digs)
+            led_raw.register(non_eval_ref, digs)
+            rebadged_eval = DatasetRef.of(f"rebadged_from_{role}", "evaluation", digs[:6])
+            led_raw.register(rebadged_eval, digs[:6])
+            clean_eval = DatasetRef.of(f"clean_eval_{role}", "evaluation", disjoint)
+            led_raw.register(clean_eval, disjoint)
+            p = tmp_path / f"sub_{role}.jsonl"
+            led_raw.save(p)
+            led = ExposureLedger.load(p)
 
             # Proper subset via item_ids (dataset_ref is None)
             sub_by_ids = summarize_panel(
@@ -380,8 +451,6 @@ class TestSummarizePanel:
             assert sub_by_ids.can_claim_generalization is False
 
             # Proper subset re-registered as an evaluation DatasetRef (dataset_ref is not None)
-            rebadged_eval = DatasetRef.of(f"rebadged_from_{role}", "evaluation", digs[:6])
-            led.register(rebadged_eval, digs[:6])
             sub_by_ref = summarize_panel(
                 [0.2] * 6,
                 [0.5] * 6,
@@ -391,9 +460,7 @@ class TestSummarizePanel:
             )
             assert sub_by_ref.can_claim_generalization is False
 
-            # Disjoint evaluation panel remains eligible for generalization claims
-            clean_eval = DatasetRef.of(f"clean_eval_{role}", "evaluation", disjoint)
-            led.register(clean_eval, disjoint)
+            # Disjoint loaded evaluation panel remains eligible for generalization claims
             ok = summarize_panel(
                 [0.2] * 6,
                 [0.5] * 6,
@@ -402,6 +469,7 @@ class TestSummarizePanel:
                 dataset_ref=clean_eval,
             )
             assert ok.can_claim_generalization is True
+            assert ok.claimability_reason == "claimable"
 
     def test_sample_se_extreme_scale_no_spurious_overflow(self) -> None:
         # max_dev * scale (~2.0e308) would overflow float64 if multiplied before sqrt(...)
@@ -746,3 +814,179 @@ def test_panels_off_posix_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+class TestCalibrationDecompositionOOFAndBlending:
+    def test_murphy_sanders_brier_and_clipped_log_loss_audit(self) -> None:
+        confs = [0.9, 0.85, 0.8, 0.7, 0.3, 0.2, 0.1, 0.0]
+        outs = [1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+        eps = 1e-6
+        res = summarize_calibration(
+            {"p": {"confidences": confs, "outcomes": outs}},
+            n_bins=4,
+            log_loss_eps=eps,
+        )
+        p = res.panels["p"]
+        # Exact Murphy-Sanders identity: brier_score == brier_refinement + brier_calibration
+        assert p.brier_score == pytest.approx(p.brier_refinement + p.brier_calibration, abs=1e-12)
+        assert p.brier_refinement >= 0.0
+        assert p.brier_calibration >= 0.0
+        # Exact ECE^2 <= Cal_2 <= ECE sandwich
+        assert p.ece_cal2_sandwich_ok is True
+        assert p.ece * p.ece - 1e-12 <= p.brier_calibration <= p.ece + 1e-12
+        # Exact eps-clipped log-loss bounds
+        assert p.log_loss_eps == eps
+        assert p.max_loss_cap == pytest.approx(math.log(1.0 / eps))
+        assert p.certainty_regret_bound == pytest.approx(-math.log(1.0 - eps))
+        assert 0.0 <= p.log_loss <= p.max_loss_cap
+        assert res.worst_brier == pytest.approx(p.brier_score)
+        assert res.worst_log_loss == pytest.approx(p.log_loss)
+        canonical_dumps(res.to_json())
+
+        # Clear schema hint when caller omits required keys
+        with pytest.raises(EvalError) as exc_schema:
+            summarize_calibration({"p": {"probs": [0.5], "y": [1]}})
+        assert exc_schema.value.code == "eval.calibration_invalid"
+        assert exc_schema.value.hint is not None
+        assert "confidences" in exc_schema.value.hint
+        assert "outcomes" in exc_schema.value.hint
+
+    @given(
+        n=st.integers(min_value=2, max_value=30),
+        n_bins=st.integers(min_value=1, max_value=20),
+        data=st.data(),
+    )
+    def test_murphy_sanders_and_ece_sandwich_property(
+        self, n: int, n_bins: int, data: st.DataObject
+    ) -> None:
+        confs = data.draw(
+            st.lists(
+                st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+                min_size=n,
+                max_size=n,
+            )
+        )
+        outs = data.draw(
+            st.lists(
+                st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+                min_size=n,
+                max_size=n,
+            )
+        )
+        res = summarize_calibration({"p": {"confidences": confs, "outcomes": outs}}, n_bins=n_bins)
+        p = res.panels["p"]
+        assert p.brier_score == pytest.approx(p.brier_refinement + p.brier_calibration, abs=1e-11)
+        assert p.ece * p.ece - 1e-12 <= p.brier_calibration <= p.ece + 1e-12
+        assert p.ece_cal2_sandwich_ok is True
+
+    def test_fit_temperature_oof_binary_multiclass_and_grouped(self) -> None:
+        rng = np.random.default_rng(123)
+        n = 200
+        # Overconfident binary logits (true temperature ~ 3.0)
+        true_z = rng.normal(0.0, 1.2, size=n)
+        probs = 1.0 / (1.0 + np.exp(-true_z))
+        labels = (rng.random(n) < probs).astype(int)
+        overconf_logits = true_z * 3.0
+
+        res = fit_temperature_oof(overconf_logits, labels, n_splits=5)
+        assert isinstance(res, TemperatureCalibrationResult)
+        assert res.multiclass is False
+        assert res.grouped is False
+        assert res.temperature > 1.5
+        assert len(res.fold_temperatures) == 5
+        assert all(t > 0.0 for t in res.fold_temperatures)
+        assert res.rank_invariant is True
+        assert res.nll_after_oof < res.nll_before
+        assert res.nll_reduction > 0.0
+        assert res.ece_after_oof < res.ece_before
+        assert res.brier_after_oof < res.brier_before
+        assert len(res.oof_probabilities) == n
+        canonical_dumps(res.to_json())
+
+        # Grouped OOF calibration (10 clusters across 5 folds, zero group leakage)
+        groups = [f"cluster_{i % 10}" for i in range(n)]
+        res_grp = fit_temperature_oof(overconf_logits, labels, groups=groups, n_splits=5)
+        assert res_grp.grouped is True
+        assert res_grp.temperature > 1.5
+        assert res_grp.nll_after_oof < res_grp.nll_before
+        assert res_grp.rank_invariant is True
+
+        # Too few groups for n_splits -> EvalError
+        with pytest.raises(EvalError) as exc_grp:
+            fit_temperature_oof(overconf_logits[:20], labels[:20], groups=["g0"] * 20, n_splits=5)
+        assert exc_grp.value.code == "eval.calibration_invalid"
+
+        # Multiclass overconfident logits (N, 3)
+        mc_true = rng.normal(0.0, 1.0, size=(150, 3))
+        mc_p = np.exp(mc_true - mc_true.max(axis=1, keepdims=True))
+        mc_p /= mc_p.sum(axis=1, keepdims=True)
+        mc_y = [int(rng.choice(3, p=row)) for row in mc_p]
+        res_mc = fit_temperature_oof(mc_true * 3.5, mc_y, n_splits=5)
+        assert res_mc.multiclass is True
+        assert res_mc.temperature > 1.5
+        assert res_mc.rank_invariant is True
+        assert res_mc.nll_after_oof < res_mc.nll_before
+        assert res_mc.brier_after_oof < res_mc.brier_before
+        canonical_dumps(res_mc.to_json())
+
+    def test_blend_cv_and_public_and_oof_leakage_bias_floor(self) -> None:
+        blend = blend_cv_and_public(0.82, 400, 0.86, 100, sigma=0.2, priv_n=300)
+        assert isinstance(blend, CVPublicBlendResult)
+        assert blend.cv_weight == pytest.approx(0.8)
+        assert blend.pub_weight == pytest.approx(0.2)
+        assert blend.blended_mean == pytest.approx(0.8 * 0.82 + 0.2 * 0.86)
+        assert blend.blended_variance == pytest.approx(0.04 / 500.0)
+        assert blend.shakeup_variance_floor == pytest.approx(0.04 * (1.0 / 100.0 + 1.0 / 300.0))
+        assert blend.shakeup_harmonic_floor == pytest.approx((4.0 * 0.04) / 400.0)
+        assert blend.shakeup_variance_floor >= blend.shakeup_harmonic_floor
+        canonical_dumps(blend.to_json())
+
+        # Without priv_n: universal sigma^2 / pub_n floor
+        blend_no_priv = blend_cv_and_public(0.80, 300, 0.84, 100, sigma=0.1)
+        assert blend_no_priv.priv_n is None
+        assert blend_no_priv.shakeup_harmonic_floor is None
+        assert blend_no_priv.shakeup_variance_floor == pytest.approx(0.01 / 100.0)
+
+        # OOF leakage bias floor exact formula
+        assert oof_leakage_bias_floor(0.25, 0.60, 0.20) == pytest.approx(0.10)
+        assert oof_leakage_bias_floor(0.0, 0.60, 0.20) == 0.0
+        with pytest.raises(EvalError):
+            oof_leakage_bias_floor(1.2, 0.6, 0.2)
+        with pytest.raises(EvalError):
+            oof_leakage_bias_floor(0.2, 0.2, 0.6)
+
+    def test_imperfect_verifier_bayes_posterior_lift(self) -> None:
+        # 2 of 4 solvable -> prior p = 0.5
+        res_good = summarize_solvability_and_capture(
+            oracle_scores=[1.0, 0.9, 0.2, 0.1],
+            selected_scores=[0.8, 0.7, 0.2, 0.1],
+            random_scores=[0.4, 0.4, 0.1, 0.05],
+            threshold=0.8,
+            verifier_tpr=0.9,
+            verifier_fpr=0.1,
+        )
+        assert res_good.verifier_helps is True
+        assert res_good.verifier_posterior == pytest.approx(0.45 / (0.45 + 0.05))
+        assert res_good.verifier_posterior_lift == pytest.approx(0.9 - 0.5)
+        canonical_dumps(res_good.to_json())
+
+        # Harmful verifier: fpr >= tpr -> verifier_helps is False and posterior <= prior
+        res_bad = summarize_solvability_and_capture(
+            oracle_scores=[1.0, 0.9, 0.2, 0.1],
+            selected_scores=[0.8, 0.7, 0.2, 0.1],
+            random_scores=[0.4, 0.4, 0.1, 0.05],
+            threshold=0.8,
+            verifier_tpr=0.3,
+            verifier_fpr=0.6,
+        )
+        assert res_bad.verifier_helps is False
+        assert res_bad.verifier_posterior is not None
+        assert res_bad.verifier_posterior < res_bad.solvability_rate
+        assert res_bad.verifier_posterior_lift is not None
+        assert res_bad.verifier_posterior_lift < 0.0
+
+        # Passing only one of verifier_tpr / verifier_fpr raises EvalError
+        with pytest.raises(EvalError):
+            summarize_solvability_and_capture(
+                [1.0, 0.2], [0.8, 0.2], [0.4, 0.1], threshold=0.8, verifier_tpr=0.9
+            )

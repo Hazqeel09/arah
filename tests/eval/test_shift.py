@@ -441,10 +441,23 @@ def test_goodhart_chi2_bound_and_catastrophic_kl_risk() -> None:
         goodhart_chi2_bound([0.5, 0.5], [1.0, 0.0], error_std=1.0)
     assert ei.value.code == "eval.shift_support"
 
-    # Consensus echo-chamber floor
+    # Consensus echo-chamber floor (M -> inf and exact finite-M equicorrelated variance)
     assert consensus_echo_chamber_floor(0.4, 2.5) == pytest.approx(2.5)
+    assert consensus_echo_chamber_floor(0.4, 2.5, n_models=1) == pytest.approx(2.5**2)
+    assert consensus_echo_chamber_floor(0.4, 2.5, n_models=4) == pytest.approx(
+        (2.5**2) * (0.4 + 0.6 / 4.0)
+    )
+    assert consensus_echo_chamber_floor(0.0, 2.0, n_models=10) == pytest.approx(4.0 / 10.0)
+    assert consensus_echo_chamber_floor(1.0, 2.0, n_models=10) == pytest.approx(4.0)
+    assert consensus_echo_chamber_floor(0.4, 2.5, n_models=1000) > consensus_echo_chamber_floor(
+        0.4, 2.5
+    )
     with pytest.raises(ShiftError):
         consensus_echo_chamber_floor(1.2, 1.0)
+    with pytest.raises(ShiftError):
+        consensus_echo_chamber_floor(0.4, 1.0, n_models=0)
+    with pytest.raises(ShiftError):
+        consensus_echo_chamber_floor(0.4, 1.0, n_models=True)  # type: ignore[arg-type]
 
 
 def test_surrogate_paradox_check_exact_boundary() -> None:

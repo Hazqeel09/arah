@@ -43,6 +43,7 @@ from arah.eval.sequential import (
     multifidelity_cv_gate,
     paired_eb_eprocess,
     right_censoring_diagnostic,
+    self_normalized_eprocess,
     smith_cascade_order,
     stability_gate,
     voi_stopping_bound,
@@ -1261,3 +1262,81 @@ class TestAdversarialRegressions:
         assert combine_evalues_mixture([1e308, 1e-308], weights=[0.0, 1.0]) == 1e-308
         assert combine_evalues_mixture([1e-308, 1e308], weights=[1.0, 0.0]) == 1e-308
         assert combine_evalues_mixture([1e308, 0.0], weights=[0.0, 1.0]) == 0.0
+
+
+class TestBoundTouchWarningAndSelfNormalizedEProcess:
+    @pytest.mark.parametrize("fn", [grapa_eprocess, paired_eb_eprocess])
+    def test_bound_touch_warning_detects_data_dependent_bounds(self, fn: object) -> None:
+        assert callable(fn)
+        # Interior samples: no warning
+        r_clean = fn([-0.2, 0.1, 0.3, 0.25, -0.1], low=-1.0, high=1.0)
+        assert isinstance(r_clean, EProcessResult)
+        assert r_clean.bound_touch_warning is False
+
+        # Sample min/max matching low or high within 1e-12 on n >= 4 non-constant -> warning!
+        deltas = [-0.15, 0.05, 0.22, 0.41, 0.12]
+        r_leaked = fn(deltas, low=min(deltas), high=max(deltas))
+        assert r_leaked.bound_touch_warning is True
+        _roundtrip_canonical(r_leaked)
+
+        # Single-sided touch within 1e-12 also triggers warning
+        r_hi = fn([0.0, 0.2, 0.5, 1.0 - 5e-13], low=-1.0, high=1.0)
+        assert r_hi.bound_touch_warning is True
+
+        # Fewer than 4 samples -> False even if touching bounds
+        r_small = fn([-1.0, 0.0, 1.0], low=-1.0, high=1.0)
+        assert r_small.bound_touch_warning is False
+
+        # Constant samples touching a bound -> False (not non-constant)
+        r_const = fn([1.0, 1.0, 1.0, 1.0, 1.0], low=-1.0, high=1.0)
+        assert r_const.bound_touch_warning is False
+
+    def test_self_normalized_eprocess_unbounded_heavy_tailed_and_counts(self) -> None:
+        # Empty sequence returns initial wealth
+        r_empty = self_normalized_eprocess([], alpha=0.05, scale_prior=2.0)
+        assert r_empty.e_value == 1.0
+        assert r_empty.n_obs == 0
+        assert r_empty.rejected is False
+        assert r_empty.method == "self_normalized"
+        assert r_empty.horizon == "anytime-valid"
+        assert r_empty.bound_touch_warning is False
+        _roundtrip_canonical(r_empty)
+
+        # Ville Type-I error control under heavy-tailed Cauchy & Student-t(2) nulls
+        rng = np.random.default_rng(777)
+        for dist_name, sampler in (
+            ("t2", lambda: rng.standard_t(2, size=120)),
+            ("cauchy", lambda: rng.standard_cauchy(size=120)),
+            (
+                "paired_poisson",
+                lambda: (rng.poisson(5, size=120) - rng.poisson(5, size=120)).astype(float),
+            ),
+        ):
+            rejs = 0
+            n_trials = 200
+            for _ in range(n_trials):
+                res = self_normalized_eprocess(sampler().tolist(), alpha=0.05, record_history=False)
+                if res.rejected:
+                    rejs += 1
+            assert rejs / n_trials <= 0.08, (
+                f"Type-I error exceeded for {dist_name}: {rejs / n_trials}"
+            )
+
+        # Strong positive signal on unbounded large-scale + outlier-contaminated stream rejects!
+        alt_stream = [1e6, *[float(x) for x in rng.normal(25.0, 10.0, size=80)]]
+        r_alt = self_normalized_eprocess(alt_stream, alpha=0.05, scale_prior=1.0)
+        assert r_alt.rejected is True
+        assert r_alt.stopping_time is not None
+        assert r_alt.max_e_value >= 20.0
+        assert len(r_alt.history) == len(alt_stream)
+        _roundtrip_canonical(r_alt)
+
+        # Validation rejects invalid scale_prior, alpha, NaN/Inf
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], scale_prior=0.0)
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], scale_prior=-1.0)
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([math.nan])
+        with pytest.raises(EvalError):
+            self_normalized_eprocess([1.0], alpha=1.0)

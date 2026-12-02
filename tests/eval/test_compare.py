@@ -13,12 +13,16 @@ from arah.errors import ComparisonError
 from arah.eval.compare import (
     ArmRecord,
     BenchmarkFreeze,
+    BradleyTerryResult,
     CalibrationPostProcessor,
     ComparisonResult,
+    PayoffMatrixComparison,
     PipelineRoles,
     ProtectedMetricRegistry,
     SeedRecord,
     compare_arms,
+    compare_payoff_matrix,
+    fit_bradley_terry,
 )
 from arah.meter import item_digest
 
@@ -529,3 +533,120 @@ def test_compare_off_posix_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+class TestBradleyTerryAndPayoffMatrix:
+    def test_fit_bradley_terry_transitive_ratings_power_and_elo_envelope(self) -> None:
+        # Clear transitive hierarchy: A > B > C with plenty of games
+        wins = {
+            ("A", "B"): 75,
+            ("B", "A"): 25,
+            ("B", "C"): 75,
+            ("C", "B"): 25,
+            ("A", "C"): 90,
+            ("C", "A"): 10,
+        }
+        res = fit_bradley_terry(wins, alpha=0.05, l2=1e-4)
+        assert isinstance(res, BradleyTerryResult)
+        assert res.converged is True
+        assert res.ranking == ("A", "B", "C")
+        assert res.ratings["A"] > res.ratings["B"] > res.ratings["C"]
+        assert sum(res.ratings.values()) == pytest.approx(0.0, abs=1e-10)
+        assert res.elo_ratings["A"] > 1500.0 > res.elo_ratings["C"]
+        assert res.smoothness_constant == 0.25
+        assert res.has_intransitivity is False
+        assert res.intransitive_cycles == ()
+        assert res.max_cycle_margin == 0.0
+        assert res.max_elo_variance > 0.0
+        for p in res.players:
+            lo, hi = res.elo_ci[p]
+            assert lo < res.elo_ratings[p] < hi
+
+        # Exact matchup power floor N_min = 8 * ln(1 / (2 * alpha)) / Delta^2
+        delta_top = res.ratings["A"] - res.ratings["B"]
+        expected_n_min = 8.0 * math.log(1.0 / (2.0 * 0.05)) / (delta_top * delta_top)
+        assert res.min_matchup_power_n == pytest.approx(expected_n_min)
+        assert res.matchup_power_floor(delta_top) == pytest.approx(expected_n_min)
+        assert res.top_pair_games == pytest.approx(100.0)
+        assert res.top_pair_powered is True
+        assert canonical_dumps(res.to_json())
+
+    def test_fit_bradley_terry_detects_intransitive_3_cycle_rock_paper_scissors(self) -> None:
+        rps = {
+            "rock": {"scissors": 40, "paper": 10},
+            "scissors": {"paper": 40, "rock": 10},
+            "paper": {"rock": 40, "scissors": 10},
+        }
+        res = fit_bradley_terry(rps, alpha=0.05, l2=1e-4)
+        assert res.has_intransitivity is True
+        assert len(res.intransitive_cycles) == 1
+        assert res.intransitive_cycles[0] == ("paper", "rock", "scissors")
+        assert res.max_cycle_margin == pytest.approx(0.3)
+        # Symmetric cycle produces tied ratings -> min_matchup_power_n is None (unpowered)
+        assert res.top_gap_logit == pytest.approx(0.0, abs=1e-9)
+        assert res.min_matchup_power_n is None
+        assert res.top_pair_powered is False
+        assert canonical_dumps(res.to_json())
+
+        # Validation rejects bad inputs
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({})
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({("A", "B"): 10}, alpha=0.5)
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({("A", "A"): 5, ("A", "B"): 5})
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({("A", "B"): -1})
+
+    def test_compare_payoff_matrix_minimax_regret_regressions_and_pareto_frontier(self) -> None:
+        payoffs = {
+            "baseline": [0.60, 0.60, 0.60],
+            "specialist": [0.95, 0.90, 0.25],  # highest mean (0.70), regresses badly on opp_2!
+            "robust": [0.75, 0.75, 0.70],  # maximin (0.70) & minimax-regret (0.20), 0 regressions!
+            "dominated": [0.55, 0.55, 0.55],  # strictly dominated by baseline and robust
+        }
+        res = compare_payoff_matrix(
+            payoffs,
+            opponent_names=["greedy", "mcts", "adversarial"],
+            baseline_candidate="baseline",
+        )
+        assert isinstance(res, PayoffMatrixComparison)
+        assert res.best_mean_candidate == "robust"
+        assert res.maximin_candidate == "robust"
+        assert res.minimax_regret_candidate == "robust"
+        assert res.minimax_regret_value == pytest.approx(0.20)
+        assert res.candidate_worst_opponent["specialist"] == "adversarial"
+        assert res.candidate_worst_case["specialist"] == pytest.approx(0.25)
+        assert res.single_opponent_regressions["specialist"] == ("adversarial",)
+        assert res.has_single_opponent_regression["specialist"] is True
+        assert res.single_opponent_regressions["robust"] == ()
+        assert res.has_single_opponent_regression["robust"] is False
+        assert set(res.pareto_frontier) == {"specialist", "robust"}
+        assert set(res.dominated_candidates) == {"baseline", "dominated"}
+        assert "robust" in res.dominated_by["dominated"]
+        assert res.nondominated_coverage == pytest.approx(0.5)
+        assert res.best_mean_is_nondominated is True
+        assert canonical_dumps(res.to_json())
+
+        # Mean vs worst-case / minimax-regret separation: specialist wins mean, robust wins maximin
+        sep = compare_payoff_matrix(
+            {
+                "baseline": [0.60, 0.60, 0.60],
+                "specialist": [0.99, 0.96, 0.30],  # mean 0.75, worst 0.30, max regret 0.40
+                "robust": [0.75, 0.75, 0.70],  # mean 0.733, worst 0.70, max regret 0.24
+            },
+            opponent_names=["greedy", "mcts", "adversarial"],
+            baseline_candidate="baseline",
+        )
+        assert sep.best_mean_candidate == "specialist"
+        assert sep.maximin_candidate == "robust"
+        assert sep.minimax_regret_candidate == "robust"
+        assert sep.single_opponent_regressions["specialist"] == ("adversarial",)
+
+        # Validation
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"only_one": [1.0, 2.0]})
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"a": [1.0, 2.0], "b": [1.0]})
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"a": [1.0, 2.0], "b": [1.0, 2.0]}, opponent_names=["x"])

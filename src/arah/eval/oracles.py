@@ -53,7 +53,7 @@ from arah.eval.contracts import (
     _require_non_empty_str,
     _require_real,
 )
-from arah.module import _cpu_copy, _groups, _loose_tensor_items, _unwrap, _write_values
+from arah.module import _groups, _loose_tensor_items, _unwrap
 from arah.reach import _Layout, _layout, _overlaps
 from arah.tensor_id import digest as tensor_digest
 
@@ -84,6 +84,10 @@ _INDEPENDENCE_LIMITATIONS: tuple[str, ...] = (
     "with check_oracle_falsifiability as the primary gate.",
 )
 
+_STATELESS_INDEPENDENCE_LIMITATIONS: tuple[str, ...] = (
+    "stateless_oracle=True fast path skipped runtime TorchDispatchMode/TorchFunctionMode hook "
+    "tracing; only static closure/object-graph inspection and check_oracle_falsifiability ran.",
+)
 _MAX_CLOSURE_DEPTH = 6
 _MAX_CLOSURE_NODES = 10_000
 
@@ -1019,13 +1023,13 @@ def _snapshot_model_tensors(
     list[tuple[str, torch.Tensor, torch.Tensor, str]],
     list[tuple[str, torch.Tensor, torch.Tensor, str]],
 ]:
-    """Snapshot every unique registered parameter and buffer tensor of ``raw_model``."""
+    """Snapshot every unique registered parameter and buffer tensor of ``raw_model`` once via
+    lightweight ``detach().clone()`` (avoiding ``copy.deepcopy(model)`` overhead)."""
     all_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
     param_snapshots: list[tuple[str, torch.Tensor, torch.Tensor, str]] = []
     for g in _groups(raw_model):
         t = g.first.tensor
-        copy = _cpu_copy(t)
-        if copy is None:
+        if t.device.type == "meta":
             if allow_meta:
                 continue
             kind_lbl = "parameter" if isinstance(t, nn.Parameter) else "buffer"
@@ -1034,7 +1038,8 @@ def _snapshot_model_tensors(
                 code="eval.invalid",
                 path=g.names[0],
             )
-        entry = (g.names[0], t, copy, tensor_digest(t.detach()))
+        snap = t.detach().clone()
+        entry = (g.names[0], t, snap, tensor_digest(snap))
         all_snapshots.append(entry)
         if isinstance(t, nn.Parameter):
             param_snapshots.append(entry)
@@ -1045,8 +1050,8 @@ def _restore_snapshots(
     all_snapshots: Sequence[tuple[str, torch.Tensor, torch.Tensor, str]],
 ) -> None:
     with torch.no_grad():
-        for _name, tensor, copy, _orig_d in reversed(all_snapshots):
-            _write_values(tensor, copy)
+        for _name, tensor, snap, _orig_d in reversed(all_snapshots):
+            tensor.copy_(snap)
 
 
 def _verify_snapshots_restored(
@@ -1379,9 +1384,8 @@ def _apply_mutation(p: torch.Tensor, mutation: str, seed: int) -> None:
                 return
             gen = torch.Generator(device="cpu").manual_seed(seed & ((1 << 63) - 1))
             perm = torch.randperm(n, generator=gen)
-            ident = torch.arange(n, dtype=torch.int64)
-            if torch.equal(perm, ident):
-                perm = torch.roll(ident, shifts=1)
+            if int(perm[0].item()) == 0 and bool((perm[1:] - perm[:-1] == 1).all().item()):
+                perm = torch.roll(perm, shifts=1)
             flat = p.detach().reshape(-1).clone()
             p.copy_(flat[perm.to(device=p.device)].reshape(p.shape))
         elif mutation == "scale_10x":
@@ -1405,10 +1409,15 @@ def _apply_mutation(p: torch.Tensor, mutation: str, seed: int) -> None:
                 ni = torch.randn(p.shape, generator=gen, dtype=real_dt) * scale
                 p.add_(torch.complex(nr, ni).to(device=p.device))
             elif p.is_floating_point():
-                p64 = p.detach().to(torch.float64)
-                std = float(p64.std().item()) if p.numel() > 1 else float(p64.abs().item())
+                work_dt = (
+                    torch.float64
+                    if (p.dtype == torch.float64 or p.numel() <= 65_536)
+                    else torch.float32
+                )
+                p_work = p.detach().to(work_dt)
+                std = float(p_work.std().item()) if p.numel() > 1 else float(p_work.abs().item())
                 scale = max(std, 1.0)
-                noise = (torch.randn(p.shape, generator=gen, dtype=torch.float64) * scale).to(
+                noise = (torch.randn(p.shape, generator=gen, dtype=work_dt) * scale).to(
                     dtype=p.dtype, device=p.device
                 )
                 p.add_(noise)
@@ -1434,16 +1443,17 @@ def _eval_oracle(model: nn.Module, oracle: Callable[[Any, Any], Any], items: Seq
 
 
 def _is_effective_param_change(
-    param: torch.Tensor, orig_cpu: torch.Tensor, orig_digest: str
+    param: torch.Tensor, orig_snap: torch.Tensor, orig_digest: str
 ) -> bool:
     """Return True iff ``param`` changed numerically (ignoring sign-only +0.0 <-> -0.0 flips)."""
     cur = param.detach()
-    if tensor_digest(cur) == orig_digest:
+    if torch.equal(cur, orig_snap):
         return False
-    cur_cpu = cur.cpu()
-    return not (
-        (cur_cpu.is_floating_point() or cur_cpu.is_complex()) and torch.equal(cur_cpu, orig_cpu)
-    )
+    if (cur.is_floating_point() or cur.is_complex()) and (
+        bool(torch.isnan(cur).any().item()) or bool(torch.isnan(orig_snap).any().item())
+    ):
+        return tensor_digest(cur) != orig_digest
+    return True
 
 
 def check_oracle_falsifiability(
@@ -1622,9 +1632,54 @@ def run_oracle_gate(
     mutations: Sequence[str] = DEFAULT_MUTATIONS,
     min_detection_rate: float = 1.0,
     strict: bool = True,
+    stateless_oracle: bool = False,
 ) -> OracleGateReceipt:
-    """Run both :func:`check_oracle_independence` and :func:`check_oracle_falsifiability`."""
-    ind = check_oracle_independence(model, oracle, inputs, strict=strict)
+    """Run both oracle independence and :func:`check_oracle_falsifiability`.
+
+    When ``stateless_oracle=True``, the caller explicitly certifies a pure functional oracle:
+    static closure/object-graph inspection and full mutation falsifiability still run, while
+    runtime ``TorchDispatchMode``/``TorchFunctionMode`` hook setup is skipped for speed.
+    Defaults to strict ``stateless_oracle=False``.
+    """
+    _require_bool(stateless_oracle, "stateless_oracle")
+    if stateless_oracle:
+        if not isinstance(model, nn.Module):
+            raise OracleError(
+                f"model must be an nn.Module, got {type(model).__name__}",
+                code="eval.invalid",
+            )
+        if not callable(oracle):
+            raise OracleError(
+                f"oracle must be callable, got {type(oracle).__name__}",
+                code="eval.invalid",
+            )
+        _require_bool(strict, "strict")
+        _normalize_probe_items(inputs)
+        raw_model = _unwrap(model)
+        watch = _build_oracle_watch(raw_model)
+        closure_params, closure_leaks = _inspect_callable_closure(oracle, raw_model, watch)
+        all_leaked = tuple(sorted(closure_params))
+        closure_tuple = tuple(closure_leaks)
+        independent = len(all_leaked) == 0 and len(closure_tuple) == 0
+        ind = IndependenceResult._from_verified(
+            independent=independent,
+            leaked_params=all_leaked,
+            runtime_leaks=(),
+            closure_leaks=closure_tuple,
+            limitations=_STATELESS_INDEPENDENCE_LIMITATIONS,
+            token=_ORACLE_GATE_TOKEN,
+        )
+        if not independent and strict:
+            raise OracleError(
+                f"oracle is not independent of subject model; detected closure leaks on "
+                f"{list(all_leaked)} (closure={list(closure_tuple)})",
+                code="eval.oracle_leak",
+                path=all_leaked[0] if all_leaked else None,
+                hint="remove references to the subject model or its weights from the oracle",
+            )
+    else:
+        ind = check_oracle_independence(model, oracle, inputs, strict=strict)
+
     fals = check_oracle_falsifiability(
         model,
         oracle,

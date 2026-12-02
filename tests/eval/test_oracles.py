@@ -1715,3 +1715,78 @@ def test_independence_and_oracle_gate_restore_batchnorm_buffers_bit_identically(
     assert exc.value.code == "eval.oracle_leak"
     assert _snapshot_digests(bn) == before
     assert int(bn.num_batches_tracked.item()) == 0
+
+
+def test_run_oracle_gate_stateless_fast_path_and_no_deepcopy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layer, w_ref, b_ref = _make_linear()
+    before = _snapshot_digests(layer)
+    x = torch.randn(6, 4)
+
+    def clean_oracle(inp: torch.Tensor, out: torch.Tensor) -> bool:
+        expected = inp @ w_ref.T + b_ref
+        return bool(torch.allclose(out, expected, atol=1e-5, rtol=1e-5))
+
+    # Ensure check_oracle_falsifiability / run_oracle_gate NEVER calls copy.deepcopy
+    def _forbid_deepcopy(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("copy.deepcopy must not be called in oracle gate")
+
+    monkeypatch.setattr(copy, "deepcopy", _forbid_deepcopy)
+
+    # Default strict stateless_oracle=False still runs full dispatch + falsifiability
+    gate_full = run_oracle_gate(layer, clean_oracle, x, seed=0, strict=True)
+    assert gate_full.passed is True
+    assert _snapshot_digests(layer) == before
+
+    # Opt-in stateless_oracle=True skips dispatch hooks while still catching static closure leaks
+    # and running full weight-mutation falsifiability + claim promotion
+    gate_fast = run_oracle_gate(
+        layer,
+        clean_oracle,
+        x,
+        seed=0,
+        strict=True,
+        stateless_oracle=True,
+    )
+    assert gate_fast.passed is True
+    assert gate_fast.independence.independent is True
+    assert gate_fast.falsifiability.falsifiable is True
+    assert any("stateless_oracle=True" in s for s in gate_fast.independence.limitations)
+    assert _snapshot_digests(layer) == before
+
+    # Static closure leak is STILL caught even with stateless_oracle=True!
+    def leaky_closure(_inp: torch.Tensor, out: torch.Tensor) -> bool:
+        return bool(out.numel() > 0 and layer.weight.numel() > 0)
+
+    with pytest.raises(OracleError) as exc_leak:
+        run_oracle_gate(layer, leaky_closure, x, strict=True, stateless_oracle=True)
+    assert exc_leak.value.code == "eval.oracle_leak"
+    assert _snapshot_digests(layer) == before
+
+    # Unfalsifiable oracle is STILL caught with stateless_oracle=True!
+    with pytest.raises(OracleError) as exc_unfals:
+        run_oracle_gate(layer, lambda _i, _o: True, x, strict=True, stateless_oracle=True)
+    assert exc_unfals.value.code == "eval.oracle_unfalsifiable"
+
+    # Non-bool stateless_oracle rejected
+    with pytest.raises(EvalError):
+        run_oracle_gate(layer, clean_oracle, x, stateless_oracle=1)  # type: ignore[arg-type]
+
+    # Sealed receipt from stateless_oracle=True promotes via verify_contract_claim
+    verdict = check_contract(
+        layer,
+        IdentityContract(
+            "lin_ref", reference=lambda inp: inp @ w_ref.T + b_ref, atol=1e-5, rtol=1e-5
+        ),
+        [x],
+    )
+    claim = verify_contract_claim(
+        "linear matches ref",
+        Exactness.approximate,
+        verdict,
+        oracle_gate=gate_fast,
+        error_bound=1e-5,
+        require_oracle_gate=True,
+    )
+    assert claim.status is Status.checked
