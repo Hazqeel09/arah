@@ -29,6 +29,7 @@ from __future__ import annotations
 import bisect
 import hmac
 import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -71,7 +72,7 @@ from arah.region import Index, Region, Slice
 from arah.tensor_id import TensorSpec, digest, dtype_from_name, dtype_name
 
 if TYPE_CHECKING:
-    from arah.compress.artifact import CompiledArtifact
+    from arah.compress.artifact import ArtifactWeightsHandle, CompiledArtifact
     from arah.compress.certificate import TensorCertEntry
     from arah.donor.handle import Donor
     from arah.donor.lazy import DonorResolver
@@ -135,13 +136,33 @@ def _normalize_compute_dtype(
     return name, (None if name is None else dtype_from_name(name))
 
 
+_INF_PAIR_LOCK = threading.Lock()
+_INF_PAIR_CACHE: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _inf_pair(device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return cached ``(+inf, -inf)`` 0-D scalar tensors on ``device`` with ``dtype``."""
+    key = (device, dtype)
+    pair = _INF_PAIR_CACHE.get(key)
+    if pair is not None:
+        return pair
+    with _INF_PAIR_LOCK:
+        pair = _INF_PAIR_CACHE.get(key)
+        if pair is None:
+            with torch.inference_mode(False), torch.no_grad():
+                inf_pos = torch.tensor(float("inf"), dtype=dtype, device=device)
+                inf_neg = torch.tensor(float("-inf"), dtype=dtype, device=device)
+            pair = (inf_pos, inf_neg)
+            _INF_PAIR_CACHE[key] = pair
+        return pair
+
+
 def _round_to_odd_f64_device(hi: torch.Tensor, sticky_sign: torch.Tensor) -> torch.Tensor:
     """Device-portable round-to-odd adjustment in float64 (matches ``formats._round_to_odd_f64``)."""  # noqa: E501
     inexact = sticky_sign != 0
     bits = hi.view(torch.int64)
     fix = inexact & ((bits & 1) == 0)
-    inf_pos = torch.tensor(float("inf"), dtype=torch.float64, device=hi.device)
-    inf_neg = torch.tensor(float("-inf"), dtype=torch.float64, device=hi.device)
+    inf_pos, inf_neg = _inf_pair(hi.device, torch.float64)
     toward = torch.where(sticky_sign > 0, inf_pos, inf_neg)
     return torch.where(fix, torch.nextafter(hi, toward), hi)
 
@@ -155,8 +176,7 @@ def _round_to_odd_f32_device(x: torch.Tensor) -> torch.Tensor:
     y = x.to(torch.float32)
     y64 = y.to(torch.float64)
     fix = (y64 != x) & ((y.view(torch.int32) & 1) == 0) & x.isfinite()
-    inf_pos = torch.tensor(float("inf"), dtype=torch.float32, device=x.device)
-    inf_neg = torch.tensor(float("-inf"), dtype=torch.float32, device=x.device)
+    inf_pos, inf_neg = _inf_pair(x.device, torch.float32)
     toward = torch.where(x > y64, inf_pos, inf_neg)
     return torch.where(fix, torch.nextafter(y, toward), y)
 
@@ -616,6 +636,18 @@ class _CompressedLinearBase(nn.Module):
         row_bytes = max(1, self.in_features) * 8
         return max(1, self.block_bytes // row_bytes)
 
+    def _default_module_dtype(self) -> torch.dtype:
+        return torch.float32
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Read-only effective floating-point dtype of this compressed linear module."""
+        if self.compute_dtype is not None:
+            return self.compute_dtype
+        if self._runtime_dtype is not None:
+            return self._runtime_dtype
+        return self._default_module_dtype()
+
     def _exec_dtype(self, x: torch.Tensor) -> torch.dtype:
         if self.compute_dtype is not None:
             return self.compute_dtype
@@ -722,6 +754,9 @@ class _NativeCastLinear(_CompressedLinearBase):
                 (self.out_features, self.in_features), dtype=self._weight_dtype, device=device
             ),
         )
+
+    def _default_module_dtype(self) -> torch.dtype:
+        return self.weight.dtype
 
     def dequant_block(self, row_start: int, row_end: int) -> torch.Tensor:
         self._check_row_bounds(row_start, row_end)
@@ -834,12 +869,31 @@ class Int8ChannelLinear(_CompressedLinearBase):
             torch.empty((scale_len,), dtype=dtype_from_name(sd_name), device=device),
         )
 
+    def _default_module_dtype(self) -> torch.dtype:
+        return self.scale.dtype
+
     def dequant_block(self, row_start: int, row_end: int) -> torch.Tensor:
         self._check_row_bounds(row_start, row_end)
         rows = row_end - row_start
         if rows == 0 or self.in_features == 0:
             out_dt = self.compute_dtype or torch.float64
             return torch.empty((rows, self.in_features), dtype=out_dt, device=self.qweight.device)
+        # Exact FP32 fast path: int8 (<= 7 mantissa bits) * fp16/bf16 (<= 11 mantissa bits)
+        # fits in <= 18 mantissa bits and is mathematically exact in float32 (24 mantissa bits),
+        # so casting directly to float16/bfloat16/float32 is bit-identical to FP64 reference.
+        if self.scale.dtype in (torch.float16, torch.bfloat16) and self.compute_dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        ):
+            w32 = self.qweight[row_start:row_end].to(torch.float32)
+            if self.axis == 0:
+                s32 = self.scale[row_start:row_end].to(torch.float32).unsqueeze(1)
+            else:
+                s32 = self.scale.to(torch.float32).unsqueeze(0)
+            w32.mul_(s32)
+            base = w32 if self.compute_dtype == torch.float32 else w32.to(self.compute_dtype)
+            return self._finalize_block_with_overlays(base, row_start, row_end)
         w64 = self.qweight[row_start:row_end].to(torch.float64)
         if self.axis == 0:
             s64 = self.scale[row_start:row_end].to(torch.float64).unsqueeze(1)
@@ -909,6 +963,9 @@ class Int8GroupLinear(_CompressedLinearBase):
                 (self.out_features, n_groups), dtype=dtype_from_name(sd_name), device=device
             ),
         )
+
+    def _default_module_dtype(self) -> torch.dtype:
+        return self.scale.dtype
 
     def dequant_block(self, row_start: int, row_end: int) -> torch.Tensor:
         self._check_row_bounds(row_start, row_end)
@@ -995,6 +1052,9 @@ class Int4GroupLinear(_CompressedLinearBase):
                 "zero_point",
                 torch.empty((self.out_features, n_groups), dtype=sd_torch, device=device),
             )
+
+    def _default_module_dtype(self) -> torch.dtype:
+        return self.scale.dtype
 
     def dequant_block(self, row_start: int, row_end: int) -> torch.Tensor:
         self._check_row_bounds(row_start, row_end)
@@ -1084,6 +1144,9 @@ class LowRankLinear(_CompressedLinearBase):
             "v",
             torch.empty((r, self.in_features), dtype=fd_torch, device=device),
         )
+
+    def _default_module_dtype(self) -> torch.dtype:
+        return self.u.dtype
 
     def _dequant_block_core(self, row_start: int, row_end: int) -> torch.Tensor:
         """Dequantize rows ``[row_start:row_end]`` without triggering ``exact_fp``'s pool probe.
@@ -2163,16 +2226,29 @@ def _tensors_bit_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return torch.equal(ab, bb)
 
 
-def _certified_reference_tensor(artifact: CompiledArtifact, art_name: str) -> torch.Tensor:
+def _certified_reference_tensor(
+    artifact: CompiledArtifact,
+    art_name: str,
+    *,
+    weights_handle: ArtifactWeightsHandle | None = None,
+) -> torch.Tensor:
     """Reconstruct Task 8's exact certified weight tensor (including Task 9 overlays)."""
     entry = artifact.certificate.per_tensor[art_name]
     fmt = entry.format
     spec = TensorSpec(entry.shape, dtype_from_name(entry.dtype))
-    packed = artifact.load_packed(art_name, verify_digest=True)
+    if weights_handle is not None:
+        packed = artifact.load_packed_from_handle(weights_handle, art_name, verify_digest=True)
+    else:
+        packed = artifact.load_packed(art_name, verify_digest=True)
     ref = unpack(fmt, packed, spec)
     if entry.overlays_count > 0:
         ov_specs = _parse_overlay_specs(artifact.overlays[art_name])
-        ov_blocks = artifact.load_overlays(art_name, verify_digest=True)
+        if weights_handle is not None:
+            ov_blocks = artifact.load_overlays_from_handle(
+                weights_handle, art_name, verify_digest=True
+            )
+        else:
+            ov_blocks = artifact.load_overlays(art_name, verify_digest=True)
         with exact_fp(user_code=False):
             buf_f64 = _apply_overlays_full_f64(ref, ov_specs, ov_blocks)
             ref = _apply_compute_dtype(buf_f64, fmt.compute_dtype, return_f64=False)
@@ -2367,8 +2443,9 @@ def verify_runtime_effective(
         return False
 
     # 2. Verify EVERY active donor tensor (including every AliasOf member) against Task 8's
-    # certified value bit-for-bit under one single outer exact_fp guard (at most one pool probe).
-    with exact_fp(user_code=False):
+    # certified value bit-for-bit under torch.no_grad(), one single outer exact_fp guard, and
+    # one shared weights.safetensors handle (O(T) header parses instead of O(T^2)).
+    with torch.no_grad(), exact_fp(user_code=False), artifact.open_weights() as weights_handle:
         for canon_art, art_members in sorted(members_by_canon.items()):
             canon_entry = artifact.certificate.per_tensor[canon_art]
             canon_fmt = canon_entry.format
@@ -2388,7 +2465,6 @@ def verify_runtime_effective(
                         )
                 continue
 
-            ref = _certified_reference_tensor(artifact, canon_art)
             model_members = [art_to_model[a] for a in art_members]
             is_baked_mixed_cast = (
                 isinstance(canon_fmt, Cast)
@@ -2402,6 +2478,106 @@ def verify_runtime_effective(
                 else _parse_overlay_specs(artifact.overlays[canon_art])
             )
 
+            # Fast direct path for Keep / native Cast tensors with zero overlays and native
+            # compute_dtype (or None): verify disk blob digest once via weights_handle and
+            # compare runtime tensors directly via streaming digest(t) without promoting to
+            # FP64 on CUDA.
+            bm_weight = (
+                artifact.packed_tensors[canon_art].get("weight")
+                if isinstance(canon_fmt, (Keep, Cast))
+                else None
+            )
+            native_direct = (
+                bm_weight is not None
+                and canon_entry.overlays_count == 0
+                and (canon_fmt.compute_dtype is None or canon_fmt.compute_dtype == bm_weight.dtype)
+            )
+            if native_direct:
+                assert bm_weight is not None
+                want_dt = dtype_from_name(bm_weight.dtype)
+                want_sh = bm_weight.shape
+                want_dg = bm_weight.digest
+                # Verify disk blob integrity once against manifest digest without keeping an FP64
+                # copy resident.
+                packed_disk = artifact.load_packed_from_handle(
+                    weights_handle, canon_art, verify_digest=True
+                )
+                ref_lazy: torch.Tensor | None = None
+                for art_name in art_members:
+                    m_name = art_to_model[art_name]
+                    if m_name in compressed_mods:
+                        mod = compressed_mods[m_name]
+                        cfg_err = _verify_compressed_linear_config(
+                            mod, canon_fmt, canon_entry, expected_ov_specs, m_name
+                        )
+                        if cfg_err is not None:
+                            return _fail(cfg_err, path=m_name)
+                        assert isinstance(mod, _NativeCastLinear)
+                        w_live = mod.weight
+                        if w_live.device.type == "meta":
+                            return _fail(
+                                f"runtime layer {m_name!r} weight is on 'meta' device",
+                                path=m_name,
+                            )
+                        if w_live.dtype != want_dt or tuple(w_live.shape) != want_sh:
+                            return _fail(
+                                f"Amendment A bit-for-bit mismatch on {m_name!r} "
+                                f"(runtime {dtype_name(w_live.dtype)}{tuple(w_live.shape)} vs "
+                                f"certified {bm_weight.dtype}{want_sh})",
+                                path=m_name,
+                            )
+                        if not hmac.compare_digest(digest(w_live), want_dg):
+                            return _fail(
+                                f"Amendment A bit-for-bit mismatch on {m_name!r} "
+                                f"(runtime weight digest disagrees with certified packed blob)",
+                                path=m_name,
+                            )
+                    else:
+                        try:
+                            actual = _get_slot_tensor(model, m_name)
+                        except CompressionError as exc:
+                            return _fail(str(exc), path=m_name)
+                        if actual.device.type == "meta":
+                            return _fail(
+                                f"runtime tensor {m_name!r} is on 'meta' device",
+                                path=m_name,
+                            )
+                        if actual.dtype == want_dt and tuple(actual.shape) == want_sh:
+                            if not hmac.compare_digest(digest(actual), want_dg):
+                                return _fail(
+                                    f"Amendment A bit-for-bit mismatch on non-linear tensor "
+                                    f"{m_name!r} (runtime digest disagrees with certified blob)",
+                                    path=m_name,
+                                )
+                        else:
+                            if ref_lazy is None:
+                                spec_k = TensorSpec(
+                                    canon_entry.shape, dtype_from_name(canon_entry.dtype)
+                                )
+                                ref_lazy = unpack(canon_fmt, packed_disk, spec_k)
+                            actual_cpu = actual.detach().to("cpu")
+                            if (
+                                canon_fmt.compute_dtype is None
+                                and ref_lazy.dtype == torch.float64
+                                and actual_cpu.dtype.is_floating_point
+                            ):
+                                cmp_actual = actual_cpu.to(torch.float64)
+                            else:
+                                cmp_actual = actual_cpu
+                            if not _tensors_bit_equal(cmp_actual, ref_lazy):
+                                return _fail(
+                                    f"Amendment A bit-for-bit mismatch on non-linear tensor "
+                                    f"{m_name!r} (runtime "
+                                    f"{dtype_name(cmp_actual.dtype)}{tuple(cmp_actual.shape)} vs "
+                                    f"certified {dtype_name(ref_lazy.dtype)}"
+                                    f"{tuple(ref_lazy.shape)})",
+                                    path=m_name,
+                                )
+                del packed_disk
+                del ref_lazy
+                continue
+
+            ref = _certified_reference_tensor(artifact, canon_art, weights_handle=weights_handle)
             for art_name in art_members:
                 m_name = art_to_model[art_name]
                 if m_name in compressed_mods:
@@ -2472,19 +2648,25 @@ def verify_runtime_effective(
                         )
             del ref
 
-    # 3. Verify embedded module tensors against manifest digests.
-    for prefix, mod_spec in sorted(artifact.embedded_modules.items()):
-        for param_name, tm in sorted(mod_spec.tensors.items()):
-            slot = f"{prefix}.{param_name}"
-            try:
-                actual = _get_slot_tensor(model, slot)
-            except CompressionError as exc:
-                return _fail(str(exc), path=slot)
-            got_dg = digest(actual.detach().to("cpu"))
-            if not hmac.compare_digest(got_dg, tm.digest):
-                return _fail(
-                    f"embedded tensor {slot!r} hashes to {got_dg}, manifest expects {tm.digest}",
-                    path=slot,
-                )
+        # 3. Verify embedded module tensors against manifest digests (streaming, no full GPU copy).
+        for prefix, mod_spec in sorted(artifact.embedded_modules.items()):
+            for param_name, tm in sorted(mod_spec.tensors.items()):
+                slot = f"{prefix}.{param_name}"
+                try:
+                    actual = _get_slot_tensor(model, slot)
+                except CompressionError as exc:
+                    return _fail(str(exc), path=slot)
+                if actual.device.type == "meta":
+                    return _fail(
+                        f"embedded tensor {slot!r} is on 'meta' device",
+                        path=slot,
+                    )
+                got_dg = digest(actual)
+                if not hmac.compare_digest(got_dg, tm.digest):
+                    return _fail(
+                        f"embedded tensor {slot!r} hashes to {got_dg}, "
+                        f"manifest expects {tm.digest}",
+                        path=slot,
+                    )
 
     return True

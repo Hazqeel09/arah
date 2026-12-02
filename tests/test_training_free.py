@@ -636,7 +636,8 @@ def test_verdict_is_frozen_and_blind_spots_not_settable() -> None:
     v = certify_training_free(lambda: None, model=Net())
     with pytest.raises(dataclasses.FrozenInstanceError):
         v.blind_spots = ()  # type: ignore[misc]
-    assert set(inspect.signature(certify_training_free).parameters) == {"run", "model"}
+    assert set(inspect.signature(certify_training_free).parameters) == {"run", "model", "fast_hash"}
+    assert "blind_spots" not in inspect.signature(certify_training_free).parameters
     assert any("C++ extension" in s for s in v.blind_spots)
 
 
@@ -667,3 +668,92 @@ def test_run_result_ignored() -> None:
     # run's return value is ignored; the verdict is the only result.
     v = certify_training_free(lambda: 123, model=Net())
     assert isinstance(v, TrainingFreeVerdict)
+
+
+def test_fast_hash_large_tensor_avoids_full_digest_and_detects_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from arah.recipe import full
+
+    class LargeNet(arah.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            # 250 * 400 * 4 = 400_000 bytes (> 64 KiB fast_hash threshold)
+            self.big = weight(full(1.0, (250, 400)), why="large weight", author="alice")
+            self.small = weight(zeros([4]), why="small bias", author="alice")
+            # Non-contiguous plain tensor attribute (> 64 KiB)
+            self.noncontig = torch.arange(20_000.0).reshape(200, 100).t()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x @ self.big[:, :4] + self.small
+
+    m = LargeNet()
+
+    # Default fast_hash=False uses exact BLIND_SPOTS and sets fast_hash=False.
+    v_exact = certify_training_free(lambda: None, model=m)
+    assert v_exact.fast_hash is False
+    assert v_exact.blind_spots == BLIND_SPOTS
+    assert v_exact.verdict == "no-training-observed"
+
+    # Track sizes passed to training_free.digest under fast_hash=True.
+    hashed_bytes: list[int] = []
+    real_digest = training_free.digest
+
+    def spy_digest(t: torch.Tensor) -> str:
+        hashed_bytes.append(t.numel() * t.element_size())
+        return real_digest(t)
+
+    monkeypatch.setattr(training_free, "digest", spy_digest)
+
+    v_fast = certify_training_free(lambda: None, model=m, fast_hash=True)
+    assert v_fast.fast_hash is True
+    assert v_fast.verdict == "no-training-observed"
+    assert v_fast.weights_changed == ()
+    assert any("fast_hash=True" in s for s in v_fast.blind_spots)
+    # Full digest must NOT be called on the >64 KiB tensors under fast_hash=True.
+    assert all(nbytes <= training_free._FAST_HASH_EXACT_BYTES for nbytes in hashed_bytes)
+
+    # In-place mutation under no_grad is detected (version bump + samples).
+    def mutate_inplace() -> None:
+        with torch.no_grad():
+            m.big.add_(0.5)
+
+    v_mod = certify_training_free(mutate_inplace, model=m, fast_hash=True)
+    assert v_mod.verdict == "modified-without-gradient"
+    assert v_mod.weights_changed == ("big",)
+
+    # .data mutation on sampled edge elements (no _version bump) is detected.
+    def mutate_data_tail() -> None:
+        m.big.data[-1, -1] += 3.0
+
+    v_data = certify_training_free(mutate_data_tail, model=m, fast_hash=True)
+    assert v_data.verdict == "modified-without-gradient"
+    assert v_data.weights_changed == ("big",)
+
+    # Mutating the non-contiguous >64 KiB tensor is also detected cleanly.
+    def mutate_noncontig() -> None:
+        m.noncontig.add_(1.0)
+
+    v_nc = certify_training_free(mutate_noncontig, model=m, fast_hash=True)
+    assert v_nc.verdict == "modified-without-gradient"
+    assert v_nc.weights_changed == ("noncontig",)
+
+    # Actual training step is caught as "trained".
+    opt = torch.optim.SGD([m.big, m.small], lr=0.01)
+    x = torch.ones(2, 250)
+
+    def train_step() -> None:
+        opt.zero_grad()
+        m(x).pow(2).sum().backward()
+        opt.step()
+
+    v_train = certify_training_free(train_step, model=m, fast_hash=True)
+    assert v_train.verdict == "trained"
+    assert v_train.optimizer_steps == 1
+    assert "big" in v_train.weights_changed
+
+    # Non-bool fast_hash is rejected with CertificationError.
+    with pytest.raises(CertificationError, match="fast_hash") as exc_bad:
+        certify_training_free(lambda: None, model=m, fast_hash=1)  # type: ignore[arg-type]
+    assert exc_bad.value.code == "training_free.invalid"
+    assert exc_bad.value.path == "fast_hash"

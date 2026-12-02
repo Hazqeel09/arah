@@ -251,7 +251,7 @@ class CompressionPlan:
         donor: Donor,
         root: str | None = None,
         *,
-        exclude: Mapping[str, str] = {},
+        exclude: Mapping[str, str] | None = None,
     ) -> None:
         donor_cls, _ = _donor_types()
         if not isinstance(donor, donor_cls):
@@ -265,6 +265,8 @@ class CompressionPlan:
 
         if root is not None:
             _check_prefix_name(root, "root")
+        if exclude is None:
+            exclude = {}
         if not isinstance(exclude, Mapping):
             raise _plan_err(
                 f"exclude must be a mapping of prefix -> reason, got {type(exclude).__name__}",

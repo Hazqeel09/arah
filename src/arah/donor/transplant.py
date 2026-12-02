@@ -750,9 +750,14 @@ class TeacherSignalAudit:
     passed: bool
     recommendation: str
     pathway: Literal["trained"] = "trained"
+    teacher_kl_excess_floor: float | None = None
+    coverage_generalization_floor: float | None = None
+    p_seen: float | None = None
+    ood_risk: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
+            "coverage_generalization_floor": self.coverage_generalization_floor,
             "goodhart_bound": (
                 None
                 if self.goodhart_bound is None
@@ -767,6 +772,8 @@ class TeacherSignalAudit:
                 }
             ),
             "linear_null_r2": self.linear_null_r2,
+            "ood_risk": self.ood_risk,
+            "p_seen": self.p_seen,
             "passed": self.passed,
             "pathway": self.pathway,
             "recommendation": self.recommendation,
@@ -775,7 +782,45 @@ class TeacherSignalAudit:
             "rho_teacher_truth_lower": self.rho_teacher_truth_lower,
             "rho_teacher_truth_upper": self.rho_teacher_truth_upper,
             "sign_guaranteed": self.sign_guaranteed,
+            "teacher_kl_excess_floor": self.teacher_kl_excess_floor,
         }
+
+
+def _check_prob_dist_1d(values: object, name: str) -> list[float]:
+    if isinstance(values, torch.Tensor):
+        if values.ndim != 1 or values.numel() == 0:
+            raise DonorError(
+                f"{name} tensor must be non-empty 1-D, got shape {tuple(values.shape)}",
+                code="donor.teacher_audit_invalid",
+            )
+        raw: Sequence[Any] = values.detach().to("cpu", dtype=torch.float64).tolist()
+    elif isinstance(values, np.ndarray):
+        if values.ndim != 1 or values.size == 0:
+            raise DonorError(
+                f"{name} ndarray must be non-empty 1-D, got shape {values.shape}",
+                code="donor.teacher_audit_invalid",
+            )
+        raw = values.tolist()
+    elif isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise DonorError(
+            f"{name} must be a non-empty 1-D probability sequence, got {type(values).__name__}",
+            code="donor.teacher_audit_invalid",
+        )
+    else:
+        raw = values
+        if len(raw) == 0:
+            raise DonorError(f"{name} must be non-empty", code="donor.teacher_audit_invalid")
+    probs = [
+        _req_nonneg_float(v, f"{name}[{i}]", code="donor.teacher_audit_invalid")
+        for i, v in enumerate(raw)
+    ]
+    total = math.fsum(probs)
+    if abs(total - 1.0) > 1e-6:
+        raise DonorError(
+            f"{name} must sum to 1.0 within 1e-6, got {total!r}",
+            code="donor.teacher_audit_invalid",
+        )
+    return probs
 
 
 def audit_teacher_signal(
@@ -786,13 +831,22 @@ def audit_teacher_signal(
     q_weights: Any | None = None,
     p0_weights: Any | None = None,
     error_std: float | None = None,
+    true_probs: Any | None = None,
+    teacher_probs: Any | None = None,
+    p_seen: float | None = None,
+    ood_risk: float | None = None,
 ) -> TeacherSignalAudit:
     """Audit teacher-to-truth correlation via :func:`~arah.eval.shift.surrogate_paradox_check`
     BEFORE distillation (INH.12).
 
-    Optionally also computes :func:`~arah.eval.shift.linear_smoother_null_r2` (when ``hat_matrix``
-    is supplied) and :func:`~arah.eval.shift.goodhart_chi2_bound` (when ``q_weights``,
-    ``p0_weights``, and ``error_std`` are supplied).
+    Optionally also computes:
+    * :func:`~arah.eval.shift.linear_smoother_null_r2` (when ``hat_matrix`` is supplied);
+    * :func:`~arah.eval.shift.goodhart_chi2_bound` (when ``q_weights``, ``p0_weights``, and
+      ``error_std`` are supplied);
+    * exact teacher KL excess risk floor ``D_KL(p || q_T)`` (when ``true_probs`` and
+      ``teacher_probs`` are supplied);
+    * finite-corpus coverage generalization floor ``(1 - p_seen) * R_ood`` (when ``p_seen``
+      and ``ood_risk`` are supplied).
     """
     paradox = surrogate_paradox_check(rho_teacher_surrogate, rho_surrogate_truth)
 
@@ -813,6 +867,60 @@ def audit_teacher_signal(
         assert p0_weights is not None
         assert error_std is not None
         goodhart = goodhart_chi2_bound(q_weights, p0_weights, error_std)
+
+    teacher_kl_floor: float | None = None
+    if (true_probs is not None) or (teacher_probs is not None):
+        if true_probs is None or teacher_probs is None:
+            raise DonorError(
+                "true_probs and teacher_probs must both be provided together for teacher KL floor",
+                code="donor.teacher_audit_invalid",
+            )
+        p_vec = _check_prob_dist_1d(true_probs, "true_probs")
+        qt_vec = _check_prob_dist_1d(teacher_probs, "teacher_probs")
+        if len(p_vec) != len(qt_vec):
+            raise DonorError(
+                f"true_probs length ({len(p_vec)}) must equal teacher_probs length ({len(qt_vec)})",
+                code="donor.teacher_audit_invalid",
+            )
+        kl_terms: list[float] = []
+        for pi, qti in zip(p_vec, qt_vec, strict=True):
+            if pi == 0.0:
+                continue
+            if qti == 0.0:
+                raise DonorError(
+                    "teacher_probs assigns zero probability where true_probs has positive "
+                    "support (D_KL(p || q_T) = +inf)",
+                    code="donor.teacher_support",
+                )
+            kl_terms.append(pi * math.log(pi / qti))
+        teacher_kl_floor = _canonical_zero(max(0.0, math.fsum(kl_terms)))
+
+    cov_floor: float | None = None
+    checked_p_seen: float | None = None
+    checked_ood_risk: float | None = None
+    if (p_seen is not None) or (ood_risk is not None):
+        if p_seen is None or ood_risk is None:
+            raise DonorError(
+                "p_seen and ood_risk must both be provided together for finite-corpus "
+                "coverage floor",
+                code="donor.teacher_audit_invalid",
+            )
+        checked_p_seen = _req_finite_float(p_seen, "p_seen", code="donor.teacher_audit_invalid")
+        if not (0.0 <= checked_p_seen <= 1.0):
+            raise DonorError(
+                f"p_seen must lie in [0, 1], got {checked_p_seen!r}",
+                code="donor.teacher_audit_invalid",
+            )
+        checked_ood_risk = _req_nonneg_float(
+            ood_risk, "ood_risk", code="donor.teacher_audit_invalid"
+        )
+        raw_cov = (1.0 - checked_p_seen) * checked_ood_risk
+        if not math.isfinite(raw_cov):
+            raise DonorError(
+                "coverage_generalization_floor overflowed float64",
+                code="donor.transplant_overflow",
+            )
+        cov_floor = _canonical_zero(raw_cov)
 
     passed = paradox.sign_guaranteed and (goodhart is None or not goodhart.catastrophic_kl_risk)
     if not paradox.sign_guaranteed:
@@ -844,6 +952,10 @@ def audit_teacher_signal(
         passed=passed,
         recommendation=rec,
         pathway="trained",
+        teacher_kl_excess_floor=teacher_kl_floor,
+        coverage_generalization_floor=cov_floor,
+        p_seen=checked_p_seen,
+        ood_risk=checked_ood_risk,
     )
 
 

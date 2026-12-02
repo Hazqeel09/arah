@@ -15,7 +15,7 @@ bf16 factors) with zero intermediate float64 rounding.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,10 +75,15 @@ from arah.errors import CanonicalFormError, CompressionError
 from arah.tensor_id import TensorSpec, dtype_from_name, dtype_name
 
 __all__ = [
+    "DiagonalHessianQuantBound",
     "ExactError",
     "HalfStepViolation",
+    "OutlierInflationResult",
+    "codebook_pigeonhole_floor",
+    "diagonal_hessian_quant_ceiling",
     "exact_error",
     "half_step_violations",
+    "outlier_mse_inflation_wall",
 ]
 
 _ZERO = Dyadic(0, 0)
@@ -878,3 +883,213 @@ def half_step_violations(
                     )
                 )
     return tuple(violations)
+
+
+# --------------------------------------------------------------------------------------
+# Exact closed-form Hessian, outlier MSE inflation, and codebook pigeonhole barriers
+
+
+def _canon_zero(x: float) -> float:
+    return 0.0 if x == 0.0 else x
+
+
+def _as_nonneg_float_list(values: object, what: str) -> list[float]:
+    if isinstance(values, torch.Tensor):
+        if values.ndim != 1 or values.numel() == 0:
+            raise _err(
+                f"{what} tensor must be non-empty 1-D, got shape {tuple(values.shape)}",
+                "compress.hessian",
+            )
+        if values.dtype == torch.bool or values.is_complex():
+            raise _err(f"{what} must be real numeric, got {values.dtype}", "compress.hessian")
+        raw_seq: Sequence[Any] = values.detach().to("cpu", dtype=torch.float64).tolist()
+    elif isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise _err(
+            f"{what} must be a non-empty 1-D sequence or tensor of finite non-negative numbers, "
+            f"got {type(values).__name__}",
+            "compress.hessian",
+        )
+    else:
+        raw_seq = values
+        if len(raw_seq) == 0:
+            raise _err(f"{what} must be non-empty", "compress.hessian")
+    out: list[float] = []
+    for i, item in enumerate(raw_seq):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise _err(
+                f"{what}[{i}] must be a real number (not bool), got {type(item).__name__}",
+                "compress.hessian",
+            )
+        try:
+            v = float(item)
+        except OverflowError as exc:
+            raise _err(f"{what}[{i}] overflows float64", "compress.hessian") from exc
+        if not math.isfinite(v) or v < 0.0:
+            raise _err(
+                f"{what}[{i}] must be finite and >= 0, got {item!r}",
+                "compress.hessian",
+            )
+        out.append(_canon_zero(v))
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class DiagonalHessianQuantBound:
+    """Exact diagonal-Hessian second-order quantization ceiling ``(1/8) * sum(h_i * s_i^2)``.
+
+    Under round-to-nearest quantization ``|delta_i| <= s_i / 2``, the second-order loss
+    perturbation satisfies ``(1/2) * sum(h_i * delta_i^2) <= (1/8) * sum(h_i * s_i^2)``.
+    Each additional bit halves every step size ``s_i``, reducing the ceiling by an exact
+    factor of ``1/4 = 0.25``.
+    """
+
+    worst_case_loss_ceiling: float
+    uniform_expected_loss: float
+    per_bit_scaling_factor: float
+    per_coordinate_ceilings: tuple[float, ...]
+    n_coords: int
+    max_coordinate_ceiling: float
+
+    def ceiling_at_delta_bits(self, delta_bits: float) -> float:
+        """Exact scaled worst-case ceiling after changing bitwidth by ``delta_bits``."""
+        if isinstance(delta_bits, bool) or not isinstance(delta_bits, (int, float)):
+            raise _err(
+                f"delta_bits must be a finite real number, got {type(delta_bits).__name__}",
+                "compress.hessian",
+            )
+        db = float(delta_bits)
+        if not math.isfinite(db):
+            raise _err(f"delta_bits must be finite, got {delta_bits!r}", "compress.hessian")
+        val = self.worst_case_loss_ceiling * (0.25**db)
+        if not math.isfinite(val):
+            raise _err("ceiling_at_delta_bits overflowed float64", "compress.overflow")
+        return _canon_zero(val)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "max_coordinate_ceiling": self.max_coordinate_ceiling,
+            "n_coords": self.n_coords,
+            "per_bit_scaling_factor": self.per_bit_scaling_factor,
+            "per_coordinate_ceilings": list(self.per_coordinate_ceilings),
+            "uniform_expected_loss": self.uniform_expected_loss,
+            "worst_case_loss_ceiling": self.worst_case_loss_ceiling,
+        }
+
+
+def diagonal_hessian_quant_ceiling(
+    hessian_diag: Sequence[float] | torch.Tensor,
+    step_sizes: Sequence[float] | torch.Tensor,
+) -> DiagonalHessianQuantBound:
+    """Compute exact diagonal-Hessian quantization ceiling ``(1/8) * sum(h_i * s_i^2)``."""
+    hs = _as_nonneg_float_list(hessian_diag, "hessian_diag")
+    ss = _as_nonneg_float_list(step_sizes, "step_sizes")
+    if len(hs) != len(ss):
+        raise _err(
+            f"hessian_diag length ({len(hs)}) must equal step_sizes length ({len(ss)})",
+            "compress.hessian",
+        )
+    terms: list[float] = []
+    for i, (h, s) in enumerate(zip(hs, ss, strict=True)):
+        t = 0.125 * h * s * s
+        if not math.isfinite(t):
+            raise _err(f"coordinate {i} ceiling overflowed float64", "compress.overflow")
+        terms.append(_canon_zero(t))
+    try:
+        worst = math.fsum(terms)
+    except OverflowError as exc:
+        raise _err("diagonal Hessian ceiling overflowed float64", "compress.overflow") from exc
+    if not math.isfinite(worst):
+        raise _err("diagonal Hessian ceiling overflowed float64", "compress.overflow")
+    worst = _canon_zero(worst)
+    expected = _canon_zero(worst / 3.0)
+    return DiagonalHessianQuantBound(
+        worst_case_loss_ceiling=worst,
+        uniform_expected_loss=expected,
+        per_bit_scaling_factor=0.25,
+        per_coordinate_ceilings=tuple(terms),
+        n_coords=len(terms),
+        max_coordinate_ceiling=_canon_zero(max(terms)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OutlierInflationResult:
+    """Exact bulk MSE inflation wall ``(M / sigma)^2`` caused by an unmitigated outlier."""
+
+    outlier_max: float
+    bulk_std: float
+    amplitude_ratio: float
+    mse_inflation_factor: float
+    wasted_bits: float
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "amplitude_ratio": self.amplitude_ratio,
+            "bulk_std": self.bulk_std,
+            "mse_inflation_factor": self.mse_inflation_factor,
+            "outlier_max": self.outlier_max,
+            "wasted_bits": self.wasted_bits,
+        }
+
+
+def outlier_mse_inflation_wall(
+    outlier_max: float,
+    bulk_std: float,
+) -> OutlierInflationResult:
+    """Compute exact squared bulk MSE inflation wall ``(outlier_max / bulk_std)^2``."""
+    if isinstance(outlier_max, bool) or not isinstance(outlier_max, (int, float)):
+        raise _err(
+            f"outlier_max must be a finite real number >= 0, got {type(outlier_max).__name__}",
+            "compress.hessian",
+        )
+    if isinstance(bulk_std, bool) or not isinstance(bulk_std, (int, float)):
+        raise _err(
+            f"bulk_std must be a finite real number > 0, got {type(bulk_std).__name__}",
+            "compress.hessian",
+        )
+    m_val = float(outlier_max)
+    s_val = float(bulk_std)
+    if not math.isfinite(m_val) or m_val < 0.0:
+        raise _err(f"outlier_max must be finite and >= 0, got {outlier_max!r}", "compress.hessian")
+    if not math.isfinite(s_val) or s_val <= 0.0:
+        raise _err(f"bulk_std must be finite and > 0, got {bulk_std!r}", "compress.hessian")
+    ratio = m_val / s_val
+    infl = ratio * ratio
+    if not math.isfinite(ratio) or not math.isfinite(infl):
+        raise _err("outlier MSE inflation overflowed float64", "compress.overflow")
+    wasted = max(0.0, math.log2(ratio)) if ratio > 1.0 else 0.0
+    return OutlierInflationResult(
+        outlier_max=_canon_zero(m_val),
+        bulk_std=_canon_zero(s_val),
+        amplitude_ratio=_canon_zero(ratio),
+        mse_inflation_factor=_canon_zero(infl),
+        wasted_bits=_canon_zero(wasted),
+    )
+
+
+def codebook_pigeonhole_floor(
+    min_pairwise_sep: float,
+    n_points: int,
+    n_codewords: int,
+) -> float:
+    """Exact pigeonhole worst-case reconstruction floor ``min_pairwise_sep / 2`` when
+    ``n_codewords < n_points``, else ``0.0``."""
+    if isinstance(min_pairwise_sep, bool) or not isinstance(min_pairwise_sep, (int, float)):
+        raise _err(
+            f"min_pairwise_sep must be a finite real number >= 0, "
+            f"got {type(min_pairwise_sep).__name__}",
+            "compress.hessian",
+        )
+    sep = float(min_pairwise_sep)
+    if not math.isfinite(sep) or sep < 0.0:
+        raise _err(
+            f"min_pairwise_sep must be finite and >= 0, got {min_pairwise_sep!r}",
+            "compress.hessian",
+        )
+    if type(n_points) is not int or n_points < 1:
+        raise _err(f"n_points must be an int >= 1, got {n_points!r}", "compress.hessian")
+    if type(n_codewords) is not int or n_codewords < 1:
+        raise _err(f"n_codewords must be an int >= 1, got {n_codewords!r}", "compress.hessian")
+    if n_codewords >= n_points:
+        return 0.0
+    return _canon_zero(sep / 2.0)

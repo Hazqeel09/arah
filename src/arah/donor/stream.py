@@ -49,11 +49,13 @@ __all__ = [
     "ActivationCheckpoint",
     "ActivationProvenance",
     "MoEBlockSpec",
+    "MoERoutingCapacityReport",
     "MoEStreamResult",
     "StreamBlockSpec",
     "StreamBudget",
     "StreamRunResult",
     "load_activation_checkpoint",
+    "moe_routing_capacity_audit",
     "save_activation_checkpoint",
     "stream_layers",
     "stream_moe_block",
@@ -1009,6 +1011,262 @@ class MoEBlockSpec:
 
 
 @dataclass(frozen=True)
+class MoERoutingCapacityReport:
+    """Exact MoE routing capacity, load-balancing, collapse, and top-k truncation barriers."""
+
+    n_experts: int
+    top_k: int
+    capacity_factor: float
+    expert_fractions: tuple[float, ...]
+    load_variance: float
+    switch_aux_loss: float
+    switch_cross_aux_loss: float | None
+    per_expert_drop_bounds: tuple[float, ...]
+    max_single_expert_drop_bound: float
+    global_capacity_drop_floor: float
+    total_token_drop_rate: float
+    renyi2_effective_experts: float
+    max_expert_fraction: float
+    collapse_effective_experts_upper_bound: float
+    tight_collapse_upper_bound: float
+    effective_utilization: float
+    active_flops_speedup: float
+    tail_mass_tau: float | None
+    topk_l1_shift: float | None
+    topk_tv_shift: float | None
+    max_tail_mass_tau: float | None
+    max_topk_l1_shift: float | None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "active_flops_speedup": self.active_flops_speedup,
+            "capacity_factor": self.capacity_factor,
+            "collapse_effective_experts_upper_bound": self.collapse_effective_experts_upper_bound,
+            "effective_utilization": self.effective_utilization,
+            "expert_fractions": list(self.expert_fractions),
+            "global_capacity_drop_floor": self.global_capacity_drop_floor,
+            "load_variance": self.load_variance,
+            "max_expert_fraction": self.max_expert_fraction,
+            "max_single_expert_drop_bound": self.max_single_expert_drop_bound,
+            "max_tail_mass_tau": self.max_tail_mass_tau,
+            "max_topk_l1_shift": self.max_topk_l1_shift,
+            "n_experts": self.n_experts,
+            "per_expert_drop_bounds": list(self.per_expert_drop_bounds),
+            "renyi2_effective_experts": self.renyi2_effective_experts,
+            "switch_aux_loss": self.switch_aux_loss,
+            "switch_cross_aux_loss": self.switch_cross_aux_loss,
+            "tail_mass_tau": self.tail_mass_tau,
+            "tight_collapse_upper_bound": self.tight_collapse_upper_bound,
+            "top_k": self.top_k,
+            "topk_l1_shift": self.topk_l1_shift,
+            "topk_tv_shift": self.topk_tv_shift,
+            "total_token_drop_rate": self.total_token_drop_rate,
+        }
+
+
+def _parse_prob_rows(
+    values: object, name: str, *, expected_cols: int | None = None
+) -> list[list[float]]:
+    if isinstance(values, torch.Tensor):
+        if values.dtype == torch.bool or values.is_complex() or not values.dtype.is_floating_point:
+            raise DonorError(
+                f"{name} must be real floating-point, got {values.dtype}", code="donor.invalid"
+            )
+        t = values.detach().to("cpu", dtype=torch.float64)
+        if t.ndim == 1:
+            rows_raw: list[list[Any]] = [t.tolist()]
+        elif t.ndim == 2:
+            rows_raw = t.tolist()
+        else:
+            raise DonorError(f"{name} must be 1-D or 2-D, got {t.ndim}-D", code="donor.invalid")
+    elif isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or np.iscomplexobj(values) or values.dtype.kind not in "fiu":
+            raise DonorError(
+                f"{name} must be real numeric, got {values.dtype}", code="donor.invalid"
+            )
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.ndim == 1:
+            rows_raw = [arr.tolist()]
+        elif arr.ndim == 2:
+            rows_raw = arr.tolist()
+        else:
+            raise DonorError(f"{name} must be 1-D or 2-D, got {arr.ndim}-D", code="donor.invalid")
+    elif isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Sequence):
+        raise DonorError(f"{name} must be a sequence, ndarray, or tensor", code="donor.invalid")
+    else:
+        if len(values) == 0:
+            raise DonorError(f"{name} must be non-empty", code="donor.invalid")
+        if isinstance(values[0], Sequence) and not isinstance(values[0], (str, bytes, bytearray)):
+            rows_raw = [list(r) for r in values]
+        else:
+            rows_raw = [list(values)]
+
+    if not rows_raw or any(len(r) == 0 for r in rows_raw):
+        raise DonorError(f"{name} must be non-empty", code="donor.invalid")
+    ncols = len(rows_raw[0])
+    if expected_cols is not None and ncols != expected_cols:
+        raise DonorError(
+            f"{name} last dimension ({ncols}) must equal n_experts ({expected_cols})",
+            code="donor.invalid",
+        )
+    out: list[list[float]] = []
+    for ri, r in enumerate(rows_raw):
+        if len(r) != ncols:
+            raise DonorError(
+                f"{name}[{ri}] has ragged length {len(r)} != {ncols}", code="donor.invalid"
+            )
+        clean_r: list[float] = []
+        for ci, x in enumerate(r):
+            if isinstance(x, (bool, np.bool_)) or not isinstance(
+                x, (int, float, np.integer, np.floating)
+            ):
+                raise DonorError(
+                    f"{name}[{ri}][{ci}] must be a finite real number, got {type(x).__name__}",
+                    code="donor.invalid",
+                )
+            fx = float(x)
+            if not math.isfinite(fx) or fx < 0.0:
+                raise DonorError(
+                    f"{name}[{ri}][{ci}] must be finite and >= 0, got {x!r}",
+                    code="donor.invalid",
+                )
+            clean_r.append(_canonical_zero(fx))
+        s = math.fsum(clean_r)
+        if abs(s - 1.0) > 1e-5:
+            raise DonorError(
+                f"{name}[{ri}] probabilities must sum to 1.0 within 1e-5, got {s!r}",
+                code="donor.invalid",
+            )
+        out.append(clean_r)
+    return out
+
+
+def moe_routing_capacity_audit(
+    expert_fractions: Sequence[float] | NDArray[Any] | torch.Tensor,
+    *,
+    capacity_factor: float = 1.0,
+    top_k: int = 1,
+    router_probs: Sequence[float]
+    | Sequence[Sequence[float]]
+    | NDArray[Any]
+    | torch.Tensor
+    | None = None,
+) -> MoERoutingCapacityReport:
+    """Compute exact MoE routing capacity, load-balancing, collapse, and top-k truncation barriers.
+
+    Computes:
+    * Switch load-balancing identity ``L_aux = 1 + E * sum((f_i - 1/E)^2) = E * sum(f_i^2)``;
+    * per-expert and global capacity-factor token-drop lower bounds
+      ``D >= max(0, f_j - C/E)`` and ``D >= max(0, 1 - C)``;
+    * Renyi-2 effective expert count ``N_eff = (sum p_i^2)^{-1}`` and collapse upper bounds
+      ``N_eff <= 1 / p_max^2`` and ``N_eff <= 1 / (p_max^2 + (1 - p_max)^2 / (E - 1))``;
+    * active FLOPs speedup ``E / top_k``;
+    * exact top-k truncation tail ``L^1`` shift ``2 * tau`` and TV shift ``tau`` when
+      ``router_probs`` is supplied.
+    """
+    frac_rows = _parse_prob_rows(expert_fractions, "expert_fractions")
+    if len(frac_rows) != 1:
+        raise DonorError(
+            "expert_fractions must be a 1-D probability vector over E experts",
+            code="donor.invalid",
+        )
+    fracs = frac_rows[0]
+    n_experts = len(fracs)
+    k = _check_strict_int(top_k, "top_k", min_value=1, max_value=n_experts)
+    if isinstance(capacity_factor, (bool, np.bool_)) or not isinstance(
+        capacity_factor, (int, float, np.integer, np.floating)
+    ):
+        raise DonorError(
+            f"capacity_factor must be a finite positive float, got {capacity_factor!r}",
+            code="donor.invalid",
+        )
+    cap_f = float(capacity_factor)
+    if not math.isfinite(cap_f) or cap_f <= 0.0:
+        raise DonorError(
+            f"capacity_factor must be finite and > 0, got {capacity_factor!r}",
+            code="donor.invalid",
+        )
+
+    inv_e = 1.0 / n_experts
+    load_var = _canonical_zero(math.fsum((f - inv_e) ** 2 for f in fracs))
+    switch_aux = _canonical_zero(1.0 + n_experts * load_var)
+
+    cap_per_expert = cap_f / n_experts
+    per_exp_drops = tuple(_canonical_zero(max(0.0, f - cap_per_expert)) for f in fracs)
+    max_single_drop = _canonical_zero(max(per_exp_drops))
+    global_drop_floor = _canonical_zero(max(0.0, 1.0 - cap_f))
+    total_drop = _canonical_zero(math.fsum(per_exp_drops))
+
+    switch_cross: float | None = None
+    tail_tau: float | None = None
+    l1_shift: float | None = None
+    tv_shift: float | None = None
+    max_tau: float | None = None
+    max_l1: float | None = None
+
+    if router_probs is not None:
+        r_rows = _parse_prob_rows(router_probs, "router_probs", expected_cols=n_experts)
+        n_tok = len(r_rows)
+        mean_p = [
+            _canonical_zero(math.fsum(r_rows[t][e] for t in range(n_tok)) / n_tok)
+            for e in range(n_experts)
+        ]
+        switch_cross = _canonical_zero(
+            n_experts * math.fsum(f * p for f, p in zip(fracs, mean_p, strict=True))
+        )
+        taus: list[float] = []
+        for row in r_rows:
+            sorted_desc = sorted(row, reverse=True)
+            tau_t = _canonical_zero(max(0.0, math.fsum(sorted_desc[k:])))
+            taus.append(tau_t)
+        tail_tau = _canonical_zero(math.fsum(taus) / n_tok)
+        max_tau = _canonical_zero(max(taus))
+        l1_shift = _canonical_zero(2.0 * tail_tau)
+        tv_shift = tail_tau
+        max_l1 = _canonical_zero(2.0 * max_tau)
+        p_for_renyi = mean_p
+    else:
+        p_for_renyi = fracs
+
+    sum_p_sq = math.fsum(p * p for p in p_for_renyi)
+    renyi2 = _canonical_zero(1.0 / sum_p_sq)
+    p_max = _canonical_zero(max(p_for_renyi))
+    collapse_ub = _canonical_zero(min(float(n_experts), 1.0 / (p_max * p_max)))
+    if n_experts > 1:
+        denom_tight = p_max * p_max + ((1.0 - p_max) ** 2) / (n_experts - 1)
+        tight_ub = _canonical_zero(1.0 / denom_tight)
+    else:
+        tight_ub = 1.0
+    utilization = _canonical_zero(renyi2 / n_experts)
+    flops_speedup = _canonical_zero(float(n_experts) / float(k))
+
+    return MoERoutingCapacityReport(
+        n_experts=n_experts,
+        top_k=k,
+        capacity_factor=_canonical_zero(cap_f),
+        expert_fractions=tuple(fracs),
+        load_variance=load_var,
+        switch_aux_loss=switch_aux,
+        switch_cross_aux_loss=switch_cross,
+        per_expert_drop_bounds=per_exp_drops,
+        max_single_expert_drop_bound=max_single_drop,
+        global_capacity_drop_floor=global_drop_floor,
+        total_token_drop_rate=total_drop,
+        renyi2_effective_experts=renyi2,
+        max_expert_fraction=p_max,
+        collapse_effective_experts_upper_bound=collapse_ub,
+        tight_collapse_upper_bound=tight_ub,
+        effective_utilization=utilization,
+        active_flops_speedup=flops_speedup,
+        tail_mass_tau=tail_tau,
+        topk_l1_shift=l1_shift,
+        topk_tv_shift=tv_shift,
+        max_tail_mass_tau=max_tau,
+        max_topk_l1_shift=max_l1,
+    )
+
+
+@dataclass(frozen=True)
 class MoEStreamResult:
     """Bit-identical sparse-MoE output plus exact active-expert paging and routing telemetry."""
 
@@ -1023,6 +1281,7 @@ class MoEStreamResult:
     per_expert_token_counts: tuple[int, ...]
     coactivation_matrix: NDArray[np.float64]
     epistemic_tag: Literal["local-slice-activated"] = "local-slice-activated"
+    capacity_report: MoERoutingCapacityReport | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1030,6 +1289,9 @@ class MoEStreamResult:
             "block_index": self.block_index,
             "bytes_paged": self.bytes_paged,
             "bytes_skipped": self.bytes_skipped,
+            "capacity_report": (
+                None if self.capacity_report is None else self.capacity_report.to_json()
+            ),
             "coactivation_matrix": self.coactivation_matrix.tolist(),
             "epistemic_tag": self.epistemic_tag,
             "fraction_experts_touched": _canonical_zero(self.fraction_experts_touched),
@@ -1050,6 +1312,7 @@ def stream_moe_block(
     *,
     budget: StreamBudget,
     router_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    capacity_factor: float = 1.0,
 ) -> MoEStreamResult:
     """Execute one sparse MoE block while paging ONLY the router and triggered active experts.
 
@@ -1167,6 +1430,9 @@ def stream_moe_block(
             top_vals, top_idx_raw = torch.topk(checked_logits, k=spec.top_k, dim=-1)
             top_weights = torch.softmax(top_vals, dim=-1).detach().clone()
             top_idx = top_idx_raw.detach().clone()
+            full_router_probs = torch.softmax(
+                checked_logits.detach().to("cpu", dtype=torch.float64), dim=-1
+            )
         except BaseException as exc:
             _clear_inner_traceback_frames(exc, stop_at=outer_exc)
             raise
@@ -1367,6 +1633,13 @@ def stream_moe_block(
         -(c / total_assignments) * math.log(c / total_assignments) for c in counts if c > 0
     ]
     routing_entropy = _canonical_zero(max(0.0, math.fsum(entropy_terms)))
+    expert_fractions = [c / total_assignments for c in counts]
+    cap_report = moe_routing_capacity_audit(
+        expert_fractions,
+        capacity_factor=capacity_factor,
+        top_k=spec.top_k,
+        router_probs=full_router_probs,
+    )
 
     return MoEStreamResult(
         output=out_tensor,
@@ -1380,4 +1653,5 @@ def stream_moe_block(
         per_expert_token_counts=tuple(counts),
         coactivation_matrix=coact,
         epistemic_tag="local-slice-activated",
+        capacity_report=cap_report,
     )

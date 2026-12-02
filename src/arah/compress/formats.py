@@ -23,7 +23,7 @@ compiler (INH 7a Task 8, with Amendments A and I):
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal
@@ -64,6 +64,7 @@ __all__ = [
     "ComputeDtype",
     "Dequant",
     "Drop",
+    "GPTQBlockResult",
     "GroupSize",
     "Int4Group",
     "Int8Channel",
@@ -78,6 +79,7 @@ __all__ = [
     "TensorFormat",
     "bytes_of",
     "format_from_json",
+    "gptq_compensate_block",
     "pack",
     "unpack",
 ]
@@ -2138,3 +2140,248 @@ class LowRankConstruction(Construction):
         except CanonicalFormError as exc:
             raise r.error("compute_dtype", str(exc)) from None
         return {"u": u, "v": v, "compute_dtype": cd}
+
+
+# --------------------------------------------------------------------------------------
+# Exact Schur-complement OBQ / GPTQ column compensation
+
+
+@dataclass(frozen=True, slots=True)
+class GPTQBlockResult:
+    """Result of exact Schur-complement OBQ/GPTQ column compensation with quadratic loss cert."""
+
+    quantized_weight: torch.Tensor
+    rtn_weight: torch.Tensor
+    gptq_quadratic_loss: float
+    rtn_quadratic_loss: float
+    loss_reduction: float
+    loss_ratio: float
+    obq_certificate_residual: float
+    block_size: int
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "block_size": self.block_size,
+            "gptq_quadratic_loss": self.gptq_quadratic_loss,
+            "loss_ratio": self.loss_ratio,
+            "loss_reduction": self.loss_reduction,
+            "obq_certificate_residual": self.obq_certificate_residual,
+            "rtn_quadratic_loss": self.rtn_quadratic_loss,
+            "shape": list(self.quantized_weight.shape),
+        }
+
+
+def _broadcast_gptq_steps(
+    step_sizes: float | torch.Tensor | Sequence[float],
+    d_row: int,
+    d_col: int,
+) -> torch.Tensor:
+    if isinstance(step_sizes, bool):
+        raise _err("step_sizes must not be bool", "compress.gptq")
+    if isinstance(step_sizes, (int, float)):
+        sv = float(step_sizes)
+        if not math.isfinite(sv) or sv < 0.0:
+            raise _err(f"step_sizes must be finite and >= 0, got {step_sizes!r}", "compress.gptq")
+        return torch.full((d_row, d_col), sv, dtype=torch.float64)
+    if isinstance(step_sizes, torch.Tensor):
+        if step_sizes.dtype == torch.bool or step_sizes.is_complex():
+            raise _err(f"step_sizes must be real numeric, got {step_sizes.dtype}", "compress.gptq")
+        s = step_sizes.detach().to("cpu", dtype=torch.float64)
+    elif isinstance(step_sizes, (str, bytes, bytearray)) or not isinstance(step_sizes, Sequence):
+        raise _err(
+            f"step_sizes must be float, sequence, or tensor, got {type(step_sizes).__name__}",
+            "compress.gptq",
+        )
+    else:
+        vals: list[float] = []
+        for i, item in enumerate(step_sizes):
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise _err(
+                    f"step_sizes[{i}] must be a real number, got {type(item).__name__}",
+                    "compress.gptq",
+                )
+            vals.append(float(item))
+        s = torch.tensor(vals, dtype=torch.float64)
+
+    if not bool(torch.isfinite(s).all().item()) or bool((s < 0.0).any().item()):
+        raise _err("step_sizes must be finite and >= 0", "compress.gptq")
+
+    if s.ndim == 0:
+        return s.expand(d_row, d_col).clone()
+    if s.ndim == 1:
+        if s.shape[0] == d_row:
+            return s.unsqueeze(1).expand(d_row, d_col).clone()
+        if s.shape[0] == d_col:
+            return s.unsqueeze(0).expand(d_row, d_col).clone()
+        raise _err(
+            f"1-D step_sizes length {s.shape[0]} matches neither d_row={d_row} nor d_col={d_col}",
+            "compress.gptq",
+        )
+    if s.ndim == 2:
+        try:
+            return torch.broadcast_to(s, (d_row, d_col)).clone()
+        except RuntimeError as exc:
+            raise _err(
+                f"2-D step_sizes shape {tuple(s.shape)} cannot broadcast to ({d_row}, {d_col})",
+                "compress.gptq",
+            ) from exc
+    raise _err(
+        f"step_sizes must be scalar, 1-D, or 2-D, got {s.ndim}-D shape {tuple(s.shape)}",
+        "compress.gptq",
+    )
+
+
+def _quantize_grid_f64(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    pos = s > 0.0
+    safe_s = torch.where(pos, s, torch.ones_like(s))
+    q = torch.round(w / safe_s) * safe_s
+    return torch.where(pos, q, w)
+
+
+def gptq_compensate_block(
+    weight: torch.Tensor,
+    hessian_inv_chol: torch.Tensor,
+    step_sizes: float | torch.Tensor | Sequence[float],
+    *,
+    block_size: int = 64,
+) -> GPTQBlockResult:
+    """Exact Schur-complement OBQ/GPTQ column compensation with quadratic loss certificate.
+
+    Given weight matrix ``W`` of shape ``(d_row, d_col)`` and a Cholesky factor of ``H^{-1}``
+    (either upper-triangular ``U`` with ``H^{-1} = U^T U`` as in GPTQ Algorithm 1, or
+    lower-triangular ``L`` with ``H^{-1} = L L^T``), quantizes columns sequentially in blocks
+    of ``block_size`` applying the exact OBQ/GPTQ Schur-complement update
+
+        ``delta_F* = -(delta_q / [H^{-1}]_{qq}) [H^{-1}]_{q,F}``
+
+    and certifies the exact quadratic loss ``(1/2) tr((W_hat - W) H (W_hat - W)^T)`` against
+    naive round-to-nearest (RTN).
+    """
+    if not isinstance(weight, torch.Tensor):
+        raise _err(f"weight must be a torch.Tensor, got {type(weight).__name__}", "compress.gptq")
+    if weight.ndim != 2 or weight.shape[0] < 1 or weight.shape[1] < 1:
+        raise _err(
+            f"weight must be non-empty 2-D, got shape {tuple(weight.shape)}",
+            "compress.gptq",
+        )
+    if not weight.dtype.is_floating_point or weight.is_complex():
+        raise _err(
+            f"weight must be a real floating-point tensor, got {weight.dtype}",
+            "compress.gptq",
+        )
+    if not isinstance(hessian_inv_chol, torch.Tensor):
+        raise _err(
+            f"hessian_inv_chol must be a torch.Tensor, got {type(hessian_inv_chol).__name__}",
+            "compress.gptq",
+        )
+    if not hessian_inv_chol.dtype.is_floating_point or hessian_inv_chol.is_complex():
+        raise _err(
+            f"hessian_inv_chol must be a real floating-point tensor, got {hessian_inv_chol.dtype}",
+            "compress.gptq",
+        )
+    if type(block_size) is not int or block_size < 1:
+        raise _err(f"block_size must be an int >= 1, got {block_size!r}", "compress.gptq")
+
+    d_row, d_col = int(weight.shape[0]), int(weight.shape[1])
+    if tuple(hessian_inv_chol.shape) != (d_col, d_col):
+        raise _err(
+            f"hessian_inv_chol must have shape ({d_col}, {d_col}), "
+            f"got {tuple(hessian_inv_chol.shape)}",
+            "compress.gptq",
+        )
+
+    w64 = weight.detach().to("cpu", dtype=torch.float64, copy=True)
+    if not bool(torch.isfinite(w64).all().item()):
+        raise _err("weight contains non-finite values", "compress.gptq")
+
+    chol = hessian_inv_chol.detach().to("cpu", dtype=torch.float64, copy=True)
+    if not bool(torch.isfinite(chol).all().item()):
+        raise _err("hessian_inv_chol contains non-finite values", "compress.gptq")
+
+    strict_lower_zero = bool((torch.tril(chol, diagonal=-1) == 0.0).all().item())
+    strict_upper_zero = bool((torch.triu(chol, diagonal=1) == 0.0).all().item())
+    if strict_lower_zero:
+        u_mat = chol
+    elif strict_upper_zero:
+        u_mat = chol.T.contiguous()
+    else:
+        raise _err(
+            "hessian_inv_chol must be an upper- or lower-triangular Cholesky factor of H^{-1}",
+            "compress.gptq",
+        )
+
+    diag = torch.diagonal(u_mat)
+    if bool((diag <= 0.0).any().item()):
+        raise _err(
+            "hessian_inv_chol diagonal entries must be strictly positive",
+            "compress.gptq",
+        )
+
+    steps = _broadcast_gptq_steps(step_sizes, d_row, d_col)
+
+    with torch.no_grad():
+        rtn_w = _quantize_grid_f64(w64, steps)
+        w_work = w64.clone()
+        q_out = torch.empty_like(w64)
+        err_all = torch.zeros_like(w64)
+
+        for i1 in range(0, d_col, block_size):
+            i2 = min(d_col, i1 + block_size)
+            blk_len = i2 - i1
+            err_blk = torch.zeros((d_row, blk_len), dtype=torch.float64)
+            for j in range(blk_len):
+                col = i1 + j
+                w_col = w_work[:, col]
+                s_col = steps[:, col]
+                q_col = _quantize_grid_f64(w_col, s_col)
+                q_out[:, col] = q_col
+                d_val = u_mat[col, col]
+                err_col = (w_col - q_col) / d_val
+                err_blk[:, j] = err_col
+                if col + 1 < i2:
+                    w_work[:, col + 1 : i2] -= err_col.unsqueeze(1) * u_mat[
+                        col, col + 1 : i2
+                    ].unsqueeze(0)
+            err_all[:, i1:i2] = err_blk
+            if i2 < d_col:
+                w_work[:, i2:] -= err_blk @ u_mat[i1:i2, i2:]
+
+        # Exact quadratic loss: 0.5 * tr(Delta H Delta^T) = 0.5 * ||U^{-T} Delta^T||_F^2
+        # since H^{-1} = U^T U => H = U^{-1} U^{-T}.
+        u_t = u_mat.T.contiguous()
+        delta_gptq = q_out - w64
+        delta_rtn = rtn_w - w64
+        z_gptq = torch.linalg.solve_triangular(u_t, delta_gptq.T, upper=False)
+        z_rtn = torch.linalg.solve_triangular(u_t, delta_rtn.T, upper=False)
+
+        gptq_loss = float(0.5 * torch.sum(z_gptq * z_gptq).item())
+        rtn_loss = float(0.5 * torch.sum(z_rtn * z_rtn).item())
+        obq_sum_loss = float(0.5 * torch.sum(err_all * err_all).item())
+
+    if not (math.isfinite(gptq_loss) and math.isfinite(rtn_loss) and math.isfinite(obq_sum_loss)):
+        raise _err("GPTQ quadratic loss computation overflowed float64", "compress.overflow")
+
+    gptq_loss = 0.0 if gptq_loss == 0.0 else gptq_loss
+    rtn_loss = 0.0 if rtn_loss == 0.0 else rtn_loss
+    reduction = rtn_loss - gptq_loss
+    reduction = 0.0 if reduction == 0.0 else reduction
+    if rtn_loss > 0.0:
+        ratio = gptq_loss / rtn_loss
+    elif gptq_loss == 0.0:
+        ratio = 1.0
+    else:
+        ratio = math.inf
+    ratio = 0.0 if ratio == 0.0 else ratio
+    cert_res = abs(gptq_loss - obq_sum_loss)
+    cert_res = 0.0 if cert_res == 0.0 else cert_res
+
+    return GPTQBlockResult(
+        quantized_weight=q_out,
+        rtn_weight=rtn_w,
+        gptq_quadratic_loss=gptq_loss,
+        rtn_quadratic_loss=rtn_loss,
+        loss_reduction=reduction,
+        loss_ratio=ratio,
+        obq_certificate_residual=cert_res,
+        block_size=block_size,
+    )

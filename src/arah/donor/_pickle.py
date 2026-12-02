@@ -69,7 +69,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from itertools import chain
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import torch
 
@@ -186,11 +186,22 @@ class WalkBudget:
     not scale with the entry count."""
     max_paths_per_tensor: int = 8
     """Most object-tree paths one tensor may be reached by (tied weights use 2 or 3)."""
+    cycles: Literal["opaque", "error"] = "error"
+    """How object-graph cycles in non-tensor metadata are handled: ``"error"`` refuses all
+    cycles; ``"opaque"`` records non-tensor cyclic back-edges as :class:`OpaqueObject`
+    entries while still strictly refusing cycles inside tensor storage/metadata."""
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
             v = getattr(self, name)
             if name == "max_units" and v is None:
+                continue
+            if name == "cycles":
+                if type(v) is not str or v not in ("opaque", "error"):
+                    raise DonorError(
+                        f"WalkBudget.cycles must be 'opaque' or 'error', got {v!r}",
+                        code="donor.invalid",
+                    )
                 continue
             if type(v) is not int or v < 1:
                 raise DonorError(f"WalkBudget.{name} must be a positive int, got {v!r}")
@@ -1245,8 +1256,10 @@ def _count_path(paths: dict[int, int], ref: TensorRef, meter: _Meter) -> None:
 
 def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, object]]:
     max_depth = meter.budget.max_depth
+    cycles_mode = meter.budget.cycles
     paths: dict[int, int] = {}
     meter.work(1)
+    root_in_tensor = isinstance(root, TensorRef)
     if isinstance(root, TensorRef):
         _count_path(paths, root, meter)
     yield None, root
@@ -1254,11 +1267,11 @@ def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, o
     if kids is None:
         return
     on_path = {id(root)}
-    stack: list[tuple[Iterator[tuple[object, object]], PathNode | None, int, object]] = [
-        (kids, None, 0, root)
+    stack: list[tuple[Iterator[tuple[object, object]], PathNode | None, int, object, bool]] = [
+        (kids, None, 0, root, root_in_tensor)
     ]
     while stack:
-        it, path, depth, parent = stack[-1]
+        it, path, depth, parent, in_tensor = stack[-1]
         nxt = next(it, _END)
         if nxt is _END:
             stack.pop()
@@ -1269,17 +1282,31 @@ def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, o
         meter.work(1)  # counted before anything is built for the child
         if depth + 1 > max_depth:
             raise _unsafe(f"the pickle's objects nest too deep (more than {max_depth} levels)")
+        child_in_tensor = in_tensor or isinstance(child, TensorRef)
+        cpath = PathNode(path, seg)
+        if id(child) in on_path:
+            if child_in_tensor or cycles_mode == "error":
+                raise _unsafe(f"the pickle's objects form a cycle at {show(render_path(cpath))}")
+            # Non-tensor metadata cycle (e.g. OmegaConf / Lightning hparams _parent back-edge):
+            # quarantine as an inert OpaqueObject without descending into the cycle.
+            target_name = (
+                child.name.removesuffix("()")
+                if isinstance(child, OpaqueObject)
+                else type(child).__name__
+            )
+            cycle_label = f"<cycle:{target_name}>"
+            meter.data(sys.getsizeof(cycle_label))
+            meter.alloc(A_OBJECT + _buf_alloc(cycle_label))
+            yield cpath, OpaqueObject(cycle_label, ())
+            continue
         if isinstance(child, TensorRef):
             _count_path(paths, child, meter)
-        cpath = PathNode(path, seg)
         yield cpath, child
         ck = _children(child)
         if ck is None:
             continue
-        if id(child) in on_path:
-            raise _unsafe(f"the pickle's objects form a cycle at {show(render_path(cpath))}")
         on_path.add(id(child))
-        stack.append((ck, cpath, depth + 1, child))
+        stack.append((ck, cpath, depth + 1, child, child_in_tensor))
 
 
 def iter_tree(

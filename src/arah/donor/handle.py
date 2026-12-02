@@ -362,6 +362,7 @@ class _FileEntry:
     size: int
     stat_sig: tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
     sha256: str
+    stat_path: Path | None = None
 
 
 class _ResidentLedger:
@@ -524,11 +525,43 @@ def _to_abs_path(raw: object) -> Path:
     return Path(os.path.abspath(s))
 
 
+def _resolve_allowed_symlink_root(raw: object) -> Path | None:
+    if raw is None:
+        return None
+    p = _to_abs_path(raw)
+    try:
+        real = Path(os.path.realpath(p))
+    except OSError as exc:
+        raise DonorError(
+            f"cannot resolve allow_symlink_within directory {raw!r}: {exc}",
+            code="donor.invalid",
+            path=str(p),
+        ) from None
+    if not real.is_dir():
+        raise DonorError(
+            f"allow_symlink_within must be an existing directory: {raw!r}",
+            code="donor.invalid",
+            path=str(p),
+        )
+    return real
+
+
 def _open_regular(
-    path: Path, *, dir_fd: int | None = None, rel_name: str | None = None
-) -> tuple[int, os.stat_result]:
-    """Open a regular file with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and verify S_ISREG."""
+    path: Path,
+    *,
+    dir_fd: int | None = None,
+    rel_name: str | None = None,
+    allow_symlink_within: Path | None = None,
+) -> tuple[int, os.stat_result, Path | None]:
+    """Open a regular file with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and verify S_ISREG.
+
+    When ``allow_symlink_within`` is set and ``path`` is a symbolic link, resolves its
+    canonical real path and permits opening it only if the resolved target stays strictly
+    inside ``allow_symlink_within`` (e.g. Hub ``snapshots/<rev>/* -> ../../blobs/<sha>``).
+    Returns ``(fd, stat_result, resolved_stat_path_or_None)``.
+    """
     target = rel_name if dir_fd is not None and rel_name is not None else str(path)
+    stat_path: Path | None = None
     try:
         fd = os.open(target, _OPEN_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -545,17 +578,49 @@ def _open_regular(
         ) from None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
+            if allow_symlink_within is None:
+                raise DonorError(
+                    f"donor path is a symbolic link (refused): {path}",
+                    code="donor.unsafe_path",
+                    path=str(path),
+                    hint="pass the real regular file path or set allow_symlink_within=<cache_root>",
+                ) from None
+            real_target = Path(os.path.realpath(path))
+            if not real_target.is_relative_to(allow_symlink_within):
+                raise DonorError(
+                    f"donor symlink {path} resolves outside allow_symlink_within="
+                    f"{allow_symlink_within}: {real_target}",
+                    code="donor.unsafe_path",
+                    path=str(path),
+                    hint="resolved symlink target must stay inside allow_symlink_within",
+                ) from None
+            try:
+                fd = os.open(str(real_target), _OPEN_FLAGS)
+            except FileNotFoundError:
+                raise DonorError(
+                    f"donor symlink target not found: {path} -> {real_target}",
+                    code="donor.not_found",
+                    path=str(path),
+                ) from None
+            except OSError as exc2:
+                if exc2.errno == errno.ELOOP:
+                    raise DonorError(
+                        f"donor symlink target changed concurrently: {path}",
+                        code="donor.unsafe_path",
+                        path=str(path),
+                    ) from None
+                raise DonorError(
+                    f"cannot open resolved donor file {real_target}: {exc2}",
+                    code="donor.io",
+                    path=str(path),
+                ) from None
+            stat_path = real_target
+        else:
             raise DonorError(
-                f"donor path is a symbolic link (refused): {path}",
-                code="donor.unsafe_path",
+                f"cannot open donor file {path}: {exc}",
+                code="donor.io",
                 path=str(path),
-                hint="pass the real regular file path rather than a symlink",
             ) from None
-        raise DonorError(
-            f"cannot open donor file {path}: {exc}",
-            code="donor.io",
-            path=str(path),
-        ) from None
     try:
         st = os.fstat(fd)
     except OSError as exc:
@@ -572,10 +637,16 @@ def _open_regular(
             code="donor.invalid",
             path=str(path),
         )
-    return fd, st
+    return fd, st, stat_path
 
 
-def _verify_unchanged(path: Path, fd: int, expected_sig: tuple[int, int, int, int, int]) -> None:
+def _verify_unchanged(
+    path: Path,
+    fd: int,
+    expected_sig: tuple[int, int, int, int, int],
+    *,
+    stat_path: Path | None = None,
+) -> None:
     """Confirm that both the held ``fd`` and ``path`` on disk match ``expected_sig``."""
     try:
         fst = os.fstat(fd)
@@ -593,8 +664,26 @@ def _verify_unchanged(path: Path, fd: int, expected_sig: tuple[int, int, int, in
             path=str(path),
             hint="re-open the donor handle to read the current file",
         )
+    if stat_path is not None:
+        try:
+            cur_real = Path(os.path.realpath(path))
+        except OSError:
+            raise DonorError(
+                f"donor symlink {path.name!r} can no longer be resolved",
+                code="donor.changed",
+                path=str(path),
+                hint="re-open the donor handle",
+            ) from None
+        if cur_real != stat_path:
+            raise DonorError(
+                f"donor symlink {path.name!r} was retargeted after open",
+                code="donor.changed",
+                path=str(path),
+                hint="re-open the donor handle to read the current file",
+            )
+    check_path = stat_path if stat_path is not None else path
     try:
-        lst = os.lstat(path)
+        lst = os.lstat(check_path)
     except OSError:
         raise DonorError(
             f"donor file {path.name!r} was removed or is no longer reachable at its path",
@@ -612,7 +701,12 @@ def _verify_unchanged(path: Path, fd: int, expected_sig: tuple[int, int, int, in
 
 
 def _hash_fd(
-    fd: int, size: int, path: Path, expected_sig: tuple[int, int, int, int, int]
+    fd: int,
+    size: int,
+    path: Path,
+    expected_sig: tuple[int, int, int, int, int],
+    *,
+    stat_path: Path | None = None,
 ) -> tuple[str, bytes]:
     """Stream sha256 of ``fd`` in ``_io.HASH_BUFFER`` chunks via ``os.pread``.
 
@@ -645,7 +739,7 @@ def _hash_fd(
         h.update(data)
         pos += len(data)
         del data  # release previous chunk before reading the next (1 MiB peak, not 2 MiB)
-    _verify_unchanged(path, fd, expected_sig)
+    _verify_unchanged(path, fd, expected_sig, stat_path=stat_path)
     return h.hexdigest(), head
 
 
@@ -849,10 +943,32 @@ def _shares_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
     return sa.data_ptr() == sb.data_ptr()
 
 
-def _compute_roots(tensors: Mapping[str, TensorInfo]) -> dict[str, RootSummary]:
+def _root_bucket_for_name(name: str, scoped_root: str | None) -> str:
+    if scoped_root is None or "." not in scoped_root:
+        return name.split(".", 1)[0]
+    if name == scoped_root or name.startswith(scoped_root + "."):
+        return scoped_root
+    name_parts = name.split(".")
+    root_parts = scoped_root.split(".")
+    depth = 0
+    limit = min(len(name_parts), len(root_parts))
+    while depth < limit and name_parts[depth] == root_parts[depth]:
+        depth += 1
+    if depth == 0:
+        return name_parts[0]
+    if depth < len(name_parts):
+        return ".".join(name_parts[: depth + 1])
+    return name
+
+
+def _compute_roots(
+    tensors: Mapping[str, TensorInfo],
+    *,
+    scoped_root: str | None = None,
+) -> dict[str, RootSummary]:
     counts: dict[str, list[int]] = {}
     for name, info in tensors.items():
-        top = name.split(".", 1)[0]
+        top = _root_bucket_for_name(name, scoped_root)
         acc = counts.get(top)
         numel = math.prod(info.shape)
         if acc is None:
@@ -872,14 +988,6 @@ def _scope_tensors(
     roots: Mapping[str, RootSummary],
     root: str,
 ) -> dict[str, TensorInfo]:
-    if root not in roots:
-        avail = sorted(roots)
-        raise DonorError(
-            f"root {root!r} not found in donor; available roots: {avail}",
-            code="donor.not_found",
-            path=root,
-            hint=f"choose one of {avail} or omit root= to inspect all tensors",
-        )
     prefix = f"{root}."
     scoped: dict[str, TensorInfo] = {}
     for raw_name, info in all_tensors.items():
@@ -896,7 +1004,45 @@ def _scope_tensors(
                 path=short,
             )
         scoped[short] = dataclasses.replace(info, name=short)
+    if not scoped:
+        avail = sorted(roots)
+        raise DonorError(
+            f"root {root!r} not found in donor; available roots: {avail}",
+            code="donor.not_found",
+            path=root,
+            hint=f"choose one of {avail} or omit root= to inspect all tensors",
+        )
     return scoped
+
+
+def _apply_strip_prefix(
+    tensors: Mapping[str, TensorInfo],
+    strip_prefix: str | None,
+) -> dict[str, TensorInfo]:
+    if strip_prefix is None:
+        return dict(tensors)
+    eff_prefix = strip_prefix if strip_prefix.endswith(".") else f"{strip_prefix}."
+    out: dict[str, TensorInfo] = {}
+    for raw_name, info in tensors.items():
+        if raw_name.startswith(eff_prefix):
+            short = raw_name[len(eff_prefix) :]
+            if not short:
+                raise DonorError(
+                    f"strip_prefix={strip_prefix!r} would produce an empty tensor name from "
+                    f"{raw_name!r}",
+                    code="donor.ambiguous_path",
+                    path=raw_name,
+                )
+        else:
+            short = raw_name
+        if short in out:
+            raise DonorError(
+                f"strip_prefix={strip_prefix!r} produces duplicate tensor name {short!r}",
+                code="donor.ambiguous_path",
+                path=short,
+            )
+        out[short] = dataclasses.replace(info, name=short)
+    return out
 
 
 # --------------------------------------------------------------------------- Donor handle
@@ -946,6 +1092,12 @@ class Donor:
             {} if _logical_infos is None else _logical_infos
         )
         self._sorted_names = tuple(sorted((*self._physical_names, *self._logical_map)))
+        self._tensors_proxy: MappingProxyType[str, TensorInfo] = MappingProxyType(
+            {
+                n: self._tensors[n] if n in self._tensors else self._logical_infos[n]
+                for n in self._sorted_names
+            }
+        )
         self._roots = roots
         self._root = root
         self._exposure = exposure
@@ -1037,13 +1189,35 @@ class Donor:
         with self._lock:
             self._check_open()
             entry = self._file_entries[file_idx]
-            _verify_unchanged(entry.path, entry.fd, entry.stat_sig)
+            _verify_unchanged(entry.path, entry.fd, entry.stat_sig, stat_path=entry.stat_path)
             return entry
 
     def pin(self) -> str:
         """Return the digest string to paste into ``arah.donor.open(..., digest=...)``."""
         self._check_open()
         return self._digest
+
+    def pin_in_place(self, digest: str | None = None) -> str:
+        """Verify all backing files remain unchanged and mark this handle pinned in place.
+
+        Avoids re-opening and double-hashing large checkpoints when pinning after inspection.
+        If ``digest`` is provided, checks it against :attr:`digest` (raising
+        :class:`~arah.errors.DonorDigestError` on mismatch). Returns :attr:`digest`.
+        """
+        with self._lock:
+            self._check_open()
+            for idx in range(len(self._file_entries)):
+                self._check_file(idx)
+            if digest is not None:
+                _check_digest(self._digest, digest)
+            self._pinned = True
+            return self._digest
+
+    @property
+    def tensors(self) -> MappingProxyType[str, TensorInfo]:
+        """Read-only mapping from exposed tensor name to :class:`TensorInfo`."""
+        self._check_open()
+        return self._tensors_proxy
 
     def resident_bytes(self) -> int:
         """Current live bytes charged to this handle's resident budget."""
@@ -1060,6 +1234,10 @@ class Donor:
                 code="donor.invalid",
             )
         return tuple(n for n in self._sorted_names if fnmatch.fnmatchcase(n, pattern))
+
+    def keys(self, pattern: str | None = None) -> tuple[str, ...]:
+        """Alias for :meth:`names`."""
+        return self.names(pattern)
 
     def _not_found(self, name: str) -> DonorError:
         close = difflib.get_close_matches(name, self._sorted_names, n=5, cutoff=0.4)
@@ -1779,7 +1957,7 @@ def _merge_safetensors_shards(
     shard_by_name: dict[str, str] = {}
     for file_idx, entry in enumerate(entries):
         shard_tensors = read_safetensors_header(entry.fd, file=file_idx, budget=budget)
-        _verify_unchanged(entry.path, entry.fd, entry.stat_sig)
+        _verify_unchanged(entry.path, entry.fd, entry.stat_sig, stat_path=entry.stat_path)
         for name, info in shard_tensors.items():
             if name in all_tensors:
                 raise DonorError(
@@ -1825,9 +2003,12 @@ def open(
     digest: str | None = None,
     budget_bytes: int,
     root: str | None = None,
+    strip_prefix: str | None = None,
     exposure: DonorExposure = _DEFAULT_EXPOSURE,
     loader: DonorLoader = "auto",
     walk_budget: WalkBudget | None = None,
+    cycles: Literal["opaque", "error"] | None = None,
+    allow_symlink_within: str | os.PathLike[str] | None = None,
 ) -> Donor:
     """Open a donor checkpoint lazily with digest verification and a resident-memory budget.
 
@@ -1836,12 +2017,20 @@ def open(
     * a single file (``.safetensors``, torch zip ``.pt``/``.pth``/``.ckpt``/``.bin``, or
       TorchScript archive),
     * a ``*.safetensors.index.json`` shard index (resolving plain shard filenames next to
-      the index via a directory fd, refusing traversal and symlinks), or
+      the index via a directory fd, refusing traversal and symlinks unless
+      ``allow_symlink_within`` is given), or
     * an explicit non-empty sequence of safetensors shard paths (sorted deterministically).
 
-    If ``digest`` is given, it is checked against the streamed sha256 before returning
-    (mismatch raises :class:`~arah.errors.DonorDigestError`). If ``digest is None``,
-    ``donor.pinned`` is ``False`` and :meth:`Donor.pin` returns the digest to paste.
+    Optional ergonomics:
+
+    * ``root`` scopes exposed tensors to a top-level or dotted subtree (e.g. ``"model.module"``).
+    * ``strip_prefix`` strips a leading dotted prefix (e.g. ``"module."`` for DDP checkpoints).
+    * ``cycles`` controls non-tensor metadata cycles in torch zip pickles (``"opaque"`` records
+      them in :attr:`Donor.opaque` while strictly refusing tensor-metadata cycles; defaults to
+      ``walk_budget.cycles`` when ``walk_budget`` is provided, else ``"opaque"``).
+    * ``allow_symlink_within`` permits opening symlinks (such as Hugging Face Hub cache
+      ``snapshots/<rev>/*.safetensors -> ../../blobs/<sha256>``) only when the resolved real
+      path remains strictly inside the allowed directory.
     """
     if sys.byteorder != "little":
         raise UnsupportedPlatformError(
@@ -1867,9 +2056,22 @@ def open(
             f"walk_budget must be a WalkBudget or None, got {type(walk_budget).__name__}",
             code="donor.invalid",
         )
+    if cycles is not None and (type(cycles) is not str or cycles not in ("opaque", "error")):
+        raise DonorError(
+            f"cycles must be 'opaque', 'error', or None, got {cycles!r}",
+            code="donor.invalid",
+        )
     if root is not None and type(root) is not str:
         raise DonorError(
             f"root must be str or None, got {root!r}",
+            code="donor.invalid",
+        )
+    if strip_prefix is not None and (
+        type(strip_prefix) is not str or not strip_prefix or "\x00" in strip_prefix
+    ):
+        raise DonorError(
+            f"strip_prefix must be a non-empty string without NUL bytes or None, "
+            f"got {strip_prefix!r}",
             code="donor.invalid",
         )
     if digest is not None and type(digest) is not str:
@@ -1877,6 +2079,19 @@ def open(
             f"digest must be a 64-char hex sha256 string or None, got {type(digest).__name__}",
             code="donor.invalid",
         )
+    allowed_symlink_root = _resolve_allowed_symlink_root(allow_symlink_within)
+
+    def _finalize_namespace(
+        all_tensors: Mapping[str, TensorInfo],
+    ) -> tuple[dict[str, TensorInfo], dict[str, RootSummary]]:
+        if root is not None:
+            roots_map = _compute_roots(all_tensors, scoped_root=root)
+            scoped = _scope_tensors(all_tensors, roots_map, root)
+            final = _apply_strip_prefix(scoped, strip_prefix)
+            return final, roots_map
+        final = _apply_strip_prefix(all_tensors, strip_prefix)
+        roots_map = _compute_roots(final)
+        return final, roots_map
 
     is_seq = isinstance(path, Sequence) and not isinstance(path, (str, bytes, bytearray))
     if is_seq:
@@ -1899,7 +2114,7 @@ def open(
             seen_inodes: set[tuple[int, int]] = set()
             entries: list[_FileEntry] = []
             for p in sorted_paths:
-                fd, st = _open_regular(p)
+                fd, st, sp = _open_regular(p, allow_symlink_within=allowed_symlink_root)
                 opened_fds.append(fd)
                 key_ino = (st.st_dev, st.st_ino)
                 if key_ino in seen_inodes:
@@ -1910,19 +2125,23 @@ def open(
                     )
                 seen_inodes.add(key_ino)
                 sig = _stat_sig(st)
-                file_hash, head = _hash_fd(fd, st.st_size, p, sig)
+                file_hash, head = _hash_fd(fd, st.st_size, p, sig, stat_path=sp)
                 if loader == "auto" and not _is_safetensors_head(head, st.st_size):
                     raise _sniff_unsafe(head, p)
                 entries.append(
-                    _FileEntry(path=p, fd=fd, size=st.st_size, stat_sig=sig, sha256=file_hash)
+                    _FileEntry(
+                        path=p,
+                        fd=fd,
+                        size=st.st_size,
+                        stat_sig=sig,
+                        sha256=file_hash,
+                        stat_path=sp,
+                    )
                 )
             computed = _combine_digests([e.sha256 for e in entries])
             pinned = _check_digest(computed, digest)
             all_tensors = _merge_safetensors_shards(entries, budget=walk_budget)
-            roots_map = _compute_roots(all_tensors)
-            scoped = (
-                _scope_tensors(all_tensors, roots_map, root) if root is not None else all_tensors
-            )
+            scoped, roots_map = _finalize_namespace(all_tensors)
             return Donor(
                 digest=computed,
                 pinned=pinned,
@@ -1941,7 +2160,7 @@ def open(
 
         # Single path: could be a single checkpoint OR a *.safetensors.index.json file.
         single_path = raw_paths[0]
-        fd0, st0 = _open_regular(single_path)
+        fd0, st0, sp0 = _open_regular(single_path, allow_symlink_within=allowed_symlink_root)
         opened_fds.append(fd0)
         sig0 = _stat_sig(st0)
 
@@ -1957,7 +2176,7 @@ def open(
             shard_names, weight_map = _read_index_fd(
                 fd0, single_path, st0.st_size, budget=walk_budget
             )
-            _verify_unchanged(single_path, fd0, sig0)
+            _verify_unchanged(single_path, fd0, sig0, stat_path=sp0)
             # Done with index fd; close it now and open shard fds via parent dir_fd.
             opened_fds.pop()
             os.close(fd0)
@@ -1975,7 +2194,12 @@ def open(
                 seen_inodes = set()
                 for shard_name in shard_names:
                     shard_path = single_path.parent / shard_name
-                    sfd, sst = _open_regular(shard_path, dir_fd=dir_fd, rel_name=shard_name)
+                    sfd, sst, ssp = _open_regular(
+                        shard_path,
+                        dir_fd=dir_fd,
+                        rel_name=shard_name,
+                        allow_symlink_within=allowed_symlink_root,
+                    )
                     opened_fds.append(sfd)
                     key_ino = (sst.st_dev, sst.st_ino)
                     if key_ino in seen_inodes:
@@ -1986,7 +2210,7 @@ def open(
                         )
                     seen_inodes.add(key_ino)
                     ssig = _stat_sig(sst)
-                    shash, shead = _hash_fd(sfd, sst.st_size, shard_path, ssig)
+                    shash, shead = _hash_fd(sfd, sst.st_size, shard_path, ssig, stat_path=ssp)
                     if loader == "auto" and not _is_safetensors_head(shead, sst.st_size):
                         raise _sniff_unsafe(shead, shard_path)
                     entries.append(
@@ -1996,6 +2220,7 @@ def open(
                             size=sst.st_size,
                             stat_sig=ssig,
                             sha256=shash,
+                            stat_path=ssp,
                         )
                     )
             finally:
@@ -2006,10 +2231,7 @@ def open(
             all_tensors = _merge_safetensors_shards(
                 entries, budget=walk_budget, weight_map=weight_map
             )
-            roots_map = _compute_roots(all_tensors)
-            scoped = (
-                _scope_tensors(all_tensors, roots_map, root) if root is not None else all_tensors
-            )
+            scoped, roots_map = _finalize_namespace(all_tensors)
             return Donor(
                 digest=computed,
                 pinned=pinned,
@@ -2027,9 +2249,14 @@ def open(
             )
 
         # Single non-index file: stream sha256 through held fd0, capturing head bytes for sniff.
-        file_hash, head = _hash_fd(fd0, st0.st_size, single_path, sig0)
+        file_hash, head = _hash_fd(fd0, st0.st_size, single_path, sig0, stat_path=sp0)
         entry0 = _FileEntry(
-            path=single_path, fd=fd0, size=st0.st_size, stat_sig=sig0, sha256=file_hash
+            path=single_path,
+            fd=fd0,
+            size=st0.st_size,
+            stat_sig=sig0,
+            sha256=file_hash,
+            stat_path=sp0,
         )
         pinned = _check_digest(file_hash, digest)
 
@@ -2047,11 +2274,8 @@ def open(
 
         if resolved == "safetensors":
             all_tensors = read_safetensors_header(fd0, file=0, budget=walk_budget)
-            _verify_unchanged(single_path, fd0, sig0)
-            roots_map = _compute_roots(all_tensors)
-            scoped = (
-                _scope_tensors(all_tensors, roots_map, root) if root is not None else all_tensors
-            )
+            _verify_unchanged(single_path, fd0, sig0, stat_path=sp0)
+            scoped, roots_map = _finalize_namespace(all_tensors)
             return Donor(
                 digest=file_hash,
                 pinned=pinned,
@@ -2069,9 +2293,13 @@ def open(
             )
 
         # Torch zip or TorchScript archive.
-        zb = DEFAULT_BUDGET if walk_budget is None else walk_budget
+        if walk_budget is None:
+            eff_cycles: Literal["opaque", "error"] = "opaque" if cycles is None else cycles
+            zb = dataclasses.replace(DEFAULT_BUDGET, cycles=eff_cycles)
+        else:
+            zb = walk_budget if cycles is None else dataclasses.replace(walk_budget, cycles=cycles)
         arch = read_torch_zip(fd0, file=0, budget=zb)
-        _verify_unchanged(single_path, fd0, sig0)
+        _verify_unchanged(single_path, fd0, sig0, stat_path=sp0)
         if resolved == "torchscript" and arch.kind != "torchscript":
             raise DonorError(
                 f"expected a TorchScript archive (loader='torchscript'), "
@@ -2080,12 +2308,7 @@ def open(
                 path=str(single_path),
             )
         actual_loader = "torchscript" if arch.kind == "torchscript" else "torch_zip"
-        roots_map = _compute_roots(arch.tensors)
-        scoped = (
-            _scope_tensors(arch.tensors, roots_map, root)
-            if root is not None
-            else dict(arch.tensors)
-        )
+        scoped, roots_map = _finalize_namespace(arch.tensors)
         return Donor(
             digest=file_hash,
             pinned=pinned,

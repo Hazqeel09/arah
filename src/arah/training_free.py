@@ -139,7 +139,7 @@ from arah.edit.tracking import (
 )
 from arah.errors import CertificationError
 from arah.module import _loose_tensor_items, _unwrap
-from arah.tensor_id import digest
+from arah.tensor_id import _check_supported, digest, dtype_name
 
 __all__ = ["BLIND_SPOTS", "TrainingFreeVerdict", "Verdict", "certify_training_free"]
 
@@ -148,6 +148,14 @@ Verdict = Literal[
 ]
 
 _EVIDENCE_VERSION = "arah-training-free-v2"
+_FAST_HASH_EXACT_BYTES = 65_536
+_FAST_HASH_EDGE_ELEMS = 1024
+_FAST_HASH_STRIDE_ELEMS = 2048
+_FAST_HASH_BLIND_SPOT = (
+    "fast_hash=True uses storage version, storage metadata, and bounded chunked sampling "
+    "instead of a full-tensor SHA-256: a surgical mutation through .data to unsampled elements "
+    "without bumping _version may go unseen (use default fast_hash=False for full SHA-256)"
+)
 
 BLIND_SPOTS: tuple[str, ...] = (
     "C++ extensions and custom kernels that compute gradients or update tensors outside "
@@ -212,6 +220,7 @@ class TrainingFreeVerdict:
     engine_calls: int
     engine_calls_other_threads: int
     model_optimizer_steps: int
+    fast_hash: bool = False
 
     @property
     def gradient_label(self) -> Literal["detected", "unknown"]:
@@ -399,19 +408,84 @@ def _stored_tensors(model: nn.Module) -> list[tuple[str, torch.Tensor]]:
     return out
 
 
-def _snapshot(model: nn.Module) -> _Snapshot:
+def _fast_sample_bytes(chunk: torch.Tensor) -> bytes:
+    c = chunk.detach().to("cpu")
+    if c.is_conj():
+        c = c.resolve_conj()
+    if c.is_neg():
+        c = c.resolve_neg()
+    c = c.contiguous()
+    if c.is_complex():
+        c = torch.view_as_real(c)
+    return memoryview(c.view(torch.uint8).numpy()).tobytes()
+
+
+def _fast_fingerprint(t: torch.Tensor) -> str:
+    """Fast storage-version + bounded chunked sampling fingerprint for large tensors.
+
+    Small tensors (``<= 64 KiB``) fall back to full exact :func:`~arah.tensor_id.digest`.
+    Large tensors hash tensor metadata (dtype, shape, device, ``_version``, storage offset,
+    ``data_ptr``, storage nbytes) plus bounded head, tail, and strided samples copied to CPU
+    (<= ~32 KiB per tensor), avoiding multi-GB GPU->CPU streaming copies.
+    """
+    _check_supported(t)
+    nbytes = t.numel() * t.element_size()
+    if nbytes <= _FAST_HASH_EXACT_BYTES:
+        return digest(t)
+    st = t.untyped_storage()
+    header = canonical_dumps(
+        [
+            "arah-fast-hash-v1",
+            dtype_name(t.dtype),
+            list(t.shape),
+            str(t.device),
+            int(t._version),
+            int(t.storage_offset()),
+            int(st.data_ptr()),
+            int(st.nbytes()),
+        ]
+    )
+    h = hashlib.sha256()
+    h.update(header.encode("utf-8"))
+    h.update(b"\n")
+    x = t.detach()
+    with torch.no_grad():
+        if x.is_contiguous():
+            flat = x.view(-1)
+            n = flat.numel()
+            h.update(_fast_sample_bytes(flat[:_FAST_HASH_EDGE_ELEMS]))
+            h.update(_fast_sample_bytes(flat[-_FAST_HASH_EDGE_ELEMS:]))
+            stride = max(1, n // _FAST_HASH_STRIDE_ELEMS)
+            h.update(_fast_sample_bytes(flat[::stride][:_FAST_HASH_STRIDE_ELEMS]))
+        else:
+            # Non-contiguous large tensor: sample bounded slices along axis 0 without copying all.
+            n0 = x.shape[0]
+            idxs = sorted({0, n0 // 2, n0 - 1})
+            for idx in idxs:
+                sl = x[idx].reshape(-1)
+                h.update(_fast_sample_bytes(sl[:_FAST_HASH_EDGE_ELEMS]))
+                if sl.numel() > _FAST_HASH_EDGE_ELEMS:
+                    h.update(_fast_sample_bytes(sl[-_FAST_HASH_EDGE_ELEMS:]))
+    return h.hexdigest()
+
+
+def _snapshot(model: nn.Module, *, fast_hash: bool = False) -> _Snapshot:
     """One digest pass over the stored tensors; drift is derived from the same digests."""
     tensors = _stored_tensors(model)
     digests: dict[str, str] = {}
     by_id: dict[int, str] = {}
+    hasher = _fast_fingerprint if fast_hash else digest
     for n, t in tensors:
         d = by_id.get(id(t))
         if d is None:
-            d = by_id[id(t)] = digest(t)
+            d = by_id[id(t)] = hasher(t)
         digests[n] = d
-    drift: dict[str, str] = {
-        e.name: e.reason for e in _drift_report(model, full=True, digests=by_id)
-    }
+    if fast_hash:
+        drift: dict[str, str] = {
+            e.name: e.reason for e in _drift_report(model, full=False, digests=None)
+        }
+    else:
+        drift = {e.name: e.reason for e in _drift_report(model, full=True, digests=by_id)}
     params = dict(model.named_parameters())
     grads: dict[str, tuple[torch.Tensor, int]] = {}
     for n in _present_grads(model):
@@ -439,7 +513,12 @@ def _hook_params(model: nn.Module, counts: _GradCounts, entries: _Entries) -> No
 # --------------------------------------------------------------------------- certify
 
 
-def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> TrainingFreeVerdict:
+def certify_training_free(
+    run: Callable[[], object],
+    *,
+    model: nn.Module,
+    fast_hash: bool = False,
+) -> TrainingFreeVerdict:
     """Run ``run()`` once and certify, from measurements, whether it trained ``model``.
 
     The meters are installed only for the duration of the call and removed on every exit.
@@ -449,8 +528,13 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
     An exception from ``run``, ``KeyboardInterrupt`` included, propagates unchanged, and no
     verdict is returned. ``run``'s return value is ignored. ``torch.compile`` wrappers are
     unwrapped. ``training_free.torch_changed`` is raised, before ``run`` is called, if the
-    installed torch no longer has the engine entry arah wraps. See the module docstring for
-    what is measured, the verdicts and :data:`BLIND_SPOTS`.
+    installed torch no longer has the engine entry arah wraps.
+
+    By default (``fast_hash=False``), before/after snapshots stream a full SHA-256
+    :func:`~arah.tensor_id.digest` over every stored tensor. Opting into ``fast_hash=True``
+    uses storage-version metadata plus bounded chunked sampling on large tensors (> 64 KiB)
+    to avoid streaming multi-GB GPU weights twice to CPU, and appends an explicit blind-spot
+    note to :attr:`TrainingFreeVerdict.blind_spots`.
     """
     if not callable(run):
         raise CertificationError(
@@ -464,8 +548,13 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
             path="model",
             hint="pass the model whose stored weights the run may change",
         )
+    if type(fast_hash) is not bool:
+        raise CertificationError(
+            f"fast_hash must be a bool, got {fast_hash!r}",
+            path="fast_hash",
+        )
     model = _unwrap(model)
-    before = _snapshot(model)
+    before = _snapshot(model, fast_hash=fast_hash)
 
     counts = _GradCounts()
     entries: _Entries = {}
@@ -486,8 +575,17 @@ def certify_training_free(run: Callable[[], object], *, model: nn.Module) -> Tra
         _drop_step_hook(steps)
         _engine_release(engine)
 
-    after = _snapshot(model)
-    return _verdict(model, before, after, steps, meter, engine, counts.tensor_hook_events)
+    after = _snapshot(model, fast_hash=fast_hash)
+    return _verdict(
+        model,
+        before,
+        after,
+        steps,
+        meter,
+        engine,
+        counts.tensor_hook_events,
+        fast_hash=fast_hash,
+    )
 
 
 def _verdict(
@@ -498,6 +596,8 @@ def _verdict(
     meter: _Meter,
     engine: _EngineCounter,
     hook_events: int,
+    *,
+    fast_hash: bool = False,
 ) -> TrainingFreeVerdict:
     names = set(before.digests) | set(after.digests)
     changed = {n for n in names if before.digests.get(n) != after.digests.get(n)}
@@ -524,7 +624,8 @@ def _verdict(
     else:
         verdict = "fitted-at-inference" if events else "no-training-observed"
 
-    evidence = {
+    blind_spots = (*BLIND_SPOTS, _FAST_HASH_BLIND_SPOT) if fast_hash else BLIND_SPOTS
+    evidence: dict[str, Any] = {
         "version": _EVIDENCE_VERSION,
         "torch": torch.__version__,
         "model": type(model).__qualname__,
@@ -538,10 +639,12 @@ def _verdict(
         "hook_events": hook_events,
         "grads_changed": list(grads_changed),
         "weights_changed": list(weights_changed),
-        "blind_spots": list(BLIND_SPOTS),
+        "blind_spots": list(blind_spots),
         "before": {"digests": before.digests, "drift": before.drift},
         "after": {"digests": after.digests, "drift": after.drift},
     }
+    if fast_hash:
+        evidence["fast_hash"] = True
     evidence_digest = hashlib.sha256(canonical_dumps(evidence).encode("utf-8")).hexdigest()
     return TrainingFreeVerdict(
         verdict,
@@ -549,11 +652,12 @@ def _verdict(
         meter.backward_calls,
         meter.grad_calls,
         weights_changed,
-        BLIND_SPOTS,
+        blind_spots,
         evidence_digest,
         hook_events,
         grads_changed,
         engine.calls,
         engine.other_threads,
         steps.model_steps,
+        fast_hash,
     )

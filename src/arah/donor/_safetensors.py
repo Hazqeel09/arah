@@ -136,6 +136,11 @@ class TensorInfo:
     storage_key: str
     extent_bytes: int
 
+    @property
+    def numel(self) -> int:
+        """Total number of elements in the tensor."""
+        return math.prod(self.shape)
+
 
 @dataclass(frozen=True, slots=True)
 class SafetensorsIndex:

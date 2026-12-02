@@ -2186,12 +2186,46 @@ def _scan_tmp_and_reflogs(
 # --------------------------------------------------------------------------- entry point
 
 
-def fsck(store: Store, *, full: bool = True) -> FsckReport:
+def _resolve_fsck_full(full: object, quick: object) -> bool:
+    if full is not None and type(full) is not bool:
+        raise StoreError(
+            f"full must be a bool or None, got {full!r:.40}",
+            code="store.invalid",
+        )
+    if quick is not None and type(quick) is not bool:
+        raise StoreError(
+            f"quick must be a bool or None, got {quick!r:.40}",
+            code="store.invalid",
+        )
+    if full is not None and quick is not None:
+        if full == quick:
+            raise StoreError(
+                f"conflicting fsck options: full={full!r} and quick={quick!r} cannot both be "
+                f"{full!r}",
+                code="store.invalid",
+                hint="pass either full=... or quick=..., not conflicting values",
+            )
+        return full
+    if quick is not None:
+        return not quick
+    if full is not None:
+        return full
+    return True
+
+
+def fsck(
+    store: Store,
+    *,
+    full: bool | None = None,
+    quick: bool | None = None,
+) -> FsckReport:
     """Verify the integrity of ``store`` without modifying anything on disk.
 
-    With ``full=True`` (the default), every tensor blob's payload is re-digested in
-    streaming chunks to confirm its content matches its id. With ``full=False``, blob
-    headers and file sizes are validated without digesting payload bytes.
+    With ``full=True`` (the default, or ``quick=False``), every tensor blob's payload is
+    re-digested in streaming chunks to confirm its content matches its id. With ``full=False``
+    (or ``quick=True``, matching ``arah fsck --quick``), blob headers and file sizes are
+    validated without digesting payload bytes. Conflicting ``full`` and ``quick`` values raise
+    :class:`~arah.errors.StoreError`.
 
     All problems are collected into :class:`FsckReport` rather than stopping at the first.
     """
@@ -2200,11 +2234,7 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
             f"store must be a Store, got {type(store).__name__}",
             code="store.invalid",
         )
-    if type(full) is not bool:
-        raise StoreError(
-            f"full must be a bool, got {full!r:.40}",
-            code="store.invalid",
-        )
+    do_full = _resolve_fsck_full(full, quick)
 
     errors: list[FsckIssue] = []
     warnings: list[FsckIssue] = []
@@ -2212,7 +2242,7 @@ def fsck(store: Store, *, full: bool = True) -> FsckReport:
     with store._rootfd() as root_fd:
         expected_genesis = _check_metadata(root_fd, store.genesis, errors, warnings)
         valid_json, invalid_json, valid_tensors, invalid_tensors = _scan_objects(
-            root_fd, full=full, errors=errors
+            root_fd, full=do_full, errors=errors
         )
         reached_json: set[str] = set()
         reached_tensors: set[str] = set()
