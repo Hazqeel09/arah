@@ -151,14 +151,49 @@ def _float_seq_1d(values: object, name: str, *, code: str = "donor.merge_invalid
     return out
 
 
-def _safe_fsum(values: Iterable[float], label: str) -> float:
+def _safe_fsum(values: Iterable[float], label: str, *, code: str = "donor.merge_invalid") -> float:
     try:
         out = math.fsum(values)
     except OverflowError as exc:
-        raise DonorError(f"{label} overflowed float64", code="donor.merge_invalid") from exc
+        raise DonorError(f"{label} overflowed float64", code=code) from exc
     if not math.isfinite(out):
-        raise DonorError(f"{label} overflowed float64", code="donor.merge_invalid")
+        raise DonorError(f"{label} overflowed float64", code=code)
     return out
+
+
+def _req_finite_output(value: float, label: str, *, code: str = "donor.merge_overflow") -> float:
+    if not math.isfinite(value):
+        raise DonorError(f"{label} overflowed float64", code=code)
+    return _canonical_zero(value)
+
+
+def _safe_norm(t: torch.Tensor, label: str) -> float:
+    """Overflow-safe L2 / Frobenius norm of a float64 tensor without intermediate squaring."""
+    if t.numel() == 0:
+        return 0.0
+    max_abs = float(t.abs().max().item())
+    if not math.isfinite(max_abs):
+        raise DonorError(f"{label} overflowed float64", code="donor.merge_overflow")
+    if max_abs == 0.0:
+        return 0.0
+    scaled = t / max_abs
+    sq_sum = float(torch.sum(scaled * scaled).item())
+    if not math.isfinite(sq_sum):
+        raise DonorError(f"{label} overflowed float64", code="donor.merge_overflow")
+    norm = max_abs * math.sqrt(max(0.0, sq_sum))
+    return _req_finite_output(norm, label)
+
+
+def _safe_norm_multi(tensors: Iterable[torch.Tensor], label: str) -> float:
+    """Overflow-safe combined Frobenius norm ``sqrt(sum ||t_i||_F^2)`` across tensors."""
+    norms = [_safe_norm(t, label) for t in tensors]
+    if not norms:
+        return 0.0
+    m = max(norms)
+    if m == 0.0:
+        return 0.0
+    scaled_sq = _safe_fsum(((x / m) ** 2 for x in norms), label, code="donor.merge_overflow")
+    return _req_finite_output(m * math.sqrt(max(0.0, scaled_sq)), label)
 
 
 def _mse(a: Sequence[float], b: Sequence[float]) -> float:
@@ -363,7 +398,7 @@ class MergeRecipeResult:
     variance_inflation_warning: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "alignment_claim_kind": self.alignment_claim_kind,
             "alignment_digests": (
                 None if self.alignment_digests is None else list(self.alignment_digests)
@@ -371,8 +406,6 @@ class MergeRecipeResult:
             "averaging_claim_kind": self.averaging_claim_kind,
             "cast_weight_gaps": {k: v.to_json() for k, v in sorted(self.cast_weight_gaps.items())},
             "coefficients": list(self.coefficients),
-            "extrapolation_variance_factor": self.extrapolation_variance_factor,
-            "has_negative_coefficients": self.has_negative_coefficients,
             "merged_tensor_meta": {
                 k: {"dtype": dtype_name(v.dtype), "shape": list(v.shape)}
                 for k, v in sorted(self.merged_state_dict.items())
@@ -383,9 +416,13 @@ class MergeRecipeResult:
                 for gap_map in self.parent_weight_gaps
             ],
             "seed": self.seed,
-            "two_parent_extrapolation_reference": self.two_parent_extrapolation_reference,
-            "variance_inflation_warning": self.variance_inflation_warning,
         }
+        if self.has_negative_coefficients:
+            out["extrapolation_variance_factor"] = self.extrapolation_variance_factor
+            out["has_negative_coefficients"] = self.has_negative_coefficients
+            out["two_parent_extrapolation_reference"] = self.two_parent_extrapolation_reference
+            out["variance_inflation_warning"] = self.variance_inflation_warning
+        return out
 
     def digest(self) -> str:
         return canonical_digest(self.to_json())
@@ -547,11 +584,19 @@ def merge_parent_weights(
             raise DonorError(str(exc), code="donor.merge_invalid") from exc
 
     var_factor = _canonical_zero(
-        _safe_fsum((c * c for c in coeffs), "extrapolation variance factor")
+        _safe_fsum(
+            (c * c for c in coeffs),
+            "extrapolation variance factor",
+            code="donor.merge_overflow",
+        )
     )
     has_neg = any(c < 0.0 for c in coeffs)
     neg_mass = _canonical_zero(
-        _safe_fsum((-c for c in coeffs if c < 0.0), "negative coefficient mass")
+        _safe_fsum(
+            (-c for c in coeffs if c < 0.0),
+            "negative coefficient mass",
+            code="donor.merge_overflow",
+        )
     )
     ref_2p = _canonical_zero(1.0 + 2.0 * neg_mass + 2.0 * neg_mass * neg_mass)
     if not math.isfinite(ref_2p):
@@ -694,6 +739,7 @@ _SUBPROCESS_HARNESS = r"""
 def _run_standalone_cert():
     import importlib.abc as _iabc
     import json as _json
+    import operator as _op
     import os as _os
     import sys as _sys
     import traceback as _tb
@@ -725,7 +771,8 @@ def _run_standalone_cert():
         def find_spec(self, fullname, path, target=None):
             _pkg = _matches_blocked(fullname)
             if _pkg is not None:
-                _attempted.append(fullname)
+                if fullname not in _attempted:
+                    _attempted.append(fullname)
                 raise ImportError(
                     f"blocked standalone dependency import: {fullname!r} (matched {_pkg!r})"
                 )
@@ -754,12 +801,21 @@ def _run_standalone_cert():
             self._check()
 
         def insert(self, index, obj):
+            _idx = _op.index(index)
             if len(self) > 0 and self[0] is _blocker:
-                if index < 0:
-                    index = max(1, len(self) + index)
+                if _idx < 0:
+                    _idx = max(1, len(self) + _idx)
                 else:
-                    index = max(1, index)
-            super().insert(index, obj)
+                    _idx = max(1, _idx)
+            super().insert(_idx, obj)
+            self._check()
+
+        def append(self, value):
+            super().append(value)
+            self._check()
+
+        def extend(self, values):
+            super().extend(values)
             self._check()
 
         def reverse(self):
@@ -778,6 +834,16 @@ def _run_standalone_cert():
             super().__setitem__(index, value)
             self._check()
 
+        def __imul__(self, n):
+            _res = super().__imul__(n)
+            self._check()
+            return _res
+
+        def __iadd__(self, other):
+            _res = super().__iadd__(other)
+            self._check()
+            return _res
+
     # Purge any matching modules already imported before user code runs
     for _mod_name in list(_sys.modules):
         if _matches_blocked(_mod_name) is not None:
@@ -786,9 +852,33 @@ def _run_standalone_cert():
     _orig_meta_path = _GuardedMetaPath([_blocker, *_sys.meta_path])
     _sys.meta_path = _orig_meta_path
 
+    _audit_active = False
+
+    def _import_audit_hook(_event, _args):
+        nonlocal _meta_path_tampered
+        if _audit_active and _event == "import" and _args:
+            if (
+                _sys.meta_path is not _orig_meta_path
+                or len(_sys.meta_path) == 0
+                or _sys.meta_path[0] is not _blocker
+            ):
+                _meta_path_tampered = True
+            _mod = _args[0]
+            if isinstance(_mod, str):
+                _pkg = _matches_blocked(_mod)
+                if _pkg is not None:
+                    if _mod not in _attempted:
+                        _attempted.append(_mod)
+                    raise ImportError(
+                        f"blocked standalone dependency import: {_mod!r} (matched {_pkg!r})"
+                    )
+
+    _sys.addaudithook(_import_audit_hook)
+
     _error = None
     _passed = True
     try:
+        _audit_active = True
         _ns = {"__name__": "__main__"}
         exec(compile(_code, "<standalone_cert>", "exec"), _ns, _ns)
     except SystemExit as _se:
@@ -798,6 +888,8 @@ def _run_standalone_cert():
     except BaseException as _exc:
         _passed = False
         _error = "".join(_tb.format_exception(type(_exc), _exc, _exc.__traceback__)).strip()
+    finally:
+        _audit_active = False
 
     _tampered = (
         _meta_path_tampered
@@ -1108,8 +1200,16 @@ def audit_task_vector_merge(
     if isinstance(deltas, Mapping):
         if not deltas:
             raise DonorError("deltas mapping must be non-empty", code="donor.merge_invalid")
-        names = [_req_nonempty_str(k, "deltas key") for k in deltas]
-        raw_items = [deltas[k] for k in names]
+        names = []
+        for raw_key in deltas:
+            nm = _req_nonempty_str(raw_key, "deltas key")
+            if "|" in nm:
+                raise DonorError(
+                    f"deltas task name {nm!r} must not contain '|'",
+                    code="donor.merge_invalid",
+                )
+            names.append(nm)
+        raw_items = [deltas[nm] for nm in names]
     elif isinstance(deltas, (str, bytes, bytearray)) or not isinstance(deltas, Sequence):
         raise DonorError(
             f"deltas must be a non-empty sequence or mapping, got {type(deltas).__name__}",
@@ -1149,50 +1249,82 @@ def audit_task_vector_merge(
 
     k = len(vecs)
     with torch.no_grad():
+        norms = [_safe_norm(v, f"deltas[{names[i]!r}] norm") for i, v in enumerate(vecs)]
+        indiv_sq = [
+            _req_finite_output(n_val * n_val, f"deltas[{names[i]!r}] norm_sq")
+            for i, n_val in enumerate(norms)
+        ]
+        sum_indiv = _canonical_zero(
+            _safe_fsum(indiv_sq, "sum_individual_norm_sq", code="donor.merge_overflow")
+        )
         stack = torch.stack(vecs, dim=0)  # (K, D) float64
-        gram = stack @ stack.T  # (K, K) float64
-        indiv_sq = [_canonical_zero(float(gram[i, i].item())) for i in range(k)]
-        sum_indiv = _canonical_zero(_safe_fsum(indiv_sq, "sum_individual_norm_sq"))
         total_vec = stack.sum(dim=0)
-        merged_sq = _canonical_zero(float(torch.dot(total_vec, total_vec).item()))
+        if not bool(torch.isfinite(total_vec).all().item()):
+            raise DonorError(
+                "merged task vector sum overflowed float64", code="donor.merge_overflow"
+            )
+        merged_norm = _safe_norm(total_vec, "merged_norm")
+        merged_sq = _req_finite_output(merged_norm * merged_norm, "merged_norm_sq")
+        units = [
+            (vecs[i] / norms[i]) if norms[i] > 0.0 else torch.zeros_like(vecs[i]) for i in range(k)
+        ]
 
         cross_terms: list[float] = []
         cos_rows: list[tuple[float, ...]] = []
         max_abs_cos = 0.0
-        max_abs_ip = 0.0
         pair_cancel: dict[str, float] = {}
         pair_sign_energy: dict[str, float] = {}
         pair_sign_frac: dict[str, float] = {}
-        pair_diff_sq_sum = 0.0
+        pair_diff_sq_terms: list[float] = []
 
         for i in range(k):
             row: list[float] = []
-            norm_i = math.sqrt(max(0.0, indiv_sq[i]))
+            norm_i = norms[i]
             for j in range(k):
-                ip = float(gram[i, j].item())
                 if i == j:
                     row.append(1.0 if norm_i > 0.0 else 0.0)
                 else:
+                    norm_j = norms[j]
+                    if norm_i > 0.0 and norm_j > 0.0:
+                        raw_cos = float(torch.dot(units[i], units[j]).item())
+                        cos = _canonical_zero(max(-1.0, min(1.0, raw_cos)))
+                        ip = _req_finite_output(
+                            (norm_i * norm_j) * raw_cos,
+                            f"cross inner product ({names[i]}, {names[j]})",
+                        )
+                    else:
+                        cos = 0.0
+                        ip = 0.0
                     cross_terms.append(ip)
-                    norm_j = math.sqrt(max(0.0, indiv_sq[j]))
-                    cos = (
-                        _canonical_zero(max(-1.0, min(1.0, ip / (norm_i * norm_j))))
-                        if (norm_i > 0.0 and norm_j > 0.0)
-                        else 0.0
-                    )
                     row.append(cos)
                     if j > i:
                         if abs(cos) > max_abs_cos:
                             max_abs_cos = abs(cos)
-                        if abs(ip) > max_abs_ip:
-                            max_abs_ip = abs(ip)
                         diff = vecs[i] - vecs[j]
-                        diff_sq = diff * diff
-                        cancel_e = _canonical_zero(float(torch.sum(diff_sq).item()) * 0.25)
-                        pair_diff_sq_sum += float(torch.sum(diff_sq).item())
-                        conflict_mask = (vecs[i] * vecs[j]) < 0.0
-                        sign_e = _canonical_zero(
-                            float(torch.sum(diff_sq[conflict_mask]).item()) * 0.25
+                        if not bool(torch.isfinite(diff).all().item()):
+                            raise DonorError(
+                                f"task difference ({names[i]} - {names[j]}) overflowed float64",
+                                code="donor.merge_overflow",
+                            )
+                        diff_norm = _safe_norm(diff, f"task difference ({names[i]}, {names[j]})")
+                        diff_sq_val = _req_finite_output(
+                            diff_norm * diff_norm,
+                            f"task difference norm_sq ({names[i]}, {names[j]})",
+                        )
+                        cancel_e = _req_finite_output(
+                            diff_sq_val * 0.25,
+                            f"pairwise cancellation energy ({names[i]}, {names[j]})",
+                        )
+                        pair_diff_sq_terms.append(diff_sq_val)
+                        conflict_mask = (vecs[i] > 0.0) ^ (vecs[j] > 0.0)
+                        conflict_mask = conflict_mask & (vecs[i] != 0.0) & (vecs[j] != 0.0)
+                        sign_diff = diff[conflict_mask]
+                        sign_norm = _safe_norm(
+                            sign_diff, f"sign conflict energy ({names[i]}, {names[j]})"
+                        )
+                        sign_e = _req_finite_output(
+                            (sign_norm * sign_norm) * 0.25,
+                            f"sign conflict energy ({names[i]}, {names[j]})",
                         )
                         sign_f = (
                             _canonical_zero(float(conflict_mask.to(torch.float64).mean().item()))
@@ -1205,13 +1337,23 @@ def audit_task_vector_merge(
                         pair_sign_frac[pkey] = sign_f
             cos_rows.append(tuple(row))
 
-        cross_sum = _canonical_zero(_safe_fsum(cross_terms, "cross_term_sum"))
-        decomp_res = _canonical_zero(abs(merged_sq - (sum_indiv + cross_sum)))
+        cross_sum = _canonical_zero(
+            _safe_fsum(cross_terms, "cross_term_sum", code="donor.merge_overflow")
+        )
+        decomp_res = _req_finite_output(
+            abs(merged_sq - (sum_indiv + cross_sum)), "decomposition_residual"
+        )
         # Exact K-way averaging energy loss:
         # (1/K) sum ||v_i||^2 - ||mean(v_i)||^2 = (1/K^2) sum_{i<j} ||v_i - v_j||^2
-        total_cancel = _canonical_zero(pair_diff_sq_sum / (k * k)) if k >= 2 else 0.0
-        ortho_scale = max(1.0, sum_indiv)
-        weight_ortho = (max_abs_ip <= t_val * ortho_scale) if k >= 2 else True
+        pair_diff_sq_sum = _safe_fsum(
+            pair_diff_sq_terms, "total_averaging_cancellation_energy", code="donor.merge_overflow"
+        )
+        total_cancel = (
+            _req_finite_output(pair_diff_sq_sum / (k * k), "total_averaging_cancellation_energy")
+            if k >= 2
+            else 0.0
+        )
+        weight_ortho = (max_abs_cos <= t_val) if k >= 2 else True
 
         func_matrix: tuple[tuple[float, ...], ...] | None = None
         func_zero: bool | None = None
@@ -1247,8 +1389,24 @@ def audit_task_vector_merge(
             d_in = int(mats[0].shape[1])  # type: ignore[union-attr]
             for name, raw_x in zip(names, raw_xs, strict=True):
                 if isinstance(raw_x, torch.Tensor):
+                    if raw_x.dtype == torch.bool or raw_x.is_complex():
+                        raise DonorError(
+                            f"inputs_by_task[{name!r}] must be a real numeric tensor "
+                            f"(not bool/complex), got {raw_x.dtype}",
+                            code="donor.merge_invalid",
+                        )
                     xt = raw_x.detach().to("cpu", dtype=torch.float64)
                 elif isinstance(raw_x, np.ndarray):
+                    if (
+                        raw_x.dtype == np.bool_
+                        or np.iscomplexobj(raw_x)
+                        or raw_x.dtype.kind not in "fiu"
+                    ):
+                        raise DonorError(
+                            f"inputs_by_task[{name!r}] ndarray must be real numeric "
+                            f"(not bool/complex), got {raw_x.dtype}",
+                            code="donor.merge_invalid",
+                        )
                     xt = torch.from_numpy(np.asarray(raw_x, dtype=np.float64))
                 else:
                     raise DonorError(
@@ -1279,15 +1437,26 @@ def audit_task_vector_merge(
                 f_row: list[float] = []
                 for j in range(k):
                     out_ij = mi @ xs[j].T
-                    val_sq = _canonical_zero(float(torch.sum(out_ij * out_ij).item()))
+                    if not bool(torch.isfinite(out_ij).all().item()):
+                        raise DonorError(
+                            f"functional interference ({names[i]}, {names[j]}) overflowed float64",
+                            code="donor.merge_overflow",
+                        )
+                    out_norm = _safe_norm(
+                        out_ij, f"functional interference ({names[i]}, {names[j]})"
+                    )
+                    val_sq = _req_finite_output(
+                        out_norm * out_norm,
+                        f"functional interference ({names[i]}, {names[j]})",
+                    )
                     f_row.append(val_sq)
                     if i == j:
-                        max_self = max(max_self, math.sqrt(val_sq))
+                        max_self = max(max_self, out_norm)
                     else:
-                        max_cross = max(max_cross, math.sqrt(val_sq))
+                        max_cross = max(max_cross, out_norm)
                 f_rows.append(tuple(f_row))
             func_matrix = tuple(f_rows)
-            func_zero = max_cross <= t_val * max(1.0, max_self)
+            func_zero = (max_cross <= t_val * max_self) if max_self > 0.0 else (max_cross == 0.0)
 
     disjoint_zero = weight_ortho if func_zero is None else (weight_ortho and func_zero)
     return TaskVectorMergeAudit(
@@ -1343,12 +1512,24 @@ class GatedSpecialistResult:
 
 def _check_prob_vector(values: object, name: str) -> list[float]:
     if isinstance(values, torch.Tensor):
+        if values.dtype == torch.bool or values.is_complex():
+            raise DonorError(
+                f"{name} must be a real numeric tensor (not bool/complex), got {values.dtype}",
+                code="donor.merge_invalid",
+            )
         if values.ndim != 1 or values.numel() == 0:
             raise DonorError(
                 f"{name} tensor must be non-empty 1-D, got shape {tuple(values.shape)}",
                 code="donor.merge_invalid",
             )
         probs = _float_seq_1d(values.detach().to("cpu", dtype=torch.float64).tolist(), name)
+    elif isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or np.iscomplexobj(values) or values.dtype.kind not in "fiu":
+            raise DonorError(
+                f"{name} ndarray must be real numeric (not bool/complex), got {values.dtype}",
+                code="donor.merge_invalid",
+            )
+        probs = _float_seq_1d(values, name)
     else:
         probs = _float_seq_1d(values, name)
     if any(p < 0.0 for p in probs):
@@ -1504,31 +1685,52 @@ def optimal_correlated_fusion(
     if not (-1.0 <= rho <= 1.0):
         raise DonorError(f"corr_rho must lie in [-1, 1], got {rho!r}", code="donor.merge_invalid")
 
-    s0 = math.sqrt(v0)
-    sr = math.sqrt(vr)
-    cov = rho * s0 * sr
-    denom = v0 + vr - 2.0 * cov
-
-    def _var_at(w: float) -> float:
-        val = (1.0 - w) * (1.0 - w) * v0 + w * w * vr + 2.0 * w * (1.0 - w) * cov
-        return _canonical_zero(max(0.0, val))
-
-    if denom <= 0.0:
-        # Degenerate case: either var_a == var_b == 0 or rho == 1 and var_a == var_b.
+    scale = max(v0, vr)
+    if scale == 0.0:
         w_star = 0.5
-        v_star = _canonical_zero(v0)
+        w_a = 0.5
+        v_star = 0.0
+        is_convex = True
+        c_w = 0.5
+        c_v = 0.0
+        reduction = 0.0
         degenerate = True
     else:
-        w_star = _canonical_zero((v0 - cov) / denom)
-        v_star = _canonical_zero(max(0.0, (v0 * vr * (1.0 - rho * rho)) / denom))
-        degenerate = False
+        u0 = v0 / scale
+        ur = vr / scale
+        su0 = math.sqrt(u0)
+        sur = math.sqrt(ur)
+        geom = math.sqrt(u0 * ur)
+        denom = (su0 - sur) ** 2 + 2.0 * (1.0 - rho) * geom
 
-    w_a = _canonical_zero(1.0 - w_star)
-    is_convex = 0.0 <= w_star <= 1.0
-    c_w = _canonical_zero(min(1.0, max(0.0, w_star)))
-    c_v = v_star if is_convex else _var_at(c_w)
-    best_single = min(v0, vr)
-    reduction = _canonical_zero(max(0.0, best_single - v_star))
+        def _var_at(w: float) -> float:
+            if w == 0.0:
+                return _canonical_zero(v0)
+            if w == 1.0:
+                return _canonical_zero(vr)
+            val_u = (1.0 - w) * (1.0 - w) * u0 + w * w * ur + 2.0 * w * (1.0 - w) * rho * geom
+            return _req_finite_output(max(0.0, scale * val_u), "convex_min_variance")
+
+        if denom <= 0.0:
+            # Degenerate case: rho == 1 and var_a == var_b.
+            w_star = 0.5
+            v_star = _canonical_zero(v0)
+            degenerate = True
+        else:
+            w_star = _req_finite_output((u0 - rho * geom) / denom, "weight_b")
+            one_minus_rho_sq = (1.0 - rho) * (1.0 + rho)
+            v_star = _req_finite_output(
+                max(0.0, scale * (u0 * ur * one_minus_rho_sq) / denom),
+                "min_variance",
+            )
+            degenerate = False
+
+        w_a = _req_finite_output(1.0 - w_star, "weight_a")
+        is_convex = 0.0 <= w_star <= 1.0
+        c_w = _canonical_zero(min(1.0, max(0.0, w_star)))
+        c_v = v_star if is_convex else _var_at(c_w)
+        best_single = min(v0, vr)
+        reduction = _req_finite_output(max(0.0, best_single - v_star), "variance_reduction_vs_best")
 
     return CorrelatedFusionResult(
         var_a=v0,
@@ -1611,14 +1813,25 @@ class BezierSimplexManifold:
                         coeff = 2.0 * ws[i] * ws[j]
                         if coeff != 0.0:
                             acc = acc + coeff * self.edge_bends[(i, j)][key]
-                out[key] = acc if target_dtype is None else acc.to(dtype=target_dtype)
+                if not bool(torch.isfinite(acc).all().item()):
+                    raise DonorError(
+                        f"Bezier simplex evaluation overflowed float64 for tensor {key!r}",
+                        code="donor.merge_overflow",
+                    )
+                res_t = acc if target_dtype is None else acc.to(dtype=target_dtype)
+                if not bool(torch.isfinite(res_t).all().item()):
+                    raise DonorError(
+                        f"Bezier simplex cast overflowed for tensor {key!r}",
+                        code="donor.merge_overflow",
+                    )
+                out[key] = res_t
         return out
 
     def gradient_norm_at(self, alpha: Sequence[float] | np.ndarray[Any, Any]) -> float:
         """Frobenius norm of the simplex-projected Jacobian ``dW / d alpha`` at ``alpha``."""
         ws = self._check_alpha(alpha)
         k = self.n_vertices
-        total_sq = 0.0
+        projs: list[torch.Tensor] = []
         with torch.no_grad():
             for key in self.tensor_keys:
                 partials: list[torch.Tensor] = []
@@ -1629,21 +1842,37 @@ class BezierSimplexManifold:
                             continue
                         pair = (m, j) if m < j else (j, m)
                         g = g + (2.0 * ws[j]) * self.edge_bends[pair][key]
+                    if not bool(torch.isfinite(g).all().item()):
+                        raise DonorError(
+                            f"Bezier simplex Jacobian overflowed float64 for tensor {key!r}",
+                            code="donor.merge_overflow",
+                        )
                     partials.append(g)
                 mean_g = sum(partials[1:], partials[0]) / float(k)
+                if not bool(torch.isfinite(mean_g).all().item()):
+                    raise DonorError(
+                        f"Bezier simplex Jacobian mean overflowed float64 for tensor {key!r}",
+                        code="donor.merge_overflow",
+                    )
                 for g in partials:
                     proj = g - mean_g
-                    total_sq += float(torch.sum(proj * proj).item())
-        return _canonical_zero(math.sqrt(max(0.0, total_sq)))
+                    if not bool(torch.isfinite(proj).all().item()):
+                        raise DonorError(
+                            f"Bezier simplex projected Jacobian overflowed float64 for {key!r}",
+                            code="donor.merge_overflow",
+                        )
+                    projs.append(proj)
+        return _safe_norm_multi(projs, "Bezier simplex gradient_norm_at")
 
     def to_json(self) -> dict[str, Any]:
         edge_norms = {}
         for (i, j), b_map in sorted(self.edge_bends.items()):
-            sq = sum(float(torch.sum(t * t).item()) for t in b_map.values())
-            edge_norms[f"{i},{j}"] = _canonical_zero(math.sqrt(max(0.0, sq)))
+            edge_norms[f"{i},{j}"] = _safe_norm_multi(
+                b_map.values(), f"edge_bend_fro_norms[{i},{j}]"
+            )
         return {
             "edge_bend_fro_norms": edge_norms,
-            "fit_residual_fro": self.fit_residual_fro,
+            "fit_residual_fro": _req_finite_output(self.fit_residual_fro, "fit_residual_fro"),
             "n_vertices": self.n_vertices,
             "tensor_meta": {k: list(self.vertices[0][k].shape) for k in self.tensor_keys},
             "vertex_names": list(self.vertex_names),
@@ -1754,7 +1983,7 @@ def fit_bezier_simplex(
         pair: {key: torch.zeros(ref_shapes[key], dtype=torch.float64) for key in tensor_keys}
         for pair in edge_pairs
     }
-    fit_res_sq = 0.0
+    fit_err_tensors: list[torch.Tensor] = []
 
     with torch.no_grad():
         if edge_midpoints is not None:
@@ -1779,7 +2008,13 @@ def fit_bezier_simplex(
                     )
                 mid_clean = _validate_sd(mid_sd, f"edge_midpoints[{(i, j)}]", ref_shapes)
                 for key in tensor_keys:
-                    bends[(i, j)][key] = 2.0 * mid_clean[key] - verts[i][key] - verts[j][key]
+                    bend_k = 2.0 * mid_clean[key] - verts[i][key] - verts[j][key]
+                    if not bool(torch.isfinite(bend_k).all().item()):
+                        raise DonorError(
+                            f"edge bend {(i, j)}[{key!r}] overflowed float64",
+                            code="donor.merge_overflow",
+                        )
+                    bends[(i, j)][key] = bend_k
         elif samples is not None:
             if isinstance(samples, (str, bytes, bytearray)) or not isinstance(samples, Sequence):
                 raise DonorError(
@@ -1815,11 +2050,27 @@ def fit_bezier_simplex(
                     phi[n_idx, e_idx] = 2.0 * obs_alphas[-1][i] * obs_alphas[-1][j]
 
             # Solve closed-form normal / least-squares system per tensor key.
-            if ridge_val > 0.0:
-                gram_phi = phi.T @ phi + ridge_val * torch.eye(n_edges, dtype=torch.float64)
-                solve_mat = torch.linalg.solve(gram_phi, phi.T)  # (n_edges, n_obs)
-            else:
-                solve_mat = torch.linalg.pinv(phi)  # (n_edges, n_obs)
+            try:
+                if ridge_val > 0.0:
+                    gram_phi = phi.T @ phi + ridge_val * torch.eye(n_edges, dtype=torch.float64)
+                    if not bool(torch.isfinite(gram_phi).all().item()):
+                        raise DonorError(
+                            "Bezier simplex ridge normal matrix overflowed float64",
+                            code="donor.merge_overflow",
+                        )
+                    solve_mat = torch.linalg.solve(gram_phi, phi.T)  # (n_edges, n_obs)
+                else:
+                    solve_mat = torch.linalg.pinv(phi)  # (n_edges, n_obs)
+            except RuntimeError as exc:
+                raise DonorError(
+                    f"Bezier simplex least-squares solve failed: {exc}",
+                    code="donor.merge_invalid",
+                ) from exc
+            if not bool(torch.isfinite(solve_mat).all().item()):
+                raise DonorError(
+                    "Bezier simplex least-squares operator overflowed float64",
+                    code="donor.merge_overflow",
+                )
 
             for key in tensor_keys:
                 shape_k = ref_shapes[key]
@@ -1829,20 +2080,35 @@ def fit_bezier_simplex(
                     lin = torch.zeros(shape_k, dtype=torch.float64)
                     for i in range(k):
                         lin = lin + obs_alphas[n_idx][i] * verts[i][key]
-                    res_mat[n_idx] = (obs_sds[n_idx][key] - lin).reshape(-1)
+                    diff_k = obs_sds[n_idx][key] - lin
+                    if not bool(torch.isfinite(diff_k).all().item()):
+                        raise DonorError(
+                            f"Bezier simplex sample residual overflowed float64 for {key!r}",
+                            code="donor.merge_overflow",
+                        )
+                    res_mat[n_idx] = diff_k.reshape(-1)
                 sol = solve_mat @ res_mat  # (n_edges, numel_k)
                 pred_res = phi @ sol
                 err = pred_res - res_mat
-                fit_res_sq += float(torch.sum(err * err).item())
+                if not (
+                    bool(torch.isfinite(sol).all().item())
+                    and bool(torch.isfinite(err).all().item())
+                ):
+                    raise DonorError(
+                        f"Bezier simplex fit overflowed float64 for {key!r}",
+                        code="donor.merge_overflow",
+                    )
+                fit_err_tensors.append(err)
                 for e_idx, pair in enumerate(edge_pairs):
                     bends[pair][key] = sol[e_idx].reshape(shape_k).clone()
 
+    fit_residual_fro = _safe_norm_multi(fit_err_tensors, "fit_residual_fro")
     return BezierSimplexManifold(
         vertex_names=v_names,
         vertices=tuple(MappingProxyType(v) for v in verts),
         edge_bends=MappingProxyType({pair: MappingProxyType(m) for pair, m in bends.items()}),
         tensor_keys=tensor_keys,
-        fit_residual_fro=_canonical_zero(math.sqrt(max(0.0, fit_res_sq))),
+        fit_residual_fro=fit_residual_fro,
     )
 
 
@@ -1865,6 +2131,7 @@ def sample_manifold_weights(
     if type(include_center) is not bool:
         raise DonorError("include_center must be a bool", code="donor.merge_invalid")
 
+    center = tuple([1.0 / k] * k)
     points: list[tuple[float, ...]] = []
     if include_vertices:
         for i in range(k):
@@ -1872,16 +2139,54 @@ def sample_manifold_weights(
             v[i] = 1.0
             points.append(tuple(v))
     if include_center:
-        points.append(tuple([1.0 / k] * k))
+        points.append(center)
 
     rng = random.Random(sd)
     for _ in range(n):
-        draws = [rng.gammavariate(conc, 1.0) for _ in range(k)]
-        s = math.fsum(draws)
-        if s <= 0.0:
-            points.append(tuple([1.0 / k] * k))
+        if conc > 1e20:
+            pt = center
+        elif conc > 1e12:
+            # Exact asymptotic Gaussian around the simplex center projected onto Delta^{K-1};
+            # avoids Cheng gammavariate overflow/infinite-loop at extreme concentration.
+            zs = [rng.gauss(0.0, 1.0) for _ in range(k)]
+            z_mean = math.fsum(zs) / k
+            denom_scale = k * math.sqrt(conc)
+            pt = _project_simplex([(1.0 / k) + (z - z_mean) / denom_scale for z in zs])
+        elif conc < 1e-12:
+            # Extreme sparse limit concentrates onto uniform simplex vertices.
+            winner = rng.randrange(k)
+            vec = [0.0] * k
+            vec[winner] = 1.0
+            pt = tuple(vec)
+        elif conc < 0.1:
+            # Exact identity: Gamma(a, 1) = Gamma(a + 1, 1) * U^(1/a) evaluated in log-space.
+            log_g = [
+                math.log(max(rng.gammavariate(conc + 1.0, 1.0), 1e-300))
+                + math.log(max(rng.random(), 1e-300)) / conc
+                for _ in range(k)
+            ]
+            m_log = max(log_g)
+            exps = [math.exp(lg - m_log) for lg in log_g]
+            s = math.fsum(exps)
+            pt = tuple(_canonical_zero(e / s) for e in exps) if s > 0.0 else center
         else:
-            points.append(tuple(_canonical_zero(d / s) for d in draws))
+            draws = [rng.gammavariate(conc, 1.0) for _ in range(k)]
+            s = math.fsum(draws)
+            if not math.isfinite(s) or s <= 0.0:
+                pt = center
+            else:
+                pt = tuple(_canonical_zero(d / s) for d in draws)
+
+        if (
+            len(pt) != k
+            or any(not math.isfinite(x) or x < 0.0 for x in pt)
+            or abs(math.fsum(pt) - 1.0) > 1e-9
+        ):
+            raise DonorError(
+                "sampled simplex weight violated finiteness or probability simplex constraints",
+                code="donor.merge_overflow",
+            )
+        points.append(pt)
 
     if not points:
         raise DonorError(
@@ -2025,8 +2330,9 @@ def evaluate_manifold_ensemble(
     )
     best_alpha = alpha_list[best_idx]
     best_score = s_scores[best_idx]
-    gain = _canonical_zero(
-        (best_score - best_vertex) if higher_is_better else (best_vertex - best_score)
+    gain = _req_finite_output(
+        (best_score - best_vertex) if higher_is_better else (best_vertex - best_score),
+        "manifold_gain_over_best_vertex",
     )
     grad_norm = manifold.gradient_norm_at(best_alpha)
 
@@ -2044,17 +2350,32 @@ def evaluate_manifold_ensemble(
                 p_alpha = best_alpha
             else:
                 step = [best_alpha[i] + radius * tan_dir[i] / d_norm for i in range(k)]
+                if any(not math.isfinite(x) for x in step):
+                    raise DonorError(
+                        "perturbation step overflowed float64", code="donor.merge_overflow"
+                    )
                 p_alpha = _project_simplex(step)
             p_sc = _req_finite_float(
                 eval_fn(manifold.evaluate(p_alpha, target_dtype=target_dtype)),
                 f"eval_fn(perturbation[{p_idx}])",
             )
             pert_scores.append(p_sc)
-            drop = (best_score - p_sc) if higher_is_better else (p_sc - best_score)
+            drop = _req_finite_output(
+                (best_score - p_sc) if higher_is_better else (p_sc - best_score),
+                f"perturbation[{p_idx}] drop",
+            )
             pert_drops.append(max(0.0, drop))
 
-    mean_drop = _canonical_zero(math.fsum(pert_drops) / len(pert_drops)) if pert_drops else 0.0
-    max_drop = _canonical_zero(max(pert_drops)) if pert_drops else 0.0
+    mean_drop = (
+        _req_finite_output(
+            _safe_fsum(pert_drops, "perturbation_mean_drop", code="donor.merge_overflow")
+            / len(pert_drops),
+            "perturbation_mean_drop",
+        )
+        if pert_drops
+        else 0.0
+    )
+    max_drop = _req_finite_output(max(pert_drops), "perturbation_max_drop") if pert_drops else 0.0
 
     return ManifoldEnsembleResult(
         n_evaluated=len(alpha_list),

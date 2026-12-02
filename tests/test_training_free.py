@@ -670,77 +670,115 @@ def test_run_result_ignored() -> None:
     assert isinstance(v, TrainingFreeVerdict)
 
 
-def test_fast_hash_large_tensor_avoids_full_digest_and_detects_changes(
+def test_fast_hash_lossless_blake2b_interior_mutation_reallocation_and_noncontig(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import hashlib as _hashlib
+
+    from arah import tensor_id
     from arah.recipe import full
 
     class LargeNet(arah.Module):
         def __init__(self) -> None:
             super().__init__()
-            # 250 * 400 * 4 = 400_000 bytes (> 64 KiB fast_hash threshold)
-            self.big = weight(full(1.0, (250, 400)), why="large weight", author="alice")
+            # 1000 x 1000 float32 = 4_000_000 bytes (4 MB)
+            self.big = weight(full(1.0, (1000, 1000)), why="large weight", author="alice")
             self.small = weight(zeros([4]), why="small bias", author="alice")
-            # Non-contiguous plain tensor attribute (> 64 KiB)
-            self.noncontig = torch.arange(20_000.0).reshape(200, 100).t()
+            # Non-contiguous plain tensor attribute (1000 x 1000 transposed)
+            self.noncontig = torch.arange(1_000_000.0).reshape(1000, 1000).t()
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return x @ self.big[:, :4] + self.small
 
     m = LargeNet()
 
-    # Default fast_hash=False uses exact BLIND_SPOTS and sets fast_hash=False.
+    # Default fast_hash=False uses exact BLIND_SPOTS and omits fast_hash from evidence.
     v_exact = certify_training_free(lambda: None, model=m)
     assert v_exact.fast_hash is False
     assert v_exact.blind_spots == BLIND_SPOTS
     assert v_exact.verdict == "no-training-observed"
 
-    # Track sizes passed to training_free.digest under fast_hash=True.
-    hashed_bytes: list[int] = []
+    # Under fast_hash=True: uses full-buffer hashlib.blake2b (never training_free.digest
+    # for snapshot digests) and adds ZERO blind spots.
+    digest_calls = 0
+    blake2b_calls = 0
     real_digest = training_free.digest
+    real_blake2b = _hashlib.blake2b
 
     def spy_digest(t: torch.Tensor) -> str:
-        hashed_bytes.append(t.numel() * t.element_size())
+        nonlocal digest_calls
+        digest_calls += 1
         return real_digest(t)
 
+    def spy_blake2b(*args: object, **kwargs: object) -> object:
+        nonlocal blake2b_calls
+        blake2b_calls += 1
+        return real_blake2b(*args, **kwargs)  # type: ignore[arg-type]
+
     monkeypatch.setattr(training_free, "digest", spy_digest)
+    monkeypatch.setattr(training_free.hashlib, "blake2b", spy_blake2b)
 
-    v_fast = certify_training_free(lambda: None, model=m, fast_hash=True)
-    assert v_fast.fast_hash is True
-    assert v_fast.verdict == "no-training-observed"
-    assert v_fast.weights_changed == ()
-    assert any("fast_hash=True" in s for s in v_fast.blind_spots)
-    # Full digest must NOT be called on the >64 KiB tensors under fast_hash=True.
-    assert all(nbytes <= training_free._FAST_HASH_EXACT_BYTES for nbytes in hashed_bytes)
+    plain_m = nn.Linear(1000, 1000)
+    v_fast_plain = certify_training_free(lambda: None, model=plain_m, fast_hash=True)
+    assert v_fast_plain.fast_hash is True
+    assert v_fast_plain.verdict == "no-training-observed"
+    assert v_fast_plain.weights_changed == ()
+    assert v_fast_plain.blind_spots == BLIND_SPOTS
+    assert digest_calls == 0
+    assert blake2b_calls >= 4  # weight + bias before and after
+    # fast_hash=True includes "fast_hash": True in evidence (distinct digest from default).
+    v_exact_plain = certify_training_free(lambda: None, model=plain_m, fast_hash=False)
+    assert v_fast_plain.evidence_digest != v_exact_plain.evidence_digest
 
-    # In-place mutation under no_grad is detected (version bump + samples).
-    def mutate_inplace() -> None:
-        with torch.no_grad():
-            m.big.add_(0.5)
+    # H1(a): Surgical interior .data mutation at index 1025 of a 1000x1000 tensor (no
+    # _version bump!) MUST be caught as modified-without-gradient under fast_hash=True.
+    def mutate_interior_data() -> None:
+        plain_m.weight.data.view(-1)[1025] += 1.0
 
-    v_mod = certify_training_free(mutate_inplace, model=m, fast_hash=True)
-    assert v_mod.verdict == "modified-without-gradient"
-    assert v_mod.weights_changed == ("big",)
+    v_interior = certify_training_free(mutate_interior_data, model=plain_m, fast_hash=True)
+    assert v_interior.verdict == "modified-without-gradient"
+    assert v_interior.weights_changed == ("weight",)
+    assert v_interior.blind_spots == BLIND_SPOTS
 
-    # .data mutation on sampled edge elements (no _version bump) is detected.
-    def mutate_data_tail() -> None:
-        m.big.data[-1, -1] += 3.0
+    # H1(b): Identical-content reallocation (new data_ptr, same bytes) MUST NOT false-positive.
+    def reallocate_identical() -> None:
+        plain_m.weight.data = plain_m.weight.data.clone()
 
-    v_data = certify_training_free(mutate_data_tail, model=m, fast_hash=True)
-    assert v_data.verdict == "modified-without-gradient"
-    assert v_data.weights_changed == ("big",)
+    v_realloc = certify_training_free(reallocate_identical, model=plain_m, fast_hash=True)
+    assert v_realloc.verdict == "no-training-observed"
+    assert v_realloc.weights_changed == ()
 
-    # Mutating the non-contiguous >64 KiB tensor is also detected cleanly.
-    def mutate_noncontig() -> None:
-        m.noncontig.add_(1.0)
+    # Non-contiguous 1000x1000 interior-row mutation via .data is caught losslessly, and
+    # _fast_digest is stride-invariant and chunk-size-invariant.
+    contig_ref = m.noncontig.contiguous()
+    assert training_free._fast_digest(m.noncontig) == training_free._fast_digest(contig_ref)
+    with monkeypatch.context() as mp:
+        mp.setattr(tensor_id, "CHUNK_BYTES", 8192)
+        assert training_free._fast_digest(m.noncontig) == training_free._fast_digest(contig_ref)
 
-    v_nc = certify_training_free(mutate_noncontig, model=m, fast_hash=True)
+    def mutate_noncontig_interior() -> None:
+        m.noncontig.data[337, 511] += 2.5
+
+    v_nc = certify_training_free(mutate_noncontig_interior, model=m, fast_hash=True)
     assert v_nc.verdict == "modified-without-gradient"
     assert v_nc.weights_changed == ("noncontig",)
 
+    # Recorded arah.Module tensor: interior .data mutation is caught AND _drift_report stays
+    # full=True (zero false drift on clean arah.Module; value drift caught on .data write).
+    v_clean_arah = certify_training_free(lambda: None, model=m, fast_hash=True)
+    assert v_clean_arah.verdict == "no-training-observed"
+    assert v_clean_arah.weights_changed == ()
+
+    def mutate_arah_interior_data() -> None:
+        m.big.data.view(-1)[1025] += 3.0
+
+    v_arah_mut = certify_training_free(mutate_arah_interior_data, model=m, fast_hash=True)
+    assert v_arah_mut.verdict == "modified-without-gradient"
+    assert v_arah_mut.weights_changed == ("big",)
+
     # Actual training step is caught as "trained".
     opt = torch.optim.SGD([m.big, m.small], lr=0.01)
-    x = torch.ones(2, 250)
+    x = torch.ones(2, 1000)
 
     def train_step() -> None:
         opt.zero_grad()

@@ -1124,7 +1124,13 @@ def _parse_prob_rows(
                     f"{name}[{ri}][{ci}] must be a finite real number, got {type(x).__name__}",
                     code="donor.invalid",
                 )
-            fx = float(x)
+            try:
+                fx = float(x)
+            except OverflowError as exc:
+                raise DonorError(
+                    f"{name}[{ri}][{ci}] overflows float64",
+                    code="donor.invalid",
+                ) from exc
             if not math.isfinite(fx) or fx < 0.0:
                 raise DonorError(
                     f"{name}[{ri}][{ci}] must be finite and >= 0, got {x!r}",
@@ -1139,6 +1145,29 @@ def _parse_prob_rows(
             )
         out.append(clean_r)
     return out
+
+
+def _check_capacity_factor(capacity_factor: object) -> float:
+    if isinstance(capacity_factor, (bool, np.bool_)) or not isinstance(
+        capacity_factor, (int, float, np.integer, np.floating)
+    ):
+        raise DonorError(
+            f"capacity_factor must be a finite positive float, got {capacity_factor!r}",
+            code="donor.invalid",
+        )
+    try:
+        cap_f = float(capacity_factor)
+    except OverflowError as exc:
+        raise DonorError(
+            f"capacity_factor overflows float64, got {capacity_factor!r}",
+            code="donor.invalid",
+        ) from exc
+    if not math.isfinite(cap_f) or cap_f <= 0.0:
+        raise DonorError(
+            f"capacity_factor must be finite and > 0, got {capacity_factor!r}",
+            code="donor.invalid",
+        )
+    return _canonical_zero(cap_f)
 
 
 def moe_routing_capacity_audit(
@@ -1173,19 +1202,7 @@ def moe_routing_capacity_audit(
     fracs = frac_rows[0]
     n_experts = len(fracs)
     k = _check_strict_int(top_k, "top_k", min_value=1, max_value=n_experts)
-    if isinstance(capacity_factor, (bool, np.bool_)) or not isinstance(
-        capacity_factor, (int, float, np.integer, np.floating)
-    ):
-        raise DonorError(
-            f"capacity_factor must be a finite positive float, got {capacity_factor!r}",
-            code="donor.invalid",
-        )
-    cap_f = float(capacity_factor)
-    if not math.isfinite(cap_f) or cap_f <= 0.0:
-        raise DonorError(
-            f"capacity_factor must be finite and > 0, got {capacity_factor!r}",
-            code="donor.invalid",
-        )
+    cap_f = _check_capacity_factor(capacity_factor)
 
     inv_e = 1.0 / n_experts
     load_var = _canonical_zero(math.fsum((f - inv_e) ** 2 for f in fracs))
@@ -1284,14 +1301,11 @@ class MoEStreamResult:
     capacity_report: MoERoutingCapacityReport | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "active_experts_touched": list(self.active_experts_touched),
             "block_index": self.block_index,
             "bytes_paged": self.bytes_paged,
             "bytes_skipped": self.bytes_skipped,
-            "capacity_report": (
-                None if self.capacity_report is None else self.capacity_report.to_json()
-            ),
             "coactivation_matrix": self.coactivation_matrix.tolist(),
             "epistemic_tag": self.epistemic_tag,
             "fraction_experts_touched": _canonical_zero(self.fraction_experts_touched),
@@ -1299,6 +1313,9 @@ class MoEStreamResult:
             "routing_entropy": _canonical_zero(self.routing_entropy),
             "total_experts": self.total_experts,
         }
+        if self.capacity_report is not None:
+            out["capacity_report"] = self.capacity_report.to_json()
+        return out
 
     @property
     def digest(self) -> str:
@@ -1312,12 +1329,14 @@ def stream_moe_block(
     *,
     budget: StreamBudget,
     router_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-    capacity_factor: float = 1.0,
+    capacity_factor: float | None = None,
 ) -> MoEStreamResult:
     """Execute one sparse MoE block while paging ONLY the router and triggered active experts.
 
     Inactive experts are NEVER passed to :meth:`~arah.donor.Donor.view`. Every view is
     evicted immediately after use with ``donor.resident_bytes() == 0`` enforced between steps.
+    When ``capacity_factor`` is provided, also attaches an exact
+    :class:`MoERoutingCapacityReport`.
     """
     d_handle = _check_donor_handle(donor, "stream_moe_block(donor=...)")
     if not isinstance(spec, MoEBlockSpec):
@@ -1335,6 +1354,7 @@ def stream_moe_block(
             f"router_fn must be callable or None, got {type(router_fn).__name__}",
             code="donor.invalid",
         )
+    checked_cap_f = None if capacity_factor is None else _check_capacity_factor(capacity_factor)
 
     x_in = _check_real_finite_tensor(probe_inputs, "probe_inputs", min_ndim=2).detach()
     leading_shape = tuple(int(d) for d in x_in.shape[:-1])
@@ -1633,13 +1653,15 @@ def stream_moe_block(
         -(c / total_assignments) * math.log(c / total_assignments) for c in counts if c > 0
     ]
     routing_entropy = _canonical_zero(max(0.0, math.fsum(entropy_terms)))
-    expert_fractions = [c / total_assignments for c in counts]
-    cap_report = moe_routing_capacity_audit(
-        expert_fractions,
-        capacity_factor=capacity_factor,
-        top_k=spec.top_k,
-        router_probs=full_router_probs,
-    )
+    cap_report: MoERoutingCapacityReport | None = None
+    if checked_cap_f is not None:
+        expert_fractions = [c / total_assignments for c in counts]
+        cap_report = moe_routing_capacity_audit(
+            expert_fractions,
+            capacity_factor=checked_cap_f,
+            top_k=spec.top_k,
+            router_probs=full_router_probs,
+        )
 
     return MoEStreamResult(
         output=out_tensor,

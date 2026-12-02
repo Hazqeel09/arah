@@ -2155,7 +2155,7 @@ class GPTQBlockResult:
     gptq_quadratic_loss: float
     rtn_quadratic_loss: float
     loss_reduction: float
-    loss_ratio: float
+    loss_ratio: float | None
     obq_certificate_residual: float
     block_size: int
 
@@ -2179,7 +2179,10 @@ def _broadcast_gptq_steps(
     if isinstance(step_sizes, bool):
         raise _err("step_sizes must not be bool", "compress.gptq")
     if isinstance(step_sizes, (int, float)):
-        sv = float(step_sizes)
+        try:
+            sv = float(step_sizes)
+        except OverflowError as exc:
+            raise _err("step_sizes overflows float64", "compress.overflow") from exc
         if not math.isfinite(sv) or sv < 0.0:
             raise _err(f"step_sizes must be finite and >= 0, got {step_sizes!r}", "compress.gptq")
         return torch.full((d_row, d_col), sv, dtype=torch.float64)
@@ -2200,7 +2203,10 @@ def _broadcast_gptq_steps(
                     f"step_sizes[{i}] must be a real number, got {type(item).__name__}",
                     "compress.gptq",
                 )
-            vals.append(float(item))
+            try:
+                vals.append(float(item))
+            except OverflowError as exc:
+                raise _err(f"step_sizes[{i}] overflows float64", "compress.overflow") from exc
         s = torch.tensor(vals, dtype=torch.float64)
 
     if not bool(torch.isfinite(s).all().item()) or bool((s < 0.0).any().item()):
@@ -2346,13 +2352,26 @@ def gptq_compensate_block(
             if i2 < d_col:
                 w_work[:, i2:] -= err_blk @ u_mat[i1:i2, i2:]
 
+        if not (
+            bool(torch.isfinite(q_out).all().item())
+            and bool(torch.isfinite(rtn_w).all().item())
+            and bool(torch.isfinite(err_all).all().item())
+        ):
+            raise _err("GPTQ column compensation overflowed float64", "compress.overflow")
+
         # Exact quadratic loss: 0.5 * tr(Delta H Delta^T) = 0.5 * ||U^{-T} Delta^T||_F^2
         # since H^{-1} = U^T U => H = U^{-1} U^{-T}.
         u_t = u_mat.T.contiguous()
         delta_gptq = q_out - w64
         delta_rtn = rtn_w - w64
-        z_gptq = torch.linalg.solve_triangular(u_t, delta_gptq.T, upper=False)
-        z_rtn = torch.linalg.solve_triangular(u_t, delta_rtn.T, upper=False)
+        try:
+            z_gptq = torch.linalg.solve_triangular(u_t, delta_gptq.T, upper=False)
+            z_rtn = torch.linalg.solve_triangular(u_t, delta_rtn.T, upper=False)
+        except RuntimeError as exc:
+            raise _err(
+                f"GPTQ triangular solve failed: {exc}",
+                "compress.gptq",
+            ) from exc
 
         gptq_loss = float(0.5 * torch.sum(z_gptq * z_gptq).item())
         rtn_loss = float(0.5 * torch.sum(z_rtn * z_rtn).item())
@@ -2364,16 +2383,19 @@ def gptq_compensate_block(
     gptq_loss = 0.0 if gptq_loss == 0.0 else gptq_loss
     rtn_loss = 0.0 if rtn_loss == 0.0 else rtn_loss
     reduction = rtn_loss - gptq_loss
+    cert_res = abs(gptq_loss - obq_sum_loss)
+    if not (math.isfinite(reduction) and math.isfinite(cert_res)):
+        raise _err("GPTQ loss summary overflowed float64", "compress.overflow")
     reduction = 0.0 if reduction == 0.0 else reduction
+    cert_res = 0.0 if cert_res == 0.0 else cert_res
+    ratio: float | None
     if rtn_loss > 0.0:
-        ratio = gptq_loss / rtn_loss
+        raw_ratio = gptq_loss / rtn_loss
+        ratio = None if not math.isfinite(raw_ratio) else (0.0 if raw_ratio == 0.0 else raw_ratio)
     elif gptq_loss == 0.0:
         ratio = 1.0
     else:
-        ratio = math.inf
-    ratio = 0.0 if ratio == 0.0 else ratio
-    cert_res = abs(gptq_loss - obq_sum_loss)
-    cert_res = 0.0 if cert_res == 0.0 else cert_res
+        ratio = None
 
     return GPTQBlockResult(
         quantized_weight=q_out,

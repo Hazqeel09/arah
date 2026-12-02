@@ -121,6 +121,7 @@ def _build_posix_flags() -> tuple[int, int]:
 _OPEN_FLAGS: int
 _DIR_FLAGS: int
 _OPEN_FLAGS, _DIR_FLAGS = _build_posix_flags()
+_DIR_NOFOLLOW_FLAGS: int = _DIR_FLAGS | os.O_NOFOLLOW
 
 # Guard warnings.catch_warnings() around torch.frombuffer on read-only mmaps.
 # Pre-compiled pattern avoids importing `re` inside warnings.filterwarnings on every view().
@@ -412,13 +413,14 @@ def _close_fds(fds: list[int]) -> None:
 
 
 class _SharedHandleState:
-    """Shared open-fd, lock, and resident-ledger state for a :class:`Donor` and layout views."""
+    """Shared open-fd, lock, pinned flag, and resident-ledger state for a :class:`Donor`."""
 
-    __slots__ = ("__weakref__", "closed", "fd_finalizer", "fds", "ledger", "lock")
+    __slots__ = ("__weakref__", "closed", "fd_finalizer", "fds", "ledger", "lock", "pinned")
 
-    def __init__(self, fds: list[int], budget_bytes: int) -> None:
+    def __init__(self, fds: list[int], budget_bytes: int, *, pinned: bool = False) -> None:
         self.fds = fds
         self.closed = False
+        self.pinned = pinned
         self.lock = threading.RLock()
         self.ledger = _ResidentLedger(budget_bytes)
         self.fd_finalizer = weakref.finalize(self, _close_fds, self.fds)
@@ -530,7 +532,7 @@ def _resolve_allowed_symlink_root(raw: object) -> Path | None:
         return None
     p = _to_abs_path(raw)
     try:
-        real = Path(os.path.realpath(p))
+        real = Path(os.path.realpath(p, strict=True))
     except OSError as exc:
         raise DonorError(
             f"cannot resolve allow_symlink_within directory {raw!r}: {exc}",
@@ -546,6 +548,97 @@ def _resolve_allowed_symlink_root(raw: object) -> Path | None:
     return real
 
 
+def _open_dir_anchored_under(allowed_root: Path, real_dir: Path, orig_dir: Path) -> int:
+    """Open ``real_dir`` by walking components from an ``O_DIRECTORY | O_NOFOLLOW`` anchor."""
+    rel = real_dir.relative_to(allowed_root)
+    try:
+        cur_fd = os.open(str(allowed_root), _DIR_NOFOLLOW_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise DonorError(
+                f"allow_symlink_within directory is a symbolic link: {allowed_root}",
+                code="donor.unsafe_path",
+                path=str(orig_dir),
+            ) from None
+        raise DonorError(
+            f"cannot open allow_symlink_within directory {allowed_root}: {exc}",
+            code="donor.io",
+            path=str(orig_dir),
+        ) from None
+    try:
+        for comp in rel.parts:
+            try:
+                next_fd = os.open(comp, _DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise DonorError(
+                    f"donor directory not found: {orig_dir}",
+                    code="donor.not_found",
+                    path=str(orig_dir),
+                ) from None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise DonorError(
+                        f"donor path component {comp!r} is a symbolic link or not a directory: "
+                        f"{orig_dir}",
+                        code="donor.unsafe_path",
+                        path=str(orig_dir),
+                    ) from None
+                raise DonorError(
+                    f"cannot open donor directory {orig_dir}: {exc}",
+                    code="donor.io",
+                    path=str(orig_dir),
+                ) from None
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
+def _open_file_anchored_under(allowed_root: Path, real_target: Path, orig_path: Path) -> int:
+    """Open ``real_target`` safely by walking components from ``allowed_root`` with O_NOFOLLOW."""
+    rel = real_target.relative_to(allowed_root)
+    parts = rel.parts
+    if not parts:
+        raise DonorError(
+            f"donor path is a directory, not a regular file: {orig_path}",
+            code="donor.invalid",
+            path=str(orig_path),
+        )
+    parent_dir = allowed_root.joinpath(*parts[:-1]) if len(parts) > 1 else allowed_root
+    dir_fd = _open_dir_anchored_under(allowed_root, parent_dir, orig_path.parent)
+    try:
+        try:
+            return os.open(parts[-1], _OPEN_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise DonorError(
+                f"donor file not found: {orig_path}",
+                code="donor.not_found",
+                path=str(orig_path),
+            ) from None
+        except IsADirectoryError:
+            raise DonorError(
+                f"donor path is a directory, not a regular file: {orig_path}",
+                code="donor.invalid",
+                path=str(orig_path),
+            ) from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DonorError(
+                    f"donor resolved file leaf is a symbolic link (refused): {orig_path}",
+                    code="donor.unsafe_path",
+                    path=str(orig_path),
+                ) from None
+            raise DonorError(
+                f"cannot open resolved donor file {real_target}: {exc}",
+                code="donor.io",
+                path=str(orig_path),
+            ) from None
+    finally:
+        os.close(dir_fd)
+
+
 def _open_regular(
     path: Path,
     *,
@@ -555,67 +648,68 @@ def _open_regular(
 ) -> tuple[int, os.stat_result, Path | None]:
     """Open a regular file with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and verify S_ISREG.
 
-    When ``allow_symlink_within`` is set and ``path`` is a symbolic link, resolves its
-    canonical real path and permits opening it only if the resolved target stays strictly
-    inside ``allow_symlink_within`` (e.g. Hub ``snapshots/<rev>/* -> ../../blobs/<sha>``).
+    When ``allow_symlink_within`` is set, unconditionally resolves ``path`` with
+    ``os.path.realpath(path, strict=True)``, verifies containment inside
+    ``allow_symlink_within``, and opens the target by walking components from an
+    ``O_DIRECTORY | O_NOFOLLOW`` anchor at ``allow_symlink_within`` before verifying ``fstat``.
     Returns ``(fd, stat_result, resolved_stat_path_or_None)``.
     """
-    target = rel_name if dir_fd is not None and rel_name is not None else str(path)
     stat_path: Path | None = None
-    try:
-        fd = os.open(target, _OPEN_FLAGS, dir_fd=dir_fd)
-    except FileNotFoundError:
-        raise DonorError(
-            f"donor file not found: {path}",
-            code="donor.not_found",
-            path=str(path),
-        ) from None
-    except IsADirectoryError:
-        raise DonorError(
-            f"donor path is a directory, not a regular file: {path}",
-            code="donor.invalid",
-            path=str(path),
-        ) from None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            if allow_symlink_within is None:
+    if allow_symlink_within is not None:
+        try:
+            real_target = Path(os.path.realpath(path, strict=True))
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise DonorError(
+                    f"donor path contains a symbolic link loop: {path}",
+                    code="donor.unsafe_path",
+                    path=str(path),
+                ) from None
+            if exc.errno == errno.ENOENT:
+                raise DonorError(
+                    f"donor path or symlink target cannot be resolved: {path}",
+                    code="donor.unsafe_path",
+                    path=str(path),
+                ) from None
+            raise DonorError(
+                f"cannot resolve donor path {path}: {exc}",
+                code="donor.io",
+                path=str(path),
+            ) from None
+        if not real_target.is_relative_to(allow_symlink_within):
+            raise DonorError(
+                f"donor path {path} resolves outside allow_symlink_within="
+                f"{allow_symlink_within}: {real_target}",
+                code="donor.unsafe_path",
+                path=str(path),
+                hint="resolved path must stay inside allow_symlink_within",
+            )
+        fd = _open_file_anchored_under(allow_symlink_within, real_target, path)
+        stat_path = real_target
+    else:
+        target = rel_name if dir_fd is not None and rel_name is not None else str(path)
+        try:
+            fd = os.open(target, _OPEN_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise DonorError(
+                f"donor file not found: {path}",
+                code="donor.not_found",
+                path=str(path),
+            ) from None
+        except IsADirectoryError:
+            raise DonorError(
+                f"donor path is a directory, not a regular file: {path}",
+                code="donor.invalid",
+                path=str(path),
+            ) from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
                 raise DonorError(
                     f"donor path is a symbolic link (refused): {path}",
                     code="donor.unsafe_path",
                     path=str(path),
                     hint="pass the real regular file path or set allow_symlink_within=<cache_root>",
                 ) from None
-            real_target = Path(os.path.realpath(path))
-            if not real_target.is_relative_to(allow_symlink_within):
-                raise DonorError(
-                    f"donor symlink {path} resolves outside allow_symlink_within="
-                    f"{allow_symlink_within}: {real_target}",
-                    code="donor.unsafe_path",
-                    path=str(path),
-                    hint="resolved symlink target must stay inside allow_symlink_within",
-                ) from None
-            try:
-                fd = os.open(str(real_target), _OPEN_FLAGS)
-            except FileNotFoundError:
-                raise DonorError(
-                    f"donor symlink target not found: {path} -> {real_target}",
-                    code="donor.not_found",
-                    path=str(path),
-                ) from None
-            except OSError as exc2:
-                if exc2.errno == errno.ELOOP:
-                    raise DonorError(
-                        f"donor symlink target changed concurrently: {path}",
-                        code="donor.unsafe_path",
-                        path=str(path),
-                    ) from None
-                raise DonorError(
-                    f"cannot open resolved donor file {real_target}: {exc2}",
-                    code="donor.io",
-                    path=str(path),
-                ) from None
-            stat_path = real_target
-        else:
             raise DonorError(
                 f"cannot open donor file {path}: {exc}",
                 code="donor.io",
@@ -666,7 +760,7 @@ def _verify_unchanged(
         )
     if stat_path is not None:
         try:
-            cur_real = Path(os.path.realpath(path))
+            cur_real = Path(os.path.realpath(path, strict=True))
         except OSError:
             raise DonorError(
                 f"donor symlink {path.name!r} can no longer be resolved",
@@ -1077,7 +1171,6 @@ class Donor:
         _logical_infos: dict[str, TensorInfo] | None = None,
     ) -> None:
         self._digest = digest
-        self._pinned = pinned
         self._format: DonorFormat = fmt
         self._loader = loader
         self._file_entries = files
@@ -1105,7 +1198,7 @@ class Donor:
         self._opaque = opaque
         self._total_params = sum(math.prod(t.shape) for t in tensors.values())
         self._total_nbytes = sum(t.nbytes for t in tensors.values())
-        state = _SharedHandleState(fds, budget_bytes) if _state is None else _state
+        state = _SharedHandleState(fds, budget_bytes, pinned=pinned) if _state is None else _state
         self._state = state
         self._ledger = state.ledger
         self._fds = state.fds
@@ -1128,7 +1221,7 @@ class Donor:
     @property
     def pinned(self) -> bool:
         """Whether the caller verified this donor against an explicit ``digest=``."""
-        return self._pinned
+        return self._state.pinned
 
     @property
     def format(self) -> DonorFormat:
@@ -1174,7 +1267,7 @@ class Donor:
         state = "closed" if self._closed else "open"
         return (
             f"Donor(format={self._format!r}, digest={self._digest[:12]!r}, "
-            f"pinned={self._pinned}, tensors={len(self._tensors)}, {state})"
+            f"pinned={self._state.pinned}, tensors={len(self._tensors)}, {state})"
         )
 
     def _check_open(self) -> None:
@@ -1210,7 +1303,7 @@ class Donor:
                 self._check_file(idx)
             if digest is not None:
                 _check_digest(self._digest, digest)
-            self._pinned = True
+            self._state.pinned = True
             return self._digest
 
     @property
@@ -1395,7 +1488,7 @@ class Donor:
 
         return Donor(
             digest=self._digest,
-            pinned=self._pinned,
+            pinned=self._state.pinned,
             fmt=self._format,
             loader=self._loader,
             files=self._file_entries,
@@ -1855,7 +1948,7 @@ class Donor:
             "format": self._format,
             "loader": self._loader,
             "digest": self._digest,
-            "pinned": self._pinned,
+            "pinned": self._state.pinned,
             "root": self._root,
             "files": [
                 {"name": f.path.name, "size": f.size, "sha256": f.sha256}
@@ -2025,9 +2118,10 @@ def open(
 
     * ``root`` scopes exposed tensors to a top-level or dotted subtree (e.g. ``"model.module"``).
     * ``strip_prefix`` strips a leading dotted prefix (e.g. ``"module."`` for DDP checkpoints).
-    * ``cycles`` controls non-tensor metadata cycles in torch zip pickles (``"opaque"`` records
-      them in :attr:`Donor.opaque` while strictly refusing tensor-metadata cycles; defaults to
-      ``walk_budget.cycles`` when ``walk_budget`` is provided, else ``"opaque"``).
+    * ``cycles`` controls non-tensor metadata cycles in torch zip pickles (``"error"`` refuses
+      all cycles; ``"opaque"`` records non-tensor metadata cycles in :attr:`Donor.opaque` while
+      still strictly refusing tensor-metadata cycles; defaults to ``walk_budget.cycles``,
+      which is ``"error"`` by default).
     * ``allow_symlink_within`` permits opening symlinks (such as Hugging Face Hub cache
       ``snapshots/<rev>/*.safetensors -> ../../blobs/<sha256>``) only when the resolved real
       path remains strictly inside the allowed directory.
@@ -2061,19 +2155,30 @@ def open(
             f"cycles must be 'opaque', 'error', or None, got {cycles!r}",
             code="donor.invalid",
         )
-    if root is not None and type(root) is not str:
-        raise DonorError(
-            f"root must be str or None, got {root!r}",
-            code="donor.invalid",
-        )
-    if strip_prefix is not None and (
-        type(strip_prefix) is not str or not strip_prefix or "\x00" in strip_prefix
-    ):
-        raise DonorError(
-            f"strip_prefix must be a non-empty string without NUL bytes or None, "
-            f"got {strip_prefix!r}",
-            code="donor.invalid",
-        )
+    if root is not None:
+        if type(root) is not str or "\x00" in root:
+            raise DonorError(
+                f"root must be str without NUL bytes or None, got {root!r}",
+                code="donor.invalid",
+            )
+        if "." in root and any(not seg for seg in root.split(".")):
+            raise DonorError(
+                f"root must not have leading, trailing, or empty dot segments, got {root!r}",
+                code="donor.invalid",
+            )
+    if strip_prefix is not None:
+        if type(strip_prefix) is not str or not strip_prefix or "\x00" in strip_prefix:
+            raise DonorError(
+                f"strip_prefix must be a non-empty string without NUL bytes or None, "
+                f"got {strip_prefix!r}",
+                code="donor.invalid",
+            )
+        trimmed_prefix = strip_prefix[:-1] if strip_prefix.endswith(".") else strip_prefix
+        if not trimmed_prefix or any(not seg for seg in trimmed_prefix.split(".")):
+            raise DonorError(
+                f"strip_prefix must contain at least one non-empty segment, got {strip_prefix!r}",
+                code="donor.invalid",
+            )
     if digest is not None and type(digest) is not str:
         raise DonorError(
             f"digest must be a 64-char hex sha256 string or None, got {type(digest).__name__}",
@@ -2181,14 +2286,41 @@ def open(
             opened_fds.pop()
             os.close(fd0)
 
-            try:
-                dir_fd = os.open(single_path.parent, _DIR_FLAGS)
-            except OSError as exc:
-                raise DonorError(
-                    f"cannot open shard directory {single_path.parent}: {exc}",
-                    code="donor.io",
-                    path=str(single_path.parent),
-                ) from None
+            if allowed_symlink_root is not None:
+                try:
+                    real_parent = Path(os.path.realpath(single_path.parent, strict=True))
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOENT):
+                        raise DonorError(
+                            f"shard directory cannot be safely resolved: {single_path.parent}",
+                            code="donor.unsafe_path",
+                            path=str(single_path.parent),
+                        ) from None
+                    raise DonorError(
+                        f"cannot resolve shard directory {single_path.parent}: {exc}",
+                        code="donor.io",
+                        path=str(single_path.parent),
+                    ) from None
+                if not real_parent.is_relative_to(allowed_symlink_root):
+                    raise DonorError(
+                        f"shard directory {single_path.parent} resolves outside "
+                        f"allow_symlink_within={allowed_symlink_root}: {real_parent}",
+                        code="donor.unsafe_path",
+                        path=str(single_path.parent),
+                        hint="shard directory must stay inside allow_symlink_within",
+                    )
+                dir_fd = _open_dir_anchored_under(
+                    allowed_symlink_root, real_parent, single_path.parent
+                )
+            else:
+                try:
+                    dir_fd = os.open(single_path.parent, _DIR_FLAGS)
+                except OSError as exc:
+                    raise DonorError(
+                        f"cannot open shard directory {single_path.parent}: {exc}",
+                        code="donor.io",
+                        path=str(single_path.parent),
+                    ) from None
             entries = []
             try:
                 seen_inodes = set()
@@ -2293,11 +2425,8 @@ def open(
             )
 
         # Torch zip or TorchScript archive.
-        if walk_budget is None:
-            eff_cycles: Literal["opaque", "error"] = "opaque" if cycles is None else cycles
-            zb = dataclasses.replace(DEFAULT_BUDGET, cycles=eff_cycles)
-        else:
-            zb = walk_budget if cycles is None else dataclasses.replace(walk_budget, cycles=cycles)
+        base_budget = DEFAULT_BUDGET if walk_budget is None else walk_budget
+        zb = base_budget if cycles is None else dataclasses.replace(base_budget, cycles=cycles)
         arch = read_torch_zip(fd0, file=0, budget=zb)
         _verify_unchanged(single_path, fd0, sig0, stat_path=sp0)
         if resolved == "torchscript" and arch.kind != "torchscript":

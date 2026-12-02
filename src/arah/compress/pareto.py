@@ -345,7 +345,10 @@ def _check_finite_float(
     else:
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise _err(f"{what} must be a finite float, got {v!r}", path=what)
-        val = float(v)
+        try:
+            val = float(v)
+        except OverflowError as exc:
+            raise _err(f"{what} overflows float64", code="compress.overflow", path=what) from exc
     if not math.isfinite(val):
         msg = f"{what} must be finite, got {v!r}"
         if strict_json:
@@ -3693,7 +3696,14 @@ def water_filling_bit_allocation(
                 f"got {type(val).__name__}",
                 path="layer_weights",
             )
-        w = float(val)
+        try:
+            w = float(val)
+        except OverflowError as exc:
+            raise _err(
+                f"layer_weights[{name!r}] overflows float64",
+                code="compress.overflow",
+                path="layer_weights",
+            ) from exc
         if not math.isfinite(w) or w <= 0.0:
             raise _err(
                 f"layer_weights[{name!r}] must be finite and > 0, got {val!r}",
@@ -3707,9 +3717,16 @@ def water_filling_bit_allocation(
                 f"{label} must be a finite real number, got {type(v).__name__}",
                 path=label,
             )
-    b_bar = float(avg_bits)
-    b_min = float(min_bits)
-    b_max = float(max_bits)
+    try:
+        b_bar = float(avg_bits)
+        b_min = float(min_bits)
+        b_max = float(max_bits)
+    except OverflowError as exc:
+        raise _err(
+            "avg_bits, min_bits, or max_bits overflowed float64",
+            code="compress.overflow",
+            path="avg_bits",
+        ) from exc
     if not (math.isfinite(b_bar) and math.isfinite(b_min) and math.isfinite(b_max)):
         raise _err("avg_bits, min_bits, and max_bits must be finite", path="avg_bits")
     if b_min < 0.0:
@@ -3728,7 +3745,11 @@ def water_filling_bit_allocation(
     d = len(weights)
     log2_w = [math.log2(w) for w in weights]
     mean_log2_w = _safe_fsum(log2_w, "mean log2 weight") / d
-    g_mean = _check_finite_result(2.0**mean_log2_w, "geometric_mean_weight")
+    try:
+        g_mean_raw = 2.0**mean_log2_w
+    except OverflowError as exc:
+        raise _err("geometric_mean_weight overflows float64", code="compress.overflow") from exc
+    g_mean = _check_finite_result(g_mean_raw, "geometric_mean_weight")
     a_mean = _check_finite_result(_safe_fsum(weights, "weight sum") / d, "arithmetic_mean_weight")
 
     a_offsets = [0.5 * lw for lw in log2_w]
@@ -3745,7 +3766,7 @@ def water_filling_bit_allocation(
         clipped = False
     else:
         clipped = True
-        target_sum = d * b_bar
+        target_sum = _check_finite_result(d * b_bar, "target bit sum")
         lows = [b_min - a for a in a_offsets]
         highs = [b_max - a for a in a_offsets]
         bps = sorted(set(lows) | set(highs))
@@ -3796,7 +3817,11 @@ def water_filling_bit_allocation(
                     mu_star = mid_mu
         alloc = [_norm_zero(min(b_max, max(b_min, mu_star + a))) for a in a_offsets]
 
-    pow4_bar = _check_finite_result(4.0 ** (-b_bar), "4^{-avg_bits}")
+    try:
+        pow4_bar_raw = 4.0 ** (-b_bar)
+    except OverflowError as exc:
+        raise _err("4^{-avg_bits} overflows float64", code="compress.overflow") from exc
+    pow4_bar = _check_finite_result(pow4_bar_raw, "4^{-avg_bits}")
     am_gm_floor = _norm_zero(_check_finite_result(d * g_mean * pow4_bar, "am_gm_distortion_floor"))
     unif_dist = _norm_zero(
         _check_finite_result(
@@ -3804,12 +3829,16 @@ def water_filling_bit_allocation(
             "uniform_distortion",
         )
     )
+    alloc_terms: list[float] = []
+    for w, b in zip(weights, alloc, strict=True):
+        try:
+            p4 = 4.0 ** (-b)
+        except OverflowError as exc:
+            raise _err("allocated_distortion overflows float64", code="compress.overflow") from exc
+        alloc_terms.append(_check_finite_result(w * p4, "allocated_distortion"))
     alloc_dist = _norm_zero(
         _check_finite_result(
-            _safe_fsum(
-                (w * (4.0 ** (-b)) for w, b in zip(weights, alloc, strict=True)),
-                "allocated_distortion",
-            ),
+            _safe_fsum(alloc_terms, "allocated_distortion"),
             "allocated_distortion",
         )
     )

@@ -756,8 +756,7 @@ class TeacherSignalAudit:
     ood_risk: float | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
-            "coverage_generalization_floor": self.coverage_generalization_floor,
+        out: dict[str, Any] = {
             "goodhart_bound": (
                 None
                 if self.goodhart_bound is None
@@ -772,8 +771,6 @@ class TeacherSignalAudit:
                 }
             ),
             "linear_null_r2": self.linear_null_r2,
-            "ood_risk": self.ood_risk,
-            "p_seen": self.p_seen,
             "passed": self.passed,
             "pathway": self.pathway,
             "recommendation": self.recommendation,
@@ -782,12 +779,25 @@ class TeacherSignalAudit:
             "rho_teacher_truth_lower": self.rho_teacher_truth_lower,
             "rho_teacher_truth_upper": self.rho_teacher_truth_upper,
             "sign_guaranteed": self.sign_guaranteed,
-            "teacher_kl_excess_floor": self.teacher_kl_excess_floor,
         }
+        if self.teacher_kl_excess_floor is not None:
+            out["teacher_kl_excess_floor"] = self.teacher_kl_excess_floor
+        if self.coverage_generalization_floor is not None:
+            out["coverage_generalization_floor"] = self.coverage_generalization_floor
+        if self.p_seen is not None:
+            out["p_seen"] = self.p_seen
+        if self.ood_risk is not None:
+            out["ood_risk"] = self.ood_risk
+        return out
 
 
 def _check_prob_dist_1d(values: object, name: str) -> list[float]:
     if isinstance(values, torch.Tensor):
+        if values.dtype == torch.bool or values.is_complex():
+            raise DonorError(
+                f"{name} must be a real numeric tensor (not bool/complex), got {values.dtype}",
+                code="donor.teacher_audit_invalid",
+            )
         if values.ndim != 1 or values.numel() == 0:
             raise DonorError(
                 f"{name} tensor must be non-empty 1-D, got shape {tuple(values.shape)}",
@@ -795,6 +805,11 @@ def _check_prob_dist_1d(values: object, name: str) -> list[float]:
             )
         raw: Sequence[Any] = values.detach().to("cpu", dtype=torch.float64).tolist()
     elif isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or np.iscomplexobj(values) or values.dtype.kind not in "fiu":
+            raise DonorError(
+                f"{name} ndarray must be real numeric (not bool/complex), got {values.dtype}",
+                code="donor.teacher_audit_invalid",
+            )
         if values.ndim != 1 or values.size == 0:
             raise DonorError(
                 f"{name} ndarray must be non-empty 1-D, got shape {values.shape}",
@@ -892,8 +907,26 @@ def audit_teacher_signal(
                     "support (D_KL(p || q_T) = +inf)",
                     code="donor.teacher_support",
                 )
-            kl_terms.append(pi * math.log(pi / qti))
-        teacher_kl_floor = _canonical_zero(max(0.0, math.fsum(kl_terms)))
+            term = pi * (math.log(pi) - math.log(qti))
+            if not math.isfinite(term):
+                raise DonorError(
+                    "teacher_kl_excess_floor overflowed float64",
+                    code="donor.transplant_overflow",
+                )
+            kl_terms.append(term)
+        try:
+            kl_sum = math.fsum(kl_terms)
+        except OverflowError as exc:
+            raise DonorError(
+                "teacher_kl_excess_floor overflowed float64",
+                code="donor.transplant_overflow",
+            ) from exc
+        if not math.isfinite(kl_sum):
+            raise DonorError(
+                "teacher_kl_excess_floor overflowed float64",
+                code="donor.transplant_overflow",
+            )
+        teacher_kl_floor = _canonical_zero(max(0.0, kl_sum))
 
     cov_floor: float | None = None
     checked_p_seen: float | None = None

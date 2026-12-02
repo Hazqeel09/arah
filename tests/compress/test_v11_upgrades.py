@@ -4,6 +4,7 @@ composite artifact upgrades."""
 from __future__ import annotations
 
 import inspect
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -322,10 +323,19 @@ class TestHessianGPTQAndWaterFilling:
         assert res.ceiling_at_delta_bits(2) == pytest.approx(expected / 16.0)
         assert res.n_coords == 3
         assert canonical_loads(canonical_dumps(res.to_json())) == res.to_json()
+        json.dumps(res.to_json(), allow_nan=False)
 
         # Tensor input matches sequence input identically.
         res_t = diagonal_hessian_quant_ceiling(torch.tensor(h), torch.tensor(s))
         assert res_t == res
+
+        # M4: OverflowError from 0.25 ** -600.0 or 10**400 wrapped cleanly as CompressionError!
+        with pytest.raises(CompressionError) as ei_db:
+            res.ceiling_at_delta_bits(-600.0)
+        assert ei_db.value.code == "compress.overflow"
+        with pytest.raises(CompressionError) as ei_big:
+            res.ceiling_at_delta_bits(10**400)
+        assert ei_big.value.code == "compress.overflow"
 
         with pytest.raises(CompressionError):
             diagonal_hessian_quant_ceiling([-1.0], [0.1])
@@ -339,10 +349,19 @@ class TestHessianGPTQAndWaterFilling:
         assert wall.mse_inflation_factor == pytest.approx(400.0)
         assert wall.wasted_bits == pytest.approx(math.log2(20.0))
         assert canonical_loads(canonical_dumps(wall.to_json())) == wall.to_json()
+        json.dumps(wall.to_json(), allow_nan=False)
 
         assert codebook_pigeonhole_floor(0.6, n_points=10, n_codewords=4) == pytest.approx(0.3)
         assert codebook_pigeonhole_floor(0.6, n_points=10, n_codewords=10) == 0.0
         assert codebook_pigeonhole_floor(0.6, n_points=10, n_codewords=16) == 0.0
+
+        # M4: Huge Python ints (10**400) raise CompressionError, never raw OverflowError.
+        with pytest.raises(CompressionError) as ei_om:
+            outlier_mse_inflation_wall(10**400, 1.0)
+        assert ei_om.value.code == "compress.overflow"
+        with pytest.raises(CompressionError) as ei_cp:
+            codebook_pigeonhole_floor(10**400, 4, 2)
+        assert ei_cp.value.code == "compress.overflow"
 
         with pytest.raises(CompressionError):
             outlier_mse_inflation_wall(1.0, 0.0)
@@ -372,6 +391,32 @@ class TestHessianGPTQAndWaterFilling:
         assert res_u.obq_certificate_residual < 1e-14
         assert torch.allclose(res_u.quantized_weight, res_l.quantized_weight, atol=1e-14)
         assert canonical_loads(canonical_dumps(res_u.to_json())) == res_u.to_json()
+        json.dumps(res_u.to_json(), allow_nan=False)
+
+        # H5: When rtn_loss == 0.0 and gptq_loss > 0.0 (or ratio overflows float64),
+        # loss_ratio is None (never math.inf) so allow_nan=False JSON always succeeds!
+        u_skew = torch.tensor(
+            [
+                [4e169, -6e169, -9.3e169],
+                [0.0, 2e169, 3e169],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=torch.float64,
+        )
+        w_skew = torch.tensor([[0.4, 0.02, 0.0]], dtype=torch.float64)
+        res_skew = gptq_compensate_block(w_skew, u_skew, 1.0, block_size=3)
+        assert res_skew.rtn_quadratic_loss == 0.0
+        assert res_skew.gptq_quadratic_loss > 0.0
+        assert res_skew.loss_ratio is None
+        json.dumps(res_skew.to_json(), allow_nan=False)
+
+        # M4: Huge Python ints (10**400) for step_sizes raise CompressionError, never OverflowError.
+        with pytest.raises(CompressionError) as ei_st1:
+            gptq_compensate_block(w, u_chol, 10**400)
+        assert ei_st1.value.code == "compress.overflow"
+        with pytest.raises(CompressionError) as ei_st2:
+            gptq_compensate_block(w, u_chol, [10**400, 1.0])
+        assert ei_st2.value.code == "compress.overflow"
 
         # Strongly correlated 32-col SPD Hessian: GPTQ beats RTN and is block-size invariant!
         torch.manual_seed(42)
@@ -409,6 +454,15 @@ class TestHessianGPTQAndWaterFilling:
         )
         assert res.allocated_distortion < res.uniform_distortion
         assert canonical_loads(canonical_dumps(res.to_json())) == res.to_json()
+        json.dumps(res.to_json(), allow_nan=False)
+
+        # M4: Huge Python ints (10**400) raise CompressionError, never OverflowError.
+        with pytest.raises(CompressionError) as ei_wf1:
+            water_filling_bit_allocation([10**400, 1.0], avg_bits=4.0)
+        assert ei_wf1.value.code == "compress.overflow"
+        with pytest.raises(CompressionError) as ei_wf2:
+            water_filling_bit_allocation([1.0, 2.0], avg_bits=10**400, max_bits=10**400)
+        assert ei_wf2.value.code == "compress.overflow"
 
         # Box-constrained case (extreme weight span forces clamping at min_bits and max_bits).
         extreme = [1e6, 100.0, 1.0, 1e-6]
@@ -496,6 +550,17 @@ class TestPlanCertArtifactErgonomicsAndComposite:
                 write_compiled(plan, cert, unrelated, packed=packed, overwrite=True)
             assert (unrelated / "notes.txt").exists()
 
+            # M1: overwrite=True refuses decoy directories whose manifest.json lacks
+            # format="arah-compiled-v1" (never deleting unrelated user files!).
+            decoy_art = tmp_path / "decoy_art"
+            decoy_art.mkdir()
+            (decoy_art / "manifest.json").write_text('{"format": "not-arah"}', encoding="utf-8")
+            (decoy_art / "weights.safetensors").write_text("user data", encoding="utf-8")
+            with pytest.raises(CompressionError) as ei_decoy:
+                write_compiled(plan, cert, decoy_art, packed=packed, overwrite=True)
+            assert ei_decoy.value.code == "compress.exists"
+            assert (decoy_art / "weights.safetensors").read_text(encoding="utf-8") == "user data"
+
             link = tmp_path / "art_link"
             link.symlink_to(art_dir)
             with pytest.raises(CompressionError):
@@ -516,6 +581,27 @@ class TestPlanCertArtifactErgonomicsAndComposite:
         assert torch.equal(loaded_plain["fc1.weight"], loaded_plain["fc2.weight"])
         assert torch.equal(loaded_plain["fc1.bias"], sd["fc1.bias"])
         assert torch.equal(loaded_plain["head.scale"], torch.ones(8))
+
+        # M1: export_plain_safetensors(..., overwrite=True) re-checks target right before
+        # os.replace, refusing if target was concurrently swapped for a symlink!
+        victim = tmp_path / "victim.txt"
+        victim.write_text("precious", encoding="utf-8")
+        race_target = tmp_path / "race.safetensors"
+        race_target.write_bytes(b"old")
+        orig_write_st = artifact_mod._io.write_safetensors
+
+        def _swap_during_write(*args: Any, **kwargs: Any) -> str:
+            res_sha = orig_write_st(*args, **kwargs)
+            race_target.unlink()
+            race_target.symlink_to(victim)
+            return res_sha
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(artifact_mod._io, "write_safetensors", _swap_during_write)
+            with pytest.raises(CompressionError) as ei_race:
+                export_plain_safetensors(reloaded, race_target, overwrite=True)
+            assert ei_race.value.code == "compress.unsafe_path"
+        assert victim.read_text(encoding="utf-8") == "precious"
 
         # Quantized artifacts are strictly refused by export_plain_safetensors.
         with open_donor(donor_path, budget_bytes=16 * 1024 * 1024) as d:
@@ -575,6 +661,68 @@ class TestPlanCertArtifactErgonomicsAndComposite:
                 write_composite({"only_one": art_a}, tmp_path / "comp_bad1")
             with pytest.raises(CompressionError):
                 write_composite({"c1": art_a, "c2": art_a}, tmp_path / "comp_dup")
+
+            # M1: write_composite(overwrite=True) succeeds on genuine composite artifact,
+            # and strictly refuses decoy composites (wrong format, extra files in components/,
+            # or symlink inside components/) without deleting anything!
+            comp_ov = write_composite(
+                {"encoder": art_a, "decoder": (plan_b, cert_b)},
+                comp_dir,
+                overwrite=True,
+            )
+            assert comp_ov.composite_digest == comp.composite_digest
+
+            decoy_comp = tmp_path / "decoy_comp"
+            (decoy_comp / "components" / "c1").mkdir(parents=True)
+            (decoy_comp / "components" / "c2").mkdir(parents=True)
+            (decoy_comp / "composite_manifest.json").write_text(
+                '{"format":"arah-composite-v1"}', encoding="utf-8"
+            )
+            for cname in ("c1", "c2"):
+                (decoy_comp / "components" / cname / "manifest.json").write_text(
+                    '{"format":"arah-compiled-v1"}', encoding="utf-8"
+                )
+                (decoy_comp / "components" / cname / "weights.safetensors").write_text(
+                    "ok", encoding="utf-8"
+                )
+            # Sneak an extra user file inside components/c1 -> MUST REFUSE!
+            extra_user = decoy_comp / "components" / "c1" / "precious.txt"
+            extra_user.write_text("keep me", encoding="utf-8")
+            with pytest.raises(CompressionError) as ei_dc:
+                write_composite(
+                    {"encoder": art_a, "decoder": (plan_b, cert_b)},
+                    decoy_comp,
+                    overwrite=True,
+                )
+            assert ei_dc.value.code == "compress.exists"
+            assert extra_user.read_text(encoding="utf-8") == "keep me"
+
+            # Remove extra file, replace c2's manifest with wrong format -> MUST REFUSE!
+            extra_user.unlink()
+            (decoy_comp / "components" / "c2" / "manifest.json").write_text(
+                '{"format":"other"}', encoding="utf-8"
+            )
+            with pytest.raises(CompressionError) as ei_dc2:
+                write_composite(
+                    {"encoder": art_a, "decoder": (plan_b, cert_b)},
+                    decoy_comp,
+                    overwrite=True,
+                )
+            assert ei_dc2.value.code == "compress.exists"
+
+            # Replace c2 dir with a symlink -> MUST REFUSE with compress.unsafe_path!
+            (decoy_comp / "components" / "c2" / "manifest.json").unlink()
+            (decoy_comp / "components" / "c2" / "weights.safetensors").unlink()
+            (decoy_comp / "components" / "c2").rmdir()
+            assert art_a.path is not None
+            (decoy_comp / "components" / "c2").symlink_to(art_a.path)
+            with pytest.raises(CompressionError) as ei_dc3:
+                write_composite(
+                    {"encoder": art_a, "decoder": (plan_b, cert_b)},
+                    decoy_comp,
+                    overwrite=True,
+                )
+            assert ei_dc3.value.code == "compress.unsafe_path"
 
         # Read back and verify full integrity.
         reloaded = read_composite(comp_dir, verify="full")

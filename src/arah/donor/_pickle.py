@@ -1285,8 +1285,14 @@ def _iter_tree(root: object, meter: _Meter) -> Iterator[tuple[PathNode | None, o
         child_in_tensor = in_tensor or isinstance(child, TensorRef)
         cpath = PathNode(path, seg)
         if id(child) in on_path:
-            if child_in_tensor or cycles_mode == "error":
+            if child_in_tensor:
                 raise _unsafe(f"the pickle's objects form a cycle at {show(render_path(cpath))}")
+            if cycles_mode == "error":
+                raise UnsafeFormatError(
+                    f"the pickle's objects form a cycle at {show(render_path(cpath))}",
+                    code="donor.unsafe_format",
+                    hint="pass cycles='opaque' to quarantine non-tensor metadata cycles",
+                )
             # Non-tensor metadata cycle (e.g. OmegaConf / Lightning hparams _parent back-edge):
             # quarantine as an inert OpaqueObject without descending into the cycle.
             target_name = (

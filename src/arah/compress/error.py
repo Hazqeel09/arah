@@ -957,11 +957,18 @@ class DiagonalHessianQuantBound:
                 f"delta_bits must be a finite real number, got {type(delta_bits).__name__}",
                 "compress.hessian",
             )
-        db = float(delta_bits)
+        try:
+            db = float(delta_bits)
+        except OverflowError as exc:
+            raise _err("delta_bits overflowed float64", "compress.overflow") from exc
         if not math.isfinite(db):
             raise _err(f"delta_bits must be finite, got {delta_bits!r}", "compress.hessian")
-        val = self.worst_case_loss_ceiling * (0.25**db)
-        if not math.isfinite(val):
+        try:
+            scale = 0.25**db
+        except OverflowError as exc:
+            raise _err("ceiling_at_delta_bits overflowed float64", "compress.overflow") from exc
+        val = self.worst_case_loss_ceiling * scale
+        if not math.isfinite(scale) or not math.isfinite(val):
             raise _err("ceiling_at_delta_bits overflowed float64", "compress.overflow")
         return _canon_zero(val)
 
@@ -1047,8 +1054,13 @@ def outlier_mse_inflation_wall(
             f"bulk_std must be a finite real number > 0, got {type(bulk_std).__name__}",
             "compress.hessian",
         )
-    m_val = float(outlier_max)
-    s_val = float(bulk_std)
+    try:
+        m_val = float(outlier_max)
+        s_val = float(bulk_std)
+    except OverflowError as exc:
+        raise _err(
+            "outlier_mse_inflation_wall input overflowed float64", "compress.overflow"
+        ) from exc
     if not math.isfinite(m_val) or m_val < 0.0:
         raise _err(f"outlier_max must be finite and >= 0, got {outlier_max!r}", "compress.hessian")
     if not math.isfinite(s_val) or s_val <= 0.0:
@@ -1080,7 +1092,10 @@ def codebook_pigeonhole_floor(
             f"got {type(min_pairwise_sep).__name__}",
             "compress.hessian",
         )
-    sep = float(min_pairwise_sep)
+    try:
+        sep = float(min_pairwise_sep)
+    except OverflowError as exc:
+        raise _err("min_pairwise_sep overflowed float64", "compress.overflow") from exc
     if not math.isfinite(sep) or sep < 0.0:
         raise _err(
             f"min_pairwise_sep must be finite and >= 0, got {min_pairwise_sep!r}",

@@ -1923,6 +1923,74 @@ def _parse_allow_extra_files(allow_extra_files: object) -> frozenset[str]:
     return frozenset(out)
 
 
+def _verify_manifest_format_in_dir(
+    dir_fd: int,
+    manifest_name: str,
+    expected_format: str,
+    dest_path: Path,
+) -> None:
+    """Verify ``manifest_name`` inside ``dir_fd`` is a regular JSON file with expected format."""
+    try:
+        mfd = os.open(manifest_name, _READ_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _comp_err(
+                f"existing destination {dest_path / manifest_name} is a symlink; "
+                "refusing to overwrite",
+                code="compress.unsafe_path",
+                path=str(dest_path),
+            ) from None
+        raise _comp_err(
+            f"cannot inspect {dest_path / manifest_name}: {exc}; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    try:
+        st = os.fstat(mfd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(mfd)
+            raise _comp_err(
+                f"existing destination {dest_path / manifest_name} is not a regular file; "
+                "refusing to overwrite",
+                code="compress.exists",
+                path=str(dest_path),
+            )
+    except ArahError:
+        raise
+    except OSError as exc:
+        os.close(mfd)
+        raise _comp_err(
+            f"cannot stat {dest_path / manifest_name}: {exc}; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    try:
+        raw = _read_fd_exact(mfd, MANIFEST_MAX_BYTES, manifest_name)
+    except CheckpointError as exc:
+        raise _comp_err(
+            f"existing destination {dest_path / manifest_name} is unreadable ({exc}); "
+            "refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    try:
+        parsed = canonical_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, CanonicalFormError, CanonicalTypeError, RecursionError, ValueError):
+        raise _comp_err(
+            f"existing destination {dest_path / manifest_name} is not a valid arah manifest; "
+            "refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        ) from None
+    if not isinstance(parsed, dict) or parsed.get("format") != expected_format:
+        raise _comp_err(
+            f"destination {dest_path} {manifest_name} does not declare "
+            f"format={expected_format!r}; refusing to overwrite",
+            code="compress.exists",
+            path=str(dest_path),
+        )
+
+
 def _check_existing_artifact_dir(
     parent_fd: int,
     target_name: str,
@@ -1930,12 +1998,15 @@ def _check_existing_artifact_dir(
     *,
     overwrite: bool,
     expected_entries: frozenset[str],
+    expected_manifest_file: str,
+    expected_format: str,
     allow_subdir: str | None = None,
 ) -> bool:
     """Validate an existing destination path before publish.
 
     Returns ``True`` iff an existing valid artifact directory exists and ``overwrite=True``.
-    Always refuses symlinks and non-matching directories.
+    Always refuses symlinks, non-matching directories, manifests with wrong ``format``, and
+    composite ``components/`` subtrees containing non-artifact entries or symlinks.
     """
     try:
         st = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
@@ -1966,6 +2037,12 @@ def _check_existing_artifact_dir(
     try:
         existing_fd = os.open(target_name, _DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _comp_err(
+                f"destination {dest_path} is a symbolic link (refused)",
+                code="compress.unsafe_path",
+                path=str(dest_path),
+            ) from None
         raise _comp_err(
             f"cannot open existing directory {dest_path}: {exc}", path=str(dest_path)
         ) from None
@@ -1980,39 +2057,143 @@ def _check_existing_artifact_dir(
                 )
                 for e in it
             ]
-    finally:
-        os.close(existing_fd)
-    found_names = {e[0] for e in found}
-    if found_names != expected_entries:
-        raise _comp_err(
-            f"destination {dest_path} is not a recognized arah artifact directory "
-            f"(expected {sorted(expected_entries)}, found {sorted(found_names)}); "
-            "refusing to overwrite",
-            code="compress.exists",
-            path=str(dest_path),
-        )
-    for ename, is_link, is_reg, is_dir in found:
-        if is_link:
+        found_names = {e[0] for e in found}
+        if found_names != expected_entries:
             raise _comp_err(
-                f"existing destination {dest_path / ename} is a symlink; refusing to overwrite",
-                code="compress.unsafe_path",
-                path=str(dest_path),
-            )
-        if allow_subdir is not None and ename == allow_subdir:
-            if not is_dir:
-                raise _comp_err(
-                    f"existing destination {dest_path / ename} is not a directory; "
-                    "refusing to overwrite",
-                    code="compress.exists",
-                    path=str(dest_path),
-                )
-        elif not is_reg:
-            raise _comp_err(
-                f"existing destination {dest_path / ename} is not a regular file; "
+                f"destination {dest_path} is not a recognized arah artifact directory "
+                f"(expected {sorted(expected_entries)}, found {sorted(found_names)}); "
                 "refusing to overwrite",
                 code="compress.exists",
                 path=str(dest_path),
             )
+        for ename, is_link, is_reg, is_dir in found:
+            if is_link:
+                raise _comp_err(
+                    f"existing destination {dest_path / ename} is a symlink; refusing to overwrite",
+                    code="compress.unsafe_path",
+                    path=str(dest_path),
+                )
+            if allow_subdir is not None and ename == allow_subdir:
+                if not is_dir:
+                    raise _comp_err(
+                        f"existing destination {dest_path / ename} is not a directory; "
+                        "refusing to overwrite",
+                        code="compress.exists",
+                        path=str(dest_path),
+                    )
+            elif not is_reg:
+                raise _comp_err(
+                    f"existing destination {dest_path / ename} is not a regular file; "
+                    "refusing to overwrite",
+                    code="compress.exists",
+                    path=str(dest_path),
+                )
+
+        _verify_manifest_format_in_dir(
+            existing_fd, expected_manifest_file, expected_format, dest_path
+        )
+
+        if allow_subdir == COMPOSITE_COMPONENTS_DIR:
+            try:
+                comps_fd = os.open(
+                    COMPOSITE_COMPONENTS_DIR, _DIR_NOFOLLOW_FLAGS, dir_fd=existing_fd
+                )
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise _comp_err(
+                        f"existing destination {dest_path / COMPOSITE_COMPONENTS_DIR} is a "
+                        "symlink; refusing to overwrite",
+                        code="compress.unsafe_path",
+                        path=str(dest_path),
+                    ) from None
+                raise _comp_err(
+                    f"cannot inspect {dest_path / COMPOSITE_COMPONENTS_DIR}: {exc}; "
+                    "refusing to overwrite",
+                    code="compress.exists",
+                    path=str(dest_path),
+                ) from None
+            try:
+                with os.scandir(comps_fd) as it:
+                    comp_entries = [
+                        (e.name, e.is_symlink(), e.is_dir(follow_symlinks=False)) for e in it
+                    ]
+                if len(comp_entries) < 2:
+                    raise _comp_err(
+                        f"existing composite {dest_path / COMPOSITE_COMPONENTS_DIR} has fewer "
+                        "than 2 component directories; refusing to overwrite",
+                        code="compress.exists",
+                        path=str(dest_path),
+                    )
+                sub_expected = frozenset({MANIFEST_FILE, WEIGHTS_FILE})
+                for cname, c_link, c_dir in comp_entries:
+                    c_path = dest_path / COMPOSITE_COMPONENTS_DIR / cname
+                    if c_link:
+                        raise _comp_err(
+                            f"existing composite component {c_path} is a symlink; "
+                            "refusing to overwrite",
+                            code="compress.unsafe_path",
+                            path=str(dest_path),
+                        )
+                    if not c_dir:
+                        raise _comp_err(
+                            f"existing composite entry {c_path} is not a directory; "
+                            "refusing to overwrite",
+                            code="compress.exists",
+                            path=str(dest_path),
+                        )
+                    try:
+                        sub_fd = os.open(cname, _DIR_NOFOLLOW_FLAGS, dir_fd=comps_fd)
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise _comp_err(
+                                f"existing composite component {c_path} is a symlink; "
+                                "refusing to overwrite",
+                                code="compress.unsafe_path",
+                                path=str(dest_path),
+                            ) from None
+                        raise _comp_err(
+                            f"cannot inspect composite component {c_path}: {exc}; "
+                            "refusing to overwrite",
+                            code="compress.exists",
+                            path=str(dest_path),
+                        ) from None
+                    try:
+                        with os.scandir(sub_fd) as sub_it:
+                            sub_found = [
+                                (se.name, se.is_symlink(), se.is_file(follow_symlinks=False))
+                                for se in sub_it
+                            ]
+                        sub_names = {se[0] for se in sub_found}
+                        if sub_names != sub_expected:
+                            raise _comp_err(
+                                f"existing composite component {c_path} is not a recognized "
+                                f"compiled artifact directory (found {sorted(sub_names)}); "
+                                "refusing to overwrite",
+                                code="compress.exists",
+                                path=str(dest_path),
+                            )
+                        for sname, s_link, s_reg in sub_found:
+                            if s_link:
+                                raise _comp_err(
+                                    f"existing composite file {c_path / sname} is a symlink; "
+                                    "refusing to overwrite",
+                                    code="compress.unsafe_path",
+                                    path=str(dest_path),
+                                )
+                            if not s_reg:
+                                raise _comp_err(
+                                    f"existing composite file {c_path / sname} is not a regular "
+                                    "file; refusing to overwrite",
+                                    code="compress.exists",
+                                    path=str(dest_path),
+                                )
+                        _verify_manifest_format_in_dir(sub_fd, MANIFEST_FILE, FORMAT, c_path)
+                    finally:
+                        os.close(sub_fd)
+            finally:
+                os.close(comps_fd)
+    finally:
+        os.close(existing_fd)
     return True
 
 
@@ -2025,6 +2206,8 @@ def _publish_staged_dir(
     *,
     overwrite: bool,
     expected_entries: frozenset[str],
+    expected_manifest_file: str,
+    expected_format: str,
     allow_subdir: str | None = None,
 ) -> None:
     """Atomically publish staged ``tmp_name`` onto ``target_name`` inside ``parent_fd``."""
@@ -2057,6 +2240,8 @@ def _publish_staged_dir(
         dest_path,
         overwrite=True,
         expected_entries=expected_entries,
+        expected_manifest_file=expected_manifest_file,
+        expected_format=expected_format,
         allow_subdir=allow_subdir,
     )
     if not exists:
@@ -2071,6 +2256,8 @@ def _publish_staged_dir(
                     dest_path,
                     overwrite=True,
                     expected_entries=expected_entries,
+                    expected_manifest_file=expected_manifest_file,
+                    expected_format=expected_format,
                     allow_subdir=allow_subdir,
                 )
             else:
@@ -2373,6 +2560,8 @@ def write_compiled(
             dest_path,
             overwrite=overwrite,
             expected_entries=frozenset({MANIFEST_FILE, WEIGHTS_FILE}),
+            expected_manifest_file=MANIFEST_FILE,
+            expected_format=FORMAT,
         )
         os.mkdir(tmp_name, 0o755, dir_fd=parent_fd)
         tmp_created = True
@@ -2426,6 +2615,8 @@ def write_compiled(
             dest_path,
             overwrite=overwrite,
             expected_entries=frozenset({MANIFEST_FILE, WEIGHTS_FILE}),
+            expected_manifest_file=MANIFEST_FILE,
+            expected_format=FORMAT,
         )
         tmp_created = False
     except BaseException as exc:
@@ -3192,6 +3383,23 @@ def export_plain_safetensors(
             os.unlink(tmp_name, dir_fd=parent_fd)
             tmp_created = False
         else:
+            try:
+                st_now = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                st_now = None
+            if st_now is not None:
+                if stat.S_ISLNK(st_now.st_mode):
+                    raise _comp_err(
+                        f"destination {dest_file} became a symbolic link (refused)",
+                        code="compress.unsafe_path",
+                        path=str(dest_file),
+                    )
+                if not stat.S_ISREG(st_now.st_mode):
+                    raise _comp_err(
+                        f"destination {dest_file} exists and is not a regular file",
+                        code="compress.exists",
+                        path=str(dest_file),
+                    )
             os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             tmp_created = False
         os.fsync(parent_fd)
@@ -3640,6 +3848,8 @@ def write_composite(
             dest_path,
             overwrite=overwrite,
             expected_entries=frozenset({COMPOSITE_MANIFEST_FILE, COMPOSITE_COMPONENTS_DIR}),
+            expected_manifest_file=COMPOSITE_MANIFEST_FILE,
+            expected_format=COMPOSITE_FORMAT,
             allow_subdir=COMPOSITE_COMPONENTS_DIR,
         )
         os.mkdir(tmp_name, 0o755, dir_fd=parent_fd)
@@ -3741,6 +3951,8 @@ def write_composite(
             dest_path,
             overwrite=overwrite,
             expected_entries=frozenset({COMPOSITE_MANIFEST_FILE, COMPOSITE_COMPONENTS_DIR}),
+            expected_manifest_file=COMPOSITE_MANIFEST_FILE,
+            expected_format=COMPOSITE_FORMAT,
             allow_subdir=COMPOSITE_COMPONENTS_DIR,
         )
         tmp_created = False

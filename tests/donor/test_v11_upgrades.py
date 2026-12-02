@@ -6,7 +6,9 @@ Bezier-simplex manifold, teacher distillation floors, and MoE routing capacity b
 from __future__ import annotations
 
 import io
+import json
 import math
+import time
 import zipfile
 from pathlib import Path
 from types import MappingProxyType
@@ -22,7 +24,7 @@ from arah.compress.certificate import certify
 from arah.compress.formats import Keep
 from arah.compress.plan import CompressionPlan
 from arah.donor import handle as handle_mod
-from arah.donor._pickle import OpaqueObject, WalkBudget, iter_tree, walk_pickle
+from arah.donor._pickle import DEFAULT_BUDGET, OpaqueObject, WalkBudget, iter_tree, walk_pickle
 from arah.donor.handle import open as open_donor
 from arah.donor.merge import (
     BezierSimplexManifold,
@@ -145,15 +147,35 @@ class TestZeroPickleCyclesSymlinksDDPAndErgonomics:
     ) -> None:
         ckpt_path, expected_w = _build_cyclic_lightning_ckpt(tmp_path / "lightning.ckpt")
 
-        # Default donor.open tolerates non-tensor metadata cycles & records <cycle:...> in opaque!
-        with open_donor(ckpt_path, root="state_dict", budget_bytes=16 * 1024 * 1024) as d:
+        # M2: Default donor.open() AND walk_budget=DEFAULT_BUDGET strictly refuse cycles
+        # with a helpful hint pointing to cycles='opaque'.
+        with pytest.raises(UnsafeFormatError, match="cycles='opaque'") as ei_def:
+            open_donor(ckpt_path, root="state_dict", budget_bytes=16 * 1024 * 1024)
+        assert "cycle" in str(ei_def.value)
+
+        with pytest.raises(UnsafeFormatError, match="cycles='opaque'"):
+            open_donor(
+                ckpt_path,
+                root="state_dict",
+                budget_bytes=16 * 1024 * 1024,
+                walk_budget=DEFAULT_BUDGET,
+            )
+
+        # Explicit cycles="opaque" tolerates non-tensor metadata cycles & records <cycle:...>
+        with open_donor(
+            ckpt_path, root="state_dict", budget_bytes=16 * 1024 * 1024, cycles="opaque"
+        ) as d:
             assert d.names() == ("fc.weight",)
             assert torch.equal(d.materialize("fc.weight"), expected_w)
             assert any(name.startswith("<cycle:") for name in d.opaque)
             assert "omegaconf.dictconfig.DictConfig" in d.opaque
 
-        # Also works without root=
-        with open_donor(ckpt_path, budget_bytes=16 * 1024 * 1024) as d_all:
+        # Also works without root= and via WalkBudget(cycles="opaque")
+        with open_donor(
+            ckpt_path,
+            budget_bytes=16 * 1024 * 1024,
+            walk_budget=WalkBudget(cycles="opaque"),
+        ) as d_all:
             assert "state_dict.fc.weight" in d_all.names()
             assert any(name.startswith("<cycle:") for name in d_all.opaque)
 
@@ -245,6 +267,42 @@ class TestZeroPickleCyclesSymlinksDDPAndErgonomics:
             open_donor(escape_link, budget_bytes=16 * 1024 * 1024, allow_symlink_within=cache)
         assert ei_esc.value.code == "donor.unsafe_path"
 
+        # H2: Parent-directory symlink escape where leaf is a REGULAR file MUST be refused!
+        parent_escape = snap / "evil_subdir"
+        parent_escape.symlink_to(evil_dir)
+        with pytest.raises(DonorError) as ei_parent:
+            open_donor(
+                parent_escape / "secret.safetensors",
+                budget_bytes=16 * 1024 * 1024,
+                allow_symlink_within=cache,
+            )
+        assert ei_parent.value.code == "donor.unsafe_path"
+
+        # H2: Sharded index whose parent directory escapes allow_symlink_within MUST be refused!
+        evil_idx = evil_dir / "evil.safetensors.index.json"
+        evil_idx.symlink_to(idx_blob)  # index leaf points inside cache, but parent is outside!
+        with pytest.raises(DonorError) as ei_idx_parent:
+            open_donor(evil_idx, budget_bytes=16 * 1024 * 1024, allow_symlink_within=cache)
+        assert ei_idx_parent.value.code == "donor.unsafe_path"
+
+        # H2 + L3: Symlink loop and dangling symlink raise donor.unsafe_path with accurate msg!
+        loop_a = snap / "loop_a.safetensors"
+        loop_b = snap / "loop_b.safetensors"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        with pytest.raises(DonorError) as ei_loop:
+            open_donor(loop_a, budget_bytes=16 * 1024 * 1024, allow_symlink_within=cache)
+        assert ei_loop.value.code == "donor.unsafe_path"
+        assert "loop" in str(ei_loop.value).lower()
+        assert "changed concurrently" not in str(ei_loop.value).lower()
+
+        dangling = snap / "dangling.safetensors"
+        dangling.symlink_to(blobs / "does_not_exist")
+        with pytest.raises(DonorError) as ei_dang:
+            open_donor(dangling, budget_bytes=16 * 1024 * 1024, allow_symlink_within=cache)
+        assert ei_dang.value.code == "donor.unsafe_path"
+        assert "changed concurrently" not in str(ei_dang.value).lower()
+
     def test_ddp_strip_prefix_dotted_root_and_donor_ergonomics(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -299,13 +357,29 @@ class TestZeroPickleCyclesSymlinksDDPAndErgonomics:
         with open_donor(p, budget_bytes=16 * 1024 * 1024) as d3:
             assert hash_calls == 1
             assert d3.pinned is False
+            # L2: sibling with_layout() view shares pinned state via _SharedHandleState!
+            d3_view = d3.with_layout()
+            assert d3_view.pinned is False
             dig = d3.pin_in_place()
             assert d3.pinned is True
+            assert d3_view.pinned is True
+            assert d3_view.manifest()["pinned"] is True
             assert dig == d3.digest
             assert hash_calls == 1  # zero extra hashing!
             # Wrong explicit digest raises DonorDigestError.
             with pytest.raises(DonorDigestError):
                 d3.pin_in_place("0" * 64)
+
+        # L2: malformed strip_prefix and dotted root values are strictly rejected.
+        for bad_prefix in ("", ".", "..", ".module", "a..b", "module.."):
+            with pytest.raises(DonorError) as ei_sp:
+                open_donor(p, strip_prefix=bad_prefix, budget_bytes=16 * 1024 * 1024)
+            assert ei_sp.value.code == "donor.invalid"
+
+        for bad_root in (".", ".model", "model.", "model.module.", "model..module"):
+            with pytest.raises(DonorError) as ei_rt:
+                open_donor(p, root=bad_root, budget_bytes=16 * 1024 * 1024)
+            assert ei_rt.value.code == "donor.invalid"
 
 
 # ------------------------------------------------------------------ Item 5: Merge & Transplant
@@ -345,6 +419,63 @@ class TestMergeAndTransplantUpgrades:
         assert res_t.error is not None
         assert "meta_path" in res_t.error
 
+        # H3: __imul__ (*= 0) bypass attempt is caught and blocked by audit hook!
+        imul_code = (
+            "import sys\n"
+            "saved = list(sys.meta_path)\n"
+            "sys.meta_path *= 0\n"
+            "sys.meta_path.extend(saved[1:])\n"
+            "try:\n"
+            "    import statistics\n"
+            "    print('LEAKED')\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "sys.meta_path.clear()\n"
+            "sys.meta_path += saved\n"
+        )
+        res_imul = certify_standalone_subprocess(
+            imul_code, blocked_packages=("statistics",), timeout_s=15.0
+        )
+        assert res_imul.passed is False
+        assert "statistics" in res_imul.attempted_blocked_imports
+
+        # H3: C-level list.pop(sys.meta_path, 0) + restore cannot bypass sys.addaudithook!
+        c_pop_code = (
+            "import sys\n"
+            "blocker = list.pop(sys.meta_path, 0)\n"
+            "leaked = False\n"
+            "try:\n"
+            "    import statistics\n"
+            "    leaked = True\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "list.insert(sys.meta_path, 0, blocker)\n"
+            "assert not leaked, 'audit hook failed to block C-level list.pop bypass!'\n"
+        )
+        res_cpop = certify_standalone_subprocess(
+            c_pop_code, blocked_packages=("statistics",), timeout_s=15.0
+        )
+        assert res_cpop.passed is False
+        assert "statistics" in res_cpop.attempted_blocked_imports
+
+        # H3: __index__ coercion in insert() works cleanly and keeps blocker at index 0.
+        idx_code = (
+            "import importlib.abc, sys\n"
+            "class ZeroIdx:\n"
+            "    def __index__(self):\n"
+            "        return 0\n"
+            "class Dummy(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, fullname, path, target=None):\n"
+            "        return None\n"
+            "d = Dummy()\n"
+            "sys.meta_path.insert(ZeroIdx(), d)\n"
+            "assert sys.meta_path[1] is d\n"
+        )
+        res_idx = certify_standalone_subprocess(
+            idx_code, blocked_packages=("statistics",), timeout_s=15.0
+        )
+        assert res_idx.passed is True, f"unexpected error: {res_idx.error}"
+
     def test_audit_task_vector_merge_exact_decomposition_sign_conflict_and_disjoint_subspace(
         self,
     ) -> None:
@@ -376,16 +507,69 @@ class TestMergeAndTransplantUpgrades:
         assert res_dis.functional_cross_interference is not None
         assert res_dis.functional_cross_interference[0][1] == 0.0
         assert res_dis.functional_cross_interference[1][0] == 0.0
+        json.dumps(res_dis.to_json(), allow_nan=False)
+
+        # H4: Strictly scale-invariant weight_subspaces_orthogonal and func_zero!
+        tiny_p1 = torch.tensor([[1e-6, 0.0], [0.0, 0.0]], dtype=torch.float64)
+        tiny_p2 = torch.tensor([[1e-6, 0.0], [0.0, 0.0]], dtype=torch.float64)
+        tiny_x1 = torch.tensor([[1e-6, 0.0]], dtype=torch.float64)
+        tiny_x2 = torch.tensor([[1e-6, 0.0]], dtype=torch.float64)
+        res_tiny = audit_task_vector_merge([tiny_p1, tiny_p2], inputs_by_task=[tiny_x1, tiny_x2])
+        assert res_tiny.max_abs_pairwise_cosine == pytest.approx(1.0)
+        assert res_tiny.weight_subspaces_orthogonal is False
+        assert res_tiny.functional_zero_interference is False
+        assert res_tiny.disjoint_subspace_zero_interference is False
+        json.dumps(res_tiny.to_json(), allow_nan=False)
+
+        # H4: max_self == 0 with non-zero tiny cross interference -> func_zero is False!
+        m_a = torch.tensor([[0.0, 1e-6], [0.0, 0.0]], dtype=torch.float64)
+        m_b = torch.tensor([[1e-6, 0.0], [0.0, 0.0]], dtype=torch.float64)
+        x_a = torch.tensor([[1e-6, 0.0]], dtype=torch.float64)  # m_a @ x_a^T = 0, m_b @ x_a^T != 0
+        x_b = torch.tensor([[0.0, 1e-6]], dtype=torch.float64)  # m_b @ x_b^T = 0, m_a @ x_b^T != 0
+        res_zero_self = audit_task_vector_merge([m_a, m_b], inputs_by_task=[x_a, x_b])
+        assert res_zero_self.functional_zero_interference is False
+
+        # L5: Reject '|' in user task names to prevent pairwise key collisions.
+        with pytest.raises(DonorError) as ei_pipe:
+            audit_task_vector_merge({"a|b": d1, "c": d2})
+        assert ei_pipe.value.code == "donor.merge_invalid"
+
+        # H5: Overflowing task-vector norm-squared raises donor.merge_overflow (never emits inf).
+        with pytest.raises(DonorError) as ei_ovf:
+            audit_task_vector_merge(
+                [
+                    torch.tensor([1e200], dtype=torch.float64),
+                    torch.tensor([1e200], dtype=torch.float64),
+                ]
+            )
+        assert ei_ovf.value.code == "donor.merge_overflow"
+
+        # M4: Reject bool and complex inputs_by_task tensors/ndarrays.
+        for bad_x in (
+            torch.tensor([[True, False, True, False]]),
+            torch.tensor([[1.0 + 1j, 0.0, 0.0, 0.0]], dtype=torch.complex64),
+            np.array([[True, False, True, False]], dtype=np.bool_),
+            np.array([[1.0 + 1j, 0.0, 0.0, 0.0]], dtype=np.complex64),
+        ):
+            with pytest.raises(DonorError) as ei_bx:
+                audit_task_vector_merge([m1, m2], inputs_by_task=[bad_x, x2])
+            assert ei_bx.value.code == "donor.merge_invalid"
 
     def test_merge_parent_weights_negative_coefficient_variance_inflation_warning(self) -> None:
         sd0 = {"w": torch.tensor([[1.0, 2.0]], dtype=torch.float32)}
         sd1 = {"w": torch.tensor([[3.0, 4.0]], dtype=torch.float32)}
 
-        # Convex merge: no warning, sum(c_i^2) = 0.5 < 1.
+        # Convex merge: no warning, sum(c_i^2) = 0.5 < 1, and M3 omits extrapolation keys in JSON!
         res_pos = merge_parent_weights([sd0, sd1], [0.5, 0.5], parent_digests=(_HEX_A, _HEX_B))
         assert res_pos.has_negative_coefficients is False
         assert res_pos.extrapolation_variance_factor == pytest.approx(0.5)
         assert res_pos.variance_inflation_warning is None
+        pos_json = res_pos.to_json()
+        assert "extrapolation_variance_factor" not in pos_json
+        assert "has_negative_coefficients" not in pos_json
+        assert "two_parent_extrapolation_reference" not in pos_json
+        assert "variance_inflation_warning" not in pos_json
+        json.dumps(pos_json, allow_nan=False)
 
         # Extrapolation (1 + alpha, -alpha) with alpha = 0.5: sum(c_i^2) = 1.5^2 + 0.5^2 = 2.5
         # == 1 + 2*0.5 + 2*0.25 = 2.5!
@@ -395,7 +579,10 @@ class TestMergeAndTransplantUpgrades:
         assert res_neg.extrapolation_variance_factor == pytest.approx(2.5)
         assert res_neg.two_parent_extrapolation_reference == pytest.approx(2.5)
         assert res_neg.variance_inflation_warning is not None
-        assert canonical_loads(canonical_dumps(res_neg.to_json())) == res_neg.to_json()
+        neg_json = res_neg.to_json()
+        assert neg_json["has_negative_coefficients"] is True
+        assert canonical_loads(canonical_dumps(neg_json)) == neg_json
+        json.dumps(neg_json, allow_nan=False)
 
     def test_reweight_subset_mass_exact_preservation_and_gating(self) -> None:
         base = [0.40, 0.25, 0.15, 0.20]
@@ -418,6 +605,18 @@ class TestMergeAndTransplantUpgrades:
         res_off = reweight_subset_mass(base, spec, subset_indices=[1, 2], gate_threshold=0.50)
         assert res_off.gate_active is False
         assert res_off.composed_probs == tuple(base)
+        json.dumps(res_off.to_json(), allow_nan=False)
+
+        # M4: Reject bool and complex tensors/ndarrays in reweight_subset_mass.
+        for bad_probs in (
+            torch.tensor([True, False, False, False]),
+            torch.tensor([0.5 + 0j, 0.5 + 0j, 0.0, 0.0], dtype=torch.complex64),
+            np.array([True, False, False, False], dtype=np.bool_),
+            np.array([0.5 + 0j, 0.5 + 0j, 0.0, 0.0], dtype=np.complex64),
+        ):
+            with pytest.raises(DonorError) as ei_bp:
+                reweight_subset_mass(bad_probs, spec, subset_indices=[1, 2])
+            assert ei_bp.value.code == "donor.merge_invalid"
 
     def test_optimal_correlated_fusion_exact_formula_and_optimality(self) -> None:
         res = optimal_correlated_fusion(var_a=4.0, var_b=1.0, corr_rho=0.25)
@@ -443,6 +642,26 @@ class TestMergeAndTransplantUpgrades:
         res_deg = optimal_correlated_fusion(var_a=2.0, var_b=2.0, corr_rho=1.0)
         assert res_deg.degenerate is True
         assert res_deg.min_variance == pytest.approx(2.0)
+        json.dumps(res_deg.to_json(), allow_nan=False)
+
+        # H5: Overflow-safe rescaled correlated fusion at 1e200 and 1e308!
+        res_200 = optimal_correlated_fusion(1e200, 1e200, 0.5)
+        assert res_200.weight_a == pytest.approx(0.5)
+        assert res_200.weight_b == pytest.approx(0.5)
+        assert res_200.min_variance == pytest.approx(7.5e199)
+        json.dumps(res_200.to_json(), allow_nan=False)
+
+        res_308 = optimal_correlated_fusion(1e308, 1e308, -1.0)
+        assert res_308.weight_a == pytest.approx(0.5)
+        assert res_308.weight_b == pytest.approx(0.5)
+        assert res_308.min_variance == 0.0
+        assert res_308.degenerate is False
+        json.dumps(res_308.to_json(), allow_nan=False)
+
+        res_zero = optimal_correlated_fusion(0.0, 0.0, 0.0)
+        assert res_zero.degenerate is True
+        assert res_zero.min_variance == 0.0
+        json.dumps(res_zero.to_json(), allow_nan=False)
 
     def test_bezier_simplex_manifold_exact_fit_sampling_and_ensemble(self) -> None:
         w0 = {"w": torch.tensor([0.0, 0.0], dtype=torch.float64)}
@@ -492,6 +711,69 @@ class TestMergeAndTransplantUpgrades:
         assert ens.local_gradient_norm >= 0.0
         assert ens.perturbation_max_drop >= ens.perturbation_mean_drop >= 0.0
         assert canonical_loads(canonical_dumps(ens.to_json())) == ens.to_json()
+        json.dumps(ens.to_json(), allow_nan=False)
+        json.dumps(mf.to_json(), allow_nan=False)
+
+        # H5: Overflow-safe Bezier norms at 1e200 (finite norms, zero intermediate overflow!)
+        big0 = {"w": torch.tensor([1e200, 0.0], dtype=torch.float64)}
+        big1 = {"w": torch.tensor([0.0, 1e200], dtype=torch.float64)}
+        big_mid = {"w": torch.tensor([1e200, 1e200], dtype=torch.float64)}
+        mf_big = fit_bezier_simplex([big0, big1], edge_midpoints={(0, 1): big_mid})
+        j_big = mf_big.to_json()
+        json.dumps(j_big, allow_nan=False)
+        assert math.isfinite(j_big["edge_bend_fro_norms"]["0,1"])
+        assert math.isfinite(mf_big.gradient_norm_at([0.5, 0.5]))
+
+        # H5: Truly overflowing edge bend raises donor.merge_overflow cleanly.
+        ovf0 = {"w": torch.tensor([-1e308], dtype=torch.float64)}
+        ovf1 = {"w": torch.tensor([-1e308], dtype=torch.float64)}
+        ovf_mid = {"w": torch.tensor([1e308], dtype=torch.float64)}
+        with pytest.raises(DonorError) as ei_bo:
+            fit_bezier_simplex([ovf0, ovf1], edge_midpoints={(0, 1): ovf_mid})
+        assert ei_bo.value.code == "donor.merge_overflow"
+
+        # H5: evaluate_manifold_ensemble rejects score-difference overflow cleanly.
+        with pytest.raises(DonorError) as ei_eo:
+            evaluate_manifold_ensemble(
+                mf,
+                lambda sd: (
+                    1e308
+                    if float(sd["w"][0].item()) > 0.5 and float(sd["w"][1].item()) > 0.2
+                    else -1e308
+                ),
+                alphas=[[0.5, 0.5, 0.0]],
+                n_perturbations=0,
+            )
+        assert ei_eo.value.code == "donor.merge_overflow"
+
+        # M4: LinAlgError inside fit_bezier_simplex is wrapped as DonorError.
+        with pytest.MonkeyPatch.context() as mp:
+
+            def _boom(*args: Any, **kwargs: Any) -> Any:
+                raise torch.linalg.LinAlgError("singular")
+
+            mp.setattr(torch.linalg, "pinv", _boom)
+            with pytest.raises(DonorError) as ei_la:
+                fit_bezier_simplex([w0, w1, w2], samples=obs)
+            assert ei_la.value.code == "donor.merge_invalid"
+
+        # H6: Extreme concentration values complete in < 5ms with finite simplex points!
+        t0 = time.perf_counter()
+        pts_huge = sample_manifold_weights(3, 5, concentration=1e308, seed=0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0  # typically < 0.2ms; never hangs
+        assert len(pts_huge) == 5
+        for pt in pts_huge:
+            assert all(math.isfinite(x) and x >= 0.0 for x in pt)
+            assert math.fsum(pt) == pytest.approx(1.0, abs=1e-12)
+            assert pt == pytest.approx((1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))
+
+        for conc in (1e15, 1e-4, 1e-300):
+            pts = sample_manifold_weights(3, 8, concentration=conc, seed=7)
+            assert len(pts) == 8
+            for pt in pts:
+                assert all(math.isfinite(x) and x >= 0.0 for x in pt)
+                assert math.fsum(pt) == pytest.approx(1.0, abs=1e-9)
 
     def test_audit_teacher_signal_kl_excess_and_coverage_generalization_floors(self) -> None:
         # Exact KL: p = [0.5, 0.5], q_T = [0.25, 0.75] -> 0.5*ln(2) + 0.5*ln(2/3)
@@ -512,6 +794,40 @@ class TestMergeAndTransplantUpgrades:
         assert res.p_seen == pytest.approx(0.7)
         assert res.ood_risk == pytest.approx(0.4)
         assert canonical_loads(canonical_dumps(res.to_json())) == res.to_json()
+        json.dumps(res.to_json(), allow_nan=False)
+
+        # H5: Extreme subnormal teacher_probs=[1e-320, 1.0] avoids pi / qti overflow!
+        res_ext = audit_teacher_signal(
+            0.85,
+            0.85,
+            true_probs=[0.5, 0.5],
+            teacher_probs=[1e-320, 1.0],
+        )
+        assert res_ext.teacher_kl_excess_floor is not None
+        assert math.isfinite(res_ext.teacher_kl_excess_floor)
+        expected_ext = 0.5 * (math.log(0.5) - math.log(1e-320)) + 0.5 * math.log(0.5)
+        assert res_ext.teacher_kl_excess_floor == pytest.approx(expected_ext, rel=1e-12)
+        json.dumps(res_ext.to_json(), allow_nan=False)
+
+        # M3: v1 call without optional floors omits new keys from to_json().
+        res_v1 = audit_teacher_signal(0.85, 0.85)
+        j_v1 = res_v1.to_json()
+        assert "teacher_kl_excess_floor" not in j_v1
+        assert "coverage_generalization_floor" not in j_v1
+        assert "p_seen" not in j_v1
+        assert "ood_risk" not in j_v1
+        json.dumps(j_v1, allow_nan=False)
+
+        # M4: Reject bool and complex probability tensors/ndarrays.
+        for bad_p in (
+            torch.tensor([True, False]),
+            torch.tensor([0.5 + 0j, 0.5 + 0j], dtype=torch.complex64),
+            np.array([True, False], dtype=np.bool_),
+            np.array([0.5 + 0j, 0.5 + 0j], dtype=np.complex64),
+        ):
+            with pytest.raises(DonorError) as ei_tp:
+                audit_teacher_signal(0.85, 0.85, true_probs=bad_p, teacher_probs=[0.5, 0.5])
+            assert ei_tp.value.code == "donor.teacher_audit_invalid"
 
         # Zero support where true_probs > 0 is refused cleanly.
         with pytest.raises(DonorError) as ei:
@@ -599,6 +915,46 @@ class TestMoERoutingCapacityBarriers:
             dtype=torch.float32,
         )
         with open_donor(p, budget_bytes=1024 * 1024) as d:
+            # L1: Invalid capacity_factor rejected at entry BEFORE any Phase 1 donor.view() I/O!
+            view_calls = 0
+            orig_view = d.view
+
+            def _spy_view(*args: Any, **kwargs: Any) -> torch.Tensor:
+                nonlocal view_calls
+                view_calls += 1
+                return orig_view(*args, **kwargs)
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(d, "view", _spy_view)
+                for bad_cf in (0.0, -0.5, float("nan"), float("inf"), True, 10**400):
+                    with pytest.raises(DonorError) as ei_cf:
+                        stream_moe_block(
+                            d,
+                            spec,
+                            x,
+                            budget=StreamBudget(
+                                ram_budget_bytes=1024 * 1024,
+                                vram_budget_bytes=1024 * 1024,
+                            ),
+                            capacity_factor=bad_cf,  # type: ignore[arg-type]
+                        )
+                    assert ei_cf.value.code == "donor.invalid"
+                assert view_calls == 0
+
+            # M3: Without capacity_factor, v1 JSON schema omits capacity_report cleanly.
+            res_v1 = stream_moe_block(
+                d,
+                spec,
+                x,
+                budget=StreamBudget(
+                    ram_budget_bytes=1024 * 1024,
+                    vram_budget_bytes=1024 * 1024,
+                ),
+            )
+            assert res_v1.capacity_report is None
+            assert "capacity_report" not in res_v1.to_json()
+            json.dumps(res_v1.to_json(), allow_nan=False)
+
             res = stream_moe_block(
                 d,
                 spec,
@@ -619,4 +975,6 @@ class TestMoERoutingCapacityBarriers:
             assert res.capacity_report.topk_l1_shift == pytest.approx(
                 2.0 * res.capacity_report.tail_mass_tau
             )
+            assert "capacity_report" in res.to_json()
             assert canonical_loads(canonical_dumps(res.to_json())) == res.to_json()
+            json.dumps(res.to_json(), allow_nan=False)

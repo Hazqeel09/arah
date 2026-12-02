@@ -112,6 +112,7 @@ its entries are covered by tests.
 from __future__ import annotations
 
 import hashlib
+import sys
 import threading
 import types
 import weakref
@@ -137,9 +138,9 @@ from arah.edit.tracking import (
     _present_grads,
     _remove_entries,
 )
-from arah.errors import CertificationError
+from arah.errors import CertificationError, UnsupportedPlatformError
 from arah.module import _loose_tensor_items, _unwrap
-from arah.tensor_id import _check_supported, digest, dtype_name
+from arah.tensor_id import _check_supported, byte_chunks, digest, dtype_name
 
 __all__ = ["BLIND_SPOTS", "TrainingFreeVerdict", "Verdict", "certify_training_free"]
 
@@ -148,14 +149,7 @@ Verdict = Literal[
 ]
 
 _EVIDENCE_VERSION = "arah-training-free-v2"
-_FAST_HASH_EXACT_BYTES = 65_536
-_FAST_HASH_EDGE_ELEMS = 1024
-_FAST_HASH_STRIDE_ELEMS = 2048
-_FAST_HASH_BLIND_SPOT = (
-    "fast_hash=True uses storage version, storage metadata, and bounded chunked sampling "
-    "instead of a full-tensor SHA-256: a surgical mutation through .data to unsampled elements "
-    "without bumping _version may go unseen (use default fast_hash=False for full SHA-256)"
-)
+_FAST_HASH_VERSION = "arah-tensor-blake2b-v1"
 
 BLIND_SPOTS: tuple[str, ...] = (
     "C++ extensions and custom kernels that compute gradients or update tensors outside "
@@ -205,7 +199,9 @@ class TrainingFreeVerdict:
     * ``engine_calls``: backward passes the autograd engine ran, on any thread, through
       ``torch.autograd._engine_run_backward``; ``engine_calls_other_threads``: how many of
       them ran on a thread other than the caller's;
-    * ``model_optimizer_steps``: the steps of optimizers that hold a tensor of the model.
+    * ``model_optimizer_steps``: the steps of optimizers that hold a tensor of the model;
+    * ``fast_hash``: whether snapshots used lossless full-buffer BLAKE2b-256 instead of
+      SHA-256 (``False`` by default; zero additional blind spots).
     """
 
     verdict: Verdict
@@ -408,64 +404,38 @@ def _stored_tensors(model: nn.Module) -> list[tuple[str, torch.Tensor]]:
     return out
 
 
-def _fast_sample_bytes(chunk: torch.Tensor) -> bytes:
-    c = chunk.detach().to("cpu")
-    if c.is_conj():
-        c = c.resolve_conj()
-    if c.is_neg():
-        c = c.resolve_neg()
-    c = c.contiguous()
-    if c.is_complex():
-        c = torch.view_as_real(c)
-    return memoryview(c.view(torch.uint8).numpy()).tobytes()
+def _fast_digest(t: torch.Tensor) -> str:
+    """100% lossless full-tensor BLAKE2b-256 content digest over raw tensor bytes.
 
-
-def _fast_fingerprint(t: torch.Tensor) -> str:
-    """Fast storage-version + bounded chunked sampling fingerprint for large tensors.
-
-    Small tensors (``<= 64 KiB``) fall back to full exact :func:`~arah.tensor_id.digest`.
-    Large tensors hash tensor metadata (dtype, shape, device, ``_version``, storage offset,
-    ``data_ptr``, storage nbytes) plus bounded head, tail, and strided samples copied to CPU
-    (<= ~32 KiB per tensor), avoiding multi-GB GPU->CPU streaming copies.
+    Covers every element in canonical C (row-major) little-endian byte order with zero
+    subsampling and zero dependence on ``data_ptr()``, ``_version``, device, or strides.
+    Contiguous CPU tensors without lazy conj/neg flags are hashed in a single zero-copy
+    ``memoryview`` update; non-contiguous, GPU, or lazy-view tensors stream bounded
+    contiguous chunks via :func:`~arah.tensor_id.byte_chunks` so large non-contiguous
+    tensors are never materialized in full.
     """
+    if sys.byteorder != "little":
+        raise UnsupportedPlatformError(
+            f"arah tensor digests require a little-endian host; this host is {sys.byteorder}-endian"
+        )
     _check_supported(t)
-    nbytes = t.numel() * t.element_size()
-    if nbytes <= _FAST_HASH_EXACT_BYTES:
-        return digest(t)
-    st = t.untyped_storage()
-    header = canonical_dumps(
-        [
-            "arah-fast-hash-v1",
-            dtype_name(t.dtype),
-            list(t.shape),
-            str(t.device),
-            int(t._version),
-            int(t.storage_offset()),
-            int(st.data_ptr()),
-            int(st.nbytes()),
-        ]
-    )
-    h = hashlib.sha256()
+    header = canonical_dumps([_FAST_HASH_VERSION, dtype_name(t.dtype), list(t.shape), "le"])
+    h = hashlib.blake2b(digest_size=32)
     h.update(header.encode("utf-8"))
     h.update(b"\n")
+    if t.numel() == 0:
+        return h.hexdigest()
     x = t.detach()
-    with torch.no_grad():
-        if x.is_contiguous():
-            flat = x.view(-1)
-            n = flat.numel()
-            h.update(_fast_sample_bytes(flat[:_FAST_HASH_EDGE_ELEMS]))
-            h.update(_fast_sample_bytes(flat[-_FAST_HASH_EDGE_ELEMS:]))
-            stride = max(1, n // _FAST_HASH_STRIDE_ELEMS)
-            h.update(_fast_sample_bytes(flat[::stride][:_FAST_HASH_STRIDE_ELEMS]))
-        else:
-            # Non-contiguous large tensor: sample bounded slices along axis 0 without copying all.
-            n0 = x.shape[0]
-            idxs = sorted({0, n0 // 2, n0 - 1})
-            for idx in idxs:
-                sl = x[idx].reshape(-1)
-                h.update(_fast_sample_bytes(sl[:_FAST_HASH_EDGE_ELEMS]))
-                if sl.numel() > _FAST_HASH_EDGE_ELEMS:
-                    h.update(_fast_sample_bytes(sl[-_FAST_HASH_EDGE_ELEMS:]))
+    if x.device.type == "cpu" and x.is_contiguous() and not x.is_conj() and not x.is_neg():
+        flat = x.reshape(1) if x.dim() == 0 else x.view(-1)
+        if flat.stride(-1) != 1:
+            flat = flat.clone(memory_format=torch.contiguous_format)
+        if flat.is_complex():
+            flat = torch.view_as_real(flat)
+        h.update(memoryview(flat.view(torch.uint8).numpy()))
+    else:
+        for chunk in byte_chunks(t):
+            h.update(chunk)
     return h.hexdigest()
 
 
@@ -474,18 +444,18 @@ def _snapshot(model: nn.Module, *, fast_hash: bool = False) -> _Snapshot:
     tensors = _stored_tensors(model)
     digests: dict[str, str] = {}
     by_id: dict[int, str] = {}
-    hasher = _fast_fingerprint if fast_hash else digest
+    hasher = _fast_digest if fast_hash else digest
     for n, t in tensors:
         d = by_id.get(id(t))
         if d is None:
             d = by_id[id(t)] = hasher(t)
         digests[n] = d
-    if fast_hash:
-        drift: dict[str, str] = {
-            e.name: e.reason for e in _drift_report(model, full=False, digests=None)
-        }
-    else:
-        drift = {e.name: e.reason for e in _drift_report(model, full=True, digests=by_id)}
+    # Keep full=True in both modes; pass precomputed SHA-256 digests when fast_hash=False
+    # (rec.value_digest is always SHA-256, so BLAKE2b digests cannot be substituted there).
+    drift: dict[str, str] = {
+        e.name: e.reason
+        for e in _drift_report(model, full=True, digests=None if fast_hash else by_id)
+    }
     params = dict(model.named_parameters())
     grads: dict[str, tuple[torch.Tensor, int]] = {}
     for n in _present_grads(model):
@@ -532,9 +502,9 @@ def certify_training_free(
 
     By default (``fast_hash=False``), before/after snapshots stream a full SHA-256
     :func:`~arah.tensor_id.digest` over every stored tensor. Opting into ``fast_hash=True``
-    uses storage-version metadata plus bounded chunked sampling on large tensors (> 64 KiB)
-    to avoid streaming multi-GB GPU weights twice to CPU, and appends an explicit blind-spot
-    note to :attr:`TrainingFreeVerdict.blind_spots`.
+    streams a 100% lossless full-buffer ``hashlib.blake2b`` (256-bit) digest over raw tensor
+    ``memoryview`` bytes (with bounded chunked streaming for non-contiguous or non-CPU
+    tensors), covering every element with zero blind spots and identical value-based semantics.
     """
     if not callable(run):
         raise CertificationError(
@@ -624,7 +594,7 @@ def _verdict(
     else:
         verdict = "fitted-at-inference" if events else "no-training-observed"
 
-    blind_spots = (*BLIND_SPOTS, _FAST_HASH_BLIND_SPOT) if fast_hash else BLIND_SPOTS
+    blind_spots = BLIND_SPOTS
     evidence: dict[str, Any] = {
         "version": _EVIDENCE_VERSION,
         "torch": torch.__version__,
