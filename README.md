@@ -29,7 +29,7 @@ Arah separates **decision-making** (an LLM copilot or autonomous policy) from **
 
 ### 1. Copilot & Autonomous Autopilot Loop (`run_authoring_loop`)
 
-Run `run_authoring_loop` either with an LLM callback (`author_fn`) receiving bounded, leak-screened `EpochBrief` prompts (including AutoFA failure and architecture bottleneck summaries), or in **Autopilot mode** (`author_fn=None`) backed by `ProcedureLibrary.default_library()`, negative guardrails, `UCB1EditPrior`, and training-free certification:
+Run `run_authoring_loop` either with an LLM callback (`author_fn`) receiving bounded, leak-screened `EpochBrief` prompts (including failure-analysis and architecture bottleneck summaries), or in **Autopilot mode** (`author_fn=None`) backed by `ProcedureLibrary.default_library()`, negative guardrails, `UCB1EditPrior`, and training-free certification:
 
 ```python
 import torch
@@ -134,7 +134,7 @@ assert arch_resp["result"]["structuredContent"]["n_proposals"] >= 1
 | --- | --- | --- |
 | **Deterministic Recipes & Checkpoints** | `arah.recipe`, `arah.author`, `arah.save`/`load`/`verify` | Bit-identical float64 weight recipes with reasons, bases, `blame`, drift detection, and budgeted verification. |
 | **Transactional History & Edit Algebra** | `arah.edit`, `arah.Store`, `LowRankUpdateOp`, `compose_patches`, `bisect_regression` | Atomic edit transactions in a content-addressed `.arah/` store with rollback, blame, revert, and `O(log N)` bisect. |
-| **Closed-Form Solvers, Constructors & AutoFA** | `stream_ridge_fit`, `rlda_fit`, `multinomial_irls_fit`, `null_space_fit`, `solve_residual_block`, `construct_whitened_patch_filters`, `analyze_failures` | Streaming Chan-TSQR ridge, exact RLDA, Böhning MM-IRLS, AlphaEdit null-space projection, 2D/3D whitened filters, and automated failure slicing. |
+| **Closed-Form Solvers, Constructors & Failure Analysis** | `stream_ridge_fit`, `rlda_fit`, `multinomial_irls_fit`, `null_space_fit`, `solve_residual_block`, `construct_whitened_patch_filters`, `analyze_failures` | Streaming Chan-TSQR ridge, exact RLDA, Böhning MM-IRLS, AlphaEdit null-space projection, 2D/3D whitened filters, and automated failure slicing. |
 | **Active Architecture Synthesis & Recurrence** | `ArchSpec`, `diagnose_architecture_bottlenecks`, `propose_architecture_mutations`, `carve_sublayers`, `TRMPBlock`, `ssm_stability_diagnostic`, `LosslessSpeculativeDecoder` | Quantitative bottleneck diagnosis, runnable candidate DAG synthesis, compute-normalized carving, equivariant TRMP blocks, SSM stability, and lossless speculative decoding. |
 | **Out-of-Core Donor Compiler & Compression** | `arah.donor`, `arah.compress`, `gptq_compensate_block`, `water_filling_bit_allocation`, `write_composite`, `export_plain_safetensors`, `fit_bezier_simplex`, `moe_routing_capacity_audit` | Lazy zero-pickle loading, `O(T)` runtime verification, FP32 `Int8ChannelLinear`, GPTQ compensation, water-filling bits, composite artifacts, plain safetensors export, and Bezier weight manifolds. |
 | **Cross-Model Transfer & Concept Manifolds** | `build_concept_manifold`, `spectral_initialize_student`, `fit_procrustes_map`, `fit_shared_canonical_probe`, `imprint_trajectory_into_layers`, `fold_self_gated_amplification` | Structured concept manifolds, cross-width spectral init, subspace/SO(3) Kabsch Procrustes, zero-shot shared probes, null-space imprinting, and zero-hook rank-1 folding. |
@@ -200,7 +200,7 @@ with arah.Store.init(".") as store:
     assert verify_commit(store, tx.commit_id).ok
 ```
 
-### 2. Closed-Form Solvers, Residual Blocks, Calibration & AutoFA
+### 2. Closed-Form Solvers, Residual Blocks, Calibration & Failure Analysis
 
 Fit linear and nonlinear blocks without gradients, calibrate probabilities with leak-free OOF temperature scaling, stress-test inductive invariance, and slice failures automatically:
 

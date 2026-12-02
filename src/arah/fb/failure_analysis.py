@@ -776,7 +776,7 @@ class FailureSlice:
 
 @dataclass(frozen=True)
 class FailureAnalysisReport:
-    """Complete AutoFA diagnosis combining preflight screen, taxonomy, slices, and repair levers."""
+    """Complete failure-analysis report combining preflight screen, taxonomy, slices, and levers."""
 
     task_type: TaskKind
     primary_mode: FailureMode

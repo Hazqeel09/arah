@@ -3,7 +3,7 @@
 Exercises every major v1.1 pillar and cross-pillar bridge in one coherent suite:
 1. Streaming Chan-TSQR ridge, closed-form residual blocks, 2D/3D whitened patch filters,
    RLDA, Böhning MM-IRLS, inner-CV temperature calibration, gated specialist fusion,
-   regime stress testing, preflight cheating screen, and AutoFA failure analysis.
+   regime stress testing, preflight cheating screen, and automated failure analysis.
 2. Active architecture bottleneck diagnosis, concrete runnable mutation synthesis,
    compute-normalized sublayer carving, permutation-equivariant TRMP recurrence,
    loop self-correction audit, SSM discretization stability, and lossless speculative decoding.
@@ -56,7 +56,7 @@ class _SmallMLP(nn.Module):
         return self.out(torch.relu(self.proj(x)))
 
 
-def test_v11_symphony_1_closed_form_solvers_constructors_and_autofa() -> None:
+def test_v11_symphony_1_closed_form_solvers_constructors_and_failure_analysis() -> None:
     rng = np.random.default_rng(11)
 
     # 1. Streaming Chan-TSQR ridge matches batch ridge_fit
@@ -172,7 +172,7 @@ def test_v11_symphony_1_closed_form_solvers_constructors_and_autofa() -> None:
     )
     assert stress_bad.is_brittle is True
 
-    # 8. Preflight cheating screen + AutoFA analyze_failures
+    # 8. Preflight cheating screen + automated analyze_failures
     probs_ok = np.clip(np.asarray(cal.oof_probabilities, dtype=np.float64), 1e-6, 1.0 - 1e-6)
     probs_ok = probs_ok / probs_ok.sum(axis=1, keepdims=True)
     screen = arah.preflight_cheating_screen(probs_ok, y_clf, features=x_clf)
