@@ -979,15 +979,28 @@ def speculative_decoding_plan(
         one_minus_alpha = one - alpha_frac
         inv_one_minus_alpha = one / one_minus_alpha
         asymp_e_float: float | None = None
+        one_minus_bound: Fraction | None = None
         dropped_alpha_pow = False
         alpha_pow = alpha_frac  # alpha^(g + 1) for g = 0
         for g in range(mg + 1):
             denom_frac = Fraction(g) * c_frac + one
             if dropped_alpha_pow:
-                assert asymp_e_float is not None
+                assert one_minus_bound is not None
+                if asymp_e_float is not None:
+                    expected_curve.append(asymp_e_float)
+                else:
+                    e_exact = inv_one_minus_alpha * (one - (alpha_frac ** (g + 1)))
+                    expected_curve.append(
+                        _fraction_to_float(e_exact, f"expected_tokens_curve[{g}]")
+                    )
                 s_frac = inv_one_minus_alpha / denom_frac
-                expected_curve.append(asymp_e_float)
-                speedup_curve.append(_fraction_to_float(s_frac, f"speedup_curve[{g}]"))
+                f_hi = _fraction_to_float(s_frac, f"speedup_curve[{g}]")
+                f_lo = float(s_frac * one_minus_bound) + 0.0
+                if f_hi == f_lo:
+                    speedup_curve.append(f_hi)
+                else:
+                    s_exact = s_frac * (one - (alpha_frac ** (g + 1)))
+                    speedup_curve.append(_fraction_to_float(s_exact, f"speedup_curve[{g}]"))
                 continue
 
             one_minus_pow = one - alpha_pow
@@ -1013,9 +1026,22 @@ def speculative_decoding_plan(
             if g < mg:
                 if found_optimum and alpha_pow < _ALPHA_POW_EPS:
                     dropped_alpha_pow = True
-                    asymp_e_float = _fraction_to_float(
+                    if alpha_pow == 0:
+                        alpha_pow_bound = Fraction(0)
+                    else:
+                        shift = max(
+                            120,
+                            alpha_pow.denominator.bit_length()
+                            - alpha_pow.numerator.bit_length()
+                            - 1,
+                        )
+                        alpha_pow_bound = Fraction(1, 1 << shift)
+                    one_minus_bound = one - alpha_pow_bound
+                    e_hi = _fraction_to_float(
                         inv_one_minus_alpha, f"expected_tokens_curve[{g + 1}]"
                     )
+                    e_lo = float(inv_one_minus_alpha * one_minus_bound) + 0.0
+                    asymp_e_float = e_hi if e_hi == e_lo else None
                 else:
                     alpha_pow *= alpha_frac
 

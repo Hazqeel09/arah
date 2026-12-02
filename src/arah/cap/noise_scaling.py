@@ -1847,19 +1847,22 @@ def diagnose_stochastic_sampling(
     # Overflow-safe centered & power-of-two scaled one-way random-effects ANOVA
     max_abs = max(abs(x) for s in case_lists for x in s)
     if max_abs == 0.0:
-        grand_mean = 0.0
+        mean_scale = 1.0
+        grand_mean_s = 0.0
+        shifted_s = [[0.0 for _ in s] for s in case_lists]
     else:
         mean_scale = _power_of_two_scale(max_abs)
-        grand_mean = (
-            math.fsum(x / mean_scale for s in case_lists for x in s) / float(total_samples)
-        ) * mean_scale
+        scaled_cases = [[x / mean_scale for x in s] for s in case_lists]
+        grand_mean_s = math.fsum(x for s in scaled_cases for x in s) / float(total_samples)
+        shifted_s = [[x - grand_mean_s for x in s] for s in scaled_cases]
 
-    shifted = [[x - grand_mean for x in s] for s in case_lists]
-    max_shift = max(abs(x) for s in shifted for x in s)
+    max_shift_s = max(abs(x) for s in shifted_s for x in s)
+    if not math.isfinite(max_shift_s):
+        raise _invalid("centered sample spread overflows float64", code=_OVERFLOW)
 
     sampling_snr: float | None
-    if max_shift == 0.0:
-        scale = 1.0
+    if max_shift_s == 0.0:
+        sub_scale = 1.0
         u_max_shift = 0.0
         u_cases = [[0.0 for _ in s] for s in case_lists]
         u_means = [0.0 for _ in case_lists]
@@ -1870,9 +1873,9 @@ def diagnose_stochastic_sampling(
         sampling_snr = None
         icc = 0.0
     else:
-        scale = _power_of_two_scale(max_shift)
-        u_max_shift = max_shift / scale
-        u_cases = [[x / scale for x in s] for s in shifted]
+        sub_scale = _power_of_two_scale(max_shift_s)
+        u_max_shift = max_shift_s / sub_scale
+        u_cases = [[x / sub_scale for x in s] for s in shifted_s]
         u_means = [math.fsum(s) / float(len(s)) for s in u_cases]
         u_grand = math.fsum(len(s) * m for s, m in zip(u_cases, u_means, strict=True)) / float(
             total_samples
@@ -1900,7 +1903,7 @@ def diagnose_stochastic_sampling(
             sampling_snr = (raw_snr + 0.0) if math.isfinite(raw_snr) else None
             icc = max(0.0, min(1.0, between_s / (between_s + within_s))) + 0.0
 
-        log_s2 = 2.0 * math.log(scale)
+        log_s2 = 2.0 * (math.log(mean_scale) + math.log(sub_scale))
         if between_s == 0.0:
             between_var = 0.0
         else:
@@ -1931,7 +1934,9 @@ def diagnose_stochastic_sampling(
                 terms.append((gap, float(r + 1) / float(m)))
         u_step_terms.append(terms)
 
-    mean_base = (grand_mean + (math.fsum(u_means) / float(n_cases)) * scale) + 0.0
+    mean_base = (
+        (grand_mean_s + (math.fsum(u_means) / float(n_cases)) * sub_scale) * mean_scale
+    ) + 0.0
     if not math.isfinite(mean_base):
         raise _invalid("mean baseline score overflows float64", code=_OVERFLOW)
 
@@ -1948,7 +1953,7 @@ def diagnose_stochastic_sampling(
             ]
             u_avg_gain = max(0.0, math.fsum(per_case_u_gains) / float(n_cases)) + 0.0
         u_best_gains.append(u_avg_gain)
-        avg_gain = (u_avg_gain * scale) + 0.0
+        avg_gain = ((u_avg_gain * sub_scale) * mean_scale) + 0.0
         if not math.isfinite(avg_gain):
             raise _invalid(f"best_of_k_gains[{k - 1}] overflows float64", code=_OVERFLOW)
         best_gains.append(avg_gain)
@@ -1960,7 +1965,7 @@ def diagnose_stochastic_sampling(
     mg2 = best_gains[1] if mk >= 2 else 0.0
     total_gain = best_gains[-1]
     u_total_gain = u_best_gains[-1]
-    is_flat = (max_shift == 0.0) or ((u_total_gain / u_max_shift) <= 1e-12)
+    is_flat = (max_shift_s == 0.0) or ((u_total_gain / u_max_shift) <= 1e-12)
 
     snr_desc = (
         "undefined"

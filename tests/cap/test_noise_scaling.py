@@ -1188,6 +1188,35 @@ class TestStochasticSamplingDiagnosis:
         with pytest.raises(CapacityError):
             diagnose_stochastic_sampling({"a": [0.1, 0.2], "b": [0.3, 0.4]}, max_k=True)
 
+    def test_stochastic_sampling_opposite_sign_float_max_and_subnormal_safety(self) -> None:
+        # Opposite-sign near-float_max scores must raise CapacityError(cap.noise_overflow),
+        # NEVER raw OverflowError from x - grand_mean overflowing before _power_of_two_scale
+        with pytest.raises(CapacityError) as exc_within:
+            diagnose_stochastic_sampling({"a": [1.5e308, 1.5e308], "b": [1.5e308, -1.5e308]})
+        assert exc_within.value.code == "cap.noise_overflow"
+
+        with pytest.raises(CapacityError) as exc_between:
+            diagnose_stochastic_sampling({"a": [1.5e308, 1.5e308], "b": [-1.5e308, -1.5e308]})
+        assert exc_between.value.code == "cap.noise_overflow"
+
+        # Constant near-float_max scores stay finite and noise-saturated
+        const_huge = diagnose_stochastic_sampling(
+            {"a": [1.5e308, 1.5e308], "b": [1.5e308, 1.5e308]}, max_k=4
+        )
+        assert const_huge.within_case_variance == 0.0
+        assert const_huge.between_case_variance == 0.0
+        assert const_huge.verdict == "noise_saturated"
+        assert const_huge.best_of_k_scores[0] == 1.5e308
+        json.dumps(const_huge.to_json(), allow_nan=False)
+
+        # Extreme subnormal scores stay finite without underflow crash
+        sub_diag = diagnose_stochastic_sampling(
+            {"a": [5e-324, 5e-324], "b": [5e-324, 0.0]}, max_k=4
+        )
+        assert sub_diag.within_case_variance == 0.0
+        assert sub_diag.between_case_variance == 0.0
+        json.dumps(sub_diag.to_json(), allow_nan=False)
+
 
 class TestComputeMultiplierReport:
     def test_exact_power_law_with_and_without_irreducible_floor_and_amortization(self) -> None:

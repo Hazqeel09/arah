@@ -859,15 +859,25 @@ class UCB1EditPrior:
             # Exact integral upper bound on 2 * sum_{t=M+1}^T (t-1)^2 * t^(-2c^2)
             # <= 2 * sum_{t=M+1}^T t^(2 - 2c^2)
             q = 2.0 - exp_neg
+            p = q + 1.0
             m_f = float(direct_cap)
             if q >= 0.0:
-                p = q + 1.0
-                rem = 2.0 * (((t_float + 1.0) ** p) - ((m_f + 1.0) ** p)) / p
-            elif abs(q + 1.0) < 1e-9:
-                rem = 2.0 * math.log(t_float / m_f) * (t_float ** max(0.0, q + 1.0))
+                if p * math.log(t_float + 1.0) > 700.0:
+                    return t_float
+                try:
+                    rem = 2.0 * (((t_float + 1.0) ** p) - ((m_f + 1.0) ** p)) / p
+                except OverflowError:
+                    return t_float
+            elif p == 0.0:
+                rem = 2.0 * math.log(t_float / m_f)
             else:
-                p = q + 1.0
-                rem = 2.0 * ((t_float**p) - (m_f**p)) / p
+                log_ratio = math.log(t_float / m_f)
+                if p * log_ratio > 700.0 or p * math.log(m_f) > 700.0:
+                    return t_float
+                try:
+                    rem = 2.0 * (m_f**p) * (math.expm1(p * log_ratio) / p)
+                except OverflowError:
+                    return t_float
             if not math.isfinite(rem):
                 return t_float
             acc = min(t_float, acc + max(0.0, rem))
@@ -1558,10 +1568,14 @@ class AuthoringRun:
                 span = hi_b - lo_b
                 if tol > -lo_b:
                     return sys.float_info.max, True
-                m0 = (-tol - lo_b) / span
-                if m0 <= 0.0:
+                if tol == -lo_b:
                     if any(d > lo_b for d in deltas):
                         return sys.float_info.max, True
+                    return 1.0, False
+                m0 = (-tol - lo_b) / span
+                if m0 <= 0.0 or not (m0 < 1.0):
+                    return 1.0, False
+                if method == "grapa" and not math.isfinite(0.75 / m0):
                     return 1.0, False
                 ep = runner(
                     deltas,

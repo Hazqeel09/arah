@@ -1436,3 +1436,134 @@ def test_pareto_tradeoff_null_monte_carlo_type_i_calibration() -> None:
     assert (commits_b / trials) <= alpha
     assert float(np.mean(es_a)) <= 1.0
     assert float(np.mean(es_b)) <= 1.0
+
+
+def test_ucb1_hoeffding_tail_overflow_guard_and_cancellation_free_integral() -> None:
+    # MEDIUM 1: q >= 0 huge horizon (c=0.5, rounds=10**125) never raises OverflowError
+    ucb_q_pos = UCB1EditPrior(("opt", "bad"), c=0.5)
+    t_huge = 10**125
+    tail_huge = ucb_q_pos._hoeffding_tail(t_huge, float(t_huge))
+    assert tail_huge == float(t_huge)
+    decomp_huge = ucb_q_pos.regret_decomposition({"opt": 0.9, "bad": 0.1}, rounds=t_huge)
+    assert math.isfinite(decomp_huge.regret_upper_bound)
+    assert decomp_huge.asymptotic_bound_valid is False
+    json.dumps(decomp_huge.to_json(), allow_nan=False)
+
+    # Also guard extreme horizons near float64 max for q == 0 and q < 0
+    for c_val, horizon in (
+        (1.0, 10**308),
+        (math.nextafter(1.0, 2.0), int(1.7e308)),
+        (math.sqrt(1.5), 10**308),
+    ):
+        ucb_ext = UCB1EditPrior(("opt", "bad"), c=c_val)
+        tail_ext = ucb_ext._hoeffding_tail(horizon, float(horizon))
+        assert math.isfinite(tail_ext)
+        assert 0.0 <= tail_ext <= float(horizon)
+
+    # MEDIUM 2: cancellation-free q < 0 integral near p = q + 1 = 0 strictly upper-bounds exact sum
+    for c_near in (
+        math.sqrt((3.0 - 1.1e-9) / 2.0),
+        math.sqrt((3.0 + 1.1e-9) / 2.0),
+        math.sqrt(3.0 / 2.0),
+    ):
+        ucb_near = UCB1EditPrior(("opt", "bad"), c=c_near)
+        exp_neg = 2.0 * c_near * c_near
+        for horizon in (10_001, 10_002):
+            exact = 1.0 + math.fsum(
+                2.0 * float((t - 1) * (t - 1)) * (float(t) ** (-exp_neg))
+                for t in range(2, horizon + 1)
+            )
+            tail = ucb_near._hoeffding_tail(horizon, float(horizon))
+            assert math.isfinite(tail)
+            assert tail >= exact, f"c={c_near!r}, T={horizon}: tail={tail!r} < exact={exact!r}"
+
+
+def test_pareto_ni_ep_underflow_does_not_falsely_reject_and_point_mass_exact() -> None:
+    # LOW 1: tol < -lo strictly, but m0 = (-tol - lo) / (hi - lo) underflows float64 to 0.0
+    n = 60
+    base, edit, controls = _strong_gate_scores(n)
+    lo_u = -1e-200
+    hi_u = 1e120
+    tol_u = 1e-200 - 1e-210
+    assert tol_u < -lo_u
+    assert (-tol_u - lo_u) / (hi_u - lo_u) == 0.0
+
+    run_eb = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=40, alpha=0.05))
+    rec_eb = run_eb.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[tol_u] * n,
+        constraint_edit_scores=[0.0] * n,  # deltas == -tol_u > lo_u, right on null boundary!
+        constraint_low=lo_u,
+        constraint_high=hi_u,
+        constraint_non_inferiority_tol=tol_u,
+        primary_non_inferiority_tol=0.1,
+        method="empirical_bernstein",
+    )
+    assert rec_eb.committed is False
+    run_eb.close_search(reason="done")
+    cg_eb = run_eb.sealed_gate_diagnostics()[0]["constraint_gate"]
+    assert cg_eb["constraint_ni_e_value"] == 1.0
+    assert cg_eb["constraint_ni_rejected"] is False
+
+    # Subnormal m0 where grapa's c / m0 overflows also returns conservative (1.0, False)
+    hi_sub = 1e100
+    run_grapa = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=40, alpha=0.05))
+    rec_grapa = run_grapa.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[tol_u] * n,
+        constraint_edit_scores=[0.0] * n,
+        constraint_low=lo_u,
+        constraint_high=hi_sub,
+        constraint_non_inferiority_tol=tol_u,
+        primary_non_inferiority_tol=0.1,
+        method="grapa",
+    )
+    assert rec_grapa.committed is False
+    run_grapa.close_search(reason="done")
+    cg_grapa = run_grapa.sealed_gate_diagnostics()[0]["constraint_gate"]
+    assert cg_grapa["constraint_ni_e_value"] == 1.0
+    assert cg_grapa["constraint_ni_rejected"] is False
+
+    # Exact point-mass null tol == -lo: rejects iff any delta > lo strictly
+    run_pm = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=40, alpha=0.05))
+    rec_at_lo = run_pm.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[1.0] * n,
+        constraint_edit_scores=[0.0] * n,  # all deltas == -1.0 == lo
+        constraint_low=-1.0,
+        constraint_high=1.0,
+        constraint_non_inferiority_tol=1.0,
+        primary_non_inferiority_tol=0.1,
+    )
+    assert rec_at_lo.committed is False
+
+    rec_above_lo = run_pm.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[1.0] * n,
+        constraint_edit_scores=[0.0] * (n - 1) + [0.01],  # one delta == -0.99 > -1.0 == lo
+        constraint_low=-1.0,
+        constraint_high=1.0,
+        constraint_non_inferiority_tol=1.0,
+        primary_non_inferiority_tol=0.1,
+    )
+    assert rec_above_lo.committed is True
+    run_pm.close_search(reason="done")
+    sealed_pm = run_pm.sealed_gate_diagnostics()
+    assert sealed_pm[0]["constraint_gate"]["constraint_ni_rejected"] is False
+    assert sealed_pm[1]["constraint_gate"]["constraint_ni_rejected"] is True

@@ -1343,7 +1343,7 @@ def _is_oom_exception(exc: BaseException) -> bool:
             getattr(torch_mod, "OutOfMemoryError", None),
             getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None),
         ):
-            if oom_cls is not None and isinstance(exc, oom_cls):
+            if isinstance(oom_cls, type) and isinstance(exc, oom_cls):
                 return True
     if isinstance(exc, RuntimeError):
         msg = str(exc).lower()

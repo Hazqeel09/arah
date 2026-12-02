@@ -27,6 +27,7 @@ from arah.tgt.profile import (
     _capture_cuda_vram_multi,
     _check_device_target_match,
     _extract_gpu_skus,
+    _is_oom_exception,
     _unique_tensor_bytes,
     preflight_budget,
 )
@@ -1129,3 +1130,26 @@ class TestDeviceHonestyCudaVramAndPreflight:
         assert any("cpu-only" in w.lower() for w in rep_cpu_vram.warnings)
         json.dumps(rep_cpu_vram.to_json(), allow_nan=False)
         del pre_existing_gpu_tensor
+
+    def test_is_oom_exception_guards_non_type_torch_oom_attrs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_torch = types.SimpleNamespace(
+            OutOfMemoryError="not_a_type",
+            cuda=types.SimpleNamespace(OutOfMemoryError=123),
+        )
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        assert _is_oom_exception(ValueError("unrelated")) is False
+        assert _is_oom_exception(MemoryError("host ram")) is True
+        assert _is_oom_exception(RuntimeError("CUDA out of memory")) is True
+
+        class _FakeCudaOOM(Exception):
+            pass
+
+        fake_torch_valid = types.SimpleNamespace(
+            OutOfMemoryError=None,
+            cuda=types.SimpleNamespace(OutOfMemoryError=_FakeCudaOOM),
+        )
+        monkeypatch.setitem(sys.modules, "torch", fake_torch_valid)
+        assert _is_oom_exception(_FakeCudaOOM("boom")) is True
+        assert _is_oom_exception(ValueError("other")) is False

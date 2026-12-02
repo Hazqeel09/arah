@@ -491,3 +491,25 @@ class TestSpeculativeDecodingPlan:
         assert plan_half.optimal_speedup == max(plan_half.speedup_curve)
         assert plan_half.expected_tokens_curve[-1] == pytest.approx(2.0, rel=1e-15)
         json.dumps(plan_half.to_json(), allow_nan=False)
+
+    def test_speculative_decoding_dropped_alpha_pow_zero_ulp_midpoint_exactness(self) -> None:
+        # Exact IEEE-754 midpoint straddle at gamma=121 after alpha^g drops below 2^-120:
+        # asymptotic 1/((1-alpha)*(g*c+1)) rounds UP to 2.0, while exact S(121) is
+        # 1.9999999999999998.
+        alpha = 0.5
+        t_draft = 0.0005810950413223178
+        t_target = 1266637395197960.0
+        max_g = 121
+        plan = speculative_decoding_plan(alpha, t_draft, t_target, max_gamma=max_g)
+        assert plan.speedup_curve[max_g] == 1.9999999999999998
+
+        # Verify bit-exact 0-ULP agreement against exact Fraction formula at every gamma = 0..121
+        a_f = Fraction(alpha)
+        c_f = Fraction(t_draft) / Fraction(t_target)
+        one = Fraction(1)
+        for g in range(max_g + 1):
+            e_exact = (one - (a_f ** (g + 1))) / (one - a_f)
+            s_exact = e_exact / (Fraction(g) * c_f + one)
+            assert plan.expected_tokens_curve[g] == float(e_exact)
+            assert plan.speedup_curve[g] == float(s_exact)
+        json.dumps(plan.to_json(), allow_nan=False)
