@@ -259,6 +259,7 @@ def _compute_input_stats_and_cov(
     count = 0
     mean = np.zeros(d_in, dtype=np.float64)
     m2 = np.zeros(d_in, dtype=np.float64)
+    col_max_s = np.zeros(d_in, dtype=np.float64)
     cov_acc: NDArray[np.float64] | None = (
         np.zeros((d_in, d_in), dtype=np.float64) if need_cov else None
     )
@@ -274,32 +275,38 @@ def _compute_input_stats_and_cov(
             if new_x_scale > x_scale:
                 rx = _safe_ratio(x_scale, new_x_scale)
                 rx2 = 0.0 if rx == 0.0 else (0.0 if 2.0 * math.log(rx) < -745.0 else rx * rx)
-                mean = mean * rx
-                m2 = m2 * rx2
-                if cov_acc is not None:
-                    cov_acc = cov_acc * rx2
+                with np.errstate(under="ignore"):
+                    mean = mean * rx
+                    m2 = m2 * rx2
+                    col_max_s = col_max_s * rx
+                    if cov_acc is not None:
+                        cov_acc = cov_acc * rx2
                 x_scale = new_x_scale
         if x_scale == 0.0:
             count += m
             continue
         xs = _safe_div_scale(xb, x_scale)
+        col_max_s = np.maximum(col_max_s, np.max(np.abs(xs), axis=0))
         mb = np.mean(xs, axis=0)
         xc = xs - mb[None, :]
-        m2_b = np.sum(xc * xc, axis=0)
+        with np.errstate(under="ignore"):
+            m2_b = np.sum(xc * xc, axis=0)
         if count == 0:
             mean = mb
             m2 = m2_b
             if cov_acc is not None:
-                cov_acc = xc.T @ xc
+                with np.errstate(under="ignore"):
+                    cov_acc = xc.T @ xc
             count = m
         else:
             n_new = count + m
             dx = mb - mean
             w_chan = (float(count) * float(m)) / float(n_new)
             mean = mean + (float(m) / float(n_new)) * dx
-            m2 = m2 + m2_b + w_chan * (dx * dx)
-            if cov_acc is not None:
-                cov_acc = cov_acc + (xc.T @ xc) + w_chan * np.outer(dx, dx)
+            with np.errstate(under="ignore"):
+                m2 = m2 + m2_b + w_chan * (dx * dx)
+                if cov_acc is not None:
+                    cov_acc = cov_acc + (xc.T @ xc) + w_chan * np.outer(dx, dx)
             count = n_new
 
     if x_scale == 0.0:
@@ -313,8 +320,10 @@ def _compute_input_stats_and_cov(
     var_s = m2 / float(max(n, 1))
     std_s = np.sqrt(np.maximum(var_s, 0.0))
     std_orig = _safe_scale(std_s, x_scale)
-    # Strictly scale-invariant constant-feature detection (works at 1e-15 and 1e10 alike)
-    active_mask: NDArray[np.bool_] = (std_s > 1e-12) & (std_orig > 0.0)
+    # Per-column scale-invariant constant-feature detection so a huge constant or
+    # extreme-scale column never masks normal-scale active columns.
+    with np.errstate(under="ignore"):
+        active_mask: NDArray[np.bool_] = (std_s > 1e-12 * col_max_s) & (std_orig > 0.0)
     safe_std = np.where(active_mask, std_orig, 1.0)
 
     std_cov: NDArray[np.float64] | None = None

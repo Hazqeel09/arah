@@ -296,6 +296,41 @@ def test_solve_residual_block_constant_features_tiny_huge_scales_and_dtype_overf
     assert exc_fp16.value.code == "fb.overflow"
 
 
+def test_solve_residual_block_per_column_activity_gating_huge_constant_and_mixed_scales() -> None:
+    rng = np.random.default_rng(202602)
+    n = 200
+    z = rng.normal(size=(n, 3))
+    e = np.sin(2.0 * z[:, 1]) + 0.8 * (z[:, 2] ** 2 - 1.0)
+
+    # 1. Huge constant columns (1e12 and 1e15) alongside O(1) active features:
+    # constant col is zeroed out while active cols retain full weights and > 0.90 train R^2 gain.
+    for const_val in (1e12, 1e15):
+        x_const = np.column_stack([np.full(n, const_val), z])
+        for proj in ("orthogonal_random", "svd_whitened"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                sol = solve_residual_block(x_const, e, hidden_dim=128, projection_kind=proj, seed=0)
+            assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+            assert np.all(sol.w_in[:, 0].numpy() == 0.0)
+            assert float(torch.linalg.vector_norm(sol.w_in[:, 1:])) > 0.0
+            assert sol.train_r2_gain > 0.90
+            assert sol.loo_r2_gain > 0.75
+            assert json.dumps(sol.to_json(), allow_nan=False)
+
+    # 2. Extreme mixed active feature scales: [1e13 * z0, z1, z2]
+    x_mixed = np.column_stack([1e13 * z[:, 0], z[:, 1], z[:, 2]])
+    for proj in ("orthogonal_random", "svd_whitened"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sol_m = solve_residual_block(x_mixed, e, hidden_dim=128, projection_kind=proj, seed=0)
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        assert float(torch.linalg.vector_norm(sol_m.w_in[:, 0])) > 0.0
+        assert float(torch.linalg.vector_norm(sol_m.w_in[:, 1:])) > 0.0
+        assert sol_m.train_r2_gain > 0.90
+        assert sol_m.loo_r2_gain > 0.80
+        assert json.dumps(sol_m.to_json(), allow_nan=False)
+
+
 def test_construct_whitened_patch_filters_zca_whitening_scales_kmeans_and_overflow() -> None:
     rng = np.random.default_rng(808)
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import math
+import tracemalloc
 import warnings
+from collections.abc import Iterator
 from fractions import Fraction
 
 import numpy as np
@@ -1183,26 +1185,227 @@ def test_multinomial_irls_fit_honest_converged_and_preconditioning() -> None:
     n, d, k_cls = 120, 4, 3
     z = rng.normal(size=(n, d))
     y = np.argmax(z @ rng.normal(size=(d, k_cls)) + 0.5 * rng.normal(size=(n, k_cls)), axis=1)
+    y_oh = np.zeros((n, k_cls), dtype=np.float64)
+    y_oh[np.arange(n), y] = 1.0
 
-    # H4: X = 1e6 + N(0, 1) and X * 1e10 converge cleanly with converged=True and grad_norm <= tol
+    def _direct_unscaled_grad_norm(
+        x_mat: np.ndarray, res: MultinomialIRLSResult, lam: float, fit_intercept: bool
+    ) -> float:
+        w_np = res.weights.numpy()
+        logits = x_mat @ w_np
+        if fit_intercept and res.bias is not None:
+            logits = logits + res.bias.numpy()[None, :]
+        logits = logits - logits.max(axis=1, keepdims=True)
+        probs = np.exp(logits)
+        probs /= probs.sum(axis=1, keepdims=True)
+        diff = probs - y_oh
+        g_w = x_mat.T @ diff + lam * w_np
+        g_w -= g_w.mean(axis=1, keepdims=True)
+        if fit_intercept:
+            g_b = diff.sum(axis=0, keepdims=True)
+            g_b -= g_b.mean(axis=1, keepdims=True)
+            g_full = np.vstack([g_w, g_b])
+        else:
+            g_full = g_w
+        return float(np.linalg.norm(g_full, "fro"))
+
+    # Exact unscaled gradient matches direct X.T @ (P - Y) + lam * W on non-converged iterates
+    for x_chk, fi in (
+        (z, True),
+        (z, False),
+        (1e-6 * z, True),
+        (z[:, :3] * np.array([1e8, 1e-8, 1.0]), True),
+        (np.column_stack([np.full(n, 1e10), z]), True),
+        (1e10 * z, True),
+    ):
+        r_one = multinomial_irls_fit(x_chk, y, lam=1.0, max_iter=1, tol=1e-12, fit_intercept=fi)
+        gn_dir = _direct_unscaled_grad_norm(x_chk, r_one, 1.0, fi)
+        assert r_one.grad_norm == pytest.approx(gn_dir, rel=1e-10, abs=1e-12)
+        assert r_one.converged == (r_one.grad_norm <= 1e-12)
+
+    # Baseline Z
     res_base = multinomial_irls_fit(z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
     assert res_base.converged is True
     assert res_base.grad_norm <= 1e-6
+    assert _direct_unscaled_grad_norm(z, res_base, 1.0, True) <= 1e-6
     assert json.dumps(res_base.to_json(), allow_nan=False)
 
-    res_off = multinomial_irls_fit(1e6 + z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
+    # X = 1e6 + Z converges with converged=True and exact unscaled grad_norm <= 1e-6
+    x_off = 1e6 + z
+    res_off = multinomial_irls_fit(x_off, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
     assert res_off.converged is True
     assert res_off.grad_norm <= 1e-6
     assert res_off.final_objective == pytest.approx(res_base.final_objective, rel=1e-9, abs=1e-9)
+    # Also verify direct raw unscaled gradient on 1e3 + Z (where float64 b has no 1e6 cancellation)
+    res_1e3 = multinomial_irls_fit(1e3 + z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
+    assert res_1e3.converged is True
+    assert res_1e3.grad_norm <= 1e-6
+    assert _direct_unscaled_grad_norm(1e3 + z, res_1e3, 1.0, True) <= 1e-6
     assert json.dumps(res_off.to_json(), allow_nan=False)
 
-    res_big = multinomial_irls_fit(1e10 * z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
-    assert res_big.converged is True
-    assert res_big.grad_norm <= 1e-6
+    # Balanced col_scales eliminates H_0 conditioning blowup on 1e-10 * Z and 1e-6 * Z
+    for tiny_scale in (1e-10, 1e-6):
+        x_tiny = tiny_scale * z
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res_tiny = multinomial_irls_fit(
+                x_tiny, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True
+            )
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        gn_tiny = _direct_unscaled_grad_norm(x_tiny, res_tiny, 1.0, True)
+        assert res_tiny.converged is True
+        assert res_tiny.grad_norm <= 1e-6
+        assert gn_tiny <= 1e-6
+        assert res_tiny.grad_norm == pytest.approx(gn_tiny, rel=1e-8, abs=1e-12)
+        assert json.dumps(res_tiny.to_json(), allow_nan=False)
+
+    # Constant 1e10 column + Z and mixed [1e8, 1e-8, 1.0] scales obey honest KKT convergence
+    x_const10 = np.column_stack([np.full(n, 1e10), z])
+    x_mixed = z[:, :3] * np.array([1e8, 1e-8, 1.0])
+    for x_case in (x_const10, x_mixed):
+        for tol_v in (1e-6, 1e-3):
+            res_c = multinomial_irls_fit(
+                x_case, y, lam=1.0, max_iter=30, tol=tol_v, fit_intercept=True
+            )
+            gn_c = _direct_unscaled_grad_norm(x_case, res_c, 1.0, True)
+            assert res_c.converged == (res_c.grad_norm <= tol_v)
+            assert res_c.converged == (gn_c <= tol_v)
+            assert json.dumps(res_c.to_json(), allow_nan=False)
+
+    # X = 1e10 * Z: float64 ULP limits achievable unscaled gradient norm -> NEVER falsely
+    # report converged=True when true unscaled grad_norm > tol; converges cleanly at tol=1e-3.
+    x_big = 1e10 * z
+    res_big = multinomial_irls_fit(x_big, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
+    gn_big = _direct_unscaled_grad_norm(x_big, res_big, 1.0, True)
+    assert gn_big > 1e-6
+    assert res_big.grad_norm > 1e-6
+    assert res_big.converged is False
+    assert res_big.converged == (res_big.grad_norm <= 1e-6)
     assert json.dumps(res_big.to_json(), allow_nan=False)
 
-    # H4: NEVER falsely set converged=True when grad_norm > tol
+    res_big_ok = multinomial_irls_fit(x_big, y, lam=1.0, max_iter=30, tol=1e-3, fit_intercept=True)
+    gn_big_ok = _direct_unscaled_grad_norm(x_big, res_big_ok, 1.0, True)
+    assert res_big_ok.converged is True
+    assert res_big_ok.grad_norm <= 1e-3
+    assert gn_big_ok <= 1e-3
+    assert json.dumps(res_big_ok.to_json(), allow_nan=False)
+
+    # NEVER falsely set converged=True when stopped before tol
     res_short = multinomial_irls_fit(z, y, lam=1.0, max_iter=1, tol=1e-12, fit_intercept=True)
     assert res_short.converged is False
     assert res_short.grad_norm > 1e-12
     assert json.dumps(res_short.to_json(), allow_nan=False)
+
+
+def test_ridge_fit_tsqr_threshold_and_stream_1pass_chan_tsqr() -> None:
+    rng = np.random.default_rng(202603)
+
+    # 1. Tightened Primal Gram TSQR fallback (kappa >= 1e4 -> eig_min <= 1e-8 * eig_max)
+    # eliminates the old 1e-5 accuracy cliff at kappa ~ 9e5.
+    n_k, d_k = 120, 4
+    u_k, _, vt_k = np.linalg.svd(rng.normal(size=(n_k, d_k)), full_matrices=False)
+    w_k = np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float64)
+    for kappa in (1e5, 9e5):
+        s_k = np.geomspace(1.0, 1.0 / kappa, d_k)
+        x_k = (u_k * s_k) @ vt_k
+        y_k = x_k @ w_k
+        res_k = ridge_fit(
+            x_k, y_k, lambdas=[0.0], auto_loo=False, fit_intercept=False, chunk_size=32
+        )
+        w_rel_k = float(np.linalg.norm(res_k.weights.numpy() - w_k) / np.linalg.norm(w_k))
+        assert w_rel_k < 1e-9
+        assert res_k.train_mse < 1e-24
+
+    # 2. Strictly 1-pass streaming Chan-TSQR on ill-conditioned X * [1, 1e-9, 1e-9, 1e-9]
+    x_ill = rng.normal(size=(120, 4)) * np.array([1.0, 1e-9, 1e-9, 1e-9])
+    w_true = np.array([1.0, 1e8, -2e8, 3e8], dtype=np.float64)
+    y_ill = x_ill @ w_true
+    passes_ill = 0
+
+    def _fac_ill() -> list[tuple[np.ndarray, np.ndarray]]:
+        nonlocal passes_ill
+        passes_ill += 1
+        return [(x_ill[i : i + 32], y_ill[i : i + 32]) for i in range(0, 120, 32)]
+
+    res_ill = stream_ridge_fit(_fac_ill, lambdas=[0.0], auto_loo=False, fit_intercept=False)
+    assert passes_ill == 1
+    assert res_ill.loo_mse is None
+    assert res_ill.hat_diag_max is None
+    w_rel_ill = float(np.linalg.norm(res_ill.weights.numpy() - w_true) / np.linalg.norm(w_true))
+    assert w_rel_ill < 1e-12
+    assert res_ill.train_mse < 1e-24
+    assert json.dumps(res_ill.to_json(), allow_nan=False)
+
+    # 3. Strictly 1-pass streaming Chan-TSQR on offset-heavy X = 1e8 + 1e-4 * Z
+    #    for BOTH fit_intercept=False and fit_intercept=True, matching Thin SVD cleanly.
+    z_off = rng.normal(size=(120, 4))
+    x_off = 1e8 + 1e-4 * z_off
+    y_off = z_off @ np.array([1.0, -2.0, 0.5, 3.0]) + 5.0
+    for fi in (False, True):
+        passes_off = 0
+
+        def _fac_off() -> list[tuple[np.ndarray, np.ndarray]]:
+            nonlocal passes_off
+            passes_off += 1
+            return [(x_off[i : i + 32], y_off[i : i + 32]) for i in range(0, 120, 32)]
+
+        res_off = stream_ridge_fit(_fac_off, lambdas=[1e-6], auto_loo=False, fit_intercept=fi)
+        assert passes_off == 1
+        assert res_off.loo_mse is None
+        assert res_off.hat_diag_max is None
+        xm = x_off.mean(axis=0, keepdims=True) if fi else np.zeros((1, 4))
+        ym = float(y_off.mean()) if fi else 0.0
+        xc, yc = x_off - xm, y_off - ym
+        u, s, vt = np.linalg.svd(xc, full_matrices=False)
+        w_ref = vt.T @ ((s / (s * s + 1e-6)) * (u.T @ yc))
+        f_ref = (s * s) / (s * s + 1e-6)
+        mse_ref = float(np.mean((yc - u @ (f_ref * (u.T @ yc))) ** 2))
+        dof_ref = float(np.sum(f_ref) + (1.0 if fi else 0.0))
+        gcv_ref = mse_ref / ((1.0 - dof_ref / 120.0) ** 2)
+        w_rel = float(np.linalg.norm(res_off.weights.numpy() - w_ref) / np.linalg.norm(w_ref))
+        assert w_rel < 1e-4
+        assert res_off.train_mse == pytest.approx(mse_ref, rel=1e-4)
+        assert res_off.gcv_mse is not None
+        assert res_off.gcv_mse == pytest.approx(gcv_ref, rel=1e-4)
+        assert res_off.effective_dof == pytest.approx(dof_ref, rel=1e-4)
+        assert json.dumps(res_off.to_json(), allow_nan=False)
+
+    # 4. Wide multi-batch with leading zero columns + fit_intercept=True matches Thin SVD exactly
+    x_wide = np.column_stack([np.zeros((4, 2)), rng.normal(size=(4, 3))])
+    y_wide = rng.normal(size=(4, 2))
+    res_wide = stream_ridge_fit(
+        lambda: [(x_wide[:2], y_wide[:2]), (x_wide[2:], y_wide[2:])],
+        lambdas=[0.5],
+        auto_loo=False,
+        fit_intercept=True,
+    )
+    ref_wide = ridge_fit(x_wide, y_wide, lambdas=[0.5], auto_loo=False, fit_intercept=True)
+    np.testing.assert_allclose(
+        res_wide.weights.numpy(), ref_wide.weights.numpy(), rtol=1e-12, atol=1e-12
+    )
+    assert res_wide.train_mse == pytest.approx(ref_wide.train_mse, rel=1e-12, abs=1e-12)
+
+    # 5. Bounded O((d+k)^2 + B(d+k)) peak RAM on streaming generator (N=80k, d=16, B=1000)
+    def _stream_ram() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        r_loc = np.random.default_rng(99)
+        w_loc = r_loc.normal(size=(16, 2))
+        for _ in range(80):
+            xb = r_loc.normal(size=(1000, 16))
+            yb = xb @ w_loc + 0.1 * r_loc.normal(size=(1000, 2))
+            yield (xb, yb)
+
+    tracemalloc.start()
+    try:
+        res_ram = stream_ridge_fit(
+            _stream_ram,
+            lambdas=[0.1, 1.0],
+            auto_loo=False,
+            fit_intercept=True,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 4_000_000
+    assert res_ram.n_samples == 80_000
+    assert res_ram.train_mse < 0.02
+    assert json.dumps(res_ram.to_json(), allow_nan=False)
