@@ -1303,9 +1303,51 @@ def _eval_flip_fn(
     return rate
 
 
+def _check_single_model_callable(
+    fn: object, name: str, model: nn.Module
+) -> Callable[[nn.Module], Any]:
+    """Validate that ``fn`` is callable and accepts ``model`` as a single positional argument."""
+    checked = _check_callable(fn, name)
+    try:
+        sig = inspect.signature(checked)
+    except (TypeError, ValueError):
+        return checked
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    if not positional and not has_varargs:
+        if len(sig.parameters) == 0:
+            raise FeedbackError(
+                f"{name} must accept the model as its first positional argument "
+                f"(Callable[[nn.Module], Any]), got a 0-argument callable",
+                code="fb.invalid",
+                hint=f"pass a 1-argument callable like `lambda m: m(x)` to {name} "
+                "instead of a 0-argument closure `lambda: model(x)`",
+            )
+        raise FeedbackError(
+            f"{name} must accept the model as its first positional argument "
+            f"(Callable[[nn.Module], Any]), got a callable with no positional parameters "
+            f"(signature {sig})",
+            code="fb.invalid",
+            hint=f"pass a callable accepting `model` positionally like `lambda m: m(x)` to {name}",
+        )
+    try:
+        sig.bind(model)
+    except TypeError as exc:
+        raise FeedbackError(
+            f"{name} could not be bound with a single model argument: {exc}",
+            code="fb.invalid",
+            hint=f"pass a 1-argument callable `{name}(model)` such as `lambda m: m(x)`",
+        ) from exc
+    return checked
+
+
 def ulp_stability_spectrum(
     model: nn.Module,
-    forward_fn: Callable[..., Any],
+    forward_fn: Callable[[nn.Module], Any],
     *,
     params: Sequence[str] | None = None,
     seed: int = 0,
@@ -1316,10 +1358,11 @@ def ulp_stability_spectrum(
     """Perturb each parameter by exact ``+-1 ULP`` (``torch.nextafter``) along deterministic
     probe directions, measuring output drift, prediction flip rate, and fragile regions.
 
-    Restores every parameter and buffer bit-identically in ``finally``.
+    ``forward_fn`` must accept ``model`` as a single positional argument (e.g.
+    ``lambda m: m(x)``). Restores every parameter and buffer bit-identically in ``finally``.
     """
     mod = _check_model(model)
-    fn = _check_callable(forward_fn, "forward_fn")
+    fn = _check_single_model_callable(forward_fn, "forward_fn", mod)
     if flip_fn is not None:
         _check_callable(flip_fn, "flip_fn")
     s = _check_seed(seed)
@@ -1339,7 +1382,7 @@ def ulp_stability_spectrum(
         snaps = snap_state.by_id
         snap_state.restore_buffers()
         try:
-            base_raw = _call_model_fn(fn, mod)
+            base_raw = fn(mod)
             base_tensor = _extract_primary_tensor(base_raw, "forward_fn")
         finally:
             snap_state.restore_buffers()
@@ -1375,7 +1418,7 @@ def ulp_stability_spectrum(
                 p.detach().copy_(perturbed.to(device=p.device, dtype=p.dtype))
                 snap_state.restore_buffers()
                 try:
-                    pert_raw = _call_model_fn(fn, mod)
+                    pert_raw = fn(mod)
                     pert_tensor = _extract_primary_tensor(pert_raw, "forward_fn")
                 finally:
                     _restore_param(p, snap_cpu)

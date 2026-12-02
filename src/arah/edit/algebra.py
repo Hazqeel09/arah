@@ -17,7 +17,9 @@ disjoint parameters, and attempts valid reorderings before diagnosing conflicts.
 
 from __future__ import annotations
 
+import contextlib
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -46,8 +48,10 @@ __all__ = [
     "EditApplicationResult",
     "EditOp",
     "IndividualPatchResult",
+    "LowRankUpdateOp",
     "ProjectOutOp",
     "PruneMaskOp",
+    "Rank1CrossInterference",
     "Rank1UpdateOp",
     "ScaleOp",
     "WriteKeyOp",
@@ -73,6 +77,31 @@ _EDIT_NONFINITE = "edit.nonfinite"
 _EDIT_OVERFLOW = "edit.overflow"
 _EDIT_SHAPE = "edit.shape"
 _MAX_REORDER_CANDIDATES = 24
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+
+
+def _vec_unit_scale(vec: NDArray[np.float64]) -> tuple[NDArray[np.float64], float, float]:
+    """Return ``(unit_vec, max_abs, unit_l2_norm)`` without squaring overflow/underflow."""
+    if vec.size == 0:
+        return np.zeros_like(vec), 0.0, 0.0
+    max_abs = float(np.max(np.abs(vec)))
+    if max_abs == 0.0 or not math.isfinite(max_abs):
+        return np.zeros_like(vec), max_abs, 0.0
+    with np.errstate(under="ignore"):
+        u = vec / max_abs
+    u_norm = math.sqrt(math.fsum((u * u).tolist()))
+    return u, max_abs, u_norm
+
+
+def _exp_signed_log(sign: float, log_mag: float, *, clamp_max: bool = False) -> float:
+    """Evaluate ``sign * exp(log_mag)`` safely in float64."""
+    if sign == 0.0 or (math.isinf(log_mag) and log_mag < 0.0) or math.isnan(log_mag):
+        return 0.0
+    if log_mag < -745.0:
+        return 0.0
+    if log_mag > _LOG_MAX_F64:
+        return math.copysign(sys.float_info.max if clamp_max else math.inf, sign)
+    return _canon_zero(math.copysign(math.exp(log_mag), sign))
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -223,6 +252,17 @@ def _freeze_1d_real(value: object, name: str) -> tuple[float, ...]:
         )
     assert isinstance(frozen, tuple)
     return tuple(float(x) for x in frozen)
+
+
+def _freeze_2d_matrix(value: object, name: str) -> tuple[tuple[float, ...], ...]:
+    frozen, shape = _freeze_real_nested(value, name)
+    if len(shape) == 2 and shape[0] >= 1 and shape[1] >= 1:
+        assert isinstance(frozen, tuple)
+        return tuple(tuple(float(x) for x in row) for row in frozen)
+    raise _invalid(
+        f"{name} must be a non-empty 2-D real matrix, got shape {shape}",
+        code=_EDIT_SHAPE,
+    )
 
 
 def _freeze_2d_basis(value: object, name: str) -> tuple[tuple[float, ...], ...]:
@@ -756,12 +796,144 @@ class PruneMaskOp(_EditOpBase):
         )
 
 
-EditOp = AddOp | ScaleOp | Rank1UpdateOp | ProjectOutOp | WriteKeyOp | PruneMaskOp
+@dataclass(frozen=True)
+class LowRankUpdateOp(_EditOpBase):
+    """Low-rank factored update ``W[region] <- W[region] + alpha * (factor_b @ factor_a)``
+    evaluated in float64.
+
+    Strictly enforces the low-rank compression threshold ``r < m*n / (m + n)``
+    (equivalently ``param_ratio = r * (1/m + 1/n) < 1``) unless ``allow_overparameterized=True``.
+    """
+
+    param_name: str
+    factor_b: tuple[tuple[float, ...], ...]
+    factor_a: tuple[tuple[float, ...], ...]
+    alpha: float = 1.0
+    region: Region | None = None
+    allow_overparameterized: bool = False
+
+    op_kind: Literal["low_rank_update"] = "low_rank_update"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "param_name", _req_nonempty_str(self.param_name, "param_name"))
+        fb = _freeze_2d_matrix(self.factor_b, "LowRankUpdateOp.factor_b")
+        fa = _freeze_2d_matrix(self.factor_a, "LowRankUpdateOp.factor_a")
+        m, r_b = len(fb), len(fb[0])
+        r_a, n = len(fa), len(fa[0])
+        if r_b != r_a:
+            raise _invalid(
+                f"LowRankUpdateOp inner rank mismatch: factor_b has shape ({m}, {r_b}) "
+                f"but factor_a has shape ({r_a}, {n})",
+                code=_EDIT_SHAPE,
+            )
+        allow_over = _req_bool(
+            self.allow_overparameterized, "LowRankUpdateOp.allow_overparameterized"
+        )
+        # Exact integer check for r < m*n / (m + n)  <=>  r * (m + n) < m * n
+        if not allow_over and r_b * (m + n) >= m * n:
+            ratio = float(r_b * (m + n)) / float(m * n)
+            thresh = float(m * n) / float(m + n)
+            raise _invalid(
+                f"LowRankUpdateOp rank r={r_b} violates low-rank compression threshold "
+                f"r < m*n/(m+n)={thresh:.4g} for shape ({m}, {n}) "
+                f"(param_ratio={ratio:.4g} >= 1.0); reduce rank below {thresh:.4g} "
+                "or pass allow_overparameterized=True",
+                code=_EDIT_INVALID,
+            )
+        object.__setattr__(self, "factor_b", fb)
+        object.__setattr__(self, "factor_a", fa)
+        object.__setattr__(self, "alpha", _req_finite_float(self.alpha, "LowRankUpdateOp.alpha"))
+        object.__setattr__(self, "region", _req_region(self.region, "LowRankUpdateOp.region"))
+        object.__setattr__(self, "allow_overparameterized", allow_over)
+        if self.op_kind != "low_rank_update":
+            raise _invalid(
+                f"LowRankUpdateOp.op_kind must be 'low_rank_update', got {self.op_kind!r}"
+            )
+
+    @property
+    def rank(self) -> int:
+        return len(self.factor_a)
+
+    @property
+    def target_shape(self) -> tuple[int, int]:
+        return (len(self.factor_b), len(self.factor_a[0]))
+
+    @property
+    def param_ratio(self) -> float:
+        m, n = self.target_shape
+        return _canon_zero(float(self.rank) * (1.0 / float(m) + 1.0 / float(n)))
+
+    def inverse(self) -> LowRankUpdateOp:
+        return LowRankUpdateOp(
+            param_name=self.param_name,
+            factor_b=self.factor_b,
+            factor_a=self.factor_a,
+            alpha=_canon_zero(-self.alpha),
+            region=self.region,
+            allow_overparameterized=self.allow_overparameterized,
+        )
+
+    def rollback_metadata(self) -> dict[str, Any]:
+        inv = self.inverse()
+        return {
+            "inverse_digest": inv.content_digest,
+            "invertible": True,
+            "requires_snapshot": False,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "allow_overparameterized": self.allow_overparameterized,
+            "alpha": self.alpha,
+            "factor_a": [list(row) for row in self.factor_a],
+            "factor_b": [list(row) for row in self.factor_b],
+            "op_kind": "low_rank_update",
+            "param_name": self.param_name,
+            "region": None if self.region is None else self.region.to_json(),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> LowRankUpdateOp:
+        if not isinstance(data, Mapping):
+            raise _invalid(f"{cls.__name__} JSON must be a mapping, got {type(data).__name__}")
+        expected = {
+            "allow_overparameterized",
+            "alpha",
+            "factor_a",
+            "factor_b",
+            "op_kind",
+            "param_name",
+            "region",
+        }
+        if set(data.keys()) != expected or data["op_kind"] != "low_rank_update":
+            raise _invalid("LowRankUpdateOp JSON has invalid keys or op_kind")
+        return cls(
+            param_name=data["param_name"],
+            factor_b=data["factor_b"],
+            factor_a=data["factor_a"],
+            alpha=data["alpha"],
+            region=_region_from_json(data["region"]),
+            allow_overparameterized=data["allow_overparameterized"],
+        )
+
+
+EditOp = AddOp | ScaleOp | Rank1UpdateOp | LowRankUpdateOp | ProjectOutOp | WriteKeyOp | PruneMaskOp
+
+_EDIT_OP_TYPES = (
+    AddOp,
+    ScaleOp,
+    Rank1UpdateOp,
+    LowRankUpdateOp,
+    ProjectOutOp,
+    WriteKeyOp,
+    PruneMaskOp,
+)
 
 _OP_DISPATCH: dict[str, type[Any]] = {
     "add": AddOp,
     "scale": ScaleOp,
     "rank1_update": Rank1UpdateOp,
+    "low_rank_update": LowRankUpdateOp,
     "project_out": ProjectOutOp,
     "write_key": WriteKeyOp,
     "prune_mask": PruneMaskOp,
@@ -836,14 +1008,40 @@ def _apply_op_block_f64(block: NDArray[np.float64], op: EditOp) -> NDArray[np.fl
             )
         return block + (op.alpha * np.outer(u_arr, v_arr))
 
+    if isinstance(op, LowRankUpdateOp):
+        if block.ndim != 2:
+            raise _invalid(
+                f"LowRankUpdateOp requires a 2-D target block, got shape {block.shape}",
+                code=_EDIT_SHAPE,
+            )
+        b_arr = np.asarray(op.factor_b, dtype=np.float64)
+        a_arr = np.asarray(op.factor_a, dtype=np.float64)
+        expected_shape = (b_arr.shape[0], a_arr.shape[1])
+        if block.shape != expected_shape:
+            raise _invalid(
+                f"LowRankUpdateOp shape {expected_shape} does not match "
+                f"target block shape {block.shape}",
+                code=_EDIT_SHAPE,
+            )
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            delta_lr = op.alpha * (b_arr @ a_arr)
+            out_lr: NDArray[np.float64] = block + delta_lr
+        if not bool(np.isfinite(out_lr).all()):
+            raise _invalid(
+                "LowRankUpdateOp produced non-finite float64 values", code=_EDIT_OVERFLOW
+            )
+        return out_lr
+
     if isinstance(op, ProjectOutOp):
+        raw_basis_shape = (len(op.basis), len(op.basis[0]))
         q_mat = _orthonormal_basis_f64(op.basis)
         d = q_mat.shape[0]
         if block.ndim == 1:
             if op.axis != 0 or block.shape[0] != d:
                 raise _invalid(
-                    f"ProjectOutOp axis={op.axis}, basis dim={d} incompatible with 1-D block "
-                    f"shape {block.shape}",
+                    f"ProjectOutOp axis={op.axis} on 1-D block shape {block.shape} expects "
+                    f"axis=0 and basis shape (d_out, k)=({block.shape[0]}, k), "
+                    f"got basis shape {raw_basis_shape}",
                     code=_EDIT_SHAPE,
                 )
             return block - q_mat @ (q_mat.T @ block)
@@ -855,13 +1053,19 @@ def _apply_op_block_f64(block: NDArray[np.float64], op: EditOp) -> NDArray[np.fl
         if op.axis == 0:
             if block.shape[0] != d:
                 raise _invalid(
-                    f"ProjectOutOp axis=0 basis dim {d} != block rows {block.shape[0]}",
+                    f"ProjectOutOp axis=0 expects basis shape (d_out, k)=({block.shape[0]}, k) "
+                    f"for weight block shape {block.shape}, got basis shape {raw_basis_shape} "
+                    f"(basis dim {d} != d_out {block.shape[0]}; for input-space projection pass "
+                    f"axis=1 with basis shape (d_in, k)=({block.shape[1]}, k))",
                     code=_EDIT_SHAPE,
                 )
             return block - q_mat @ (q_mat.T @ block)
         if block.shape[1] != d:
             raise _invalid(
-                f"ProjectOutOp axis=1 basis dim {d} != block cols {block.shape[1]}",
+                f"ProjectOutOp axis=1 expects basis shape (d_in, k)=({block.shape[1]}, k) "
+                f"for weight block shape {block.shape}, got basis shape {raw_basis_shape} "
+                f"(basis dim {d} != d_in {block.shape[1]}; for output-space projection pass "
+                f"axis=0 with basis shape (d_out, k)=({block.shape[0]}, k))",
                 code=_EDIT_SHAPE,
             )
         return block - (block @ q_mat) @ q_mat.T
@@ -937,7 +1141,7 @@ def _validate_weight_tensor(weight: object) -> torch.Tensor:
 
 
 def _apply_edit_op_f64_tensor(t64_cpu: torch.Tensor, op: EditOp) -> torch.Tensor:
-    if not isinstance(op, (AddOp, ScaleOp, Rank1UpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp)):
+    if not isinstance(op, _EDIT_OP_TYPES):
         raise _invalid(f"op must be an EditOp, got {type(op).__name__}")
     out_t = t64_cpu.clone()
     if op.region is None:
@@ -1076,9 +1280,7 @@ def compile_edit_recipe(
         return running_f64
 
     for idx, op in enumerate(ops):
-        if not isinstance(
-            op, (AddOp, ScaleOp, Rank1UpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp)
-        ):
+        if not isinstance(op, _EDIT_OP_TYPES):
             raise _invalid(f"ops[{idx}] must be an EditOp, got {type(op).__name__}")
         if expected_param_name is None:
             expected_param_name = op.param_name
@@ -1140,6 +1342,30 @@ def compile_edit_recipe(
             overlay = Overlay(
                 region=reg,
                 construction=LiteralConstruction(outer.tolist()),
+                why=op_why,
+                author=author_s,
+                op="add",
+            )
+            recipe = recipe.with_overlay(overlay)
+            if running_f64 is not None:
+                running_f64 = _apply_edit_op_f64_tensor(running_f64, op)
+        elif isinstance(op, LowRankUpdateOp):
+            expected_lr = op.target_shape
+            if len(block_shape) != 2 or block_shape != expected_lr:
+                raise _invalid(
+                    f"LowRankUpdateOp shape {expected_lr} != block shape {block_shape}",
+                    code=_EDIT_SHAPE,
+                )
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                lr_delta = op.alpha * (
+                    np.asarray(op.factor_b, dtype=np.float64)
+                    @ np.asarray(op.factor_a, dtype=np.float64)
+                )
+            if not bool(np.isfinite(lr_delta).all()):
+                raise _invalid("LowRankUpdateOp product overflowed float64", code=_EDIT_OVERFLOW)
+            overlay = Overlay(
+                region=reg,
+                construction=LiteralConstruction(lr_delta.tolist()),
                 why=op_why,
                 author=author_s,
                 op="add",
@@ -1227,9 +1453,7 @@ class BehavioralPatch:
             raise _invalid("BehavioralPatch.ops must be a non-empty sequence of EditOp")
         norm_ops: list[EditOp] = []
         for idx, op in enumerate(self.ops):
-            if not isinstance(
-                op, (AddOp, ScaleOp, Rank1UpdateOp, ProjectOutOp, WriteKeyOp, PruneMaskOp)
-            ):
+            if not isinstance(op, _EDIT_OP_TYPES):
                 raise _invalid(
                     f"BehavioralPatch.ops[{idx}] must be an EditOp, got {type(op).__name__}"
                 )
@@ -1290,6 +1514,35 @@ class IndividualPatchResult:
 
 
 @dataclass(frozen=True)
+class Rank1CrossInterference:
+    """Sequential rank-1 cross-interference diagnostic ``alpha_2 * <u_2, k_1>`` between two
+    edits touching the same underlying parameter tensor."""
+
+    earlier_patch_id: str
+    later_patch_id: str
+    param_name: str
+    earlier_op_kind: Literal["rank1_update", "write_key"]
+    later_op_kind: Literal["rank1_update", "write_key"]
+    cross_inner_product: float
+    scaled_interference: float
+    cosine_similarity: float
+    output_drift_norm: float
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "cosine_similarity": self.cosine_similarity,
+            "cross_inner_product": self.cross_inner_product,
+            "earlier_op_kind": self.earlier_op_kind,
+            "earlier_patch_id": self.earlier_patch_id,
+            "later_op_kind": self.later_op_kind,
+            "later_patch_id": self.later_patch_id,
+            "output_drift_norm": self.output_drift_norm,
+            "param_name": self.param_name,
+            "scaled_interference": self.scaled_interference,
+        }
+
+
+@dataclass(frozen=True)
 class ConflictDiagnosis:
     """Exact diagnosis of patch composition failure or behavioral interference."""
 
@@ -1301,6 +1554,7 @@ class ConflictDiagnosis:
     downstream_behavioral_interference: bool
     tried_orders: tuple[tuple[str, ...], ...]
     recommendation: str
+    rank1_interferences: tuple[Rank1CrossInterference, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1310,6 +1564,7 @@ class ConflictDiagnosis:
             "disjoint_parameters": self.disjoint_parameters,
             "downstream_behavioral_interference": self.downstream_behavioral_interference,
             "overlapping_parameters": list(self.overlapping_parameters),
+            "rank1_interferences": [r.to_json() for r in self.rank1_interferences],
             "recommendation": self.recommendation,
             "tried_orders": [list(order) for order in self.tried_orders],
         }
@@ -1325,12 +1580,14 @@ class CompositionResult:
     individual_results: tuple[IndividualPatchResult, ...]
     diagnosis: ConflictDiagnosis | None
     tried_orders: tuple[tuple[str, ...], ...]
+    rank1_interferences: tuple[Rank1CrossInterference, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
             "chosen_order": None if self.chosen_order is None else list(self.chosen_order),
             "diagnosis": None if self.diagnosis is None else self.diagnosis.to_json(),
             "individual_results": [r.to_json() for r in self.individual_results],
+            "rank1_interferences": [r.to_json() for r in self.rank1_interferences],
             "requested_order": list(self.requested_order),
             "status": self.status,
             "tried_orders": [list(order) for order in self.tried_orders],
@@ -1508,6 +1765,176 @@ def _candidate_alternative_orders(
     return candidates
 
 
+def _compute_rank1_cross_interferences(
+    order: Sequence[BehavioralPatch],
+    model_params: Mapping[str, nn.Parameter],
+    param_snap: Mapping[int, tuple[nn.Parameter, torch.Tensor]],
+) -> tuple[Rank1CrossInterference, ...]:
+    """Compute sequential rank-1 / key-write cross-interference diagnostics
+    ``alpha_2 * <u_2, k_1>`` (and resulting key output drift norm ``||DeltaW_2 k_1||_2``)
+    across ordered patches touching the same underlying parameter tensor and canonical region."""
+    # Track running float64 parameter state locally so WriteKeyOp residual norms are exact
+    running: dict[int, torch.Tensor] = {}
+    prior_rank1: dict[tuple[int, Region], list[tuple[str, Rank1UpdateOp | WriteKeyOp]]] = {}
+    findings: list[Rank1CrossInterference] = []
+
+    def _get_f64(pid: int) -> torch.Tensor:
+        if pid not in running:
+            _, snap_t = param_snap[pid]
+            running[pid] = snap_t.detach().to(device="cpu", dtype=torch.float64).clone()
+        return running[pid]
+
+    for patch in order:
+        for op in patch.ops:
+            pid = id(model_params[op.param_name])
+            w_before = _get_f64(pid)
+            try:
+                canon_region = op.region_reach(tuple(w_before.shape))
+            except TransactionError:
+                continue
+            key_bucket = (pid, canon_region)
+
+            if isinstance(op, Rank1UpdateOp | WriteKeyOp):
+                if isinstance(op, Rank1UpdateOp):
+                    u2_u, u2_max, u2_unorm = _vec_unit_scale(np.asarray(op.v, dtype=np.float64))
+                    _, v2_max, v2_unorm = _vec_unit_scale(np.asarray(op.u, dtype=np.float64))
+                    log_v2_norm = (
+                        (math.log(v2_max) + math.log(v2_unorm))
+                        if (v2_max > 0.0 and v2_unorm > 0.0 and math.isfinite(v2_max))
+                        else -math.inf
+                    )
+                    alpha2_sign = 0.0 if op.alpha == 0.0 else (1.0 if op.alpha > 0.0 else -1.0)
+                    log_alpha2_abs = math.log(abs(op.alpha)) if op.alpha != 0.0 else -math.inf
+                    is_write_key = False
+                    log_denom_s = 0.0
+                    later_kind: Literal["rank1_update", "write_key"] = "rank1_update"
+                else:
+                    u2_u, u2_max, u2_unorm = _vec_unit_scale(np.asarray(op.key, dtype=np.float64))
+                    v_tgt = np.asarray(op.value, dtype=np.float64)
+                    # Compute exact WriteKeyOp residual norm ||v_2 - W_before[region] @ k_2||_2
+                    # in scaled log-space without ever forming k2_max**2 (handles 1e+-200 cleanly).
+                    if op.region is None:
+                        block_np = w_before.numpy()
+                    else:
+                        block_np = w_before[op.region.apply(w_before)].contiguous().numpy()
+                    k2_sq_s = u2_unorm * u2_unorm
+                    if op.lam > 0.0:
+                        log_lam_s = math.log(op.lam) - 2.0 * math.log(u2_max)
+                        log_denom_s = float(np.logaddexp(math.log(k2_sq_s), log_lam_s))
+                    else:
+                        log_denom_s = math.log(k2_sq_s)
+
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        wk_u = block_np @ u2_u
+                    wk_u_max = (
+                        float(np.max(np.abs(wk_u)))
+                        if (wk_u.size > 0 and bool(np.all(np.isfinite(wk_u))))
+                        else 0.0
+                    )
+                    v_max = float(np.max(np.abs(v_tgt))) if v_tgt.size > 0 else 0.0
+                    log_wk_max = (
+                        (math.log(u2_max) + math.log(wk_u_max)) if wk_u_max > 0.0 else -math.inf
+                    )
+                    log_v_max = math.log(v_max) if v_max > 0.0 else -math.inf
+                    log_r_ref = max(log_v_max, log_wk_max)
+                    if math.isinf(log_r_ref) and log_r_ref < 0.0:
+                        log_v2_norm = -math.inf
+                    else:
+                        v_part = (
+                            (v_tgt / v_max) * math.exp(log_v_max - log_r_ref)
+                            if (v_max > 0.0 and (log_v_max - log_r_ref) >= -745.0)
+                            else np.zeros_like(v_tgt)
+                        )
+                        wk_part = (
+                            (wk_u / wk_u_max) * math.exp(log_wk_max - log_r_ref)
+                            if (wk_u_max > 0.0 and (log_wk_max - log_r_ref) >= -745.0)
+                            else np.zeros_like(v_tgt)
+                        )
+                        r2_ref = v_part - wk_part
+                        r2_ref_norm = math.sqrt(math.fsum((r2_ref * r2_ref).tolist()))
+                        log_v2_norm = (
+                            (log_r_ref + math.log(r2_ref_norm)) if r2_ref_norm > 0.0 else -math.inf
+                        )
+                    alpha2_sign = 1.0
+                    log_alpha2_abs = 0.0
+                    is_write_key = True
+                    later_kind = "write_key"
+
+                for earlier_pid, op1 in prior_rank1.get(key_bucket, ()):
+                    if earlier_pid == patch.patch_id:
+                        continue
+                    if isinstance(op1, WriteKeyOp):
+                        k1_vec = np.asarray(op1.key, dtype=np.float64)
+                        earlier_kind: Literal["rank1_update", "write_key"] = "write_key"
+                    else:
+                        k1_vec = np.asarray(op1.v, dtype=np.float64)
+                        earlier_kind = "rank1_update"
+                    if k1_vec.shape != u2_u.shape:
+                        continue
+                    k1_u, k1_max, k1_unorm = _vec_unit_scale(k1_vec)
+                    dot_u = float(math.fsum((u2_u * k1_u).tolist()))
+                    if u2_unorm > 0.0 and k1_unorm > 0.0:
+                        cos_s = max(-1.0, min(1.0, dot_u / (u2_unorm * k1_unorm)))
+                    else:
+                        cos_s = 0.0
+
+                    if dot_u == 0.0 or u2_max == 0.0 or k1_max == 0.0:
+                        cross_ip = 0.0
+                        scaled = 0.0
+                        drift = 0.0
+                    else:
+                        dot_sign = 1.0 if dot_u > 0.0 else -1.0
+                        log_dot = math.log(abs(dot_u))
+                        log_ip = log_dot + math.log(u2_max) + math.log(k1_max)
+                        cross_ip = _exp_signed_log(dot_sign, log_ip, clamp_max=True)
+
+                        if is_write_key:
+                            # <k_2, k_1> / (||k_2||^2 + lam)
+                            #   = dot_u * (k1_max / k2_max) / exp(log_denom_s)
+                            log_scaled = log_dot + math.log(k1_max) - math.log(u2_max) - log_denom_s
+                            scaled_sign = dot_sign
+                        elif alpha2_sign == 0.0:
+                            log_scaled = -math.inf
+                            scaled_sign = 0.0
+                        else:
+                            log_scaled = log_alpha2_abs + log_ip
+                            scaled_sign = alpha2_sign * dot_sign
+
+                        scaled = _exp_signed_log(scaled_sign, log_scaled, clamp_max=False)
+                        if scaled_sign == 0.0 or (math.isinf(log_v2_norm) and log_v2_norm < 0.0):
+                            drift = 0.0
+                        else:
+                            drift = _exp_signed_log(1.0, log_scaled + log_v2_norm, clamp_max=False)
+
+                    if not (
+                        math.isfinite(cross_ip)
+                        and math.isfinite(scaled)
+                        and math.isfinite(cos_s)
+                        and math.isfinite(drift)
+                    ):
+                        continue
+                    findings.append(
+                        Rank1CrossInterference(
+                            earlier_patch_id=earlier_pid,
+                            later_patch_id=patch.patch_id,
+                            param_name=op.param_name,
+                            earlier_op_kind=earlier_kind,
+                            later_op_kind=later_kind,
+                            cross_inner_product=_canon_zero(cross_ip),
+                            scaled_interference=_canon_zero(scaled),
+                            cosine_similarity=_canon_zero(cos_s),
+                            output_drift_norm=_canon_zero(drift),
+                        )
+                    )
+                prior_rank1.setdefault(key_bucket, []).append((patch.patch_id, op))
+
+            # Advance local running parameter tensor for downstream WriteKeyOp accuracy
+            with contextlib.suppress(TransactionError):
+                running[pid] = _apply_edit_op_f64_tensor(w_before, op)
+
+    return tuple(findings)
+
+
 def compose_patches(
     model: nn.Module,
     patches: Sequence[BehavioralPatch],
@@ -1518,7 +1945,9 @@ def compose_patches(
 
     Always restores every parameter and buffer of ``model`` bit-identically in ``finally``,
     even when a contract raises an exception or mutates model state. Detects downstream
-    behavioral interference even when patches touch strictly disjoint parameters.
+    behavioral interference even when patches touch strictly disjoint parameters, and reports
+    sequential rank-1 cross-interference diagnostics ``alpha_2 * <u_2, k_1>`` when multiple
+    rank-1 or key-write edits target the same parameter.
     """
     if not isinstance(model, nn.Module):
         raise _invalid(f"model must be a torch.nn.Module, got {type(model).__name__}")
@@ -1594,6 +2023,7 @@ def compose_patches(
                     indiv_broken_preserves.append(p.patch_id)
 
         if failed_indiv:
+            r1_intfs = _compute_rank1_cross_interferences(patch_tuple, model_params, param_snap)
             diag = ConflictDiagnosis(
                 conflicting_patch_ids=tuple(failed_indiv),
                 broken_target_contracts=tuple(indiv_broken_targets),
@@ -1603,6 +2033,7 @@ def compose_patches(
                 downstream_behavioral_interference=False,
                 tried_orders=(),
                 recommendation="fix_or_drop_individually_failing_patches",
+                rank1_interferences=r1_intfs,
             )
             return CompositionResult(
                 status="rejected",
@@ -1611,6 +2042,7 @@ def compose_patches(
                 individual_results=tuple(indiv_results),
                 diagnosis=diag,
                 tried_orders=(),
+                rank1_interferences=r1_intfs,
             )
 
         def _test_order(
@@ -1637,6 +2069,7 @@ def compose_patches(
             tried_orders.append(requested_order)
             ok, broken_t, broken_p = _test_order(patch_tuple)
             if ok:
+                r1_intfs = _compute_rank1_cross_interferences(patch_tuple, model_params, param_snap)
                 return CompositionResult(
                     status="composed_clean",
                     requested_order=requested_order,
@@ -1644,6 +2077,7 @@ def compose_patches(
                     individual_results=tuple(indiv_results),
                     diagnosis=None,
                     tried_orders=tuple(tried_orders),
+                    rank1_interferences=r1_intfs,
                 )
             last_broken_t, last_broken_p = broken_t, broken_p
         elif not try_reordering:
@@ -1658,6 +2092,7 @@ def compose_patches(
                 tried_orders.append(alt_ids)
                 ok, broken_t, broken_p = _test_order(alt)
                 if ok:
+                    r1_intfs = _compute_rank1_cross_interferences(alt, model_params, param_snap)
                     return CompositionResult(
                         status="resolved_by_reorder",
                         requested_order=requested_order,
@@ -1665,6 +2100,7 @@ def compose_patches(
                         individual_results=tuple(indiv_results),
                         diagnosis=None,
                         tried_orders=tuple(tried_orders),
+                        rank1_interferences=r1_intfs,
                     )
                 if not last_broken_t and not last_broken_p:
                     last_broken_t, last_broken_p = broken_t, broken_p
@@ -1672,6 +2108,7 @@ def compose_patches(
         conflicting = tuple(sorted(set(last_broken_t) | set(last_broken_p)))
         if not conflicting:
             conflicting = requested_order
+        r1_intfs = _compute_rank1_cross_interferences(patch_tuple, model_params, param_snap)
         diag = ConflictDiagnosis(
             conflicting_patch_ids=conflicting,
             broken_target_contracts=last_broken_t,
@@ -1681,6 +2118,7 @@ def compose_patches(
             downstream_behavioral_interference=disjoint_params and len(patch_tuple) > 1,
             tried_orders=tuple(tried_orders),
             recommendation="use_router_or_joint_solve",
+            rank1_interferences=r1_intfs,
         )
         return CompositionResult(
             status="conflict_requires_router_or_joint_solve",
@@ -1689,6 +2127,7 @@ def compose_patches(
             individual_results=tuple(indiv_results),
             diagnosis=diag,
             tried_orders=tuple(tried_orders),
+            rank1_interferences=r1_intfs,
         )
     finally:
         _restore_model(param_snap, buffer_snap)

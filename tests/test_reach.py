@@ -352,15 +352,16 @@ def test_nondeterministic_run_is_refused() -> None:
 
 def test_budget_is_partial_not_all_or_nothing() -> None:
     m = Three()
-    with pytest.raises(ReachError, match="max_ablations") as e:
-        trace_reach(m, lambda: m(X), max_ablations=1)  # cannot even check determinism
-    assert e.value.code == "reach.budget"
-    # 2 for the determinism and blind-spot forwards, then 1 ablation forward: used.weight
-    # is reached by its zero ablation; the rest are listed as not ablated, not dropped
-    rep = trace_reach(m, lambda: m(X), max_ablations=3)
+    # Determinism check and blind-spot flip are internal integrity checks NOT deducted from
+    # max_ablations: max_ablations=1 ablates 1 group (used.weight) and leaves the rest unablated.
+    rep = trace_reach(m, lambda: m(X), max_ablations=1)
     assert rep.reached == ("used.weight",)
     assert rep.read_unablated == ("used.bias", "scale")
     assert "not ablated" in rep.label
+    # max_ablations=0 with ablate=True still runs integrity checks; read groups stay unablated
+    rep0 = trace_reach(m, lambda: m(X), max_ablations=0)
+    assert rep0.reached == ()
+    assert rep0.read_unablated == ("used.weight", "used.bias", "scale")
     # a subset of groups, named by any alias
     sub = trace_reach(m, lambda: m(X), max_ablations=8, groups=["scale"])
     assert sub.read_without_effect == ("scale",)
@@ -382,10 +383,90 @@ def test_budget_is_partial_not_all_or_nothing() -> None:
             self.n -= 1
             return self.n >= 0
 
+    # Allowance insufficient for determinism + blind-spot flip raises reach.budget
+    with pytest.raises(ReachError) as e_al:
+        trace_reach(m, lambda: m(X), max_ablations=8, allowance=Allowance(1))
+    assert e_al.value.code == "reach.budget"
+
+    # Allowance(3) covers 2 integrity forwards + 1 ablation forward
     a = Allowance(3)
     rep = trace_reach(m, lambda: m(X), max_ablations=8, allowance=a)
+    assert rep.reached == ("used.weight",)
     assert rep.read_unablated == ("used.bias", "scale")
     assert a.n < 0
+
+
+def test_max_ablations_four_on_four_groups_ablates_all_four() -> None:
+    # 4 read groups (2 Linear layers: weight+bias) + 1 unused buffer (triggers blind-spot flip)
+    class FourGroups(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.l1 = nn.Linear(3, 3)
+            self.l2 = nn.Linear(3, 2)
+            self.register_buffer("unused_buf", torch.ones(3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.l2(self.l1(x))
+
+    m = FourGroups()
+    before = _digests(m)
+    rep = trace_reach(m, lambda: m(X), max_ablations=4)
+    assert rep.reached == ("l1.weight", "l1.bias", "l2.weight", "l2.bias")
+    assert rep.never_read == ("unused_buf",)
+    assert rep.read_unablated == ()
+    assert rep.label == "measured on these inputs"
+    assert _digests(m) == before
+
+
+def test_hierarchical_group_depth_scales_to_many_tensors() -> None:
+    class Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Linear(3, 3)
+            self.fc2 = nn.Linear(3, 3)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc2(torch.relu(self.fc1(x))) + x
+
+    class DeepNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            # 6 active blocks (24 tensors), 1 discarded (4 tensors), 1 unused (4 tensors)
+            self.blocks = nn.ModuleList([Block() for _ in range(8)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = x
+            for i in range(6):
+                h = self.blocks[i](h)
+            _ = self.blocks[6](h)  # read, then discarded -> read_without_effect
+            return h  # blocks.7 is never read
+
+    m = DeepNet().eval()
+    before = _digests(m)
+    # 28 read tensors grouped at depth=2 ("blocks.0" .. "blocks.6") -> only 7 module buckets!
+    # Active buckets take 1 zero-ablation each (6); discarded bucket takes zero+flip (2) => 8 total!
+    rep = trace_reach(m, lambda: m(X), max_ablations=8, group_depth=2)
+    assert rep.group_depth == 2
+    assert rep.read_unablated == ()
+    assert len(rep.reached) == 24
+    assert all(name.startswith(tuple(f"blocks.{i}." for i in range(6))) for name in rep.reached)
+    assert len(rep.read_without_effect) == 4
+    assert all(name.startswith("blocks.6.") for name in rep.read_without_effect)
+    assert len(rep.never_read) == 4
+    assert all(name.startswith("blocks.7.") for name in rep.never_read)
+    assert _digests(m) == before
+
+    # Works with snapshot_bytes=0 (flip-only grouped ablation) as well
+    rep_flip = trace_reach(m, lambda: m(X), max_ablations=7, group_depth=2, snapshot_bytes=0)
+    assert rep_flip.reached == rep.reached
+    assert rep_flip.read_without_effect == rep.read_without_effect
+    assert rep_flip.never_read == rep.never_read
+    assert _digests(m) == before
+
+    # Invalid group_depth rejected
+    for bad_depth in (0, -1, True, 1.5, "2"):
+        with pytest.raises(ReachError):
+            trace_reach(m, lambda: m(X), max_ablations=4, group_depth=bad_depth)  # type: ignore[arg-type]
 
 
 def test_max_ablations_and_arguments() -> None:
@@ -1250,3 +1331,45 @@ def test_large_container_in_place_change_is_caught() -> None:
 def test_equal_but_distinct_scalar_is_not_a_change() -> None:
     m = BigList("equal_copy").eval()
     assert trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=8).reached
+
+
+def test_group_depth_view_alias_and_partial_overlap_do_not_cancel_flip() -> None:
+    # H8: two distinct tensors in the same group_depth bucket sharing storage bytes via a view
+    # (starting at all-zeros so zeroing is a no-op and bit-flipping MUST detect reach).
+    class AliasNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blk = nn.Module()
+            base = torch.zeros(6)
+            self.blk.register_buffer("a", base)
+            self.blk.register_buffer("b", base.view(2, 3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.blk.a.sum() + self.blk.b.sum()
+
+    m = AliasNet()
+    before = _state_of(m)
+    x = torch.ones(2)
+    rep = trace_reach(m, lambda: m(x), max_ablations=10, group_depth=1)
+    assert rep.reached == ("blk.a", "blk.b")
+    assert rep.read_without_effect == ()
+    assert _state_of(m) == before
+
+    # Partially overlapping slices where only the non-overlapping tail of the second slice matters
+    class PartialOverlapNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blk = nn.Module()
+            buf = torch.zeros(6)
+            self.blk.register_buffer("p1", buf[0:4])
+            self.blk.register_buffer("p2", buf[2:6])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.0 * self.blk.p1.sum() + self.blk.p2[2:].sum()
+
+    pm = PartialOverlapNet()
+    pm_before = _state_of(pm)
+    rep_p = trace_reach(pm, lambda: pm(x), max_ablations=10, group_depth=1)
+    assert rep_p.reached == ("blk.p1", "blk.p2")
+    assert rep_p.read_without_effect == ()
+    assert _state_of(pm) == pm_before

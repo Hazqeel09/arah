@@ -300,12 +300,20 @@ class ReachReport:
     """Ablation forwards between baseline re-runs (0: no ablation ran)."""
     large_sample: int = 0
     """Large tensors re-hashed after each ablation forward (see :class:`_Sandwich`)."""
+    group_depth: int | None = None
+    """Hierarchical module prefix depth used for grouped ablation (None: per-tensor)."""
 
     def __post_init__(self) -> None:
         for name in ("sandwich_every", "large_sample"):
             v = getattr(self, name)
             if type(v) is not int or v < 0:
                 raise ReachError(f"ReachReport.{name} must be an int >= 0, got {v!r}")
+        if self.group_depth is not None and (
+            type(self.group_depth) is not int or self.group_depth < 1
+        ):
+            raise ReachError(
+                f"ReachReport.group_depth must be an int >= 1 or None, got {self.group_depth!r}"
+            )
         seen: set[str] = set()
         for name in _CLASSES:
             names = getattr(self, name)
@@ -400,6 +408,13 @@ class _Budget:
     deadline: float | None
     allowance: ForwardAllowance | None
     spent: int = 0
+
+    def spend_integrity(self) -> bool:
+        """Check ``deadline`` and external ``allowance`` for internal integrity forwards
+        (determinism repeat & blind-spot flip) without deducting from ``max_ablations``."""
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return False
+        return not (self.allowance is not None and not self.allowance.spend())
 
     def spend(self) -> bool:
         if self.spent >= self.limit:
@@ -1182,14 +1197,82 @@ def _outcome(watch: _Watch, run: Callable[[], Output], base: tuple[str, ...]) ->
         return "raised"
 
 
-def _ablate_zero(watch: _Watch, g: _Group, run: Callable[[], Output], base: Any) -> Outcome:
-    assert g.held.copy is not None
+def _ablate_zero_many(
+    watch: _Watch, groups: Sequence[_Group], run: Callable[[], Output], base: Any
+) -> Outcome:
+    done: list[_Group] = []
     try:
         with torch.no_grad():
-            g.held.tensor.zero_()
+            for g in groups:
+                assert g.held.copy is not None
+                g.held.tensor.zero_()
+                done.append(g)
         return _outcome(watch, run, base)
     finally:
-        _write_values(g.held.tensor, g.held.copy)
+        for g in reversed(done):
+            assert g.held.copy is not None
+            _write_values(g.held.tensor, g.held.copy)
+
+
+def _module_bucket_key(name: str, group_depth: int) -> str:
+    """Group canonical tensor name under its module prefix up to ``group_depth`` components."""
+    parts = name.split(".")
+    if len(parts) <= 1:
+        return name
+    return ".".join(parts[: min(group_depth, len(parts) - 1)])
+
+
+def _is_covered_by(sub: _Layout, sup: _Layout) -> bool:
+    """Whether every byte covered by ``sub`` is already contained in ``sup``."""
+    if sub.key != sup.key:
+        return False
+    if sup.dense and sup.lo <= sub.lo and sub.hi <= sup.hi:
+        return True
+    return sub.base == sup.base and sub.dims == sup.dims and sub.itemsize == sup.itemsize
+
+
+def _flip_batches(groups: Sequence[_Group]) -> list[list[_Group]]:
+    """Deduplicate covered view aliases and partition ``groups`` into minimal storage-disjoint
+    batches so no two simultaneously bit-flipped tensors share storage bytes and cancel out."""
+    nonempty = [g for g in groups if g.held.tensor.numel() > 0]
+    if not nonempty:
+        return []
+    # Process dense / larger-span views first so superset tensors cover subset/reshaped views
+    ordered = sorted(
+        enumerate(nonempty),
+        key=lambda item: (
+            -(1 if (item[1].held.layout is not None and item[1].held.layout.dense) else 0),
+            -(
+                (item[1].held.layout.hi - item[1].held.layout.lo)
+                if item[1].held.layout is not None
+                else 0
+            ),
+            item[0],
+        ),
+    )
+    accepted: list[_Group] = []
+    for _, g in ordered:
+        lay = g.held.layout
+        if lay is not None and any(
+            a.held.layout is not None and _is_covered_by(lay, a.held.layout) for a in accepted
+        ):
+            continue
+        accepted.append(g)
+
+    batches: list[list[_Group]] = []
+    for g in accepted:
+        lay = g.held.layout
+        placed = False
+        for batch in batches:
+            if lay is None or not any(
+                b.held.layout is not None and _overlaps(lay, b.held.layout) for b in batch
+            ):
+                batch.append(g)
+                placed = True
+                break
+        if not placed:
+            batches.append([g])
+    return batches
 
 
 def _ablate_flip(
@@ -1216,6 +1299,7 @@ def _check_args(
     allowance: object,
     snapshot_bytes: object,
     sandwich_every: object,
+    group_depth: object,
 ) -> None:
     if not isinstance(model, nn.Module):
         raise ReachError(f"model must be an nn.Module, got {type(model).__name__}")
@@ -1239,6 +1323,8 @@ def _check_args(
         raise ReachError(f"snapshot_bytes must be an int >= 0, got {snapshot_bytes!r}")
     if type(sandwich_every) is not int or sandwich_every < 1:
         raise ReachError(f"sandwich_every must be an int >= 1, got {sandwich_every!r}")
+    if group_depth is not None and (type(group_depth) is not int or group_depth < 1):
+        raise ReachError(f"group_depth must be an int >= 1 or None, got {group_depth!r}")
 
 
 def trace_reach(
@@ -1253,6 +1339,7 @@ def trace_reach(
     snapshot_bytes: int = DEFAULT_SNAPSHOT_BYTES,
     sandwich_every: int = SANDWICH_EVERY,
     deterministic: bool = False,
+    group_depth: int | None = None,
 ) -> ReachReport:
     """Trace which of ``model``'s parameters and buffers ``run()`` reads, and with
     ``ablate`` which of those change its output (see the module docstring).
@@ -1260,13 +1347,14 @@ def trace_reach(
     ``run`` takes no arguments and returns a tensor or a nested tuple of tensors; the
     probe inputs are whatever it feeds the model, digested into ``inputs_digest``. It must
     be a pure forward. ``groups`` limits ablation to these groups (any alias names one);
-    the other read groups are ``read_unablated``. ``max_ablations`` caps the forwards
-    after the traced one (the determinism check and the blind-spot flip take one each,
-    then one or two per group), ``deadline`` is a ``time.monotonic()`` time after which
-    none starts, and ``allowance`` is an outside budget consulted per forward.
-    ``snapshot_bytes`` bounds the CPU copies kept to restore the model. ``sandwich_every``
-    is the number of ablation forwards between re-runs of the unablated baseline (also
-    re-run once at the end); those re-runs are integrity checks, not charged to the budget.
+    the other read groups are ``read_unablated``. ``max_ablations`` caps the group ablation
+    forwards (the internal determinism check, blind-spot flip, and sandwich baseline re-runs
+    are integrity checks NOT deducted from ``max_ablations``; ``deadline`` and ``allowance``
+    still bound all post-trace forwards). ``group_depth`` optionally groups tensors by their
+    dotted module prefix up to depth ``group_depth`` so large multi-thousand-tensor models
+    can be ablated hierarchically at the block/module level. ``snapshot_bytes`` bounds the
+    CPU copies kept to restore the model. ``sandwich_every`` is the number of ablation
+    forwards between re-runs of the unablated baseline (also re-run once at the end).
 
     **Determinism.** Ablation compares outputs bit for bit, so ``run`` must be
     deterministic: the repeat forward and every baseline re-run check it, and a mismatch
@@ -1289,6 +1377,7 @@ def trace_reach(
         allowance,
         snapshot_bytes,
         sandwich_every,
+        group_depth,
     )
     if type(deterministic) is not bool:
         raise ReachError(f"deterministic must be a bool, got {deterministic!r}")
@@ -1304,7 +1393,15 @@ def trace_reach(
         torch.use_deterministic_algorithms(True)
     try:
         return _trace_restoring(
-            watch, run, ablate, max_ablations, deadline, groups, allowance, sandwich_every
+            watch,
+            run,
+            ablate,
+            max_ablations,
+            deadline,
+            groups,
+            allowance,
+            sandwich_every,
+            group_depth,
         )
     finally:
         torch.use_deterministic_algorithms(previous[0], warn_only=previous[1])
@@ -1333,10 +1430,19 @@ def _trace_restoring(
     groups: Sequence[str] | None,
     allowance: ForwardAllowance | None,
     sandwich_every: int,
+    group_depth: int | None,
 ) -> ReachReport:
     try:
         report = _trace(
-            watch, run, ablate, max_ablations, deadline, groups, allowance, sandwich_every
+            watch,
+            run,
+            ablate,
+            max_ablations,
+            deadline,
+            groups,
+            allowance,
+            sandwich_every,
+            group_depth,
         )
     except BaseException as exc:
         changed = watch.changed(full=True)
@@ -1370,6 +1476,7 @@ def _trace(
     names: Sequence[str] | None,
     allowance: ForwardAllowance | None,
     sandwich_every: int,
+    group_depth: int | None,
 ) -> ReachReport:
     by_alias = {n: g for g in watch.groups for n in g.names}
     if names is not None:
@@ -1393,18 +1500,22 @@ def _trace(
             _UNABLATED_LABEL,
             pointer_only=tuple(g.name for g in touched if not g.read),
             read_unablated=tuple(g.name for g in touched if g.read),
+            group_depth=group_depth,
         )
     chosen = {id(by_alias[n]) for n in names} if names is not None else None
     selected = [g for g in touched if chosen is None or id(g) in chosen]
     flippable = [g for g in never if g.held.tensor.numel()]
+    flippable_batches = _flip_batches(flippable)
     budget = _Budget(max_ablations, deadline, allowance)
-    for _ in range((1 + bool(flippable)) if selected or flippable else 0):
-        if not budget.spend():
+    # Determinism repeat & blind-spot flip are internal integrity checks: bound them by
+    # deadline and external allowance without deducting them from max_ablations.
+    for _ in range((1 + len(flippable_batches)) if selected or flippable_batches else 0):
+        if not budget.spend_integrity():
             raise ReachError(
-                f"the forward budget (max_ablations={max_ablations}, deadline, allowance) "
-                "does not cover the determinism check and the blind-spot flip",
+                "the forward budget (deadline, allowance) does not cover the determinism "
+                "check and the blind-spot flip",
                 code="reach.budget",
-                hint="raise max_ablations to at least 2, or pass ablate=False",
+                hint="raise allowance / extend deadline, or pass ablate=False",
             )
     if _forward(watch, run) != base:
         raise ReachError(
@@ -1414,8 +1525,8 @@ def _trace(
         )
     watch.check("the repeated forward")
     sandwich = _Sandwich(watch, run, base, sandwich_every, inputs_digest)
-    if flippable:
-        moved = _ablate_flip(watch, flippable, run, base)
+    for f_batch in flippable_batches:
+        moved = _ablate_flip(watch, f_batch, run, base)
         sandwich.after("the blind-spot flip", flippable)
         if moved != "same":
             raise ReachError(
@@ -1426,30 +1537,55 @@ def _trace(
                 hint="read weights through torch operations in the traced thread, or ablate "
                 "the suspect tensors by hand",
             )
+
+    if group_depth is None:
+        buckets: list[tuple[str, list[_Group]]] = [(g.name, [g]) for g in selected]
+    else:
+        grouped: dict[str, list[_Group]] = {}
+        for g in selected:
+            bkey = _module_bucket_key(g.name, group_depth)
+            grouped.setdefault(bkey, []).append(g)
+        buckets = list(grouped.items())
+
     verdict: dict[int, str] = {}
     exhausted = False
-    for g in selected:
+    for label_key, members in buckets:
         outcomes: list[Outcome] = []
-        steps = 2 if g.held.copy is not None else 1
-        for step in range(steps):
+        all_have_copy = all(g.held.copy is not None for g in members)
+        if all_have_copy:
             if not budget.spend():
                 exhausted = True
-                break
-            if step == 0 and g.held.copy is not None:
-                outcomes.append(_ablate_zero(watch, g, run, base))
             else:
-                outcomes.append(_ablate_flip(watch, [g], run, base))
-            sandwich.after(f"the ablation of {g.name}", [g])
-            if outcomes[-1] == "changed":
-                break
-        if "changed" in outcomes:
-            verdict[id(g)] = "reached"
-        elif exhausted:
-            verdict[id(g)] = "read_unablated"
-        elif "raised" in outcomes:
-            verdict[id(g)] = "error"
-        else:
-            verdict[id(g)] = "read_without_effect" if g.read else "pointer_only"
+                outcomes.append(_ablate_zero_many(watch, members, run, base))
+                sandwich.after(f"the ablation of {label_key}", members)
+        if not exhausted and "changed" not in outcomes:
+            # Partition members into storage-disjoint flip batches so view aliases never cancel out
+            member_flip_batches = _flip_batches(members)
+            if not member_flip_batches:
+                # All members are empty tensors: keep single no-op flip flow
+                if not budget.spend():
+                    exhausted = True
+                else:
+                    outcomes.append(_ablate_flip(watch, members, run, base))
+                    sandwich.after(f"the ablation of {label_key}", members)
+            else:
+                for flip_batch in member_flip_batches:
+                    if not budget.spend():
+                        exhausted = True
+                        break
+                    outcomes.append(_ablate_flip(watch, flip_batch, run, base))
+                    sandwich.after(f"the ablation of {label_key}", members)
+                    if outcomes[-1] == "changed":
+                        break
+        for g in members:
+            if "changed" in outcomes:
+                verdict[id(g)] = "reached"
+            elif exhausted:
+                verdict[id(g)] = "read_unablated"
+            elif "raised" in outcomes:
+                verdict[id(g)] = "error"
+            else:
+                verdict[id(g)] = "read_without_effect" if g.read else "pointer_only"
         if exhausted:
             break
     sandwich.finish()
@@ -1476,6 +1612,7 @@ def _trace(
         error=of("error"),
         sandwich_every=sandwich_every,
         large_sample=min(_LARGE_SAMPLE, sum(not h.small for h in watch.held)),
+        group_depth=group_depth,
     )
 
 
