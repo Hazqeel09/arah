@@ -218,8 +218,19 @@ def test_mcp_server_initialize_list_and_all_nine_builtin_tools() -> None:
             "arah_fit_noise_scaling",
             "arah_diagnose_readout_vs_reasoning",
             "arah_verify_protocol",
+            "arah_rlda_fit",
+            "arah_multinomial_irls_fit",
+            "arah_solve_residual_block",
+            "arah_analyze_failures",
+            "arah_audit_geometric_cleanliness",
+            "arah_summarize_calibration",
+            "arah_paired_eb_eprocess",
+            "arah_walsh_hadamard_epistasis",
+            "arah_stress_test_regimes",
+            "arah_compile_lqr_circuit",
         ]
     )
+    assert len(expected_tools) == 22
     assert tool_names == expected_tools
 
     def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
@@ -499,7 +510,7 @@ def test_src_comp_off_posix_and_lazy_import_isolation() -> None:
         "assert 'arah.store' not in sys.modules\n"
         "assert sys.modules.get('fcntl') is None\n"
         "srv = ArahMCPServer(procedure_library=ProcedureLibrary())\n"
-        "assert len(srv.list_tools()) == 12\n"
+        "assert len(srv.list_tools()) == 22\n"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-c", code],
@@ -707,3 +718,376 @@ def test_mcp_server_register_tool_duplicates_schema_strictness_init_and_enum() -
         )
         assert bad["error"]["code"] == -32602
         assert bad["error"]["data"]["code"] == "src.mcp_invalid_params"
+
+
+# ------------------------------------------- v1.1 Loop (Training-Free, Autopilot) & 10 New Tools
+
+
+@pytest.mark.parametrize("fast_hash", [False, True])
+def test_run_authoring_loop_training_free_enforcement_catches_hidden_autograd(
+    fast_hash: bool,
+) -> None:
+    import torch
+    from torch import nn
+
+    from arah.errors import RunnerError
+
+    base, win, ctrl = _winning_scores()
+
+    # 1. Hidden autograd update inside execute_action_fn triggers run.pathway_violation!
+    bad_model = nn.Linear(4, 2)
+    run_bad = AuthoringRun(
+        RunLimits(
+            max_epochs=3,
+            max_forward_passes=200,
+            pathway="no-training-observed",
+        )
+    )
+
+    def _cheating_executor(_spec: Any, _brief: EpochBrief) -> dict[str, Any]:
+        x = torch.randn(4, 4)
+        loss = bad_model(x).pow(2).mean()
+        loss.backward()
+        with torch.no_grad():
+            for p in bad_model.parameters():
+                assert p.grad is not None
+                p -= 0.01 * p.grad
+        return {
+            "edit_family": "ridge_fit",
+            "practice_metric": 0.9,
+            "baseline_gate_scores": base,
+            "edit_gate_scores": win,
+            "matched_control_scores": ctrl,
+            "forward_passes": 5,
+        }
+
+    with pytest.raises(RunnerError) as exc_viol:
+        run_authoring_loop(
+            run_bad,
+            lambda _b: {"action": "edit", "edit_family": "ridge_fit"},
+            _cheating_executor,
+            model=bad_model,
+            fast_hash=fast_hash,
+        )
+    assert exc_viol.value.code == "run.pathway_violation"
+
+    # 2. Clean torch.no_grad() direct write succeeds under no-training-observed!
+    clean_model = nn.Linear(4, 2)
+    run_ok = AuthoringRun(
+        RunLimits(
+            max_epochs=2,
+            max_forward_passes=200,
+            target_metric=0.90,
+            higher_is_better=True,
+            pathway="no-training-observed",
+        )
+    )
+
+    def _clean_executor(_spec: Any, _brief: EpochBrief) -> dict[str, Any]:
+        with torch.no_grad():
+            clean_model.bias.add_(0.01)
+        return {
+            "edit_family": "ridge_fit",
+            "practice_metric": 0.95,
+            "baseline_gate_scores": base,
+            "edit_gate_scores": win,
+            "matched_control_scores": ctrl,
+            "forward_passes": 5,
+        }
+
+    summary_ok = run_authoring_loop(
+        run_ok,
+        lambda _b: {"action": "edit", "edit_family": "ridge_fit"},
+        _clean_executor,
+        model=clean_model,
+        fast_hash=fast_hash,
+    )
+    assert summary_ok.stop_reason == "target_metric_reached"
+    assert summary_ok.n_committed == 1
+
+    # 3. Under pathway="write-then-polish", gradient step is explicitly permitted
+    wtp_model = nn.Linear(4, 2)
+    run_wtp = AuthoringRun(
+        RunLimits(
+            max_epochs=2,
+            max_forward_passes=200,
+            target_metric=0.90,
+            higher_is_better=True,
+            pathway="write-then-polish",
+        )
+    )
+
+    def _wtp_executor(_spec: Any, _brief: EpochBrief) -> dict[str, Any]:
+        x = torch.randn(4, 4)
+        loss = wtp_model(x).pow(2).mean()
+        loss.backward()
+        return {
+            "edit_family": "ridge_fit",
+            "practice_metric": 0.95,
+            "baseline_gate_scores": base,
+            "edit_gate_scores": win,
+            "matched_control_scores": ctrl,
+            "forward_passes": 5,
+        }
+
+    sum_wtp = run_authoring_loop(
+        run_wtp,
+        lambda _b: {"action": "edit", "edit_family": "ridge_fit"},
+        _wtp_executor,
+        model=wtp_model,
+        fast_hash=fast_hash,
+    )
+    assert sum_wtp.stop_reason == "target_metric_reached"
+
+
+def test_run_authoring_loop_autonomous_autopilot_with_guardrails_and_ucb1() -> None:
+    from arah.run.loop import UCB1EditPrior
+
+    base, win, ctrl = _winning_scores()
+    lose = [0.15] * len(base)
+
+    # 1. Autopilot with default_library() + UCB1EditPrior:
+    #    - 'ridge_fit' is BLOCKED by default guardrail block_raw_mse_ridge_data_starved_clf
+    #    - 'rlda_fit' is recommended by default_library() -> selected FIRST!
+    #    - If 'rlda_fit' fails epoch 0, UCB1 automatically explores 'multinomial_irls_fit' next
+    #      while STILL never selecting blocked 'ridge_fit'!
+    prior = UCB1EditPrior(("ridge_fit", "rlda_fit", "multinomial_irls_fit"))
+    run = AuthoringRun(
+        RunLimits(max_epochs=5, max_forward_passes=500, target_metric=0.92, higher_is_better=True),
+        prior=prior,
+    )
+    chosen_families: list[str] = []
+    seen_brief_notes: list[str] = []
+
+    def _exec(spec: Any, brief: EpochBrief) -> dict[str, Any]:
+        fam = str(spec["edit_family"])
+        chosen_families.append(fam)
+        seen_brief_notes.append(brief.notes)
+        if fam == "rlda_fit":
+            return {
+                "edit_family": fam,
+                "practice_metric": 0.60,
+                "baseline_gate_scores": base,
+                "edit_gate_scores": lose,
+                "matched_control_scores": ctrl,
+                "forward_passes": 10,
+            }
+        return {
+            "edit_family": fam,
+            "practice_metric": 0.96,
+            "baseline_gate_scores": base,
+            "edit_gate_scores": win,
+            "matched_control_scores": ctrl,
+            "forward_passes": 10,
+        }
+
+    summary = run_authoring_loop(
+        run,
+        None,  # Autopilot mode!
+        _exec,
+        diagnostic_signature={"fault_pattern": "data_starved_classification"},
+        failure_report={
+            "primary_mode": "model_fault",
+            "overall_error_rate": 0.35,
+            "prescribed_levers": ["rlda_fit", "multinomial_irls_fit"],
+        },
+    )
+    assert summary.search_closed is True
+    assert summary.stop_reason == "target_metric_reached"
+    assert chosen_families == ["rlda_fit", "multinomial_irls_fit"]
+    assert "ridge_fit" not in chosen_families
+    assert "block_raw_mse_ridge_data_starved_clf" in seen_brief_notes[0]
+    assert "Failure summary:" in seen_brief_notes[0]
+
+    # 2. If ALL candidate families are blocked by guardrails, Autopilot stops cleanly
+    pre = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="all_bad")
+    guard = RepairProcedure(
+        procedure_id="guard-all",
+        name="block_only_family",
+        precondition=pre,
+        edit_pipeline=("only_fam",),
+        preservation_checks=(),
+        source_families=("mlp",),
+        verified_families=(),
+        successes=0,
+        failures=3,
+        false_repairs=3,
+        mean_eval_cost_ratio=1.0,
+        procedure_digest=compute_procedure_digest(pre, ("only_fam",)),
+        is_negative_guardrail=True,
+        guardrail_reason="always collapses",
+    )
+    run_blocked = AuthoringRun(
+        RunLimits(max_epochs=3, max_forward_passes=100),
+        edit_families=("only_fam",),
+    )
+    sum_blocked = run_authoring_loop(
+        run_blocked,
+        execute_action_fn=lambda _s, _b: {},
+        procedure_library=ProcedureLibrary([guard]),
+        diagnostic_signature={"fault_pattern": "all_bad"},
+    )
+    assert sum_blocked.stop_reason == "all_candidates_blocked_by_guardrails"
+    assert len(sum_blocked.epochs) == 0
+
+
+def test_mcp_server_all_ten_new_v11_tools_end_to_end() -> None:
+    server = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())
+    assert len(server.list_tools()) == 22
+
+    def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        assert "result" in resp, f"tool {name} failed: {resp}"
+        assert resp["result"]["isError"] is False
+        out = resp["result"]["structuredContent"]
+        assert json.dumps(out, allow_nan=False)
+        return out
+
+    # 13. arah_rlda_fit
+    x_clf = [
+        [-2.0, -1.5],
+        [-1.8, -2.1],
+        [-2.2, -1.7],
+        [-1.5, -1.9],
+        [2.0, 1.5],
+        [1.8, 2.1],
+        [2.2, 1.7],
+        [1.5, 1.9],
+    ]
+    y_clf = [0, 0, 0, 0, 1, 1, 1, 1]
+    r_rlda = _call("arah_rlda_fit", {"X": x_clf, "y": y_clf}, 101)
+    assert r_rlda["train_accuracy"] == pytest.approx(1.0)
+    assert r_rlda["loo_accuracy"] == pytest.approx(1.0)
+    assert "best_shrink_gamma" in r_rlda
+    assert "best_lambda" in r_rlda
+
+    # 14. arah_multinomial_irls_fit
+    r_irls = _call("arah_multinomial_irls_fit", {"X": x_clf, "y": y_clf, "lam": 0.5}, 102)
+    assert r_irls["converged"] is True
+    assert r_irls["train_accuracy"] == pytest.approx(1.0)
+    assert r_irls["n_iter"] >= 1
+
+    # 15. arah_solve_residual_block
+    x_res = [[float(i) / 10.0, float(i % 3) - 1.0] for i in range(-10, 10)]
+    e_res = [[(x[0] ** 2) + 0.5 * x[1]] for x in x_res]
+    r_rb = _call(
+        "arah_solve_residual_block",
+        {"X": x_res, "residuals": e_res, "hidden_dim": 16, "activation": "relu"},
+        103,
+    )
+    assert r_rb["after_mse"] <= r_rb["before_mse"]
+    assert r_rb["alpha_star"] == r_rb["alpha"]
+    assert "loo_r2_gain" in r_rb
+    assert "w_in" not in r_rb  # omitted unless include_weights=True
+
+    # 16. arah_analyze_failures
+    preds = [0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1]
+    targs = [0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1]
+    confs = [0.95] * len(preds)
+    r_fa = _call(
+        "arah_analyze_failures",
+        {"predictions": preds, "targets": targs, "confidences": confs},
+        104,
+    )
+    assert "primary_mode" in r_fa
+    assert isinstance(r_fa["prescribed_levers"], list)
+    assert isinstance(r_fa["evidence"], list)
+
+    # 17. arah_audit_geometric_cleanliness
+    donor = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ]
+    r_geo = _call("arah_audit_geometric_cleanliness", {"donor_states": donor}, 105)
+    assert r_geo["participation_ratio"] > 2.0
+    assert r_geo["sink_collapse_detected"] is False
+
+    # 18. arah_summarize_calibration
+    r_cal = _call(
+        "arah_summarize_calibration",
+        {
+            "panels": {
+                "dev": {
+                    "confidences": [0.9, 0.85, 0.2, 0.15, 0.8, 0.1],
+                    "outcomes": [1, 1, 0, 0, 1, 0],
+                }
+            }
+        },
+        106,
+    )
+    assert r_cal["n_panels"] == 1
+    assert r_cal["worst_ece"] >= 0.0
+
+    # 19. arah_paired_eb_eprocess
+    r_eb = _call("arah_paired_eb_eprocess", {"deltas": [0.4] * 30}, 107)
+    assert r_eb["rejected"] is True
+    assert r_eb["e_value"] > 20.0
+
+    # 20. arah_walsh_hadamard_epistasis
+    r_epi = _call(
+        "arah_walsh_hadamard_epistasis",
+        {"outcomes": [0.0, -0.5, -0.5, 1.0], "edit_names": ["e1", "e2"]},
+        108,
+    )
+    assert r_epi["has_sign_epistasis"] is True
+    assert r_epi["best_subset"] == ["e1", "e2"]
+
+    # 21. arah_stress_test_regimes (both clean inductive and brittle batch_zscore)
+    x_st = [[float(i) - 5.0, float((i % 2) * 2 - 1)] for i in range(12)]
+    y_st = [1 if x[0] > 0.0 else 0 for x in x_st]
+    r_st_ok = _call(
+        "arah_stress_test_regimes",
+        {"X": x_st, "y": y_st, "weights": [1.0, 0.0], "bias": 0.0, "mode": "inductive"},
+        109,
+    )
+    assert r_st_ok["order_invariant"] is True
+    assert r_st_ok["singleton_consistent"] is True
+
+    r_st_bad = _call(
+        "arah_stress_test_regimes",
+        {"X": x_st, "y": y_st, "weights": [1.0, 0.0], "bias": 0.0, "mode": "batch_zscore"},
+        110,
+    )
+    assert r_st_bad["is_brittle"] is True
+    assert r_st_bad["singleton_supported"] is False
+
+    # Auto-fitted closed-form ridge linear probe when weights omitted
+    r_st_auto = _call("arah_stress_test_regimes", {"X": x_st, "y": y_st}, 113)
+    assert r_st_auto["order_invariant"] is True
+    assert r_st_auto["singleton_consistent"] is True
+
+    # 22. arah_compile_lqr_circuit (valid + non-stabilizable error mapping)
+    r_lqr = _call(
+        "arah_compile_lqr_circuit",
+        {"A": [[1.5]], "B": [[1.0]], "Q": [[1.0]], "R": [[1.0]]},
+        111,
+    )
+    assert r_lqr["is_schur_stable"] is True
+    assert r_lqr["spectral_radius"] < 1.0
+    assert r_lqr["contraction_factor"] < 1.0
+    assert r_lqr["dare_residual"] < 1e-10
+
+    bad_lqr = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": {
+                "name": "arah_compile_lqr_circuit",
+                "arguments": {"A": [[2.0]], "B": [[0.0]], "Q": [[1.0]], "R": [[1.0]]},
+            },
+        }
+    )
+    assert bad_lqr["error"]["code"] == -32002
+    assert bad_lqr["error"]["data"]["code"] == "src.lqr_not_stabilizable"

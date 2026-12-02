@@ -1025,3 +1025,173 @@ def test_stability_and_identity_0d_scalar_integer_outputs(out_dtype: torch.dtype
     )
     assert not v_id_diff.passed
     assert v_id_diff.max_abs_err == 1.0
+
+
+# ------------------------------------------------------- LyapunovStabilityAnalysis & Contract
+
+
+def test_lyapunov_stability_analysis_exact_formulas_and_strict_json() -> None:
+    import json
+
+    import numpy as np
+
+    from arah.eval.contracts import (
+        LyapunovStabilityReport,
+        lyapunov_stability_analysis,
+    )
+    from arah.src_comp.circuits import compile_lqr_circuit
+
+    # 1. Exact scalar analytical check
+    rep = lyapunov_stability_analysis(
+        [[0.5]],
+        [[4.0]],
+        disturbance_bound=0.2,
+        disturbance_gain=1.5,
+        open_loop_unstable_rate=1.25,
+        u_max=2.5,
+        deadzone_eps=0.1,
+        step_perturbation=0.18,
+    )
+    assert isinstance(rep, LyapunovStabilityReport)
+    assert rep.is_contracting is True
+    assert rep.is_schur_stable is True
+    assert rep.contraction_rate == pytest.approx(0.25, abs=1e-12)
+    assert rep.sqrt_contraction_rate == pytest.approx(0.5, abs=1e-12)
+    # R_ISS = (1.5 * 0.2) / (1 - 0.5) = 0.6 in P-norm
+    assert rep.iss_tube_radius == pytest.approx(0.6, abs=1e-12)
+    # R_ISS_V = (1.5 * 0.2) / (1 - 0.25) = 0.4 in V-energy
+    assert rep.iss_lyapunov_radius == pytest.approx(0.4, abs=1e-12)
+    # R_esc = 2.5 / (1.25 - 1.0) = 10.0
+    assert rep.escape_wall_radius == pytest.approx(10.0, abs=1e-12)
+    # Deadzone chattering threshold = 2 * 0.1 = 0.2; 0.18 <= 0.2 -> True
+    assert rep.max_chattering_free_step == pytest.approx(0.2, abs=1e-12)
+    assert rep.chattering_free is True
+    assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Chattering violation when step_perturbation > 2 * deadzone_eps
+    rep_chat = lyapunov_stability_analysis(
+        [[0.5]], [[1.0]], deadzone_eps=0.1, step_perturbation=0.25
+    )
+    assert rep_chat.chattering_free is False
+
+    # Non-contracting system: ISS radii MUST be None (never math.inf!)
+    rep_nc = lyapunov_stability_analysis(
+        [[1.05]], [[2.0]], disturbance_bound=0.5, open_loop_unstable_rate=0.9, u_max=1.0
+    )
+    assert rep_nc.is_contracting is False
+    assert rep_nc.iss_tube_radius is None
+    assert rep_nc.iss_lyapunov_radius is None
+    assert rep_nc.escape_wall_radius is None  # open_loop_unstable_rate <= 1.0
+    assert json.dumps(rep_nc.to_json(), allow_nan=False)
+
+    # Integration with compile_lqr_circuit
+    a_sys = np.array([[1.0, 0.1], [0.0, 1.0]], dtype=np.float64)
+    b_sys = np.array([[0.005], [0.1]], dtype=np.float64)
+    lqr = compile_lqr_circuit(a_sys, b_sys, np.eye(2), [[0.5]])
+    rep_lqr = lyapunov_stability_analysis(lqr.A_cl, lqr.lyapunov_P, disturbance_bound=0.05)
+    assert rep_lqr.is_contracting is True
+    assert rep_lqr.contraction_rate == pytest.approx(lqr.contraction_factor, abs=1e-12)
+    assert rep_lqr.iss_tube_radius is not None
+    assert rep_lqr.iss_tube_radius > 0.0
+
+    # Validation rejections
+    for bad_p in (
+        [[1.0, 0.0], [0.0, -0.5]],
+        [[0.0, 0.0], [0.0, 1.0]],
+        [[1.0, 2.0], [0.0, 1.0]],
+        [[float("nan"), 0.0], [0.0, 1.0]],
+        [[True, False], [False, True]],
+    ):
+        with pytest.raises(EvalError) as exc:
+            lyapunov_stability_analysis(np.eye(2) * 0.5, bad_p)
+        assert exc.value.code == "eval.invalid"
+
+
+def test_lyapunov_stability_contract_check_contract_and_counterexamples() -> None:
+    import numpy as np
+
+    from arah.eval.contracts import Contract, LyapunovStabilityContract
+    from arah.src_comp.circuits import compile_lqr_circuit
+
+    a_sys = np.array([[1.0, 0.1], [0.0, 1.0]], dtype=np.float64)
+    b_sys = np.array([[0.005], [0.1]], dtype=np.float64)
+    lqr = compile_lqr_circuit(a_sys, b_sys, np.eye(2), [[0.5]])
+
+    # 1. Direct controller mode (dynamics_A / dynamics_B) on batched + single states
+    c_ctrl = LyapunovStabilityContract(
+        name="lqr_controller_decay",
+        p_matrix=lqr.lyapunov_P,
+        contraction_rate=lqr.contraction_factor + 1e-9,
+        n_steps=5,
+        dynamics_A=a_sys,
+        dynamics_B=b_sys,
+    )
+    assert isinstance(c_ctrl, Contract)
+    states = [
+        torch.tensor([1.0, -0.5], dtype=torch.float64),
+        torch.tensor([[2.0, 1.0], [-1.5, 0.3], [0.0, 0.0]], dtype=torch.float64),
+    ]
+    verdict_ok = check_contract(lqr.circuit, c_ctrl, states)
+    assert verdict_ok.passed is True
+    assert verdict_ok.counterexample is None
+    assert ContractVerdict.from_json(verdict_ok.to_json()) == verdict_ok
+
+    # 2. Closed-loop dynamics callable mode with FiniteDomain exhaustive=True
+    finite_states = [
+        torch.tensor([float(i), float(j)], dtype=torch.float64)
+        for i in (-2, -1, 1, 2)
+        for j in (-1, 1)
+    ]
+    dom = FiniteDomain(
+        name="lqr_grid_8",
+        size=len(finite_states),
+        domain_digest=FiniteDomain.digest_of(finite_states),
+    )
+    c_dyn = LyapunovStabilityContract(
+        name="lqr_step_exhaustive",
+        p_matrix=lqr.lyapunov_P,
+        contraction_rate=lqr.contraction_factor + 1e-9,
+        n_steps=3,
+    )
+    verdict_exh = check_contract(
+        lambda x: lqr.circuit.step(x, a_sys, b_sys),
+        c_dyn,
+        finite_states,
+        exact_domain=dom,
+        exhaustive=True,
+    )
+    assert verdict_exh.passed is True
+    assert verdict_exh.evidence_kind is EvidenceKind.exhaustive
+
+    # 3. Unstable dynamics fails with replayable Counterexample
+    c_strict = LyapunovStabilityContract(
+        name="must_contract",
+        p_matrix=[[1.0, 0.0], [0.0, 1.0]],
+        contraction_rate=0.9,
+        n_steps=2,
+    )
+    verdict_bad = check_contract(
+        lambda x: 1.2 * x,
+        c_strict,
+        [torch.tensor([1.0, 0.0], dtype=torch.float64)],
+    )
+    assert verdict_bad.passed is False
+    assert verdict_bad.counterexample is not None
+    assert verdict_bad.counterexample.reason == "lyapunov_decay_violated"
+    replayed = verdict_bad.counterexample.replay_input()
+    assert torch.equal(replayed, torch.tensor([1.0, 0.0], dtype=torch.float64))
+
+    # 4. ISS offset allows bounded disturbance inside V(x_{t+1}) <= rho V(x_t) + c_iss
+    c_iss = LyapunovStabilityContract(
+        name="iss_decay",
+        p_matrix=[[1.0, 0.0], [0.0, 1.0]],
+        contraction_rate=0.5,
+        iss_offset=0.05,
+        n_steps=4,
+    )
+    v_iss = check_contract(
+        lambda x: 0.5 * x + torch.tensor([0.05, 0.0], dtype=torch.float64),
+        c_iss,
+        [torch.tensor([2.0, -1.0], dtype=torch.float64)],
+    )
+    assert v_iss.passed is True

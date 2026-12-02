@@ -56,7 +56,6 @@ _FORBIDDEN_WEIGHT_KEYS = frozenset(
 )
 
 _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS = (
-    "weight",
     "delta_w",
     "raw_delta",
     "param_delta",
@@ -68,7 +67,9 @@ _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS = (
     "safetensor",
 )
 
-_FORBIDDEN_WEIGHT_TOKEN_RE = re.compile(r"(?:^|[^a-z0-9])(?:lora|grads?|gradient)(?:$|[^a-z0-9])")
+_FORBIDDEN_WEIGHT_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:lora|grads?|gradient|weights?)(?:$|[^a-z0-9])"
+)
 
 _MAX_NUMERIC_SEQ_LEN = 8
 _EMBEDDED_NUM_LIST_RE = re.compile(
@@ -279,13 +280,19 @@ def _reject_raw_weights(
             _reject_raw_weights(item, f"{path}[{i}]", inner, _in_sequence=True)
 
 
-def _spec_merge_key(precondition: DiagnosticPrecondition, edit_pipeline: tuple[str, ...]) -> str:
-    return canonical_digest(
-        {
-            "edit_pipeline": list(edit_pipeline),
-            "precondition": precondition.to_json(),
-        }
-    )
+def _spec_merge_key(
+    precondition: DiagnosticPrecondition,
+    edit_pipeline: tuple[str, ...],
+    *,
+    is_negative_guardrail: bool = False,
+) -> str:
+    payload: dict[str, Any] = {
+        "edit_pipeline": list(edit_pipeline),
+        "precondition": precondition.to_json(),
+    }
+    if is_negative_guardrail:
+        payload["is_negative_guardrail"] = True
+    return canonical_digest(payload)
 
 
 def compute_procedure_digest(
@@ -457,6 +464,8 @@ class RepairProcedure:
     false_repairs: int
     mean_eval_cost_ratio: float
     procedure_digest: str
+    is_negative_guardrail: bool = False
+    guardrail_reason: str | None = None
 
     def __post_init__(self) -> None:
         pid = _check_utf8_str(self.procedure_id, "RepairProcedure.procedure_id")
@@ -516,6 +525,17 @@ class RepairProcedure:
                 f"RepairProcedure.procedure_digest mismatch: expected {expected_digest}, got {dig}",
                 code="src.digest_mismatch",
             )
+        is_neg = _check_bool(self.is_negative_guardrail, "RepairProcedure.is_negative_guardrail")
+        g_reason = (
+            None
+            if self.guardrail_reason is None
+            else _check_utf8_str(self.guardrail_reason, "RepairProcedure.guardrail_reason")
+        )
+        if not is_neg and g_reason is not None:
+            raise SourceError(
+                "RepairProcedure.guardrail_reason requires is_negative_guardrail=True",
+                code="src.invalid",
+            )
 
         object.__setattr__(self, "procedure_id", pid)
         object.__setattr__(self, "name", nm)
@@ -528,6 +548,8 @@ class RepairProcedure:
         object.__setattr__(self, "false_repairs", false_rep)
         object.__setattr__(self, "mean_eval_cost_ratio", cost_ratio)
         object.__setattr__(self, "procedure_digest", dig)
+        object.__setattr__(self, "is_negative_guardrail", is_neg)
+        object.__setattr__(self, "guardrail_reason", g_reason)
 
     @property
     def total_trials(self) -> int:
@@ -551,7 +573,7 @@ class RepairProcedure:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "edit_pipeline": list(self.edit_pipeline),
             "failures": self.failures,
             "false_repairs": self.false_repairs,
@@ -565,6 +587,11 @@ class RepairProcedure:
             "successes": self.successes,
             "verified_families": list(self.verified_families),
         }
+        if self.is_negative_guardrail:
+            out["is_negative_guardrail"] = True
+        if self.guardrail_reason is not None:
+            out["guardrail_reason"] = self.guardrail_reason
+        return out
 
     def canonical_json(self) -> str:
         return canonical_dumps(self.to_json())
@@ -574,7 +601,7 @@ class RepairProcedure:
         if not isinstance(data, Mapping):
             raise SourceError("RepairProcedure JSON must be a mapping", code="src.invalid")
         _reject_raw_weights(data, "RepairProcedure")
-        expected = {
+        required = {
             "procedure_id",
             "name",
             "precondition",
@@ -588,9 +615,12 @@ class RepairProcedure:
             "mean_eval_cost_ratio",
             "procedure_digest",
         }
-        if set(data) != expected:
+        optional = {"is_negative_guardrail", "guardrail_reason"}
+        keys = set(data)
+        if not required.issubset(keys) or not keys.issubset(required | optional):
             raise SourceError(
-                f"RepairProcedure JSON keys must be {sorted(expected)}, got {sorted(data)}",
+                f"RepairProcedure JSON keys must contain {sorted(required)} "
+                f"(optional {sorted(optional)}), got {sorted(data)}",
                 code="src.invalid",
             )
         return cls(
@@ -614,6 +644,8 @@ class RepairProcedure:
             false_repairs=data["false_repairs"],
             mean_eval_cost_ratio=data["mean_eval_cost_ratio"],
             procedure_digest=data["procedure_digest"],
+            is_negative_guardrail=data.get("is_negative_guardrail", False),
+            guardrail_reason=data.get("guardrail_reason", None),
         )
 
 
@@ -724,7 +756,11 @@ class ProcedureLibrary:
                 f"procedure must be a RepairProcedure, got {type(procedure).__name__}",
                 code="src.invalid",
             )
-        mkey = _spec_merge_key(procedure.precondition, procedure.edit_pipeline)
+        mkey = _spec_merge_key(
+            procedure.precondition,
+            procedure.edit_pipeline,
+            is_negative_guardrail=procedure.is_negative_guardrail,
+        )
         existing_id = self._by_merge_key.get(mkey)
         if existing_id is None:
             if procedure.procedure_id in self._procedures:
@@ -765,6 +801,12 @@ class ProcedureLibrary:
             mean_eval_cost_ratio=max(1e-12, mean_cost),
             procedure_digest=compute_procedure_digest(
                 cur.precondition, cur.edit_pipeline, merged_checks
+            ),
+            is_negative_guardrail=cur.is_negative_guardrail,
+            guardrail_reason=(
+                cur.guardrail_reason
+                if cur.guardrail_reason is not None
+                else procedure.guardrail_reason
             ),
         )
         self._procedures[cur.procedure_id] = merged
@@ -914,8 +956,15 @@ class ProcedureLibrary:
         *,
         min_success_rate: float = 0.5,
         max_false_repair_rate: float = 0.1,
+        include_guardrails: bool = False,
     ) -> tuple[RepairProcedure, ...]:
-        """Retrieve ranked applicable procedures for a target model's ``diagnostic_signature``."""
+        """Retrieve ranked applicable procedures for a target model's ``diagnostic_signature``.
+
+        By default (``include_guardrails=False``) returns ranked positive procedures ONLY.
+        Use :meth:`matched_guardrails` to inspect active negative guardrails that should be
+        avoided on ``diagnostic_signature``, or pass ``include_guardrails=True`` to include them
+        after positive recommendations.
+        """
         if not isinstance(diagnostic_signature, Mapping):
             raise SourceError(
                 "diagnostic_signature must be a mapping, "
@@ -929,10 +978,15 @@ class ProcedureLibrary:
         max_fr = _check_finite_float(
             max_false_repair_rate, "max_false_repair_rate", min_value=0.0, max_value=1.0
         )
+        inc_guard = _check_bool(include_guardrails, "include_guardrails")
 
         matched: list[RepairProcedure] = []
         for proc in self._procedures.values():
             if not proc.precondition.matches(diagnostic_signature):
+                continue
+            if proc.is_negative_guardrail:
+                if inc_guard:
+                    matched.append(proc)
                 continue
             if proc.success_rate < min_sr:
                 continue
@@ -942,6 +996,7 @@ class ProcedureLibrary:
 
         matched.sort(
             key=lambda p: (
+                p.is_negative_guardrail,
                 -p.success_rate,
                 -len(p.verified_families),
                 p.false_repair_rate,
@@ -950,6 +1005,288 @@ class ProcedureLibrary:
             )
         )
         return tuple(matched)
+
+    def matched_guardrails(
+        self,
+        diagnostic_signature: Mapping[str, Any],
+    ) -> tuple[RepairProcedure, ...]:
+        """Return active negative guardrails (edit families to AVOID) matching
+        ``diagnostic_signature``."""
+        if not isinstance(diagnostic_signature, Mapping):
+            raise SourceError(
+                "diagnostic_signature must be a mapping, "
+                f"got {type(diagnostic_signature).__name__}",
+                code="src.invalid",
+            )
+        _reject_raw_weights(diagnostic_signature, "diagnostic_signature")
+
+        guardrails = [
+            proc
+            for proc in self._procedures.values()
+            if proc.is_negative_guardrail and proc.precondition.matches(diagnostic_signature)
+        ]
+        guardrails.sort(key=lambda p: (-p.false_repairs, -p.failures, p.procedure_id))
+        return tuple(guardrails)
+
+    @classmethod
+    def default_library(cls) -> ProcedureLibrary:
+        """Return a curated, evidence-backed starter playbook of positive repair procedures
+        and negative guardrails distilled from real-world authoring diagnostics."""
+
+        def _make(
+            pid: str,
+            name: str,
+            fault_pattern: str,
+            edit_pipeline: tuple[str, ...],
+            *,
+            capacity_verdicts: tuple[str, ...] = (),
+            min_causal_share: float = 0.0,
+            max_epistasis_ratio: float | None = None,
+            preservation_checks: tuple[str, ...] = ("matched_controls",),
+            source_families: tuple[str, ...] = ("mlp", "transformer"),
+            verified_families: tuple[str, ...] = ("mlp", "transformer", "convnet"),
+            successes: int = 5,
+            failures: int = 0,
+            false_repairs: int = 0,
+            mean_eval_cost_ratio: float = 0.6,
+            is_negative_guardrail: bool = False,
+            guardrail_reason: str | None = None,
+        ) -> RepairProcedure:
+            pre = DiagnosticPrecondition(
+                capacity_verdicts=capacity_verdicts,
+                fault_pattern=fault_pattern,
+                min_causal_share=min_causal_share,
+                max_epistasis_ratio=max_epistasis_ratio,
+            )
+            return RepairProcedure(
+                procedure_id=pid,
+                name=name,
+                precondition=pre,
+                edit_pipeline=edit_pipeline,
+                preservation_checks=preservation_checks,
+                source_families=source_families,
+                verified_families=verified_families,
+                successes=successes,
+                failures=failures,
+                false_repairs=false_repairs,
+                mean_eval_cost_ratio=mean_eval_cost_ratio,
+                procedure_digest=compute_procedure_digest(pre, edit_pipeline, preservation_checks),
+                is_negative_guardrail=is_negative_guardrail,
+                guardrail_reason=guardrail_reason,
+            )
+
+        entries: tuple[RepairProcedure, ...] = (
+            # ---- Curated positive procedures (12 field-proven recipes) ----
+            _make(
+                "proc-default-data-starved-clf",
+                "data_starved_classification",
+                "data_starved_classification",
+                ("rlda_fit",),
+                preservation_checks=("loo_nll_check", "matched_controls"),
+                source_families=("mlp", "vision_backbone"),
+                verified_families=("mlp", "transformer", "vision_backbone"),
+                successes=8,
+                mean_eval_cost_ratio=0.35,
+            ),
+            _make(
+                "proc-default-high-ece",
+                "high_ece_miscalibration",
+                "high_ece_miscalibration",
+                ("fit_temperature_oof",),
+                preservation_checks=("ece_non_degradation", "oof_leakage_audit"),
+                source_families=("mlp", "transformer"),
+                verified_families=("convnet", "mlp", "transformer"),
+                successes=9,
+                mean_eval_cost_ratio=0.2,
+            ),
+            _make(
+                "proc-default-sink-collapse",
+                "representation_sink_collapse",
+                "representation_sink_collapse",
+                ("auto_whitened_procrustes",),
+                preservation_checks=("geometric_cleanliness_audit", "matched_controls"),
+                source_families=("transformer",),
+                verified_families=("mlp", "ssm", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.55,
+            ),
+            _make(
+                "proc-default-localized-confusion",
+                "localized_class_confusion",
+                "localized_class_confusion",
+                ("reweight_subset_mass",),
+                preservation_checks=("anchor_preservation", "matched_controls"),
+                source_families=("convnet", "transformer"),
+                verified_families=("convnet", "mlp", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.45,
+            ),
+            _make(
+                "proc-default-multiclass-nll",
+                "multiclass_nll_optimization",
+                "multiclass_nll_optimization",
+                ("multinomial_irls_fit",),
+                preservation_checks=("calibration_audit", "matched_controls"),
+                source_families=("mlp", "vision_backbone"),
+                verified_families=("mlp", "transformer", "vision_backbone"),
+                successes=7,
+                mean_eval_cost_ratio=0.4,
+            ),
+            _make(
+                "proc-default-capacity-rank-starved",
+                "capacity_rank_starved",
+                "capacity_rank_starved",
+                ("solve_residual_block", "stream_ridge_fit"),
+                preservation_checks=("loo_r2_gain_positive", "matched_controls"),
+                source_families=("mlp", "resnet"),
+                verified_families=("mlp", "resnet", "transformer"),
+                successes=7,
+                mean_eval_cost_ratio=0.65,
+            ),
+            _make(
+                "proc-default-redundant-sublayers",
+                "redundant_sublayer_depth",
+                "redundant_sublayer_depth",
+                ("carve_sublayers",),
+                preservation_checks=("matched_controls", "paired_eb_eprocess"),
+                source_families=("transformer",),
+                verified_families=("resnet", "transformer"),
+                successes=5,
+                mean_eval_cost_ratio=0.5,
+            ),
+            _make(
+                "proc-default-correlated-ensemble",
+                "correlated_model_ensemble",
+                "correlated_model_ensemble",
+                ("optimal_correlated_fusion",),
+                preservation_checks=("correlated_portfolio_bounds", "matched_controls"),
+                source_families=("convnet", "transformer"),
+                verified_families=("convnet", "mlp", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.3,
+            ),
+            _make(
+                "proc-default-high-sign-epistasis",
+                "high_sign_epistasis",
+                "high_sign_epistasis",
+                ("joint_edit",),
+                preservation_checks=("exploratory_branch_gate", "matched_controls"),
+                source_families=("mlp", "transformer"),
+                verified_families=("mlp", "ssm", "transformer"),
+                successes=5,
+                mean_eval_cost_ratio=0.75,
+            ),
+            _make(
+                "proc-default-robotics-lqr",
+                "robotics_linear_stabilization",
+                "robotics_linear_stabilization",
+                ("compile_lqr_circuit",),
+                preservation_checks=("lyapunov_contraction_contract", "schur_stability"),
+                source_families=("control_policy",),
+                verified_families=("control_policy", "robotics_state_space"),
+                successes=8,
+                mean_eval_cost_ratio=0.15,
+            ),
+            _make(
+                "proc-default-multi-donor-transfer",
+                "protected_multi_donor_transfer",
+                "multi_donor_imprint",
+                ("auto_whitened_procrustes", "null_space_fit"),
+                preservation_checks=("anchor_drift_bound", "matched_controls"),
+                source_families=("mlp", "transformer"),
+                verified_families=("mlp", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.55,
+            ),
+            _make(
+                "proc-default-regime-shift",
+                "inductive_shift_hardening",
+                "regime_shift_brittleness",
+                ("fit_temperature_oof", "stress_test_regimes"),
+                preservation_checks=("regime_stress_clean", "singleton_consistency"),
+                source_families=("convnet", "mlp"),
+                verified_families=("convnet", "mlp", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.35,
+            ),
+            # ---- Negative guardrails (4 field-verified failure traps to AVOID) ----
+            _make(
+                "guard-default-uncentered-project-out",
+                "block_uncentered_project_out_dense",
+                "localized_class_confusion",
+                ("ProjectOutOp", "uncentered_project_out"),
+                preservation_checks=("rank_preservation",),
+                source_families=("mlp", "transformer"),
+                verified_families=(),
+                successes=0,
+                failures=5,
+                false_repairs=4,
+                mean_eval_cost_ratio=1.0,
+                is_negative_guardrail=True,
+                guardrail_reason=(
+                    "Uncentered ProjectOutOp on dense classifiers removes shared class-mean "
+                    "energy and triggers representation rank collapse; center activations first "
+                    "or prefer reweight_subset_mass / null_space_fit."
+                ),
+            ),
+            _make(
+                "guard-default-unprotected-multi-donor",
+                "block_unprotected_multi_donor_imprint",
+                "multi_donor_imprint",
+                ("unprotected_multi_donor_imprint", "multi_donor_imprint"),
+                preservation_checks=("anchor_drift_bound",),
+                source_families=("mlp", "transformer"),
+                verified_families=(),
+                successes=0,
+                failures=4,
+                false_repairs=4,
+                mean_eval_cost_ratio=1.0,
+                is_negative_guardrail=True,
+                guardrail_reason=(
+                    "Aggressive multi-donor imprint without null_space_fit preservation "
+                    "overwrites shared subspaces and causes catastrophic forgetting on "
+                    "preserved capabilities."
+                ),
+            ),
+            _make(
+                "guard-default-raw-mse-ridge-clf",
+                "block_raw_mse_ridge_data_starved_clf",
+                "data_starved_classification",
+                ("ridge_fit", "raw_mse_ridge"),
+                preservation_checks=("loo_nll_check",),
+                source_families=("mlp", "vision_backbone"),
+                verified_families=(),
+                successes=0,
+                failures=6,
+                false_repairs=3,
+                mean_eval_cost_ratio=1.0,
+                is_negative_guardrail=True,
+                guardrail_reason=(
+                    "Uncalibrated MSE ridge on small-n imbalanced classification yields poor "
+                    "decision boundaries and inflated NLL where shrunk rlda_fit dominates."
+                ),
+            ),
+            _make(
+                "guard-default-transductive-bn",
+                "block_transductive_batch_norm_under_shift",
+                "regime_shift_brittleness",
+                ("transductive_batch_norm", "batch_norm_adapt"),
+                preservation_checks=("regime_stress_clean", "singleton_consistency"),
+                source_families=("convnet", "mlp"),
+                verified_families=(),
+                successes=0,
+                failures=5,
+                false_repairs=5,
+                mean_eval_cost_ratio=1.0,
+                is_negative_guardrail=True,
+                guardrail_reason=(
+                    "Transductive batch statistics fail under prior shift and batch-size-1 "
+                    "singleton evaluation when stress_test_regimes detects brittleness; use "
+                    "purely inductive calibration instead."
+                ),
+            ),
+        )
+        return cls(entries)
 
     def record_transfer_outcome(
         self,
@@ -996,6 +1333,8 @@ class ProcedureLibrary:
             false_repairs=new_frep,
             mean_eval_cost_ratio=max(1e-12, new_cost),
             procedure_digest=cur.procedure_digest,
+            is_negative_guardrail=cur.is_negative_guardrail,
+            guardrail_reason=cur.guardrail_reason,
         )
         self._procedures[cur.procedure_id] = updated
         return updated

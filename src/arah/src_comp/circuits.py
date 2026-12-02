@@ -16,6 +16,10 @@ Implements:
   (``"mod_add_fourier"``, ``"linear_threshold"``, ``"finite_state_transition"``) and recompiling
   them to pure portable Python or compact zero-donor PyTorch modules with rebuildable
   ``arah.recipe`` specifications.
+* :class:`LQRCircuit`, :class:`LQRCompileResult`, and :func:`compile_lqr_circuit` — exact
+  zero-training discrete-time Linear Quadratic Regulator (LQR) feedback controller compiled
+  directly from linear dynamics ``(A, B)`` and quadratic cost matrices ``(Q >= 0, R > 0)`` via
+  pure-NumPy structure-preserving doubling (SDA) for the Discrete Algebraic Riccati Equation.
 
 Off-POSIX safe: zero eager ``arah.store`` or ``fcntl`` imports.
 """
@@ -56,12 +60,15 @@ __all__ = [
     "FourierModAddCircuit",
     "IRKind",
     "InverseCompileResult",
+    "LQRCircuit",
+    "LQRCompileResult",
     "LinearThresholdCircuit",
     "POCSProjectionLayer",
     "RecompileTarget",
     "SE3EquivarianceReport",
     "SE3FrameCircuit",
     "SymbolicProgramIR",
+    "compile_lqr_circuit",
     "decompile_mod_add_circuit",
     "decompile_to_symbolic_ir",
     "recompile_portable",
@@ -2651,4 +2658,817 @@ def recompile_portable(
         compression_ratio=ir.compression_ratio,
         evidence_kind=ev_kind,
         verdict=verdict,
+    )
+
+
+# ------------------------------------------------------------------ 5. Exact LQR Control Circuit
+
+
+def _lqr_scalar_f64(value: object, name: str) -> float:
+    if isinstance(value, bool | np.bool_ | complex | np.complexfloating) or not isinstance(
+        value, int | float | np.integer | np.floating
+    ):
+        raise SourceError(
+            f"{name} must be a finite real number (not bool/complex), got {type(value).__name__}",
+            code="src.lqr_invalid",
+        )
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise SourceError(
+            f"{name} overflows float64, got {value!r}",
+            code="src.lqr_invalid",
+        ) from exc
+    if not math.isfinite(out):
+        raise SourceError(
+            f"{name} must be finite (no NaN/Inf), got {value!r}",
+            code="src.lqr_invalid",
+        )
+    return _canon_zero(out)
+
+
+def _lqr_as_2d_f64(value: Any, name: str) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Strictly convert array-like to a finite float64 2D matrix, rejecting bool/complex/NaN."""
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise SourceError(
+                f"{name} must be a real numeric 2D matrix, got dtype={value.dtype}",
+                code="src.lqr_invalid",
+            )
+        if value.ndim != 2 or value.shape[0] == 0 or value.shape[1] == 0:
+            raise SourceError(
+                f"{name} must be a non-empty 2D matrix, got shape {tuple(value.shape)}",
+                code="src.lqr_invalid",
+            )
+        arr = np.array(value.detach().cpu().to(torch.float64).numpy(), dtype=np.float64, copy=True)
+    elif isinstance(value, np.ndarray):
+        if (
+            value.dtype == np.bool_
+            or np.issubdtype(value.dtype, np.complexfloating)
+            or not np.issubdtype(value.dtype, np.number)
+        ):
+            raise SourceError(
+                f"{name} must be a real numeric 2D matrix, got dtype={value.dtype}",
+                code="src.lqr_invalid",
+            )
+        if value.ndim != 2 or value.shape[0] == 0 or value.shape[1] == 0:
+            raise SourceError(
+                f"{name} must be a non-empty 2D matrix, got shape {value.shape}",
+                code="src.lqr_invalid",
+            )
+        arr = np.array(value, dtype=np.float64, copy=True)
+    elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        if len(value) == 0:
+            raise SourceError(f"{name} must be a non-empty 2D matrix", code="src.lqr_invalid")
+        rows: list[list[float]] = []
+        n_cols: int | None = None
+        for r_idx, row in enumerate(value):
+            if isinstance(row, str | bytes) or not isinstance(row, Sequence):
+                raise SourceError(
+                    f"{name}[{r_idx}] must be a sequence of finite real numbers",
+                    code="src.lqr_invalid",
+                )
+            if len(row) == 0:
+                raise SourceError(f"{name}[{r_idx}] must be non-empty", code="src.lqr_invalid")
+            if n_cols is None:
+                n_cols = len(row)
+            elif len(row) != n_cols:
+                raise SourceError(
+                    f"{name} must be rectangular: row 0 has len {n_cols}, "
+                    f"row {r_idx} has len {len(row)}",
+                    code="src.lqr_invalid",
+                )
+            rows.append(
+                [
+                    _lqr_scalar_f64(item, f"{name}[{r_idx}][{c_idx}]")
+                    for c_idx, item in enumerate(row)
+                ]
+            )
+        arr = np.asarray(rows, dtype=np.float64)
+    else:
+        raise SourceError(
+            f"{name} must be a 2D array-like of finite real numbers, got {type(value).__name__}",
+            code="src.lqr_invalid",
+        )
+
+    if not bool(np.all(np.isfinite(arr))):
+        raise SourceError(
+            f"{name} contains non-finite values (NaN or Inf)",
+            code="src.lqr_invalid",
+        )
+    arr = np.where(arr == 0.0, 0.0, arr)
+    return arr
+
+
+def _lqr_as_1d_f64(
+    value: Any,
+    name: str,
+    *,
+    expected_len: int | None = None,
+    strictly_positive: bool = False,
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Strictly convert 1D array-like to a finite float64 vector, rejecting bool/complex/NaN."""
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise SourceError(
+                f"{name} must be a real numeric 1D vector, got dtype={value.dtype}",
+                code="src.lqr_invalid",
+            )
+        if value.ndim != 1 or value.shape[0] == 0:
+            raise SourceError(
+                f"{name} must be a non-empty 1D vector, got shape {tuple(value.shape)}",
+                code="src.lqr_invalid",
+            )
+        arr = np.array(value.detach().cpu().to(torch.float64).numpy(), dtype=np.float64, copy=True)
+    elif isinstance(value, np.ndarray):
+        if (
+            value.dtype == np.bool_
+            or np.issubdtype(value.dtype, np.complexfloating)
+            or not np.issubdtype(value.dtype, np.number)
+        ):
+            raise SourceError(
+                f"{name} must be a real numeric 1D vector, got dtype={value.dtype}",
+                code="src.lqr_invalid",
+            )
+        if value.ndim != 1 or value.shape[0] == 0:
+            raise SourceError(
+                f"{name} must be a non-empty 1D vector, got shape {value.shape}",
+                code="src.lqr_invalid",
+            )
+        arr = np.array(value, dtype=np.float64, copy=True)
+    elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        if len(value) == 0:
+            raise SourceError(f"{name} must be a non-empty 1D vector", code="src.lqr_invalid")
+        arr = np.asarray(
+            [_lqr_scalar_f64(item, f"{name}[{i}]") for i, item in enumerate(value)],
+            dtype=np.float64,
+        )
+    else:
+        raise SourceError(
+            f"{name} must be a 1D sequence/array of finite real numbers, "
+            f"got {type(value).__name__}",
+            code="src.lqr_invalid",
+        )
+
+    if not bool(np.all(np.isfinite(arr))):
+        raise SourceError(
+            f"{name} contains non-finite values (NaN or Inf)",
+            code="src.lqr_invalid",
+        )
+    if expected_len is not None and int(arr.shape[0]) != expected_len:
+        raise SourceError(
+            f"{name} must have length {expected_len}, got {int(arr.shape[0])}",
+            code="src.lqr_invalid",
+        )
+    if strictly_positive and bool(np.any(arr <= 0.0)):
+        raise SourceError(
+            f"{name} entries must be strictly positive (> 0)",
+            code="src.lqr_invalid",
+        )
+    arr = np.where(arr == 0.0, 0.0, arr)
+    return arr
+
+
+def _lqr_parse_u_max(
+    u_max: Any, control_dim: int
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]] | None, float | tuple[float, ...] | None]:
+    if u_max is None:
+        return None, None
+    if isinstance(u_max, int | float | np.integer | np.floating) and not isinstance(
+        u_max, bool | np.bool_
+    ):
+        val = _lqr_scalar_f64(u_max, "u_max")
+        if val <= 0.0:
+            raise SourceError(f"u_max must be > 0, got {val!r}", code="src.lqr_invalid")
+        return np.full((control_dim,), val, dtype=np.float64), val
+    if isinstance(u_max, bool | np.bool_ | complex | np.complexfloating):
+        raise SourceError(
+            f"u_max must be a positive finite number or 1D vector, got {type(u_max).__name__}",
+            code="src.lqr_invalid",
+        )
+    vec = _lqr_as_1d_f64(u_max, "u_max", expected_len=control_dim, strictly_positive=True)
+    return vec, tuple(_canon_zero(float(v)) for v in vec.tolist())
+
+
+def _lqr_validate_symmetric_psd(
+    mat: np.ndarray[Any, np.dtype[np.float64]],
+    name: str,
+    *,
+    strictly_pd: bool,
+) -> tuple[
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+]:
+    max_abs = float(np.max(np.abs(mat)))
+    asym = float(np.max(np.abs(mat - mat.T)))
+    if asym > 1e-8 * max(1.0, max_abs):
+        raise SourceError(
+            f"{name} must be symmetric (max |{name} - {name}^T| = {asym:.3e})",
+            code="src.lqr_invalid",
+        )
+    sym = 0.5 * (mat + mat.T)
+    eigs, vecs = np.linalg.eigh(sym)
+    eig_scale = max(1.0, float(np.max(np.abs(eigs))))
+    min_eig = float(eigs[0])
+    if strictly_pd:
+        if min_eig <= 1e-12 * eig_scale or min_eig <= 0.0:
+            raise SourceError(
+                f"{name} must be symmetric positive definite (min eigenvalue = {min_eig:.3e})",
+                code="src.lqr_invalid",
+            )
+        return sym, eigs, vecs
+    if min_eig < -1e-10 * eig_scale:
+        raise SourceError(
+            f"{name} must be symmetric positive semidefinite (min eigenvalue = {min_eig:.3e})",
+            code="src.lqr_invalid",
+        )
+    if min_eig < 0.0:
+        eigs = np.maximum(eigs, 0.0)
+        sym = (vecs * eigs[None, :]) @ vecs.T
+        sym = 0.5 * (sym + sym.T)
+    return sym, eigs, vecs
+
+
+def _lqr_check_pbh_stabilizable_and_detectable(
+    a_mat: np.ndarray[Any, np.dtype[np.float64]],
+    b_mat: np.ndarray[Any, np.dtype[np.float64]],
+    q_eigs: np.ndarray[Any, np.dtype[np.float64]],
+    q_vecs: np.ndarray[Any, np.dtype[np.float64]],
+) -> None:
+    n = int(a_mat.shape[0])
+    eye_n = np.eye(n, dtype=np.complex128)
+    eigvals = np.linalg.eigvals(a_mat)
+    q_sqrt = np.sqrt(np.maximum(q_eigs, 0.0))[:, None] * q_vecs.T
+
+    for lam in eigvals:
+        if abs(lam) >= 1.0 - 1e-12:
+            # PBH stabilizability test: rank([lam*I - A, B]) == n
+            pbh_ctrl = np.hstack([lam * eye_n - a_mat, b_mat.astype(np.complex128)])
+            s_ctrl = np.linalg.svd(pbh_ctrl, compute_uv=False)
+            ctrl_scale = max(1.0, float(s_ctrl[0]))
+            if float(s_ctrl[-1]) <= 1e-10 * ctrl_scale:
+                raise SourceError(
+                    f"linear system (A, B) is not stabilizable: unstable mode |lambda|="
+                    f"{abs(lam):.6g} is uncontrollable (sigma_min={float(s_ctrl[-1]):.3e})",
+                    code="src.lqr_not_stabilizable",
+                )
+            # PBH detectability test: rank([lam*I - A; Q^{1/2}]) == n
+            pbh_obs = np.vstack([lam * eye_n - a_mat, q_sqrt.astype(np.complex128)])
+            s_obs = np.linalg.svd(pbh_obs, compute_uv=False)
+            obs_scale = max(1.0, float(s_obs[0]))
+            if float(s_obs[-1]) <= 1e-10 * obs_scale:
+                raise SourceError(
+                    f"pair (A, Q^(1/2)) is not detectable: unstable mode |lambda|="
+                    f"{abs(lam):.6g} is unobservable in Q so LQR cannot stabilize it",
+                    code="src.lqr_not_stabilizable",
+                )
+
+
+def _solve_discrete_lyapunov_smith(
+    a_cl: np.ndarray[Any, np.dtype[np.float64]],
+    w_mat: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    tol: float = 1e-13,
+    max_iter: int = 80,
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Solve discrete Lyapunov equation ``X - A_cl^T X A_cl = W`` via Smith doubling."""
+    m_cur = np.array(a_cl, dtype=np.float64, copy=True)
+    x_cur = 0.5 * (w_mat + w_mat.T)
+    for _ in range(max_iter):
+        delta = m_cur.T @ x_cur @ m_cur
+        x_next = x_cur + delta
+        x_next = 0.5 * (x_next + x_next.T)
+        m_next = m_cur @ m_cur
+        if not bool(np.all(np.isfinite(x_next))) or not bool(np.all(np.isfinite(m_next))):
+            raise SourceError(
+                "discrete Lyapunov Smith doubling overflowed float64",
+                code="src.lqr_not_stabilizable",
+            )
+        diff = float(np.linalg.norm(delta, ord="fro"))
+        x_scale = max(1.0, float(np.linalg.norm(x_next, ord="fro")))
+        m_norm = float(np.linalg.norm(m_next, ord="fro"))
+        x_cur = x_next
+        m_cur = m_next
+        if diff <= tol * x_scale and m_norm <= 1e-10:
+            break
+    return x_cur
+
+
+def _dare_step_eval(
+    a_mat: np.ndarray[Any, np.dtype[np.float64]],
+    b_mat: np.ndarray[Any, np.dtype[np.float64]],
+    q_mat: np.ndarray[Any, np.dtype[np.float64]],
+    r_mat: np.ndarray[Any, np.dtype[np.float64]],
+    p_mat: np.ndarray[Any, np.dtype[np.float64]],
+) -> tuple[
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    float,
+]:
+    p_sym = 0.5 * (p_mat + p_mat.T)
+    s_mat = r_mat + b_mat.T @ p_sym @ b_mat
+    s_mat = 0.5 * (s_mat + s_mat.T)
+    rhs = b_mat.T @ p_sym @ a_mat
+    try:
+        chol = np.linalg.cholesky(s_mat)
+        y_tmp = np.linalg.solve(chol, rhs)
+        k_mat = np.linalg.solve(chol.T, y_tmp)
+    except np.linalg.LinAlgError:
+        k_mat = np.linalg.solve(s_mat, rhs)
+    a_cl = a_mat - b_mat @ k_mat
+    # Joseph form: Q + K^T R K + A_cl^T P A_cl == Q + A^T P A - A^T P B (R + B^T P B)^{-1} B^T P A
+    p_rhs = q_mat + k_mat.T @ r_mat @ k_mat + a_cl.T @ p_sym @ a_cl
+    p_rhs = 0.5 * (p_rhs + p_rhs.T)
+    residual = float(np.linalg.norm(p_sym - p_rhs, ord="fro"))
+    return k_mat, a_cl, p_rhs, residual
+
+
+def _lyapunov_contraction_factor(
+    a_cl: np.ndarray[Any, np.dtype[np.float64]],
+    p_mat: np.ndarray[Any, np.dtype[np.float64]],
+) -> float:
+    """Compute exact contraction ``rho_V = lambda_max(P^{-1/2} A_cl^T P A_cl P^{-1/2})``."""
+    eigs, vecs = np.linalg.eigh(0.5 * (p_mat + p_mat.T))
+    sqrt_e = np.sqrt(eigs)
+    inv_sqrt_e = 1.0 / sqrt_e
+    p_sqrt = (vecs * sqrt_e[None, :]) @ vecs.T
+    p_inv_sqrt = (vecs * inv_sqrt_e[None, :]) @ vecs.T
+    t_mat = p_sqrt @ a_cl @ p_inv_sqrt
+    sigma_max = float(np.linalg.svd(t_mat, compute_uv=False)[0])
+    return _canon_zero(sigma_max * sigma_max)
+
+
+def _solve_dare_sda(
+    a_mat: np.ndarray[Any, np.dtype[np.float64]],
+    b_mat: np.ndarray[Any, np.dtype[np.float64]],
+    q_mat: np.ndarray[Any, np.dtype[np.float64]],
+    r_mat: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    tol: float,
+    max_iter: int,
+) -> tuple[
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    float,
+    int,
+]:
+    """Solve DARE in float64 using Structure-Preserving Doubling (SDA) + Newton-Kleinman polish."""
+    n = int(a_mat.shape[0])
+    eye_n = np.eye(n, dtype=np.float64)
+
+    # Compute G = B R^{-1} B^T stably via Cholesky of R > 0
+    try:
+        l_r = np.linalg.cholesky(r_mat)
+    except np.linalg.LinAlgError as exc:
+        raise SourceError(
+            "R must be strictly positive definite (Cholesky factorization failed)",
+            code="src.lqr_invalid",
+        ) from exc
+    z_mat = np.linalg.solve(l_r, b_mat.T)
+    g_raw = z_mat.T @ z_mat
+    g_raw = 0.5 * (g_raw + g_raw.T)
+
+    h_norm = float(np.linalg.norm(q_mat, ord="fro"))
+    g_norm = float(np.linalg.norm(g_raw, ord="fro"))
+    if h_norm == 0.0:
+        p_zero = np.zeros((n, n), dtype=np.float64)
+        k_zero, a_cl_zero, _, res_zero = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_zero)
+        return p_zero, k_zero, a_cl_zero, _canon_zero(res_zero), 1
+
+    # Rescale (Q, R) -> (alpha Q, alpha R) to balance ||G||_F == ||H||_F (K is invariant!)
+    alpha = 1.0
+    if g_norm > 0.0:
+        raw_alpha = math.sqrt(g_norm / h_norm)
+        if math.isfinite(raw_alpha) and raw_alpha > 0.0:
+            alpha = min(max(raw_alpha, 1e-8), 1e8)
+
+    a_k = np.array(a_mat, dtype=np.float64, copy=True)
+    g_k = g_raw / alpha
+    h_k = q_mat * alpha
+
+    iters_used = 0
+    sda_ok = True
+    for it in range(1, max_iter + 1):
+        iters_used = it
+        w_k = eye_n + g_k @ h_k
+        try:
+            x_k = np.linalg.solve(w_k, a_k)
+            y_k = np.linalg.solve(w_k, g_k)
+        except np.linalg.LinAlgError:
+            sda_ok = False
+            break
+        a_next = a_k @ x_k
+        g_next = g_k + a_k @ y_k @ a_k.T
+        g_next = 0.5 * (g_next + g_next.T)
+        h_next = h_k + a_k.T @ h_k @ x_k
+        h_next = 0.5 * (h_next + h_next.T)
+
+        if not (
+            bool(np.all(np.isfinite(a_next)))
+            and bool(np.all(np.isfinite(g_next)))
+            and bool(np.all(np.isfinite(h_next)))
+        ):
+            sda_ok = False
+            break
+
+        diff = float(np.linalg.norm(h_next - h_k, ord="fro"))
+        scale_h = max(1.0, float(np.linalg.norm(h_next, ord="fro")))
+        a_norm = float(np.linalg.norm(a_next, ord="fro"))
+        a_k, g_k, h_k = a_next, g_next, h_next
+        if diff <= min(tol, 1e-13) * scale_h and a_norm <= 1e-8:
+            break
+
+    if sda_ok:
+        p_cur = 0.5 * (h_k + h_k.T) / alpha
+    else:
+        # Fallback: Joseph-form Riccati value iteration
+        p_cur = np.array(q_mat, dtype=np.float64, copy=True)
+        for it_fb in range(1, max(max_iter * 20, 2000) + 1):
+            iters_used = it_fb
+            _, _, p_next, res_fb = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_cur)
+            if not bool(np.all(np.isfinite(p_next))):
+                raise SourceError(
+                    "DARE solver diverged (system may be unstabilizable or ill-conditioned)",
+                    code="src.lqr_not_stabilizable",
+                )
+            p_cur = p_next
+            if res_fb <= tol * max(1.0, float(np.linalg.norm(p_cur, ord="fro"))):
+                break
+
+    k_mat, a_cl, _, dare_res = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_cur)
+
+    # Exact Newton-Kleinman polishing (at most 5 steps) when A_cl is Schur stable
+    p_scale = max(1.0, float(np.linalg.norm(p_cur, ord="fro")))
+    if dare_res > min(tol * 0.1, 1e-13) * p_scale:
+        for _ in range(5):
+            rho_cl = float(np.max(np.abs(np.linalg.eigvals(a_cl))))
+            if not math.isfinite(rho_cl) or rho_cl >= 1.0 - 1e-12:
+                break
+            w_nk = q_mat + k_mat.T @ r_mat @ k_mat
+            w_nk = 0.5 * (w_nk + w_nk.T)
+            try:
+                p_cand = _solve_discrete_lyapunov_smith(a_cl, w_nk, tol=1e-14, max_iter=80)
+                k_cand, a_cl_cand, _, res_cand = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_cand)
+            except (SourceError, np.linalg.LinAlgError):
+                break
+            if math.isfinite(res_cand) and res_cand <= dare_res:
+                p_cur, k_mat, a_cl, dare_res = p_cand, k_cand, a_cl_cand, res_cand
+                p_scale = max(1.0, float(np.linalg.norm(p_cur, ord="fro")))
+                if dare_res <= min(tol * 0.1, 1e-13) * p_scale:
+                    break
+            else:
+                break
+
+    p_cur = np.where(p_cur == 0.0, 0.0, 0.5 * (p_cur + p_cur.T))
+    k_mat = np.where(k_mat == 0.0, 0.0, k_mat)
+    a_cl = np.where(a_cl == 0.0, 0.0, a_cl)
+    return p_cur, k_mat, a_cl, _canon_zero(dare_res), iters_used
+
+
+class LQRCircuit(nn.Module):
+    """Zero-parameter compiled discrete-time LQR linear state-feedback controller.
+
+    Computes ``u = -K (x - x_ref)`` (optionally clamped elementwise to ``[-u_max, +u_max]``)
+    with strictly zero learned parameters (``list(circuit.parameters()) == []``).
+    """
+
+    K: torch.Tensor
+    _x_ref_buf: torch.Tensor | None
+    _u_max_buf: torch.Tensor | None
+
+    def __init__(
+        self,
+        K: Any,
+        x_ref: Any = None,
+        u_max: Any = None,
+        *,
+        dtype: torch.dtype = torch.float64,
+    ) -> None:
+        super().__init__()
+        if not isinstance(dtype, torch.dtype) or dtype not in _FLOAT_DTYPES:
+            raise SourceError(
+                f"dtype must be torch.float32 or torch.float64, got {dtype!r}",
+                code="src.lqr_invalid",
+            )
+        k_np = _lqr_as_2d_f64(K, "K")
+        m_dim, n_dim = int(k_np.shape[0]), int(k_np.shape[1])
+        self._state_dim = n_dim
+        self._control_dim = m_dim
+        self._dtype = dtype
+
+        self.register_buffer("K", torch.tensor(k_np, dtype=dtype))
+
+        if x_ref is not None:
+            xref_np = _lqr_as_1d_f64(x_ref, "x_ref", expected_len=n_dim)
+            self.register_buffer("_x_ref_buf", torch.tensor(xref_np, dtype=dtype))
+        else:
+            self.register_buffer("_x_ref_buf", None)
+
+        u_max_np, _ = _lqr_parse_u_max(u_max, m_dim)
+        if u_max_np is not None:
+            self.register_buffer("_u_max_buf", torch.tensor(u_max_np, dtype=dtype))
+        else:
+            self.register_buffer("_u_max_buf", None)
+
+    @property
+    def state_dim(self) -> int:
+        return self._state_dim
+
+    @property
+    def control_dim(self) -> int:
+        return self._control_dim
+
+    @property
+    def gain(self) -> torch.Tensor:
+        return self.K
+
+    @property
+    def x_ref(self) -> torch.Tensor | None:
+        return self._x_ref_buf
+
+    @property
+    def u_max(self) -> torch.Tensor | None:
+        return self._u_max_buf
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute feedback ``u = -K (x - x_ref)``, optionally clamped to ``[-u_max, u_max]``."""
+        xt = _check_float_tensor(x, "x", min_ndim=1, last_dim=self._state_dim)
+        out_dtype = xt.dtype
+        work_dtype = torch.float64 if self._dtype == torch.float64 else out_dtype
+        xw = xt.to(dtype=work_dtype)
+        if self._x_ref_buf is not None:
+            xw = xw - self._x_ref_buf.to(dtype=work_dtype, device=xw.device)
+        k_w = self.K.to(dtype=work_dtype, device=xw.device)
+        u = -torch.matmul(xw, k_w.transpose(-1, -2))
+        if self._u_max_buf is not None:
+            um = self._u_max_buf.to(dtype=work_dtype, device=u.device)
+            u = torch.clamp(u, min=-um, max=um)
+        out = u.to(dtype=out_dtype)
+        if not bool(torch.isfinite(out).all().item()):
+            raise SourceError(
+                "LQRCircuit.forward produced non-finite control output",
+                code="src.nonfinite",
+            )
+        return out
+
+    def step(
+        self,
+        x: torch.Tensor,
+        A: Any,
+        B: Any,
+        disturbance: Any = None,
+    ) -> torch.Tensor:
+        """Advance discrete-time linear dynamics ``x_{t+1} = A x_t + B u_t + w_t`` by one step."""
+        xt = _check_float_tensor(x, "x", min_ndim=1, last_dim=self._state_dim)
+        a_np = _lqr_as_2d_f64(A, "A")
+        b_np = _lqr_as_2d_f64(B, "B")
+        if a_np.shape != (self._state_dim, self._state_dim):
+            raise SourceError(
+                f"A must have shape {(self._state_dim, self._state_dim)}, got {a_np.shape}",
+                code="src.lqr_invalid",
+            )
+        if b_np.shape != (self._state_dim, self._control_dim):
+            raise SourceError(
+                f"B must have shape {(self._state_dim, self._control_dim)}, got {b_np.shape}",
+                code="src.lqr_invalid",
+            )
+        out_dtype = xt.dtype
+        work_dtype = torch.float64 if self._dtype == torch.float64 else out_dtype
+        u = self.forward(xt).to(dtype=work_dtype)
+        xw = xt.to(dtype=work_dtype)
+        a_t = torch.tensor(a_np, dtype=work_dtype, device=xt.device)
+        b_t = torch.tensor(b_np, dtype=work_dtype, device=xt.device)
+        x_next = torch.matmul(xw, a_t.transpose(-1, -2)) + torch.matmul(u, b_t.transpose(-1, -2))
+        if disturbance is not None:
+            if isinstance(disturbance, torch.Tensor):
+                w_t = _check_float_tensor(disturbance, "disturbance", min_ndim=1).to(
+                    dtype=work_dtype, device=xt.device
+                )
+            elif isinstance(disturbance, np.ndarray):
+                if (
+                    disturbance.dtype == np.bool_
+                    or np.issubdtype(disturbance.dtype, np.complexfloating)
+                    or not np.issubdtype(disturbance.dtype, np.number)
+                    or disturbance.ndim < 1
+                    or disturbance.size == 0
+                    or not bool(np.all(np.isfinite(disturbance)))
+                ):
+                    raise SourceError(
+                        "disturbance must be a non-empty finite real array",
+                        code="src.lqr_invalid",
+                    )
+                w_t = torch.tensor(
+                    np.asarray(disturbance, dtype=np.float64), dtype=work_dtype, device=xt.device
+                )
+            else:
+                w_np = _lqr_as_1d_f64(disturbance, "disturbance", expected_len=self._state_dim)
+                w_t = torch.tensor(w_np, dtype=work_dtype, device=xt.device)
+            try:
+                x_next = x_next + w_t
+            except RuntimeError as exc:
+                raise SourceError(
+                    f"disturbance shape {tuple(w_t.shape)} cannot broadcast to "
+                    f"{tuple(x_next.shape)}",
+                    code="src.lqr_invalid",
+                ) from exc
+        out = x_next.to(dtype=out_dtype)
+        if not bool(torch.isfinite(out).all().item()):
+            raise SourceError(
+                "LQRCircuit.step produced non-finite next state",
+                code="src.nonfinite",
+            )
+        return out
+
+
+@dataclass(frozen=True)
+class LQRCompileResult:
+    """Exact compiled discrete-time LQR solution and closed-loop stability certificate."""
+
+    circuit: LQRCircuit
+    K: np.ndarray[Any, np.dtype[np.float64]]
+    P: np.ndarray[Any, np.dtype[np.float64]]
+    A_cl: np.ndarray[Any, np.dtype[np.float64]]
+    lyapunov_P: np.ndarray[Any, np.dtype[np.float64]]
+    spectral_radius: float
+    contraction_factor: float
+    dare_residual: float
+    dare_iterations: int
+    state_dim: int
+    control_dim: int
+    x_ref: tuple[float, ...] | None
+    u_max: float | tuple[float, ...] | None
+    is_schur_stable: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "A_cl": [[_canon_zero(float(v)) for v in row] for row in self.A_cl.tolist()],
+            "K": [[_canon_zero(float(v)) for v in row] for row in self.K.tolist()],
+            "P": [[_canon_zero(float(v)) for v in row] for row in self.P.tolist()],
+            "contraction_factor": _canon_zero(self.contraction_factor),
+            "control_dim": self.control_dim,
+            "dare_iterations": self.dare_iterations,
+            "dare_residual": _canon_zero(self.dare_residual),
+            "is_schur_stable": self.is_schur_stable,
+            "lyapunov_P": [
+                [_canon_zero(float(v)) for v in row] for row in self.lyapunov_P.tolist()
+            ],
+            "spectral_radius": _canon_zero(self.spectral_radius),
+            "state_dim": self.state_dim,
+            "u_max": (
+                None
+                if self.u_max is None
+                else (
+                    list(self.u_max) if isinstance(self.u_max, tuple) else _canon_zero(self.u_max)
+                )
+            ),
+            "x_ref": None if self.x_ref is None else list(self.x_ref),
+        }
+
+
+def compile_lqr_circuit(
+    A: Any,
+    B: Any,
+    Q: Any,
+    R: Any,
+    *,
+    x_ref: Any = None,
+    u_max: Any = None,
+    tol: float = 1e-10,
+    max_iter: int = 100,
+    dtype: torch.dtype = torch.float64,
+) -> LQRCompileResult:
+    """Compile an exact zero-training discrete-time LQR feedback circuit from ``(A, B, Q, R)``.
+
+    Solves the Discrete Algebraic Riccati Equation (DARE)
+
+    ``P = Q + A^T P A - A^T P B (R + B^T P B)^{-1} B^T P A``
+
+    in float64 via pure-NumPy Structure-Preserving Doubling (SDA) with Newton-Kleinman
+    polishing, certifies DARE residual ``<= tol`` and closed-loop Schur stability
+    ``rho(A - B K) < 1``, computes the exact single-step Lyapunov contraction factor
+    ``rho_V = lambda_max(P^{-1/2} A_cl^T P A_cl P^{-1/2}) < 1``, and returns a runnable
+    zero-parameter :class:`LQRCircuit` module wrapped in :class:`LQRCompileResult`.
+    """
+    a_mat = _lqr_as_2d_f64(A, "A")
+    b_mat = _lqr_as_2d_f64(B, "B")
+    q_raw = _lqr_as_2d_f64(Q, "Q")
+    r_raw = _lqr_as_2d_f64(R, "R")
+
+    n = int(a_mat.shape[0])
+    if int(a_mat.shape[1]) != n:
+        raise SourceError(
+            f"A must be square (n, n), got shape {a_mat.shape}", code="src.lqr_invalid"
+        )
+    if int(b_mat.shape[0]) != n:
+        raise SourceError(
+            f"B rows ({b_mat.shape[0]}) must match A state_dim ({n})",
+            code="src.lqr_invalid",
+        )
+    m = int(b_mat.shape[1])
+    if q_raw.shape != (n, n):
+        raise SourceError(f"Q must have shape {(n, n)}, got {q_raw.shape}", code="src.lqr_invalid")
+    if r_raw.shape != (m, m):
+        raise SourceError(f"R must have shape {(m, m)}, got {r_raw.shape}", code="src.lqr_invalid")
+
+    tol_f = _lqr_scalar_f64(tol, "tol")
+    if tol_f <= 0.0:
+        raise SourceError(f"tol must be > 0, got {tol_f!r}", code="src.lqr_invalid")
+    if isinstance(max_iter, bool | np.bool_) or not isinstance(max_iter, int | np.integer):
+        raise SourceError(
+            f"max_iter must be a positive int, got {type(max_iter).__name__}",
+            code="src.lqr_invalid",
+        )
+    max_it = int(max_iter)
+    if max_it < 1:
+        raise SourceError(f"max_iter must be >= 1, got {max_it}", code="src.lqr_invalid")
+    if not isinstance(dtype, torch.dtype) or dtype not in _FLOAT_DTYPES:
+        raise SourceError(
+            f"dtype must be torch.float32 or torch.float64, got {dtype!r}",
+            code="src.lqr_invalid",
+        )
+
+    xref_tuple: tuple[float, ...] | None = None
+    xref_np: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    if x_ref is not None:
+        xref_np = _lqr_as_1d_f64(x_ref, "x_ref", expected_len=n)
+        xref_tuple = tuple(_canon_zero(float(v)) for v in xref_np.tolist())
+    u_max_np, u_max_val = _lqr_parse_u_max(u_max, m)
+
+    q_mat, q_eigs, q_vecs = _lqr_validate_symmetric_psd(q_raw, "Q", strictly_pd=False)
+    r_mat, _, _ = _lqr_validate_symmetric_psd(r_raw, "R", strictly_pd=True)
+
+    _lqr_check_pbh_stabilizable_and_detectable(a_mat, b_mat, q_eigs, q_vecs)
+
+    p_mat, k_mat, a_cl, dare_res, dare_iters = _solve_dare_sda(
+        a_mat, b_mat, q_mat, r_mat, tol=tol_f, max_iter=max_it
+    )
+
+    p_scale = max(1.0, float(np.linalg.norm(p_mat, ord="fro")))
+    if not math.isfinite(dare_res) or dare_res > tol_f * p_scale:
+        raise SourceError(
+            f"DARE solver did not meet residual tolerance {tol_f:.3e} "
+            f"(got residual={dare_res:.3e}, ||P||_F={p_scale:.3e})",
+            code="src.lqr_not_stabilizable",
+        )
+
+    cl_eigs = np.linalg.eigvals(a_cl)
+    spectral_radius = _canon_zero(float(np.max(np.abs(cl_eigs))))
+    if not math.isfinite(spectral_radius) or spectral_radius >= 1.0 - 1e-12:
+        raise SourceError(
+            f"closed-loop matrix A - B K is not Schur stable "
+            f"(spectral radius = {spectral_radius:.6g})",
+            code="src.lqr_not_stabilizable",
+        )
+
+    # Certify strictly positive definite Lyapunov matrix P > 0 with rho_V < 1
+    p_eigs = np.linalg.eigvalsh(p_mat)
+    p_max_eig = float(p_eigs[-1]) if n > 0 else 0.0
+    p_is_pd = p_max_eig > 0.0 and float(p_eigs[0]) > 1e-12 * max(1.0, p_max_eig)
+    if p_is_pd:
+        rho_v = _lyapunov_contraction_factor(a_cl, p_mat)
+        if math.isfinite(rho_v) and rho_v < 1.0 - 1e-12:
+            lyap_p = p_mat
+            contraction = rho_v
+        else:
+            lyap_p = _solve_discrete_lyapunov_smith(a_cl, np.eye(n, dtype=np.float64))
+            contraction = _lyapunov_contraction_factor(a_cl, lyap_p)
+    else:
+        lyap_p = _solve_discrete_lyapunov_smith(a_cl, np.eye(n, dtype=np.float64))
+        contraction = _lyapunov_contraction_factor(a_cl, lyap_p)
+
+    if not math.isfinite(contraction) or contraction >= 1.0 - 1e-12:
+        raise SourceError(
+            f"failed to certify strict discrete Lyapunov contraction (rho_V={contraction:.6g})",
+            code="src.lqr_not_stabilizable",
+        )
+
+    circuit = LQRCircuit(k_mat, x_ref=xref_np, u_max=u_max_np, dtype=dtype)
+
+    k_ro = np.array(k_mat, dtype=np.float64, copy=True)
+    p_ro = np.array(p_mat, dtype=np.float64, copy=True)
+    acl_ro = np.array(a_cl, dtype=np.float64, copy=True)
+    lyap_ro = np.array(lyap_p, dtype=np.float64, copy=True)
+    k_ro.setflags(write=False)
+    p_ro.setflags(write=False)
+    acl_ro.setflags(write=False)
+    lyap_ro.setflags(write=False)
+
+    return LQRCompileResult(
+        circuit=circuit,
+        K=k_ro,
+        P=p_ro,
+        A_cl=acl_ro,
+        lyapunov_P=lyap_ro,
+        spectral_radius=spectral_radius,
+        contraction_factor=contraction,
+        dare_residual=dare_res,
+        dare_iterations=dare_iters,
+        state_dim=n,
+        control_dim=m,
+        x_ref=xref_tuple,
+        u_max=u_max_val,
+        is_schur_stable=True,
     )
