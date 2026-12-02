@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
@@ -45,21 +45,28 @@ from arah.cap.scaling import BottleneckKind, ScalingReport
 from arah.errors import CapacityError, FeedbackError
 
 __all__ = [
+    "ComputeMultiplierReport",
     "NoiseKind",
     "NoiseRegime",
     "NoiseRobustnessComparison",
     "NoiseScalingFit",
     "NoiseScalingPoint",
+    "PowerLawLossFit",
+    "SamplingVerdict",
+    "StochasticSamplingDiagnosis",
     "ThreeAxisAction",
     "ThreeAxisBottleneck",
     "ThreeAxisDiagnosis",
     "compare_architecture_noise_robustness",
+    "compute_multiplier_report",
+    "diagnose_stochastic_sampling",
     "diagnose_three_axis_bottleneck",
     "fit_noise_scaling_law",
     "probe_noise_scaling",
 ]
 
 NoiseKind = Literal["gaussian", "multiplicative", "feature_dropout"]
+SamplingVerdict = Literal["worth_sampling", "noise_saturated"]
 
 ThreeAxisBottleneck = Literal[
     "noise_limited",
@@ -1640,4 +1647,856 @@ def diagnose_three_axis_bottleneck(
         fraction_of_ceiling=frac_ceiling,
         scaling_bottleneck=scaling_bn,
         rationale=rationale,
+    )
+
+
+# --- stochastic multi-seed sampling diagnosis --------------------------------------------
+
+
+_MAX_SAMPLING_K = 4096
+
+
+@dataclass(frozen=True)
+class StochasticSamplingDiagnosis:
+    """ANOVA variance decomposition and exact empirical Best-of-k sampling diagnosis.
+
+    ``sampling_snr`` is ``None`` when ``within_case_variance == 0.0`` (deterministic /
+    undefined or infinite SNR) or when the variance ratio overflows float64, ensuring
+    strict RFC-8259 JSON serialization (``allow_nan=False``) always succeeds.
+    """
+
+    n_cases: int
+    total_samples: int
+    min_replicates: int
+    max_replicates: int
+    higher_is_better: bool
+    max_k: int
+    between_case_variance: float
+    within_case_variance: float
+    sampling_snr: float | None
+    icc: float
+    best_of_k_scores: tuple[float, ...]
+    best_of_k_gains: tuple[float, ...]
+    marginal_gain_2x: float
+    recommended_k: int
+    worth_sampling: bool
+    verdict: SamplingVerdict
+    recommendation: str
+
+    def __post_init__(self) -> None:
+        nc = _pos_int(self.n_cases, "StochasticSamplingDiagnosis.n_cases")
+        if nc < 2:
+            raise _invalid(f"StochasticSamplingDiagnosis.n_cases must be >= 2, got {nc}")
+        tot = _pos_int(self.total_samples, "StochasticSamplingDiagnosis.total_samples")
+        min_r = _pos_int(self.min_replicates, "StochasticSamplingDiagnosis.min_replicates")
+        max_r = _pos_int(self.max_replicates, "StochasticSamplingDiagnosis.max_replicates")
+        if min_r < 2 or max_r < min_r:
+            raise _invalid(
+                f"replicate counts must satisfy 2 <= min_replicates ({min_r}) "
+                f"<= max_replicates ({max_r})"
+            )
+        if not isinstance(self.higher_is_better, bool):
+            raise _invalid("StochasticSamplingDiagnosis.higher_is_better must be a bool")
+        mk = _pos_int(self.max_k, "StochasticSamplingDiagnosis.max_k")
+        b_var = _nonneg_float(
+            self.between_case_variance, "StochasticSamplingDiagnosis.between_case_variance"
+        )
+        w_var = _nonneg_float(
+            self.within_case_variance, "StochasticSamplingDiagnosis.within_case_variance"
+        )
+        snr = (
+            None
+            if self.sampling_snr is None
+            else _nonneg_float(self.sampling_snr, "StochasticSamplingDiagnosis.sampling_snr")
+        )
+        icc = _unit_float(self.icc, "StochasticSamplingDiagnosis.icc")
+        if not isinstance(self.best_of_k_scores, tuple) or len(self.best_of_k_scores) != mk:
+            raise _invalid(
+                "StochasticSamplingDiagnosis.best_of_k_scores must be a tuple of length max_k"
+            )
+        scores = tuple(
+            _finite_float(v, f"StochasticSamplingDiagnosis.best_of_k_scores[{i}]")
+            for i, v in enumerate(self.best_of_k_scores)
+        )
+        if not isinstance(self.best_of_k_gains, tuple) or len(self.best_of_k_gains) != mk:
+            raise _invalid(
+                "StochasticSamplingDiagnosis.best_of_k_gains must be a tuple of length max_k"
+            )
+        gains = tuple(
+            _nonneg_float(v, f"StochasticSamplingDiagnosis.best_of_k_gains[{i}]")
+            for i, v in enumerate(self.best_of_k_gains)
+        )
+        mg2 = _nonneg_float(self.marginal_gain_2x, "StochasticSamplingDiagnosis.marginal_gain_2x")
+        rec_k = _pos_int(self.recommended_k, "StochasticSamplingDiagnosis.recommended_k")
+        if rec_k > mk:
+            raise _invalid(
+                f"StochasticSamplingDiagnosis.recommended_k ({rec_k}) must be <= max_k ({mk})"
+            )
+        if not isinstance(self.worth_sampling, bool):
+            raise _invalid("StochasticSamplingDiagnosis.worth_sampling must be a bool")
+        if self.verdict not in ("worth_sampling", "noise_saturated"):
+            raise _invalid(f"invalid SamplingVerdict {self.verdict!r}")
+        rec = _nonempty_str(self.recommendation, "StochasticSamplingDiagnosis.recommendation")
+
+        object.__setattr__(self, "n_cases", nc)
+        object.__setattr__(self, "total_samples", tot)
+        object.__setattr__(self, "min_replicates", min_r)
+        object.__setattr__(self, "max_replicates", max_r)
+        object.__setattr__(self, "max_k", mk)
+        object.__setattr__(self, "between_case_variance", b_var)
+        object.__setattr__(self, "within_case_variance", w_var)
+        object.__setattr__(self, "sampling_snr", snr)
+        object.__setattr__(self, "icc", icc)
+        object.__setattr__(self, "best_of_k_scores", scores)
+        object.__setattr__(self, "best_of_k_gains", gains)
+        object.__setattr__(self, "marginal_gain_2x", mg2)
+        object.__setattr__(self, "recommended_k", rec_k)
+        object.__setattr__(self, "recommendation", rec)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "best_of_k_gains": list(self.best_of_k_gains),
+            "best_of_k_scores": list(self.best_of_k_scores),
+            "between_case_variance": self.between_case_variance,
+            "higher_is_better": self.higher_is_better,
+            "icc": self.icc,
+            "marginal_gain_2x": self.marginal_gain_2x,
+            "max_k": self.max_k,
+            "max_replicates": self.max_replicates,
+            "min_replicates": self.min_replicates,
+            "n_cases": self.n_cases,
+            "recommendation": self.recommendation,
+            "recommended_k": self.recommended_k,
+            "sampling_snr": self.sampling_snr,
+            "total_samples": self.total_samples,
+            "verdict": self.verdict,
+            "within_case_variance": self.within_case_variance,
+            "worth_sampling": self.worth_sampling,
+        }
+
+    def canonical_json(self) -> str:
+        return canonical_dumps(self.to_json())
+
+    def digest(self) -> str:
+        return canonical_digest(self.to_json())
+
+
+def diagnose_stochastic_sampling(
+    per_case_samples: Mapping[str, Sequence[float]],
+    *,
+    higher_is_better: bool = True,
+    max_k: int = 16,
+) -> StochasticSamplingDiagnosis:
+    """Diagnose multi-seed stochastic inference noise via one-way random-effects ANOVA and
+    exact empirical Best-of-``k`` diminishing-returns analysis.
+
+    Accepts ``{case_id: [score_seed_1, ..., score_seed_m]}`` directly without synthetic
+    feature-noise proxies, computes exact between-case signal variance vs within-case seed
+    noise variance, effective sampling SNR ``eta_sample = sigma_between^2 / sigma_within^2``
+    (``None`` when within-case variance is zero or the ratio overflows float64),
+    intraclass correlation ``ICC = sigma_between^2 / (sigma_between^2 + sigma_within^2)``,
+    and the deterministic exact expected Best-of-``k`` curve for ``k = 1 .. max_k``.
+    All variance ratios, flatness checks, and ``recommended_k`` decisions are computed in
+    centered, power-of-two scale-normalized coordinates so verdicts are strictly invariant
+    to positive rescaling and additive score shifts.
+    """
+    if not isinstance(per_case_samples, Mapping):
+        raise _invalid(
+            f"per_case_samples must be a mapping of case_id -> score sequence, "
+            f"got {type(per_case_samples).__name__}"
+        )
+    if not isinstance(higher_is_better, bool):
+        raise _invalid(f"higher_is_better must be a bool, got {type(higher_is_better).__name__}")
+    mk = _pos_int(max_k, "max_k")
+    if mk > _MAX_SAMPLING_K:
+        raise _invalid(
+            f"max_k ({mk}) exceeds maximum supported Best-of-k horizon ({_MAX_SAMPLING_K})",
+            code=_OVERFLOW,
+        )
+
+    if len(per_case_samples) < 2:
+        raise _invalid(
+            f"diagnose_stochastic_sampling requires at least 2 cases, got {len(per_case_samples)}",
+            code=_INSUFFICIENT_POINTS,
+        )
+
+    normalized_cases: dict[str, list[float]] = {}
+    for raw_key, raw_seq in per_case_samples.items():
+        case_id = _nonempty_str(raw_key, "per_case_samples key")
+        if case_id in normalized_cases:
+            raise _invalid(f"duplicate normalized case_id {case_id!r} in per_case_samples")
+        arr, _ = _to_f64_array(raw_seq, f"per_case_samples[{case_id!r}]")
+        if arr.ndim != 1:
+            raise _invalid(f"per_case_samples[{case_id!r}] must be 1-D, got {arr.ndim}-D")
+        if arr.shape[0] < 2:
+            raise _invalid(
+                f"per_case_samples[{case_id!r}] requires at least 2 seed replicates, "
+                f"got {arr.shape[0]}",
+                code=_INSUFFICIENT_POINTS,
+            )
+        normalized_cases[case_id] = [float(x) + 0.0 for x in arr.tolist()]
+
+    ordered_keys = sorted(normalized_cases)
+    case_lists = [normalized_cases[k] for k in ordered_keys]
+    n_cases = len(case_lists)
+    rep_counts = [len(s) for s in case_lists]
+    total_samples = sum(rep_counts)
+    min_rep = min(rep_counts)
+    max_rep = max(rep_counts)
+
+    # Overflow-safe centered & power-of-two scaled one-way random-effects ANOVA
+    max_abs = max(abs(x) for s in case_lists for x in s)
+    if max_abs == 0.0:
+        mean_scale = 1.0
+        grand_mean_s = 0.0
+        shifted_s = [[0.0 for _ in s] for s in case_lists]
+    else:
+        mean_scale = _power_of_two_scale(max_abs)
+        scaled_cases = [[x / mean_scale for x in s] for s in case_lists]
+        grand_mean_s = math.fsum(x for s in scaled_cases for x in s) / float(total_samples)
+        shifted_s = [[x - grand_mean_s for x in s] for s in scaled_cases]
+
+    max_shift_s = max(abs(x) for s in shifted_s for x in s)
+    if not math.isfinite(max_shift_s):
+        raise _invalid("centered sample spread overflows float64", code=_OVERFLOW)
+
+    sampling_snr: float | None
+    if max_shift_s == 0.0:
+        sub_scale = 1.0
+        u_max_shift = 0.0
+        u_cases = [[0.0 for _ in s] for s in case_lists]
+        u_means = [0.0 for _ in case_lists]
+        between_var = 0.0
+        within_var = 0.0
+        between_s = 0.0
+        within_s = 0.0
+        sampling_snr = None
+        icc = 0.0
+    else:
+        sub_scale = _power_of_two_scale(max_shift_s)
+        u_max_shift = max_shift_s / sub_scale
+        u_cases = [[x / sub_scale for x in s] for s in shifted_s]
+        u_means = [math.fsum(s) / float(len(s)) for s in u_cases]
+        u_grand = math.fsum(len(s) * m for s, m in zip(u_cases, u_means, strict=True)) / float(
+            total_samples
+        )
+
+        ss_b_s = math.fsum(
+            float(len(s)) * ((m - u_grand) ** 2) for s, m in zip(u_cases, u_means, strict=True)
+        )
+        ss_w_s = math.fsum((x - m) ** 2 for s, m in zip(u_cases, u_means, strict=True) for x in s)
+        ms_b_s = ss_b_s / float(n_cases - 1)
+        ms_w_s = ss_w_s / float(total_samples - n_cases)
+
+        # Exact Satterthwaite/Snedecor effective replicate count (equals m when balanced)
+        sum_m_sq = math.fsum(float(m * m) for m in rep_counts)
+        m0 = (float(total_samples) - sum_m_sq / float(total_samples)) / float(n_cases - 1)
+
+        between_s = max(0.0, (ms_b_s - ms_w_s) / m0)
+        within_s = max(0.0, ms_w_s)
+
+        if within_s == 0.0:
+            sampling_snr = None
+            icc = 1.0 if between_s > 0.0 else 0.0
+        else:
+            raw_snr = between_s / within_s
+            sampling_snr = (raw_snr + 0.0) if math.isfinite(raw_snr) else None
+            icc = max(0.0, min(1.0, between_s / (between_s + within_s))) + 0.0
+
+        log_s2 = 2.0 * (math.log(mean_scale) + math.log(sub_scale))
+        if between_s == 0.0:
+            between_var = 0.0
+        else:
+            log_bv = math.log(between_s) + log_s2
+            if log_bv > _LOG_MAX_F64:
+                raise _invalid("between_case_variance overflows float64", code=_OVERFLOW)
+            between_var = (0.0 if log_bv < -745.0 else math.exp(log_bv)) + 0.0
+
+        if within_s == 0.0:
+            within_var = 0.0
+        else:
+            log_wv = math.log(within_s) + log_s2
+            if log_wv > _LOG_MAX_F64:
+                raise _invalid("within_case_variance overflows float64", code=_OVERFLOW)
+            within_var = (0.0 if log_wv < -745.0 else math.exp(log_wv)) + 0.0
+
+    # Exact deterministic Best-of-k curve in centered, scale-normalized coordinates via Abel
+    # summation on each case's empirical CDF:
+    # E[max(U_1, ..., U_k)] - E[U_1] = sum_{r=1}^{m-1} (u_(r+1) - u_(r)) * (p_r - p_r^k)
+    u_step_terms: list[list[tuple[float, float]]] = []
+    for u_scores in u_cases:
+        m = len(u_scores)
+        u_oriented = sorted(u_scores) if higher_is_better else sorted(-u for u in u_scores)
+        terms: list[tuple[float, float]] = []
+        for r in range(m - 1):
+            gap = u_oriented[r + 1] - u_oriented[r]
+            if gap > 0.0:
+                terms.append((gap, float(r + 1) / float(m)))
+        u_step_terms.append(terms)
+
+    mean_base = (
+        (grand_mean_s + (math.fsum(u_means) / float(n_cases)) * sub_scale) * mean_scale
+    ) + 0.0
+    if not math.isfinite(mean_base):
+        raise _invalid("mean baseline score overflows float64", code=_OVERFLOW)
+
+    u_best_gains: list[float] = []
+    best_gains: list[float] = []
+    best_scores: list[float] = []
+    for k in range(1, mk + 1):
+        if k == 1:
+            u_avg_gain = 0.0
+        else:
+            per_case_u_gains = [
+                math.fsum(gap * (p * (1.0 - (p ** (k - 1)))) for gap, p in terms)
+                for terms in u_step_terms
+            ]
+            u_avg_gain = max(0.0, math.fsum(per_case_u_gains) / float(n_cases)) + 0.0
+        u_best_gains.append(u_avg_gain)
+        avg_gain = ((u_avg_gain * sub_scale) * mean_scale) + 0.0
+        if not math.isfinite(avg_gain):
+            raise _invalid(f"best_of_k_gains[{k - 1}] overflows float64", code=_OVERFLOW)
+        best_gains.append(avg_gain)
+        raw_score = (mean_base + avg_gain) if higher_is_better else (mean_base - avg_gain)
+        if not math.isfinite(raw_score):
+            raise _invalid(f"best_of_k_scores[{k - 1}] overflows float64", code=_OVERFLOW)
+        best_scores.append(raw_score + 0.0)
+
+    mg2 = best_gains[1] if mk >= 2 else 0.0
+    total_gain = best_gains[-1]
+    u_total_gain = u_best_gains[-1]
+    is_flat = (max_shift_s == 0.0) or ((u_total_gain / u_max_shift) <= 1e-12)
+
+    snr_desc = (
+        "undefined"
+        if (within_s == 0.0 and between_s == 0.0)
+        else ("inf" if sampling_snr is None else f"{sampling_snr:.4g}")
+    )
+
+    verdict: SamplingVerdict
+    if within_s == 0.0 or icc >= 0.95 or mk == 1 or is_flat:
+        worth_sampling = False
+        recommended_k = 1
+        verdict = "noise_saturated"
+        recommendation = (
+            f"Sampling is noise-saturated (ICC={icc:.3f}, sampling_snr={snr_desc}, "
+            f"Best-of-{mk} gain={total_gain:.4g}); keep k=1 instead of spending k-fold "
+            "test-time sampling compute."
+        )
+    else:
+        worth_sampling = True
+        verdict = "worth_sampling"
+        recommended_k = 2
+        u_first_marginal = u_best_gains[1]
+        for k in range(3, mk + 1):
+            u_delta_k = max(0.0, u_best_gains[k - 1] - u_best_gains[k - 2])
+            if u_delta_k >= 0.10 * u_first_marginal and u_delta_k >= 0.02 * u_best_gains[k - 1]:
+                recommended_k = k
+            else:
+                break
+        rec_gain = best_gains[recommended_k - 1]
+        recommendation = (
+            f"Test-time Best-of-k sampling is worthwhile up to recommended_k={recommended_k} "
+            f"(ICC={icc:.3f}, sampling_snr={snr_desc}, gain at k={recommended_k} is "
+            f"{rec_gain:.4g} vs max gain {total_gain:.4g} at k={mk}); diminishing returns "
+            "dominate beyond this knee."
+        )
+
+    return StochasticSamplingDiagnosis(
+        n_cases=n_cases,
+        total_samples=total_samples,
+        min_replicates=min_rep,
+        max_replicates=max_rep,
+        higher_is_better=higher_is_better,
+        max_k=mk,
+        between_case_variance=between_var,
+        within_case_variance=within_var,
+        sampling_snr=sampling_snr,
+        icc=icc,
+        best_of_k_scores=tuple(best_scores),
+        best_of_k_gains=tuple(best_gains),
+        marginal_gain_2x=mg2,
+        recommended_k=recommended_k,
+        worth_sampling=worth_sampling,
+        verdict=verdict,
+        recommendation=recommendation,
+    )
+
+
+# --- iso-loss compute multiplier ---------------------------------------------------------
+
+
+_POWER_LAW_R2_WARN = 0.7
+
+
+def _logaddexp(a: float, b: float) -> float:
+    if a < b:
+        a, b = b, a
+    diff = b - a
+    if diff < -745.0:
+        return a
+    return a + math.log1p(math.exp(diff))
+
+
+@dataclass(frozen=True)
+class PowerLawLossFit:
+    """Fitted compute-loss scaling law ``L(C) = E + exp(log_scale_a) * C^(-gamma)``.
+
+    Fits, predicts, and inverts in centered log-compute coordinates
+    ``ln(L(C) - E) = log_excess_at_ref - gamma * (ln(C) - log_compute_ref)`` so LLM-scale
+    compute regimes (e.g. ``C ~ 1e20`` FLOPs) remain exact and compute-scale invariant even
+    when ``scale_a = exp(log_scale_a)`` exceeds float64 range (in which case ``scale_a`` is
+    ``None`` while ``log_scale_a`` remains exact and finite).
+    """
+
+    irreducible_loss_e: float
+    scale_a: float | None
+    exponent_gamma: float
+    r2: float
+    n_points: int
+    log_scale_a: float
+    log_compute_ref: float = 0.0
+    log_excess_at_ref: float | None = None
+
+    def __post_init__(self) -> None:
+        e_val = _nonneg_float(self.irreducible_loss_e, "PowerLawLossFit.irreducible_loss_e")
+        a_val = (
+            None
+            if self.scale_a is None
+            else _positive_float(self.scale_a, "PowerLawLossFit.scale_a")
+        )
+        g_val = _positive_float(self.exponent_gamma, "PowerLawLossFit.exponent_gamma")
+        r2_val = _unit_float(self.r2, "PowerLawLossFit.r2")
+        n_pts = _pos_int(self.n_points, "PowerLawLossFit.n_points")
+        if n_pts < 2:
+            raise _invalid(f"PowerLawLossFit.n_points must be >= 2, got {n_pts}")
+        log_a = _finite_float(self.log_scale_a, "PowerLawLossFit.log_scale_a")
+        x_ref = _finite_float(self.log_compute_ref, "PowerLawLossFit.log_compute_ref")
+        if self.log_excess_at_ref is None:
+            beta0 = _finite_float(log_a - g_val * x_ref, "PowerLawLossFit.log_excess_at_ref")
+        else:
+            beta0 = _finite_float(self.log_excess_at_ref, "PowerLawLossFit.log_excess_at_ref")
+
+        object.__setattr__(self, "irreducible_loss_e", e_val)
+        object.__setattr__(self, "scale_a", a_val)
+        object.__setattr__(self, "exponent_gamma", g_val)
+        object.__setattr__(self, "r2", r2_val)
+        object.__setattr__(self, "n_points", n_pts)
+        object.__setattr__(self, "log_scale_a", log_a)
+        object.__setattr__(self, "log_compute_ref", x_ref)
+        object.__setattr__(self, "log_excess_at_ref", beta0)
+
+    def predict_loss(self, compute: float) -> float:
+        """Predict loss ``E + exp(log_scale_a) * C^(-gamma)`` in centered log-compute coords."""
+        c = _positive_float(compute, "compute")
+        beta0 = (
+            self.log_scale_a - self.exponent_gamma * self.log_compute_ref
+            if self.log_excess_at_ref is None
+            else self.log_excess_at_ref
+        )
+        log_term = beta0 - self.exponent_gamma * (math.log(c) - self.log_compute_ref)
+        if not math.isfinite(log_term) or log_term > _LOG_MAX_F64:
+            raise _invalid(f"predicted loss overflows float64 at compute={c!r}", code=_OVERFLOW)
+        term = 0.0 if log_term < -745.0 else math.exp(log_term)
+        out = (self.irreducible_loss_e + term) + 0.0
+        if not math.isfinite(out):
+            raise _invalid(f"predicted loss overflows float64 at compute={c!r}", code=_OVERFLOW)
+        return out
+
+    def invert_compute(self, target_loss: float) -> float:
+        """Invert ``L(C) = E + exp(log_scale_a) * C^(-gamma)`` in centered log-compute coords."""
+        loss = _positive_float(target_loss, "target_loss")
+        excess = loss - self.irreducible_loss_e
+        if excess <= 0.0:
+            raise _invalid(
+                f"target_loss ({loss!r}) must exceed fitted irreducible loss floor E "
+                f"({self.irreducible_loss_e!r})",
+                hint="choose a target_loss strictly above both curves' irreducible loss floors",
+            )
+        beta0 = (
+            self.log_scale_a - self.exponent_gamma * self.log_compute_ref
+            if self.log_excess_at_ref is None
+            else self.log_excess_at_ref
+        )
+        log_c = self.log_compute_ref + (beta0 - math.log(excess)) / self.exponent_gamma
+        if not math.isfinite(log_c) or log_c > _LOG_MAX_F64 or log_c < -740.0:
+            raise _invalid(
+                f"inverted compute C(target_loss={loss!r}) overflows or underflows float64",
+                code=_OVERFLOW,
+            )
+        c_val = math.exp(log_c) + 0.0
+        if not (math.isfinite(c_val) and c_val > 0.0):
+            raise _invalid(
+                f"inverted compute C(target_loss={loss!r}) is not finite and positive",
+                code=_OVERFLOW,
+            )
+        return c_val
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "exponent_gamma": self.exponent_gamma,
+            "irreducible_loss_e": self.irreducible_loss_e,
+            "log_compute_ref": self.log_compute_ref,
+            "log_excess_at_ref": self.log_excess_at_ref,
+            "log_scale_a": self.log_scale_a,
+            "n_points": self.n_points,
+            "r2": self.r2,
+            "scale_a": self.scale_a,
+        }
+
+    def canonical_json(self) -> str:
+        return canonical_dumps(self.to_json())
+
+    def digest(self) -> str:
+        return canonical_digest(self.to_json())
+
+
+@dataclass(frozen=True)
+class ComputeMultiplierReport:
+    """Iso-loss compute multiplier ``m(L*) = C_base(L*) / (C_cand(L*) + C_amortized)``."""
+
+    target_loss: float
+    baseline_fit: PowerLawLossFit
+    candidate_fit: PowerLawLossFit
+    baseline_compute_at_target: float
+    candidate_compute_at_target: float
+    amortization_overhead: float
+    effective_candidate_compute: float
+    raw_compute_multiplier: float
+    compute_multiplier: float
+    net_compute_saved: float
+    is_extrapolated: bool
+    warning: str | None
+
+    def __post_init__(self) -> None:
+        t_loss = _positive_float(self.target_loss, "ComputeMultiplierReport.target_loss")
+        if not isinstance(self.baseline_fit, PowerLawLossFit):
+            raise _invalid("ComputeMultiplierReport.baseline_fit must be a PowerLawLossFit")
+        if not isinstance(self.candidate_fit, PowerLawLossFit):
+            raise _invalid("ComputeMultiplierReport.candidate_fit must be a PowerLawLossFit")
+        c_base = _positive_float(
+            self.baseline_compute_at_target,
+            "ComputeMultiplierReport.baseline_compute_at_target",
+        )
+        c_cand = _positive_float(
+            self.candidate_compute_at_target,
+            "ComputeMultiplierReport.candidate_compute_at_target",
+        )
+        amort = _nonneg_float(
+            self.amortization_overhead, "ComputeMultiplierReport.amortization_overhead"
+        )
+        eff_cand = _positive_float(
+            self.effective_candidate_compute,
+            "ComputeMultiplierReport.effective_candidate_compute",
+        )
+        raw_m = _positive_float(
+            self.raw_compute_multiplier, "ComputeMultiplierReport.raw_compute_multiplier"
+        )
+        m_val = _positive_float(
+            self.compute_multiplier, "ComputeMultiplierReport.compute_multiplier"
+        )
+        net_s = _finite_float(self.net_compute_saved, "ComputeMultiplierReport.net_compute_saved")
+        if not isinstance(self.is_extrapolated, bool):
+            raise _invalid("ComputeMultiplierReport.is_extrapolated must be a bool")
+        warn = (
+            None
+            if self.warning is None
+            else _nonempty_str(self.warning, "ComputeMultiplierReport.warning")
+        )
+
+        object.__setattr__(self, "target_loss", t_loss)
+        object.__setattr__(self, "baseline_compute_at_target", c_base)
+        object.__setattr__(self, "candidate_compute_at_target", c_cand)
+        object.__setattr__(self, "amortization_overhead", amort)
+        object.__setattr__(self, "effective_candidate_compute", eff_cand)
+        object.__setattr__(self, "raw_compute_multiplier", raw_m)
+        object.__setattr__(self, "compute_multiplier", m_val)
+        object.__setattr__(self, "net_compute_saved", net_s)
+        object.__setattr__(self, "warning", warn)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "amortization_overhead": self.amortization_overhead,
+            "baseline_compute_at_target": self.baseline_compute_at_target,
+            "baseline_fit": self.baseline_fit.to_json(),
+            "candidate_compute_at_target": self.candidate_compute_at_target,
+            "candidate_fit": self.candidate_fit.to_json(),
+            "compute_multiplier": self.compute_multiplier,
+            "effective_candidate_compute": self.effective_candidate_compute,
+            "is_extrapolated": self.is_extrapolated,
+            "net_compute_saved": self.net_compute_saved,
+            "raw_compute_multiplier": self.raw_compute_multiplier,
+            "target_loss": self.target_loss,
+            "warning": self.warning,
+        }
+
+    def canonical_json(self) -> str:
+        return canonical_dumps(self.to_json())
+
+    def digest(self) -> str:
+        return canonical_digest(self.to_json())
+
+
+def _parse_compute_loss_curve(
+    curve: Sequence[tuple[float, float]],
+    name: str,
+) -> list[tuple[float, float]]:
+    if isinstance(curve, str | bytes | bytearray) or not isinstance(curve, Sequence):
+        raise _invalid(f"{name} must be a sequence of (compute, loss) pairs")
+    if len(curve) < 2:
+        raise _invalid(
+            f"{name} requires at least 2 (compute, loss) points, got {len(curve)}",
+            code=_INSUFFICIENT_POINTS,
+        )
+    pts: list[tuple[float, float]] = []
+    for idx, item in enumerate(curve):
+        if (
+            isinstance(item, str | bytes | bytearray)
+            or not isinstance(item, Sequence)
+            or len(item) != 2
+        ):
+            raise _invalid(f"{name}[{idx}] must be a (compute, loss) 2-tuple")
+        c_val = _positive_float(item[0], f"{name}[{idx}][0] (compute)")
+        l_val = _positive_float(item[1], f"{name}[{idx}][1] (loss)")
+        pts.append((c_val, l_val))
+    distinct_c = {c for c, _ in pts}
+    if len(distinct_c) < 2:
+        raise _invalid(
+            f"{name} must contain at least 2 distinct compute values, got {len(distinct_c)}",
+            code=_INSUFFICIENT_POINTS,
+        )
+    pts.sort(key=lambda pair: (pair[0], pair[1]))
+    return pts
+
+
+def _fit_power_law_loss(
+    pts: Sequence[tuple[float, float]],
+    name: str,
+) -> PowerLawLossFit:
+    """Fit ``L(C) = E + exp(log_scale_a) * C^(-gamma)`` in centered log-compute coordinates."""
+    n = len(pts)
+    xs = [math.log(c) for c, _ in pts]
+    ls = [loss for _, loss in pts]
+    log_ls = [math.log(loss) for loss in ls]
+    l_min = min(ls)
+    l_max = max(ls)
+    if l_max <= l_min or (l_max - l_min) <= 1e-12 * l_max:
+        raise _invalid(
+            f"{name} has constant or flat loss ({l_min!r}..{l_max!r}); "
+            "cannot fit decreasing power law",
+            code=_DEGENERATE_SIGNAL,
+        )
+
+    x_ref = math.fsum(xs) / float(n)
+    zs = [x - x_ref for x in xs]
+    sxx = math.fsum(z * z for z in zs)
+    if sxx <= 0.0:
+        raise _invalid(
+            f"{name} must have at least 2 distinct compute values",
+            code=_INSUFFICIENT_POINTS,
+        )
+
+    log_l_mean = math.fsum(log_ls) / float(n)
+    sst_log = math.fsum((v - log_l_mean) ** 2 for v in log_ls)
+
+    def _eval_u(u: float) -> tuple[float, float, float]:
+        if u < 0.0 or u >= 1.0:
+            return math.inf, 0.0, 0.0
+        e_val = 0.0 if u == 0.0 else (u * l_min)
+        ys: list[float] = []
+        for loss in ls:
+            diff = loss - e_val
+            if diff <= 0.0:
+                return math.inf, 0.0, 0.0
+            ys.append(math.log(diff))
+        y_mean = math.fsum(ys) / float(n)
+        dy = [y - y_mean for y in ys]
+        syy = math.fsum(v * v for v in dy)
+        sxy = math.fsum(z * v for z, v in zip(zs, dy, strict=True))
+        if not (sxy < 0.0 and syy > 0.0 and (sxy * sxy) > 1e-24 * sxx * syy):
+            return math.inf, 0.0, 0.0
+        gamma = -sxy / sxx
+        if not (math.isfinite(gamma) and gamma > 1e-12):
+            return math.inf, 0.0, 0.0
+        beta0 = y_mean
+        log_a = beta0 + gamma * x_ref
+        if not (math.isfinite(beta0) and math.isfinite(log_a)):
+            return math.inf, 0.0, 0.0
+        log_e = -math.inf if e_val == 0.0 else math.log(e_val)
+        sse_terms: list[float] = []
+        for z_i, ll_i in zip(zs, log_ls, strict=True):
+            log_term = beta0 - gamma * z_i
+            log_pred = log_term if e_val == 0.0 else _logaddexp(log_e, log_term)
+            resid = ll_i - log_pred
+            sse_terms.append(resid * resid)
+        sse = math.fsum(sse_terms)
+        if not math.isfinite(sse):
+            return math.inf, 0.0, 0.0
+        return sse, beta0, gamma
+
+    distinct_c = {c for c, _ in pts}
+    if len(distinct_c) == 2:
+        sse0, beta0_0, gamma0 = _eval_u(0.0)
+        if not math.isfinite(sse0):
+            raise _invalid(
+                f"{name} does not decrease with compute; cannot fit decreasing power law",
+                code=_DEGENERATE_SIGNAL,
+            )
+        best_u, best_sse, best_beta0, best_gamma = 0.0, sse0, beta0_0, gamma0
+    else:
+        # Dense grid over u = E / L_min in [0, 1 - 1e-9]: linear body + log tail near 1
+        grid: list[float] = [0.99 * i / 199.0 for i in range(200)]
+        for j in range(1, 61):
+            t = 2.0 + 7.0 * (j / 60.0)
+            grid.append(1.0 - (10.0 ** (-t)))
+        grid_vals = [_eval_u(u)[0] for u in grid]
+
+        local_mins: list[int] = []
+        g_len = len(grid)
+        for k in range(g_len):
+            val = grid_vals[k]
+            if not math.isfinite(val):
+                continue
+            left_ok = k == 0 or val <= grid_vals[k - 1]
+            right_ok = k == g_len - 1 or val <= grid_vals[k + 1]
+            if left_ok and right_ok:
+                local_mins.append(k)
+        if not local_mins:
+            raise _invalid(
+                f"{name} does not exhibit a decreasing compute-loss scaling law",
+                code=_DEGENERATE_SIGNAL,
+            )
+
+        def _obj(u: float) -> float:
+            return _eval_u(u)[0]
+
+        best_u = grid[local_mins[0]]
+        best_sse = grid_vals[local_mins[0]]
+        for k in local_mins:
+            b_lo = grid[max(0, k - 1)]
+            b_hi = grid[min(g_len - 1, k + 1)]
+            cand_u, cand_sse = _golden_section_minimize(_obj, b_lo, b_hi)
+            if cand_sse < best_sse:
+                best_u = cand_u
+                best_sse = cand_sse
+
+        # Prefer exact E = 0 when pure power law ties the best profiled SSE
+        sse0, _, _ = _eval_u(0.0)
+        if math.isfinite(sse0) and sse0 <= best_sse * (1.0 + 1e-12) + 1e-24:
+            best_u = 0.0
+
+        best_sse, best_beta0, best_gamma = _eval_u(best_u)
+        if not math.isfinite(best_sse):
+            raise _invalid(
+                f"failed to fit finite power-law parameters for {name}",
+                code=_OVERFLOW,
+            )
+
+    e_fit = (0.0 if best_u == 0.0 else (best_u * l_min)) + 0.0
+    log_scale_a = (best_beta0 + best_gamma * x_ref) + 0.0
+    if not (math.isfinite(log_scale_a) and math.isfinite(best_gamma) and best_gamma > 0.0):
+        raise _invalid(f"fitted power-law parameters overflowed float64 for {name}", code=_OVERFLOW)
+
+    scale_a: float | None = None
+    if -740.0 <= log_scale_a <= 709.78:
+        try:
+            a_cand = math.exp(log_scale_a) + 0.0
+            if math.isfinite(a_cand) and a_cand > 0.0:
+                scale_a = a_cand
+        except OverflowError:
+            scale_a = None
+
+    if sst_log == 0.0:
+        r2 = 1.0 if best_sse <= 1e-12 else 0.0
+    else:
+        r2 = max(0.0, min(1.0, 1.0 - best_sse / sst_log)) + 0.0
+
+    return PowerLawLossFit(
+        irreducible_loss_e=e_fit,
+        scale_a=scale_a,
+        exponent_gamma=best_gamma + 0.0,
+        r2=r2,
+        n_points=n,
+        log_scale_a=log_scale_a,
+        log_compute_ref=x_ref + 0.0,
+        log_excess_at_ref=best_beta0 + 0.0,
+    )
+
+
+def compute_multiplier_report(
+    baseline_curve: Sequence[tuple[float, float]],
+    candidate_curve: Sequence[tuple[float, float]],
+    *,
+    target_loss: float | None = None,
+    amortization_overhead: float = 0.0,
+) -> ComputeMultiplierReport:
+    """Compute the iso-loss compute multiplier ``m(L*) = C_base(L*) / (C_cand(L*) + C_amort)``.
+
+    Fits ``L(C) = E + a * C^(-gamma)`` independently to ``baseline_curve`` and
+    ``candidate_curve``, solves for the compute required by each curve to attain ``L*``,
+    and charges ``amortization_overhead`` honestly to the candidate compute denominator.
+    """
+    base_pts = _parse_compute_loss_curve(baseline_curve, "baseline_curve")
+    cand_pts = _parse_compute_loss_curve(candidate_curve, "candidate_curve")
+    amort = _nonneg_float(amortization_overhead, "amortization_overhead")
+
+    base_fit = _fit_power_law_loss(base_pts, "baseline_curve")
+    cand_fit = _fit_power_law_loss(cand_pts, "candidate_curve")
+
+    base_lo = min(loss for _, loss in base_pts)
+    base_hi = max(loss for _, loss in base_pts)
+    cand_lo = min(loss for _, loss in cand_pts)
+    cand_hi = max(loss for _, loss in cand_pts)
+
+    if target_loss is None:
+        # Best (lowest) overlapping loss when curves overlap; else lowest loss of higher-loss curve
+        resolved_target = max(base_lo, cand_lo)
+    else:
+        resolved_target = _positive_float(target_loss, "target_loss")
+
+    c_base = base_fit.invert_compute(resolved_target)
+    c_cand = cand_fit.invert_compute(resolved_target)
+    eff_cand = (c_cand + amort) + 0.0
+    if not (math.isfinite(eff_cand) and eff_cand > 0.0):
+        raise _invalid("effective_candidate_compute overflows float64", code=_OVERFLOW)
+
+    raw_mult = (c_base / c_cand) + 0.0
+    mult = (c_base / eff_cand) + 0.0
+    net_saved = (c_base - eff_cand) + 0.0
+    if not (math.isfinite(raw_mult) and math.isfinite(mult) and math.isfinite(net_saved)):
+        raise _invalid("compute multiplier overflows float64", code=_OVERFLOW)
+
+    tol_b = 1e-12 * base_hi
+    tol_c = 1e-12 * cand_hi
+    in_base = (base_lo - tol_b) <= resolved_target <= (base_hi + tol_b)
+    in_cand = (cand_lo - tol_c) <= resolved_target <= (cand_hi + tol_c)
+    is_extrap = not (in_base and in_cand)
+
+    warn_parts: list[str] = []
+    if is_extrap:
+        warn_parts.append(
+            f"target_loss={resolved_target:.4g} lies outside observed loss overlap "
+            f"(baseline [{base_lo:.4g}, {base_hi:.4g}], candidate [{cand_lo:.4g}, {cand_hi:.4g}]); "
+            "compute multiplier relies on power-law extrapolation."
+        )
+    if base_fit.r2 < _POWER_LAW_R2_WARN or cand_fit.r2 < _POWER_LAW_R2_WARN:
+        warn_parts.append(
+            f"low power-law fit quality (baseline R^2={base_fit.r2:.3f}, "
+            f"candidate R^2={cand_fit.r2:.3f} < {_POWER_LAW_R2_WARN})."
+        )
+    warning = "; ".join(warn_parts) if warn_parts else None
+
+    return ComputeMultiplierReport(
+        target_loss=resolved_target,
+        baseline_fit=base_fit,
+        candidate_fit=cand_fit,
+        baseline_compute_at_target=c_base,
+        candidate_compute_at_target=c_cand,
+        amortization_overhead=amort,
+        effective_candidate_compute=eff_cand,
+        raw_compute_multiplier=raw_mult,
+        compute_multiplier=mult,
+        net_compute_saved=net_saved,
+        is_extrapolated=is_extrap,
+        warning=warning,
     )

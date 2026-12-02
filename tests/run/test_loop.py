@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from torch import nn
 
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.errors import BudgetError, HoldoutError, RunnerError
+from arah.eval.sequential import grapa_eprocess, paired_eb_eprocess
 from arah.eval.tiers import GateFeedback, HoldoutGuard, TierItem, split_tiers
 from arah.meter import DoFLedger
+from arah.run.brief import build_epoch_brief
 from arah.run.loop import (
     DEFAULT_EDIT_FAMILIES,
     ActionRecommendation,
@@ -23,6 +27,8 @@ from arah.run.loop import (
     EpochRecord,
     RunLimits,
     RunSummary,
+    UCB1EditPrior,
+    UCB1RegretReport,
     submodular_greedy_bound,
 )
 from arah.store.objects import CheckResults, Commit, GradientInfo, Harness, TreeObject
@@ -919,3 +925,645 @@ def test_lower_is_better_negate_scores_rejects_non_sequence_mapping_values(
             edit_gate_scores=[0.1] * 40,
             matched_control_scores=bad_ctrl,  # type: ignore[arg-type]
         )
+
+
+# --------------------------------------------------------------------------- Multi-objective gating
+
+
+def test_multi_objective_constrained_epoch_gating_pareto_routes() -> None:
+    limits = RunLimits(max_epochs=12, max_forward_passes=200, alpha=0.05)
+    run = AuthoringRun(limits)
+
+    base, edit, controls = _strong_gate_scores(80)
+    c_base_ok = [0.80] * 80
+    c_edit_same = [0.80] * 80
+    c_edit_worse = [0.35] * 80
+    c_base_bad = [0.20] * 80
+    c_edit_fixed = [0.85] * 80
+
+    # Route (a): Strong primary improvement + constraints unchanged -> COMMITS ("primary")
+    r_a = run.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.85,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=c_base_ok,
+        constraint_edit_scores=c_edit_same,
+    )
+    assert r_a.committed is True
+    assert r_a.pareto_commit_mode == "primary"
+    assert r_a.constraint_e_value is not None
+    assert "raw_gate_mean" not in r_a.to_json()
+
+    # Route (a) blocked: Strong primary improvement BUT constraints degrade -> REJECTED!
+    r_bad_c = run.record_epoch(
+        edit_family="scale_region",
+        practice_metric=0.90,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=c_base_ok,
+        constraint_edit_scores=c_edit_worse,
+    )
+    assert r_bad_c.committed is False
+    assert r_bad_c.pareto_commit_mode is None
+    assert r_bad_c.online_rejected is False
+
+    # Route (b): Primary maintained within primary_non_inferiority_tol (0.05) while constraints
+    # significantly improve -> COMMITS ("constraint_pareto") when formally NI-certified!
+    n_ni = 450
+    p_base = [0.80] * n_ni
+    p_edit_within_tol = [0.77] * n_ni  # -0.03 drop, well inside tol=0.05
+    p_ctrl = {"random_overlay": [0.80] * n_ni}
+    c_base_bad_ni = [0.20] * n_ni
+    c_edit_fixed_ni = [0.85] * n_ni
+    r_b = run.record_epoch(
+        edit_family="null_space_fit",
+        practice_metric=0.77,
+        baseline_gate_scores=p_base,
+        edit_gate_scores=p_edit_within_tol,
+        matched_control_scores=p_ctrl,
+        constraint_baseline_scores=c_base_bad_ni,
+        constraint_edit_scores=c_edit_fixed_ni,
+        primary_non_inferiority_tol=0.05,
+    )
+    assert r_b.committed is True
+    assert r_b.pareto_commit_mode == "constraint_pareto"
+    assert r_b.constraint_e_value is not None
+    assert r_b.constraint_e_value > 100.0
+
+    # Route (b) blocked: Primary drops BEYOND primary_non_inferiority_tol -> REJECTED!
+    p_edit_too_low = [0.60] * n_ni  # -0.20 drop > tol=0.05
+    r_b_fail = run.record_epoch(
+        edit_family="polish",
+        practice_metric=0.60,
+        baseline_gate_scores=p_base,
+        edit_gate_scores=p_edit_too_low,
+        matched_control_scores=p_ctrl,
+        constraint_baseline_scores=c_base_bad_ni,
+        constraint_edit_scores=c_edit_fixed_ni,
+        primary_non_inferiority_tol=0.05,
+    )
+    assert r_b_fail.committed is False
+    assert r_b_fail.pareto_commit_mode is None
+
+    # Simultaneous primary + constraint improvement -> COMMITS ("both")
+    r_both = run.record_epoch(
+        edit_family="exact_branch",
+        practice_metric=0.92,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=c_base_bad,
+        constraint_edit_scores=c_edit_fixed,
+    )
+    assert r_both.committed is True
+    assert r_both.pareto_commit_mode == "both"
+
+    # Single-metric call without constraints keeps exact v1 JSON schema (no pareto keys)
+    r_single = run.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.93,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+    )
+    assert r_single.committed is True
+    assert r_single.pareto_commit_mode is None
+    assert r_single.constraint_e_value is None
+    single_json = r_single.to_json()
+    assert "pareto_commit_mode" not in single_json
+    assert "constraint_e_value" not in single_json
+
+    # Close search and verify sealed constraint diagnostics include both tolerances & certification
+    summary = run.close_search(reason="done")
+    assert summary.n_committed == 4
+    assert summary.n_rejected == 2
+    sealed = run.sealed_gate_diagnostics()
+    assert "constraint_gate" in sealed[0]
+    assert sealed[0]["constraint_gate"]["constraint_non_inferiority_tol"] == 0.0
+    assert sealed[0]["constraint_gate"]["primary_non_inferiority_tol"] == 0.0
+    assert sealed[0]["constraint_gate"]["pareto_ni_certified"] is False
+    assert sealed[2]["constraint_gate"]["pareto_commit_mode"] == "constraint_pareto"
+    assert sealed[2]["constraint_gate"]["primary_non_inferiority_tol"] == 0.05
+    assert sealed[2]["constraint_gate"]["constraint_non_inferiority_tol"] == 0.0
+    assert "constraint_gate" not in sealed[5]
+    json.dumps(summary.to_json(), allow_nan=False)
+    json.dumps(list(sealed), allow_nan=False)
+
+
+def test_multi_objective_lower_is_better_and_atomic_validation() -> None:
+    limits = RunLimits(max_epochs=6, max_forward_passes=100, alpha=0.05, higher_is_better=False)
+    run = AuthoringRun(limits)
+
+    # Lower-is-better primary (loss 0.50 -> 0.52, within tol 0.05) + lower-is-better constraint
+    # (violation rate drops 0.80 -> 0.15) -> Pareto constraint fix commits!
+    n_ni = 350
+    rec = run.record_epoch(
+        edit_family="null_space_fit",
+        practice_metric=0.52,
+        baseline_gate_scores=[0.50] * n_ni,
+        edit_gate_scores=[0.52] * n_ni,
+        matched_control_scores={"ctrl": [0.50] * n_ni},
+        constraint_baseline_scores=[0.80] * n_ni,
+        constraint_edit_scores=[0.15] * n_ni,
+        primary_non_inferiority_tol=0.05,
+        constraint_higher_is_better=False,
+    )
+    assert rec.committed is True
+    assert rec.pareto_commit_mode == "constraint_pareto"
+
+    # Atomicity: invalid constraint args do NOT mutate epochs, edits, or online wealth
+    wealth_before = run.remaining_alpha_wealth
+    epochs_before = len(run.epochs)
+    with pytest.raises(RunnerError):
+        run.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.4,
+            baseline_gate_scores=[0.5] * 40,
+            edit_gate_scores=[0.2] * 40,
+            matched_control_scores={"ctrl": [0.5] * 40},
+            constraint_baseline_scores=[0.5] * 40,
+            constraint_edit_scores=None,
+        )
+    with pytest.raises(RunnerError):
+        run.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.4,
+            baseline_gate_scores=[0.5] * 40,
+            edit_gate_scores=[0.2] * 40,
+            matched_control_scores={"ctrl": [0.5] * 40},
+            constraint_baseline_scores=[0.5] * 40,
+            constraint_edit_scores=[0.5] * 39,
+        )
+    with pytest.raises(RunnerError):
+        run.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.4,
+            baseline_gate_scores=[0.5] * 40,
+            edit_gate_scores=[0.2] * 40,
+            matched_control_scores={"ctrl": [0.5] * 40},
+            constraint_baseline_scores=[0.5] * 40,
+            constraint_edit_scores=[0.5] * 40,
+            primary_non_inferiority_tol=-0.01,
+        )
+    assert run.remaining_alpha_wealth == wealth_before
+    assert len(run.epochs) == epochs_before
+
+
+# --------------------------------------------------------------------------- UCB1EditPrior
+
+
+def test_ucb1_edit_prior_exact_index_pseudo_regret_and_pull_ceiling() -> None:
+    c_val = math.sqrt(2.0)
+    ucb = UCB1EditPrior(("a", "b", "c"), c=c_val)
+    assert ucb.origin == "fitted"
+    assert ucb.rounds == 0
+
+    # Unpulled arms have +inf UCB score and are explored in family order
+    init_scores = ucb.ucb_scores()
+    assert all(math.isinf(init_scores[f]) for f in ("a", "b", "c"))
+    assert ucb.select() == "a"
+    assert ucb.ranked()[0][0] == "a"
+    assert all(math.isfinite(w) for _, w in ucb.ranked())
+
+    ucb.update("a", 0.9)
+    assert ucb.select() == "b"
+    ucb.update("b", 0.3)
+    assert ucb.select() == "c"
+    ucb.update("c", 0.5)
+    assert ucb.rounds == 3
+
+    # Exact UCB1 formula: mu_hat_i + c * sqrt(ln(t) / n_i)
+    scores = ucb.ucb_scores()
+    expected_bonus = c_val * math.sqrt(math.log(3.0) / 1.0)
+    assert scores["a"] == pytest.approx(0.9 + expected_bonus, rel=1e-12)
+    assert scores["b"] == pytest.approx(0.3 + expected_bonus, rel=1e-12)
+    assert scores["c"] == pytest.approx(0.5 + expected_bonus, rel=1e-12)
+    assert ucb.select() == "a"
+    assert ucb.ranked()[0][0] == "a"
+
+    # Run deterministic stochastic bandit simulation over 300 rounds
+    true_means = {"a": 0.85, "b": 0.30, "c": 0.55}
+    for step in range(297):
+        arm = ucb.select()
+        # Deterministic zero-mean bounded perturbation around true mean
+        jitter = 0.05 if step % 2 == 0 else -0.05
+        ucb.update(arm, max(0.0, min(1.0, true_means[arm] + jitter)))
+
+    assert ucb.rounds == 300
+    assert ucb.counts["a"] > ucb.counts["c"] > ucb.counts["b"]
+
+    # Exact Theorem 1 pseudo-regret identity: sum_i n_i*(mu* - mu_i) == T*mu* - sum_i n_i*mu_i
+    decomp = ucb.regret_decomposition(true_means)
+    assert isinstance(decomp, UCB1RegretReport)
+    mu_star = 0.85
+    direct_regret = 300 * mu_star - sum(ucb.counts[f] * true_means[f] for f in ("a", "b", "c"))
+    assert decomp.total_pseudo_regret == pytest.approx(direct_regret, rel=1e-12)
+    assert ucb.pseudo_regret(true_means) == pytest.approx(direct_regret, rel=1e-12)
+    assert decomp.optimal_families == ("a",)
+    assert decomp.gaps["a"] == 0.0
+    assert decomp.gaps["b"] == pytest.approx(0.55, rel=1e-12)
+    assert decomp.gaps["c"] == pytest.approx(0.30, rel=1e-12)
+
+    # Exact Theorem 2 suboptimal-arm pull ceiling: 4 * c^2 * ln(t) / Delta^2
+    for arm in ("b", "c"):
+        delta = mu_star - true_means[arm]
+        expected_ceil = 4.0 * (c_val**2) * math.log(300.0) / (delta**2)
+        assert ucb.suboptimal_pull_ceiling(delta) == pytest.approx(expected_ceil, rel=1e-12)
+        assert decomp.suboptimal_pull_ceilings[arm] == pytest.approx(expected_ceil, rel=1e-12)
+        assert ucb.counts[arm] <= expected_ceil + 5.0
+
+    # Canonical JSON serialization
+    doc = ucb.to_json()
+    assert doc["origin"] == "fitted"
+    assert canonical_loads(canonical_dumps(doc))["rounds"] == 300
+    assert canonical_loads(canonical_dumps(decomp.to_json()))["rounds"] == 300
+
+
+def test_ucb1_edit_prior_integrates_with_authoring_run_and_brief() -> None:
+    limits = RunLimits(max_epochs=6, max_forward_passes=100, alpha=0.05)
+    ucb = UCB1EditPrior(DEFAULT_EDIT_FAMILIES)
+    run = AuthoringRun(limits, prior=ucb)
+
+    # Even before all arms are pulled, build_epoch_brief succeeds with finite rankings
+    brief0 = build_epoch_brief(run)
+    assert brief0.edit_family_rankings[0][0] == ucb.select()
+
+    base, edit, controls = _strong_gate_scores(80)
+    run.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.85,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+    )
+    assert ucb.counts["ridge_fit"] == 1
+    assert ucb.mean_rewards["ridge_fit"] == 1.0
+    brief1 = build_epoch_brief(run)
+    assert all(math.isfinite(w) for _, w in brief1.edit_family_rankings)
+
+    # Validation checks
+    with pytest.raises(RunnerError):
+        UCB1EditPrior(())
+    with pytest.raises(RunnerError):
+        UCB1EditPrior(("a", "a"))
+    with pytest.raises(RunnerError):
+        UCB1EditPrior(("a", "b"), c=0.0)
+    with pytest.raises(RunnerError):
+        UCB1EditPrior(("a", "b"), c=True)  # type: ignore[arg-type]
+    with pytest.raises(RunnerError):
+        ucb.update("nonexistent", 0.5)
+    with pytest.raises(RunnerError):
+        ucb.update("ridge_fit", 1.5)
+    with pytest.raises(RunnerError):
+        ucb.update("ridge_fit", math.nan)
+    with pytest.raises(RunnerError):
+        ucb.suboptimal_pull_ceiling(0.0)
+    with pytest.raises(RunnerError):
+        ucb.pseudo_regret({"only": 0.5})
+
+
+def test_ucb1_strict_json_rounds_zero_and_small_c_regret_bound() -> None:
+    # Strict RFC-8259 JSON (allow_nan=False) at t=0, t=1, and t=K
+    ucb0 = UCB1EditPrior(("a", "b", "c"), c=math.sqrt(2.0))
+    assert all(math.isinf(v) for v in ucb0.ucb_scores().values())
+    doc0 = ucb0.to_json()
+    assert doc0["ucb_scores"] == {"a": None, "b": None, "c": None}
+    json.dumps(doc0, allow_nan=False)
+
+    # rounds == 0 consistency between suboptimal_pull_ceiling and regret_decomposition
+    true_means = {"a": 0.9, "b": 0.4, "c": 0.1}
+    assert ucb0.suboptimal_pull_ceiling(0.5) == 0.0
+    assert ucb0.suboptimal_pull_ceiling(0.5, rounds=0) == 0.0
+    decomp0 = ucb0.regret_decomposition(true_means)
+    assert decomp0.rounds == 0
+    assert decomp0.regret_upper_bound == 0.0
+    assert dict(decomp0.suboptimal_pull_ceilings) == {"b": 0.0, "c": 0.0}
+    assert decomp0.asymptotic_bound_valid is True
+    json.dumps(decomp0.to_json(), allow_nan=False)
+
+    ucb0.update("a", 0.8)
+    doc1 = ucb0.to_json()
+    assert doc1["ucb_scores"]["a"] is not None
+    assert math.isfinite(doc1["ucb_scores"]["a"])
+    assert doc1["ucb_scores"]["b"] is None
+    assert doc1["ucb_scores"]["c"] is None
+    json.dumps(doc1, allow_nan=False)
+
+    # Small c < sqrt(2): adversarial early unlucky pull of optimal arm causes linear regret;
+    # certified finite-horizon Hoeffding bound MUST bound empirical pseudo-regret!
+    ucb_small = UCB1EditPrior(("opt", "bad"), c=0.05)
+    ucb_small.update("opt", 0.0)  # unlucky first draw of optimal arm (mu=0.9)
+    ucb_small.update("bad", 0.3)  # lucky first draw of suboptimal arm (mu=0.1)
+    for _ in range(498):
+        arm = ucb_small.select()
+        ucb_small.update(arm, 0.9 if arm == "opt" else 0.3)
+    decomp_small = ucb_small.regret_decomposition({"opt": 0.9, "bad": 0.1})
+    assert decomp_small.rounds == 500
+    assert decomp_small.asymptotic_bound_valid is False
+    assert decomp_small.total_pseudo_regret > 300.0
+    assert decomp_small.regret_upper_bound >= decomp_small.total_pseudo_regret
+    json.dumps(decomp_small.to_json(), allow_nan=False)
+
+    # Large horizon for 0 < c < sqrt(2) uses fast analytical tail without hanging
+    decomp_huge = ucb_small.regret_decomposition({"opt": 0.9, "bad": 0.1}, rounds=1_000_000)
+    assert math.isfinite(decomp_huge.regret_upper_bound)
+    assert decomp_huge.asymptotic_bound_valid is False
+    json.dumps(decomp_huge.to_json(), allow_nan=False)
+
+
+def test_constrained_gating_ctol_regression_matched_controls_method_and_branch() -> None:
+    # HIGH 6: c_tol > 0 allows small constraint dip strictly inside c_tol (mu0=c_tol, NOT 0.0)
+    n = 200
+    base, edit, controls = _strong_gate_scores(n)
+    run = AuthoringRun(RunLimits(max_epochs=10, max_forward_passes=100, alpha=0.05))
+    r_within_c = run.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[0.80] * n,
+        constraint_edit_scores=[0.78] * n,  # -0.02 dip, well inside c_tol=0.12
+        constraint_non_inferiority_tol=0.12,
+        primary_non_inferiority_tol=0.12,
+    )
+    assert r_within_c.committed is True
+    assert r_within_c.pareto_commit_mode == "primary"
+
+    # c_tol >= -c_lo_val (boundary) does not crash regression or NI e-process
+    r_wide_c = run.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[0.80] * n,
+        constraint_edit_scores=[0.50] * n,
+        constraint_non_inferiority_tol=1.5,
+        primary_non_inferiority_tol=0.12,
+    )
+    assert r_wide_c.committed is True
+
+    # HIGH 7: Route B NEVER bypasses matched controls or inference-only controls
+    c_base_bad = [0.20] * n
+    c_edit_fixed = [0.85] * n
+    r_bypass_ctrl = run.record_epoch(
+        edit_family="null_space_fit",
+        practice_metric=0.5,
+        baseline_gate_scores=[0.50] * n,
+        edit_gate_scores=[0.50] * n,  # equals baseline
+        matched_control_scores={"strong_ctrl": [0.75] * n},  # edit is -0.25 worse than control!
+        constraint_baseline_scores=c_base_bad,
+        constraint_edit_scores=c_edit_fixed,
+        primary_non_inferiority_tol=0.10,
+    )
+    assert r_bypass_ctrl.committed is False
+
+    r_bypass_inf = run.record_epoch(
+        edit_family="null_space_fit",
+        practice_metric=0.5,
+        baseline_gate_scores=[0.50] * n,
+        edit_gate_scores=[0.50] * n,
+        matched_control_scores={"ctrl": [0.50] * n},
+        inference_only_scores=[0.75] * n,  # edit is -0.25 worse than inference-only!
+        constraint_baseline_scores=c_base_bad,
+        constraint_edit_scores=c_edit_fixed,
+        primary_non_inferiority_tol=0.10,
+    )
+    assert r_bypass_inf.committed is False
+
+    # MEDIUM 6: method="empirical_bernstein" dispatches constraint e-processes to paired_eb_eprocess
+    c_deltas_eb = [0.35 if i % 2 == 0 else 0.15 for i in range(n)]
+    c_base_eb = [0.40] * n
+    c_edit_eb = [0.40 + d for d in c_deltas_eb]
+    expected_eb = paired_eb_eprocess(c_deltas_eb, alpha=0.05, mu0=0.0, low=-1.0, high=1.0)
+    expected_grapa = grapa_eprocess(c_deltas_eb, alpha=0.05, mu0=0.0, low=-1.0, high=1.0)
+    assert expected_eb.max_e_value != pytest.approx(expected_grapa.max_e_value, rel=1e-3)
+
+    r_eb = run.record_epoch(
+        edit_family="exact_branch",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=c_base_eb,
+        constraint_edit_scores=c_edit_eb,
+        method="empirical_bernstein",
+        constraint_non_inferiority_tol=0.12,
+        primary_non_inferiority_tol=0.12,
+    )
+    assert r_eb.constraint_e_value == pytest.approx(expected_eb.max_e_value, rel=1e-12)
+
+    # promote_exploratory_branch also enforces full Pareto gating
+    run.begin_exploratory_branch("exp/pareto")
+    run.record_exploratory_step(edit_family="null_space_fit", practice_metric=0.5)
+    r_prom = run.promote_exploratory_branch(
+        practice_metric=0.5,
+        baseline_gate_scores=[0.50] * n,
+        edit_gate_scores=[0.50] * n,
+        matched_control_scores={"ctrl": [0.50] * n},
+        constraint_baseline_scores=c_base_bad,
+        constraint_edit_scores=c_edit_fixed,
+        primary_non_inferiority_tol=0.12,
+        constraint_non_inferiority_tol=0.12,
+    )
+    assert r_prom.committed is True
+    assert r_prom.pareto_commit_mode == "constraint_pareto"
+
+    summary = run.close_search(reason="complete")
+    sealed = run.sealed_gate_diagnostics()
+    assert sealed[0]["constraint_gate"]["pareto_ni_certified"] is True
+    assert sealed[0]["constraint_gate"]["constraint_non_inferiority_tol"] == 0.12
+    assert sealed[0]["constraint_gate"]["primary_non_inferiority_tol"] == 0.12
+    assert sealed[4]["constraint_gate"]["method"] == "empirical_bernstein"
+    json.dumps(summary.to_json(), allow_nan=False)
+    json.dumps(list(sealed), allow_nan=False)
+
+
+def test_pareto_tradeoff_null_monte_carlo_type_i_calibration() -> None:
+    rng = np.random.default_rng(20261202)
+    alpha = 0.05
+    trials = 250
+    n = 100
+    tol = 0.10
+
+    es_a: list[float] = []
+    commits_a = 0
+    es_b: list[float] = []
+    commits_b = 0
+
+    for _ in range(trials):
+        # Tradeoff Null A: Huge primary gain, constraint mean exactly on boundary -c_tol
+        run_a = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=10, alpha=alpha))
+        c_noise = rng.uniform(-0.35, 0.35, size=n)
+        rec_a = run_a.record_epoch(
+            edit_family="ridge_fit",
+            practice_metric=0.7,
+            baseline_gate_scores=[0.2] * n,
+            edit_gate_scores=[0.7] * n,
+            matched_control_scores={"ctrl": [0.2] * n},
+            constraint_baseline_scores=[0.5] * n,
+            constraint_edit_scores=(0.5 - tol + c_noise).tolist(),
+            constraint_non_inferiority_tol=tol,
+            primary_non_inferiority_tol=tol,
+        )
+        assert rec_a.e_value is not None
+        es_a.append(rec_a.e_value)
+        commits_a += int(rec_a.committed)
+
+        # Tradeoff Null B: Huge constraint gain, primary mean exactly on boundary -p_tol
+        run_b = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=10, alpha=alpha))
+        p_noise = rng.uniform(-0.35, 0.35, size=n)
+        rec_b = run_b.record_epoch(
+            edit_family="null_space_fit",
+            practice_metric=0.4,
+            baseline_gate_scores=[0.5] * n,
+            edit_gate_scores=(0.5 - tol + p_noise).tolist(),
+            matched_control_scores={"ctrl": [0.5] * n},
+            constraint_baseline_scores=[0.2] * n,
+            constraint_edit_scores=[0.7] * n,
+            constraint_non_inferiority_tol=tol,
+            primary_non_inferiority_tol=tol,
+        )
+        assert rec_b.e_value is not None
+        es_b.append(rec_b.e_value)
+        commits_b += int(rec_b.committed)
+
+    assert (commits_a / trials) <= alpha
+    assert (commits_b / trials) <= alpha
+    assert float(np.mean(es_a)) <= 1.0
+    assert float(np.mean(es_b)) <= 1.0
+
+
+def test_ucb1_hoeffding_tail_overflow_guard_and_cancellation_free_integral() -> None:
+    # MEDIUM 1: q >= 0 huge horizon (c=0.5, rounds=10**125) never raises OverflowError
+    ucb_q_pos = UCB1EditPrior(("opt", "bad"), c=0.5)
+    t_huge = 10**125
+    tail_huge = ucb_q_pos._hoeffding_tail(t_huge, float(t_huge))
+    assert tail_huge == float(t_huge)
+    decomp_huge = ucb_q_pos.regret_decomposition({"opt": 0.9, "bad": 0.1}, rounds=t_huge)
+    assert math.isfinite(decomp_huge.regret_upper_bound)
+    assert decomp_huge.asymptotic_bound_valid is False
+    json.dumps(decomp_huge.to_json(), allow_nan=False)
+
+    # Also guard extreme horizons near float64 max for q == 0 and q < 0
+    for c_val, horizon in (
+        (1.0, 10**308),
+        (math.nextafter(1.0, 2.0), int(1.7e308)),
+        (math.sqrt(1.5), 10**308),
+    ):
+        ucb_ext = UCB1EditPrior(("opt", "bad"), c=c_val)
+        tail_ext = ucb_ext._hoeffding_tail(horizon, float(horizon))
+        assert math.isfinite(tail_ext)
+        assert 0.0 <= tail_ext <= float(horizon)
+
+    # MEDIUM 2: cancellation-free q < 0 integral near p = q + 1 = 0 strictly upper-bounds exact sum
+    for c_near in (
+        math.sqrt((3.0 - 1.1e-9) / 2.0),
+        math.sqrt((3.0 + 1.1e-9) / 2.0),
+        math.sqrt(3.0 / 2.0),
+    ):
+        ucb_near = UCB1EditPrior(("opt", "bad"), c=c_near)
+        exp_neg = 2.0 * c_near * c_near
+        for horizon in (10_001, 10_002):
+            exact = 1.0 + math.fsum(
+                2.0 * float((t - 1) * (t - 1)) * (float(t) ** (-exp_neg))
+                for t in range(2, horizon + 1)
+            )
+            tail = ucb_near._hoeffding_tail(horizon, float(horizon))
+            assert math.isfinite(tail)
+            assert tail >= exact, f"c={c_near!r}, T={horizon}: tail={tail!r} < exact={exact!r}"
+
+
+def test_pareto_ni_ep_underflow_does_not_falsely_reject_and_point_mass_exact() -> None:
+    # LOW 1: tol < -lo strictly, but m0 = (-tol - lo) / (hi - lo) underflows float64 to 0.0
+    n = 60
+    base, edit, controls = _strong_gate_scores(n)
+    lo_u = -1e-200
+    hi_u = 1e120
+    tol_u = 1e-200 - 1e-210
+    assert tol_u < -lo_u
+    assert (-tol_u - lo_u) / (hi_u - lo_u) == 0.0
+
+    run_eb = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=40, alpha=0.05))
+    rec_eb = run_eb.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[tol_u] * n,
+        constraint_edit_scores=[0.0] * n,  # deltas == -tol_u > lo_u, right on null boundary!
+        constraint_low=lo_u,
+        constraint_high=hi_u,
+        constraint_non_inferiority_tol=tol_u,
+        primary_non_inferiority_tol=0.1,
+        method="empirical_bernstein",
+    )
+    assert rec_eb.committed is False
+    run_eb.close_search(reason="done")
+    cg_eb = run_eb.sealed_gate_diagnostics()[0]["constraint_gate"]
+    assert cg_eb["constraint_ni_e_value"] == 1.0
+    assert cg_eb["constraint_ni_rejected"] is False
+
+    # Subnormal m0 where grapa's c / m0 overflows also returns conservative (1.0, False)
+    hi_sub = 1e100
+    run_grapa = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=40, alpha=0.05))
+    rec_grapa = run_grapa.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[tol_u] * n,
+        constraint_edit_scores=[0.0] * n,
+        constraint_low=lo_u,
+        constraint_high=hi_sub,
+        constraint_non_inferiority_tol=tol_u,
+        primary_non_inferiority_tol=0.1,
+        method="grapa",
+    )
+    assert rec_grapa.committed is False
+    run_grapa.close_search(reason="done")
+    cg_grapa = run_grapa.sealed_gate_diagnostics()[0]["constraint_gate"]
+    assert cg_grapa["constraint_ni_e_value"] == 1.0
+    assert cg_grapa["constraint_ni_rejected"] is False
+
+    # Exact point-mass null tol == -lo: rejects iff any delta > lo strictly
+    run_pm = AuthoringRun(RunLimits(max_epochs=4, max_forward_passes=40, alpha=0.05))
+    rec_at_lo = run_pm.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[1.0] * n,
+        constraint_edit_scores=[0.0] * n,  # all deltas == -1.0 == lo
+        constraint_low=-1.0,
+        constraint_high=1.0,
+        constraint_non_inferiority_tol=1.0,
+        primary_non_inferiority_tol=0.1,
+    )
+    assert rec_at_lo.committed is False
+
+    rec_above_lo = run_pm.record_epoch(
+        edit_family="ridge_fit",
+        practice_metric=0.9,
+        baseline_gate_scores=base,
+        edit_gate_scores=edit,
+        matched_control_scores=controls,
+        constraint_baseline_scores=[1.0] * n,
+        constraint_edit_scores=[0.0] * (n - 1) + [0.01],  # one delta == -0.99 > -1.0 == lo
+        constraint_low=-1.0,
+        constraint_high=1.0,
+        constraint_non_inferiority_tol=1.0,
+        primary_non_inferiority_tol=0.1,
+    )
+    assert rec_above_lo.committed is True
+    run_pm.close_search(reason="done")
+    sealed_pm = run_pm.sealed_gate_diagnostics()
+    assert sealed_pm[0]["constraint_gate"]["constraint_ni_rejected"] is False
+    assert sealed_pm[1]["constraint_gate"]["constraint_ni_rejected"] is True

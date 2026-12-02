@@ -44,10 +44,12 @@ __all__ = [
     "AmdahlBound",
     "RooflineBottleneck",
     "RooflineResult",
+    "SpeculativeDecodingPlan",
     "SuccessiveHalvingPlan",
     "SuccessiveHalvingRound",
     "amdahl_speedup_bound",
     "roofline_analysis",
+    "speculative_decoding_plan",
     "successive_halving_budget",
 ]
 
@@ -118,6 +120,27 @@ _SH_PLAN_KEYS = frozenset(
         "budget_conserved",
     }
 )
+
+_SPEC_DECODE_KEYS = frozenset(
+    {
+        "acceptance_alpha",
+        "implied_tv_distance",
+        "draft_latency_ms",
+        "target_latency_ms",
+        "latency_ratio_c",
+        "max_gamma",
+        "beats_autoregressive_at_gamma1",
+        "optimal_gamma",
+        "optimal_expected_tokens",
+        "optimal_speedup",
+        "stopping_rule_saturated",
+        "expected_tokens_curve",
+        "speedup_curve",
+    }
+)
+
+_MAX_SPEC_GAMMA = 4096
+_ALPHA_POW_EPS = Fraction(1, 1 << 120)
 
 
 # ------------------------------------------------------------------ Exact Fraction rounding
@@ -728,4 +751,312 @@ def successive_halving_budget(
         final_horizon=final_horizon_f,
         final_survivors=rounds[-1].survivors,
         budget_conserved=conserved,
+    )
+
+
+# ------------------------------------------------ Exact Lossless Speculative Decoding Barriers
+
+
+@dataclass(frozen=True)
+class SpeculativeDecodingPlan:
+    """Exact lossless speculative decoding speedup curve and optimal draft-length plan.
+
+    Encodes acceptance--total-variation duality (``implied_tv_distance = 1 - alpha``),
+    relative latency ratio ``c = T_draft / T_target``, exact ``gamma = 1`` crossover
+    (``c < alpha``), expected accepted tokens ``(1 - alpha^(gamma + 1)) / (1 - alpha)``,
+    speedup curve ``S(gamma)`` for ``gamma = 0 .. max_gamma``, and the provably optimal
+    draft length ``optimal_gamma`` determined by the exact marginal-gain stopping rule.
+    """
+
+    acceptance_alpha: float
+    implied_tv_distance: float
+    draft_latency_ms: float
+    target_latency_ms: float
+    latency_ratio_c: float
+    max_gamma: int
+    beats_autoregressive_at_gamma1: bool
+    optimal_gamma: int
+    optimal_expected_tokens: float
+    optimal_speedup: float
+    stopping_rule_saturated: bool
+    expected_tokens_curve: tuple[float, ...]
+    speedup_curve: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        alpha = _req_nonneg_float(self.acceptance_alpha, "SpeculativeDecodingPlan.acceptance_alpha")
+        if alpha > 1.0:
+            raise TargetError(
+                f"SpeculativeDecodingPlan.acceptance_alpha must lie in [0, 1], got {alpha!r}",
+                code=_INVALID,
+            )
+        tv = _req_nonneg_float(
+            self.implied_tv_distance, "SpeculativeDecodingPlan.implied_tv_distance"
+        )
+        if tv > 1.0:
+            raise TargetError(
+                f"SpeculativeDecodingPlan.implied_tv_distance must lie in [0, 1], got {tv!r}",
+                code=_INVALID,
+            )
+        t_draft = _req_pos_float(self.draft_latency_ms, "SpeculativeDecodingPlan.draft_latency_ms")
+        t_target = _req_pos_float(
+            self.target_latency_ms, "SpeculativeDecodingPlan.target_latency_ms"
+        )
+        c_ratio = _req_pos_float(self.latency_ratio_c, "SpeculativeDecodingPlan.latency_ratio_c")
+        mg = _req_int(self.max_gamma, "SpeculativeDecodingPlan.max_gamma", min_value=1)
+        beats1 = _req_bool(
+            self.beats_autoregressive_at_gamma1,
+            "SpeculativeDecodingPlan.beats_autoregressive_at_gamma1",
+        )
+        opt_g = _req_int(self.optimal_gamma, "SpeculativeDecodingPlan.optimal_gamma", min_value=0)
+        if opt_g > mg:
+            raise TargetError(
+                f"SpeculativeDecodingPlan.optimal_gamma ({opt_g}) must be <= max_gamma ({mg})",
+                code=_INVALID,
+            )
+        opt_tok = _req_pos_float(
+            self.optimal_expected_tokens, "SpeculativeDecodingPlan.optimal_expected_tokens"
+        )
+        opt_sp = _req_pos_float(self.optimal_speedup, "SpeculativeDecodingPlan.optimal_speedup")
+        sat = _req_bool(
+            self.stopping_rule_saturated, "SpeculativeDecodingPlan.stopping_rule_saturated"
+        )
+        if not isinstance(self.expected_tokens_curve, tuple) or len(self.expected_tokens_curve) != (
+            mg + 1
+        ):
+            raise TargetError(
+                "SpeculativeDecodingPlan.expected_tokens_curve must be a tuple of length "
+                "max_gamma + 1",
+                code=_INVALID,
+            )
+        e_curve = tuple(
+            _req_pos_float(v, f"SpeculativeDecodingPlan.expected_tokens_curve[{i}]")
+            for i, v in enumerate(self.expected_tokens_curve)
+        )
+        if not isinstance(self.speedup_curve, tuple) or len(self.speedup_curve) != (mg + 1):
+            raise TargetError(
+                "SpeculativeDecodingPlan.speedup_curve must be a tuple of length max_gamma + 1",
+                code=_INVALID,
+            )
+        s_curve = tuple(
+            _req_pos_float(v, f"SpeculativeDecodingPlan.speedup_curve[{i}]")
+            for i, v in enumerate(self.speedup_curve)
+        )
+
+        object.__setattr__(self, "acceptance_alpha", alpha)
+        object.__setattr__(self, "implied_tv_distance", tv)
+        object.__setattr__(self, "draft_latency_ms", t_draft)
+        object.__setattr__(self, "target_latency_ms", t_target)
+        object.__setattr__(self, "latency_ratio_c", c_ratio)
+        object.__setattr__(self, "max_gamma", mg)
+        object.__setattr__(self, "beats_autoregressive_at_gamma1", beats1)
+        object.__setattr__(self, "optimal_gamma", opt_g)
+        object.__setattr__(self, "optimal_expected_tokens", opt_tok)
+        object.__setattr__(self, "optimal_speedup", opt_sp)
+        object.__setattr__(self, "stopping_rule_saturated", sat)
+        object.__setattr__(self, "expected_tokens_curve", e_curve)
+        object.__setattr__(self, "speedup_curve", s_curve)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "acceptance_alpha": self.acceptance_alpha,
+            "implied_tv_distance": self.implied_tv_distance,
+            "draft_latency_ms": self.draft_latency_ms,
+            "target_latency_ms": self.target_latency_ms,
+            "latency_ratio_c": self.latency_ratio_c,
+            "max_gamma": self.max_gamma,
+            "beats_autoregressive_at_gamma1": self.beats_autoregressive_at_gamma1,
+            "optimal_gamma": self.optimal_gamma,
+            "optimal_expected_tokens": self.optimal_expected_tokens,
+            "optimal_speedup": self.optimal_speedup,
+            "stopping_rule_saturated": self.stopping_rule_saturated,
+            "expected_tokens_curve": list(self.expected_tokens_curve),
+            "speedup_curve": list(self.speedup_curve),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> SpeculativeDecodingPlan:
+        if not isinstance(data, Mapping) or set(data) != _SPEC_DECODE_KEYS:
+            raise TargetError(
+                f"SpeculativeDecodingPlan JSON must have exact keys {sorted(_SPEC_DECODE_KEYS)}",
+                code=_INVALID,
+            )
+        raw_e = data["expected_tokens_curve"]
+        raw_s = data["speedup_curve"]
+        if not isinstance(raw_e, list):
+            raise TargetError(
+                "SpeculativeDecodingPlan.expected_tokens_curve must be a list",
+                code=_INVALID,
+            )
+        if not isinstance(raw_s, list):
+            raise TargetError(
+                "SpeculativeDecodingPlan.speedup_curve must be a list",
+                code=_INVALID,
+            )
+        return cls(
+            acceptance_alpha=data["acceptance_alpha"],
+            implied_tv_distance=data["implied_tv_distance"],
+            draft_latency_ms=data["draft_latency_ms"],
+            target_latency_ms=data["target_latency_ms"],
+            latency_ratio_c=data["latency_ratio_c"],
+            max_gamma=data["max_gamma"],
+            beats_autoregressive_at_gamma1=data["beats_autoregressive_at_gamma1"],
+            optimal_gamma=data["optimal_gamma"],
+            optimal_expected_tokens=data["optimal_expected_tokens"],
+            optimal_speedup=data["optimal_speedup"],
+            stopping_rule_saturated=data["stopping_rule_saturated"],
+            expected_tokens_curve=tuple(raw_e),
+            speedup_curve=tuple(raw_s),
+        )
+
+    def canonical_digest(self) -> str:
+        return canonical_digest(self.to_json())
+
+
+def speculative_decoding_plan(
+    acceptance_alpha: float,
+    draft_latency_ms: float,
+    target_latency_ms: float,
+    *,
+    max_gamma: int = 16,
+) -> SpeculativeDecodingPlan:
+    """Compute exact lossless speculative decoding speedup curve and optimal draft length.
+
+    Evaluates all quantities in exact :class:`fractions.Fraction` arithmetic before rounding to
+    IEEE-754 float64:
+
+    * Acceptance--TV duality: ``implied_tv_distance = 1 - alpha``.
+    * Relative latency ratio: ``c = draft_latency_ms / target_latency_ms``.
+    * Exact ``gamma = 1`` crossover: ``beats_autoregressive_at_gamma1 = (c < alpha)``.
+    * Expected accepted tokens: ``E[tokens](gamma) = (1 - alpha^(gamma + 1)) / (1 - alpha)``
+      (with exact continuous limit ``gamma + 1`` at ``alpha = 1``).
+    * Exact speedup curve: ``S(gamma) = E[tokens](gamma) / (gamma * c + 1)`` for
+      ``gamma = 0 .. max_gamma``.
+    * Exact marginal-gain stopping rule: ``S(gamma + 1) > S(gamma)`` iff
+      ``c * (1 - alpha^(gamma + 1)) < (1 - alpha) * alpha^(gamma + 1) * (gamma * c + 1)``
+      (or ``c < 1`` at ``alpha = 1``), yielding provably optimal ``optimal_gamma``
+      (``0`` whenever ``c >= alpha``).
+    """
+    alpha = _req_nonneg_float(acceptance_alpha, "acceptance_alpha")
+    if alpha > 1.0:
+        raise TargetError(
+            f"acceptance_alpha must lie in [0, 1], got {acceptance_alpha!r}",
+            code=_INVALID,
+        )
+    t_draft = _req_pos_float(draft_latency_ms, "draft_latency_ms")
+    t_target = _req_pos_float(target_latency_ms, "target_latency_ms")
+    mg = _req_int(max_gamma, "max_gamma", min_value=1)
+    if mg > _MAX_SPEC_GAMMA:
+        raise TargetError(
+            f"max_gamma ({mg}) exceeds exact curve limit ({_MAX_SPEC_GAMMA})",
+            code=_OVERFLOW,
+        )
+
+    alpha_frac = Fraction(alpha)
+    one = Fraction(1)
+    tv_frac = one - alpha_frac
+    c_frac = Fraction(t_draft) / Fraction(t_target)
+
+    tv_f = _fraction_to_float(tv_frac, "implied_tv_distance")
+    c_f = _fraction_to_float(c_frac, "latency_ratio_c")
+    beats_at_1 = c_frac < alpha_frac
+
+    expected_curve: list[float] = []
+    speedup_curve: list[float] = []
+    optimal_gamma = 0
+    found_optimum = not beats_at_1
+    saturated = False
+
+    if alpha_frac == one:
+        for g in range(mg + 1):
+            e_frac = Fraction(g + 1)
+            s_frac = e_frac / (Fraction(g) * c_frac + one)
+            expected_curve.append(_fraction_to_float(e_frac, f"expected_tokens_curve[{g}]"))
+            speedup_curve.append(_fraction_to_float(s_frac, f"speedup_curve[{g}]"))
+        if beats_at_1:
+            optimal_gamma = mg
+            saturated = True
+    else:
+        one_minus_alpha = one - alpha_frac
+        inv_one_minus_alpha = one / one_minus_alpha
+        asymp_e_float: float | None = None
+        one_minus_bound: Fraction | None = None
+        dropped_alpha_pow = False
+        alpha_pow = alpha_frac  # alpha^(g + 1) for g = 0
+        for g in range(mg + 1):
+            denom_frac = Fraction(g) * c_frac + one
+            if dropped_alpha_pow:
+                assert one_minus_bound is not None
+                if asymp_e_float is not None:
+                    expected_curve.append(asymp_e_float)
+                else:
+                    e_exact = inv_one_minus_alpha * (one - (alpha_frac ** (g + 1)))
+                    expected_curve.append(
+                        _fraction_to_float(e_exact, f"expected_tokens_curve[{g}]")
+                    )
+                s_frac = inv_one_minus_alpha / denom_frac
+                f_hi = _fraction_to_float(s_frac, f"speedup_curve[{g}]")
+                f_lo = float(s_frac * one_minus_bound) + 0.0
+                if f_hi == f_lo:
+                    speedup_curve.append(f_hi)
+                else:
+                    s_exact = s_frac * (one - (alpha_frac ** (g + 1)))
+                    speedup_curve.append(_fraction_to_float(s_exact, f"speedup_curve[{g}]"))
+                continue
+
+            one_minus_pow = one - alpha_pow
+            e_frac = one_minus_pow / one_minus_alpha
+            s_frac = e_frac / denom_frac
+            expected_curve.append(_fraction_to_float(e_frac, f"expected_tokens_curve[{g}]"))
+            speedup_curve.append(_fraction_to_float(s_frac, f"speedup_curve[{g}]"))
+
+            if not found_optimum:
+                # Exact marginal-gain inequality for advancing from g to g + 1:
+                # c * (1 - alpha^(g + 1)) < (1 - alpha) * alpha^(g + 1) * (g * c + 1)
+                lhs = c_frac * one_minus_pow
+                rhs = one_minus_alpha * alpha_pow * denom_frac
+                if lhs < rhs:
+                    if g < mg:
+                        optimal_gamma = g + 1
+                    else:
+                        saturated = True
+                else:
+                    optimal_gamma = g
+                    found_optimum = True
+
+            if g < mg:
+                if found_optimum and alpha_pow < _ALPHA_POW_EPS:
+                    dropped_alpha_pow = True
+                    if alpha_pow == 0:
+                        alpha_pow_bound = Fraction(0)
+                    else:
+                        shift = max(
+                            120,
+                            alpha_pow.denominator.bit_length()
+                            - alpha_pow.numerator.bit_length()
+                            - 1,
+                        )
+                        alpha_pow_bound = Fraction(1, 1 << shift)
+                    one_minus_bound = one - alpha_pow_bound
+                    e_hi = _fraction_to_float(
+                        inv_one_minus_alpha, f"expected_tokens_curve[{g + 1}]"
+                    )
+                    e_lo = float(inv_one_minus_alpha * one_minus_bound) + 0.0
+                    asymp_e_float = e_hi if e_hi == e_lo else None
+                else:
+                    alpha_pow *= alpha_frac
+
+    return SpeculativeDecodingPlan(
+        acceptance_alpha=alpha,
+        implied_tv_distance=tv_f,
+        draft_latency_ms=t_draft,
+        target_latency_ms=t_target,
+        latency_ratio_c=c_f,
+        max_gamma=mg,
+        beats_autoregressive_at_gamma1=beats_at_1,
+        optimal_gamma=optimal_gamma,
+        optimal_expected_tokens=expected_curve[optimal_gamma],
+        optimal_speedup=speedup_curve[optimal_gamma],
+        stopping_rule_saturated=saturated,
+        expected_tokens_curve=tuple(expected_curve),
+        speedup_curve=tuple(speedup_curve),
     )

@@ -34,6 +34,8 @@ from arah.eval.controls import ControlVerdict, evaluate_edit_against_controls
 from arah.eval.sequential import (
     OnlineEController,
     VoIStoppingResult,
+    grapa_eprocess,
+    paired_eb_eprocess,
     voi_stopping_bound,
 )
 from arah.eval.tiers import GateFeedback, HoldoutDecision, HoldoutGuard, gate_feedback
@@ -53,13 +55,17 @@ __all__ = [
     "EpochAction",
     "EpochRecord",
     "NextAction",
+    "ParetoCommitMode",
     "Pathway",
     "RunLimits",
     "RunSummary",
+    "UCB1EditPrior",
+    "UCB1RegretReport",
     "submodular_greedy_bound",
 ]
 
 Pathway = Literal["no-training-observed", "write-then-polish"]
+ParetoCommitMode = Literal["primary", "constraint_pareto", "both"]
 EpochAction = Literal[
     "edit",
     "explore_branch",
@@ -201,6 +207,39 @@ def _negate_scores(
                 for idx, arm in enumerate(scores)
             ]
     return [_canon_zero(-v) for v in _float_sequence(scores, "scores")]
+
+
+def _normalize_matched_controls(
+    matched_control_scores: (
+        Mapping[str, Sequence[float]] | Sequence[Sequence[float]] | Sequence[float]
+    ),
+) -> dict[str, list[float]]:
+    if isinstance(matched_control_scores, Mapping):
+        return {
+            k: _float_sequence(matched_control_scores[k], f"matched_control_scores[{k!r}]")
+            for k in sorted(matched_control_scores)
+        }
+    if isinstance(matched_control_scores, np.ndarray):
+        if matched_control_scores.ndim == 2:
+            return {
+                f"control_{i}": _float_sequence(
+                    matched_control_scores[i], f"matched_control_scores[{i}]"
+                )
+                for i in range(matched_control_scores.shape[0])
+            }
+        return {"control_0": _float_sequence(matched_control_scores, "matched_control_scores")}
+    if (
+        isinstance(matched_control_scores, Sequence)
+        and not isinstance(matched_control_scores, str | bytes)
+        and matched_control_scores
+    ):
+        first = matched_control_scores[0]
+        if isinstance(first, Sequence | np.ndarray) and not isinstance(first, str | bytes):
+            return {
+                f"control_{i}": _float_sequence(arm, f"matched_control_scores[{i}]")
+                for i, arm in enumerate(matched_control_scores)
+            }
+    return {"control_0": _float_sequence(matched_control_scores, "matched_control_scores")}
 
 
 def _finite_e_cap(e_val: float) -> float:
@@ -596,6 +635,372 @@ class EditFamilyPrior:
         }
 
 
+# -------------------------------------------------------- Stochastic UCB1 / UCT edit-family prior
+
+
+@dataclass(frozen=True)
+class UCB1RegretReport:
+    """Exact UCB1 pseudo-regret decomposition and suboptimal-arm pull ceilings."""
+
+    rounds: int
+    exploration_c: float
+    optimal_mean: float
+    optimal_families: tuple[str, ...]
+    gaps: Mapping[str, float]
+    counts: Mapping[str, int]
+    per_arm_regret: Mapping[str, float]
+    total_pseudo_regret: float
+    suboptimal_pull_ceilings: Mapping[str, float]
+    regret_upper_bound: float
+    asymptotic_bound_valid: bool = True
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "asymptotic_bound_valid": self.asymptotic_bound_valid,
+            "counts": dict(self.counts),
+            "exploration_c": self.exploration_c,
+            "gaps": dict(self.gaps),
+            "optimal_families": list(self.optimal_families),
+            "optimal_mean": self.optimal_mean,
+            "per_arm_regret": dict(self.per_arm_regret),
+            "regret_upper_bound": self.regret_upper_bound,
+            "rounds": self.rounds,
+            "suboptimal_pull_ceilings": dict(self.suboptimal_pull_ceilings),
+            "total_pseudo_regret": self.total_pseudo_regret,
+        }
+
+
+class UCB1EditPrior:
+    """Stochastic UCB1 / UCT edit-family selector complementing :class:`EditFamilyPrior`.
+
+    Implements exact upper-confidence-bound arm selection
+
+    .. math::
+
+        \\mathrm{UCB}_i(t) = \\hat{\\mu}_i + c \\sqrt{\\frac{\\ln t}{n_i}}
+
+    (with ``+inf`` for unpulled arms ``n_i = 0``), exact pseudo-regret decomposition
+    ``sum_i n_i (mu* - mu_i)``, and the suboptimal-arm pull ceiling
+    ``4 c^2 ln(t) / Delta^2``. Explicitly tagged ``origin = "fitted"``.
+    """
+
+    def __init__(
+        self,
+        families: Sequence[str] = DEFAULT_EDIT_FAMILIES,
+        *,
+        c: float = math.sqrt(2.0),
+    ) -> None:
+        if isinstance(families, str | bytes) or not isinstance(families, Sequence):
+            raise _invalid(
+                "families must be a sequence of unique non-empty str, "
+                f"got {type(families).__name__}"
+            )
+        fam_list = [_nonempty_str(f, f"families[{i}]") for i, f in enumerate(families)]
+        if not fam_list:
+            raise _invalid("families must be non-empty")
+        if len(set(fam_list)) != len(fam_list):
+            raise _invalid("families must not contain duplicates")
+
+        self._families: tuple[str, ...] = tuple(fam_list)
+        self._c = _positive_float(c, "c")
+        self._rounds = 0
+        self._counts: dict[str, int] = dict.fromkeys(self._families, 0)
+        self._rewards: dict[str, list[float]] = {f: [] for f in self._families}
+
+    @property
+    def origin(self) -> Literal["fitted"]:
+        return "fitted"
+
+    @property
+    def families(self) -> tuple[str, ...]:
+        return self._families
+
+    @property
+    def c(self) -> float:
+        return self._c
+
+    @property
+    def rounds(self) -> int:
+        return self._rounds
+
+    @property
+    def counts(self) -> Mapping[str, int]:
+        return MappingProxyType(dict(self._counts))
+
+    @property
+    def mean_rewards(self) -> Mapping[str, float | None]:
+        out: dict[str, float | None] = {}
+        for f in self._families:
+            n = self._counts[f]
+            out[f] = None if n == 0 else _canon_zero(math.fsum(self._rewards[f]) / float(n))
+        return MappingProxyType(out)
+
+    def ucb_scores(self) -> Mapping[str, float]:
+        """Exact ``UCB_i(t) = mu_hat_i + c * sqrt(ln(t) / n_i)`` (``inf`` if ``n_i == 0``)."""
+        t = self._rounds
+        log_t = math.log(float(t)) if t > 1 else 0.0
+        scores: dict[str, float] = {}
+        for f in self._families:
+            n = self._counts[f]
+            if n == 0:
+                scores[f] = math.inf
+            else:
+                mu_hat = math.fsum(self._rewards[f]) / float(n)
+                bonus = self._c * math.sqrt(log_t / float(n)) if log_t > 0.0 else 0.0
+                val = mu_hat + bonus
+                if not math.isfinite(val):
+                    raise _invalid(f"UCB score overflowed float64 for family {f!r}")
+                scores[f] = _canon_zero(val)
+        return MappingProxyType(scores)
+
+    @property
+    def weights(self) -> Mapping[str, float]:
+        """Finite simplex priority weights aligned with :meth:`ucb_scores` (safe for briefs)."""
+        unpulled = [f for f in self._families if self._counts[f] == 0]
+        if unpulled:
+            w_u = 1.0 / float(len(unpulled))
+            return MappingProxyType(
+                {f: (w_u if self._counts[f] == 0 else 0.0) for f in self._families}
+            )
+        scores = self.ucb_scores()
+        total = math.fsum(scores[f] for f in self._families)
+        if total > 0.0 and math.isfinite(total):
+            return MappingProxyType({f: _canon_zero(scores[f] / total) for f in self._families})
+        uniform = 1.0 / float(len(self._families))
+        return MappingProxyType(dict.fromkeys(self._families, uniform))
+
+    def select(self) -> str:
+        """Select the edit family maximizing ``UCB_i(t)`` (deterministic family-order tie-break)."""
+        scores = self.ucb_scores()
+        best_fam = self._families[0]
+        best_score = scores[best_fam]
+        for f in self._families[1:]:
+            sc = scores[f]
+            if sc > best_score:
+                best_fam = f
+                best_score = sc
+        return best_fam
+
+    def ranked(self) -> tuple[tuple[str, float], ...]:
+        """Return ``(family, finite_weight)`` pairs ordered by descending UCB priority."""
+        scores = self.ucb_scores()
+        w = self.weights
+        indexed = list(enumerate(self._families))
+        indexed.sort(key=lambda item: (-scores[item[1]], item[0]))
+        return tuple((fam, w[fam]) for _, fam in indexed)
+
+    def update(self, family: str, reward: float) -> float:
+        """Record one observed reward in ``[0, 1]`` for ``family`` and return its empirical mean."""
+        fam = _nonempty_str(family, "family")
+        if fam not in self._counts:
+            raise _invalid(f"unknown edit family {fam!r}; expected one of {self._families!r}")
+        rew = _closed_unit_float(reward, "reward")
+        self._rewards[fam].append(rew)
+        self._counts[fam] += 1
+        self._rounds += 1
+        return _canon_zero(math.fsum(self._rewards[fam]) / float(self._counts[fam]))
+
+    def update_family(
+        self,
+        family: str,
+        loss: float,
+        *,
+        unobserved_loss: float = 0.5,
+    ) -> Mapping[str, float]:
+        """Update ``family`` from bounded ``loss in [0, 1]`` via ``reward = 1 - loss``."""
+        obs_loss = _closed_unit_float(loss, "loss")
+        _closed_unit_float(unobserved_loss, "unobserved_loss")
+        self.update(family, _canon_zero(1.0 - obs_loss))
+        return self.weights
+
+    def suboptimal_pull_ceiling(self, gap_delta: float, *, rounds: int | None = None) -> float:
+        """Exact UCB1 suboptimal-arm pull ceiling ``4 * c^2 * ln(t) / Delta^2``."""
+        delta = _positive_float(gap_delta, "gap_delta")
+        t_val = self._rounds if rounds is None else _int_value(rounds, "rounds", min_value=0)
+        if t_val <= 1:
+            return 0.0
+        try:
+            log_t = math.log(float(t_val))
+        except OverflowError as exc:
+            raise _invalid(f"rounds overflows float64, got {t_val!r}") from exc
+        denom = delta * delta
+        if denom == 0.0:
+            raise _invalid("suboptimal_pull_ceiling overflowed float64 (gap_delta too small)")
+        ceiling = (4.0 * self._c * self._c * log_t) / denom
+        if not math.isfinite(ceiling):
+            raise _invalid("suboptimal_pull_ceiling overflowed float64")
+        return _canon_zero(ceiling)
+
+    def _hoeffding_tail(self, rounds: int, t_float: float) -> float:
+        """Exact Hoeffding union-bound tail for UCB1 over horizon ``rounds`` (capped at ``T``).
+
+        Uses Auer et al.'s exact analytical ``1 + pi^2 / 3`` bound whenever ``c >= sqrt(2)``;
+        for ``0 < c < sqrt(2)`` computes the exact finite-horizon Hoeffding union-bound sum
+        ``1 + 2 * sum_{t=1}^T (t - 1)^2 * t^(-2 c^2)`` (with an exact integral tail upper
+        bound for very large ``T``), stopping once the tail reaches ``T``.
+        """
+        if rounds <= 0:
+            return 0.0
+        if self._c >= math.sqrt(2.0):
+            return 1.0 + (math.pi * math.pi) / 3.0
+
+        exp_neg = 2.0 * self._c * self._c
+        direct_cap = min(rounds, 10_000)
+        acc = 1.0
+        for t in range(2, direct_cap + 1):
+            term = 2.0 * float((t - 1) * (t - 1)) * (float(t) ** (-exp_neg))
+            if not math.isfinite(term):
+                return t_float
+            acc += term
+            if acc >= t_float:
+                return t_float
+
+        if rounds > direct_cap:
+            # Exact integral upper bound on 2 * sum_{t=M+1}^T (t-1)^2 * t^(-2c^2)
+            # <= 2 * sum_{t=M+1}^T t^(2 - 2c^2)
+            q = 2.0 - exp_neg
+            p = q + 1.0
+            m_f = float(direct_cap)
+            if q >= 0.0:
+                if p * math.log(t_float + 1.0) > 700.0:
+                    return t_float
+                try:
+                    rem = 2.0 * (((t_float + 1.0) ** p) - ((m_f + 1.0) ** p)) / p
+                except OverflowError:
+                    return t_float
+            elif p == 0.0:
+                rem = 2.0 * math.log(t_float / m_f)
+            else:
+                log_ratio = math.log(t_float / m_f)
+                if p * log_ratio > 700.0 or p * math.log(m_f) > 700.0:
+                    return t_float
+                try:
+                    rem = 2.0 * (m_f**p) * (math.expm1(p * log_ratio) / p)
+                except OverflowError:
+                    return t_float
+            if not math.isfinite(rem):
+                return t_float
+            acc = min(t_float, acc + max(0.0, rem))
+        return acc
+
+    def _parse_true_means(
+        self, true_means: Mapping[str, float] | Sequence[float]
+    ) -> dict[str, float]:
+        k = len(self._families)
+        if isinstance(true_means, Mapping):
+            if set(true_means.keys()) != set(self._families):
+                raise _invalid(
+                    "true_means mapping keys must match families exactly: "
+                    f"expected {sorted(self._families)}"
+                )
+            return {
+                f: _closed_unit_float(true_means[f], f"true_means[{f!r}]") for f in self._families
+            }
+        if isinstance(true_means, Sequence | np.ndarray) and not isinstance(
+            true_means, str | bytes
+        ):
+            if isinstance(true_means, np.ndarray) and true_means.ndim != 1:
+                raise _invalid("true_means must be 1-D")
+            vals = [_closed_unit_float(v, f"true_means[{i}]") for i, v in enumerate(true_means)]
+            if len(vals) != k:
+                raise _invalid(f"true_means length ({len(vals)}) must match families length ({k})")
+            return dict(zip(self._families, vals, strict=True))
+        raise _invalid(
+            "true_means must be a mapping or sequence of floats in [0, 1], "
+            f"got {type(true_means).__name__}"
+        )
+
+    def pseudo_regret(self, true_means: Mapping[str, float] | Sequence[float]) -> float:
+        """Exact pseudo-regret decomposition ``sum_i n_i * (mu* - mu_i)``."""
+        means = self._parse_true_means(true_means)
+        mu_star = max(means.values())
+        return _canon_zero(
+            math.fsum(float(self._counts[f]) * (mu_star - means[f]) for f in self._families)
+        )
+
+    def regret_decomposition(
+        self,
+        true_means: Mapping[str, float] | Sequence[float],
+        *,
+        rounds: int | None = None,
+    ) -> UCB1RegretReport:
+        """Compute full Theorem 1--2 pseudo-regret decomposition and pull ceilings."""
+        means = self._parse_true_means(true_means)
+        t_val = self._rounds if rounds is None else _int_value(rounds, "rounds", min_value=0)
+        mu_star = max(means.values())
+        optimal_fams = tuple(f for f in self._families if means[f] == mu_star)
+        gaps = {f: _canon_zero(mu_star - means[f]) for f in self._families}
+        per_arm = {f: _canon_zero(float(self._counts[f]) * gaps[f]) for f in self._families}
+        total_regret = _canon_zero(math.fsum(per_arm.values()))
+        asymptotic_valid = self._c >= math.sqrt(2.0)
+
+        pull_ceilings: dict[str, float] = {}
+        bound_terms: list[float] = []
+        if t_val == 0:
+            for f in self._families:
+                if gaps[f] > 0.0:
+                    pull_ceilings[f] = 0.0
+            regret_ub = 0.0
+        else:
+            try:
+                t_float = float(t_val)
+            except OverflowError as exc:
+                raise _invalid(f"rounds overflows float64, got {t_val!r}") from exc
+            if not math.isfinite(t_float):
+                raise _invalid(f"rounds overflows float64, got {t_val!r}")
+            tail = self._hoeffding_tail(t_val, t_float)
+            for f in self._families:
+                delta = gaps[f]
+                if delta > 0.0:
+                    ceil_i = self.suboptimal_pull_ceiling(delta, rounds=t_val)
+                    pull_ceilings[f] = ceil_i
+                    pull_bound = min(t_float, ceil_i + tail)
+                    term = delta * pull_bound
+                    if not math.isfinite(term):
+                        raise _invalid("regret_upper_bound overflowed float64")
+                    bound_terms.append(term)
+            regret_ub = _canon_zero(math.fsum(bound_terms))
+            if not math.isfinite(regret_ub):
+                raise _invalid("regret_upper_bound overflowed float64")
+
+        return UCB1RegretReport(
+            rounds=t_val,
+            exploration_c=self._c,
+            optimal_mean=mu_star,
+            optimal_families=optimal_fams,
+            gaps=MappingProxyType(gaps),
+            counts=MappingProxyType(dict(self._counts)),
+            per_arm_regret=MappingProxyType(per_arm),
+            total_pseudo_regret=total_regret,
+            suboptimal_pull_ceilings=MappingProxyType(pull_ceilings),
+            regret_upper_bound=regret_ub,
+            asymptotic_bound_valid=asymptotic_valid,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        """Canonical-JSON-ready representation explicitly tagged ``origin='fitted'``.
+
+        Unpulled arm entries (``n_i == 0``, whose Python :meth:`ucb_scores` value is ``+inf``)
+        are serialized as ``None`` under ``"ucb_scores"`` (matching ``"mean_rewards"``) so
+        strict RFC-8259 JSON serialization (``allow_nan=False``) always succeeds.
+        """
+        raw_scores = self.ucb_scores()
+        json_scores: dict[str, float | None] = {
+            f: (None if not math.isfinite(raw_scores[f]) else raw_scores[f]) for f in self._families
+        }
+        return {
+            "c": self._c,
+            "counts": dict(self._counts),
+            "families": list(self._families),
+            "mean_rewards": dict(self.mean_rewards),
+            "origin": self.origin,
+            "ranked": [[f, w] for f, w in self.ranked()],
+            "rounds": self._rounds,
+            "ucb_scores": json_scores,
+            "weights": dict(self.weights),
+        }
+
+
 # --------------------------------------------------------------------------- Records & Summary
 
 
@@ -627,6 +1032,8 @@ class EpochRecord:
     dof_count: int | float
     pathway: Pathway
     notes: str = ""
+    constraint_e_value: float | None = None
+    pareto_commit_mode: ParetoCommitMode | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "epoch", _int_value(self.epoch, "epoch", min_value=0))
@@ -679,10 +1086,22 @@ class EpochRecord:
             raise _invalid(f"invalid pathway {self.pathway!r}")
         if not isinstance(self.notes, str):
             raise _invalid(f"notes must be a str, got {type(self.notes).__name__}")
+        if self.constraint_e_value is not None:
+            object.__setattr__(
+                self,
+                "constraint_e_value",
+                _nonneg_float(self.constraint_e_value, "constraint_e_value"),
+            )
+        if self.pareto_commit_mode is not None and self.pareto_commit_mode not in (
+            "primary",
+            "constraint_pareto",
+            "both",
+        ):
+            raise _invalid(f"invalid pareto_commit_mode {self.pareto_commit_mode!r}")
 
     def to_json(self) -> dict[str, Any]:
         """Canonical-JSON-ready dict (strictly coarse gate feedback; zero raw gate scores)."""
-        return {
+        out: dict[str, Any] = {
             "action": self.action,
             "branch_name": self.branch_name,
             "committed": self.committed,
@@ -698,6 +1117,11 @@ class EpochRecord:
             "pathway": self.pathway,
             "practice_metric": self.practice_metric,
         }
+        if self.constraint_e_value is not None:
+            out["constraint_e_value"] = self.constraint_e_value
+        if self.pareto_commit_mode is not None:
+            out["pareto_commit_mode"] = self.pareto_commit_mode
+        return out
 
 
 @dataclass(frozen=True)
@@ -788,7 +1212,7 @@ class AuthoringRun:
         gate_inconclusive_band: float = 0.0,
         gate_bucket_edges: Sequence[float] | None = None,
         edit_families: Sequence[str] = DEFAULT_EDIT_FAMILIES,
-        prior: EditFamilyPrior | None = None,
+        prior: EditFamilyPrior | UCB1EditPrior | None = None,
         dof_ledger: DoFLedger | None = None,
         holdout_guard: HoldoutGuard | None = None,
         store: Store | None = None,
@@ -811,9 +1235,12 @@ class AuthoringRun:
                 raise _invalid("gate_bucket_edges must be strictly increasing finite floats")
             self._gate_bucket_edges = tuple(edges)
 
+        self._prior: EditFamilyPrior | UCB1EditPrior
         if prior is not None:
-            if not isinstance(prior, EditFamilyPrior):
-                raise _invalid(f"prior must be an EditFamilyPrior, got {type(prior).__name__}")
+            if not isinstance(prior, EditFamilyPrior | UCB1EditPrior):
+                raise _invalid(
+                    f"prior must be an EditFamilyPrior or UCB1EditPrior, got {type(prior).__name__}"
+                )
             self._prior = prior
         else:
             self._prior = EditFamilyPrior(edit_families, horizon=limits.max_epochs)
@@ -861,7 +1288,7 @@ class AuthoringRun:
         return self._limits
 
     @property
-    def prior(self) -> EditFamilyPrior:
+    def prior(self) -> EditFamilyPrior | UCB1EditPrior:
         return self._prior
 
     @property
@@ -979,7 +1406,55 @@ class AuthoringRun:
         high: float,
         method: Literal["grapa", "empirical_bernstein"],
         require_beat_inference_only: bool,
-    ) -> tuple[GateFeedback, float, bool, ControlVerdict, bool]:
+        constraint_baseline_scores: Sequence[float] | None = None,
+        constraint_edit_scores: Sequence[float] | None = None,
+        primary_non_inferiority_tol: float = 0.0,
+        constraint_higher_is_better: bool = True,
+        constraint_low: float | None = None,
+        constraint_high: float | None = None,
+        constraint_non_inferiority_tol: float = 0.0,
+    ) -> tuple[
+        GateFeedback,
+        float,
+        bool,
+        ControlVerdict,
+        bool,
+        float | None,
+        ParetoCommitMode | None,
+    ]:
+        p_tol = _nonneg_float(primary_non_inferiority_tol, "primary_non_inferiority_tol")
+        c_tol = _nonneg_float(constraint_non_inferiority_tol, "constraint_non_inferiority_tol")
+        c_hib = _bool_value(constraint_higher_is_better, "constraint_higher_is_better")
+        if (constraint_baseline_scores is None) != (constraint_edit_scores is None):
+            raise _invalid(
+                "constraint_baseline_scores and constraint_edit_scores must either both be "
+                "provided or both be None",
+                code="run.gate",
+            )
+        has_constraints = (
+            constraint_baseline_scores is not None and constraint_edit_scores is not None
+        )
+        c_deltas: list[float] | None = None
+        c_lo_val = (
+            low if constraint_low is None else _finite_float(constraint_low, "constraint_low")
+        )
+        c_hi_val = (
+            high if constraint_high is None else _finite_float(constraint_high, "constraint_high")
+        )
+        if has_constraints:
+            c_base_seq = _float_sequence(constraint_baseline_scores, "constraint_baseline_scores")
+            c_edit_seq = _float_sequence(constraint_edit_scores, "constraint_edit_scores")
+            if len(c_base_seq) != len(c_edit_seq):
+                raise _invalid(
+                    f"constraint_baseline_scores length ({len(c_base_seq)}) must equal "
+                    f"constraint_edit_scores length ({len(c_edit_seq)})",
+                    code="run.gate",
+                )
+            if c_hib:
+                c_deltas = [_canon_zero(e - b) for b, e in zip(c_base_seq, c_edit_seq, strict=True)]
+            else:
+                c_deltas = [_canon_zero(b - e) for b, e in zip(c_base_seq, c_edit_seq, strict=True)]
+
         edit_seq = _float_sequence(edit_gate_scores, "edit_gate_scores")
         raw_gate_mean = _exact_mean(edit_seq)
 
@@ -1045,38 +1520,248 @@ class AuthoringRun:
         ]
         if ctrl_res.inference_only_eprocess is not None and require_beat_inference_only:
             e_candidates.append(_finite_e_cap(ctrl_res.inference_only_eprocess.max_e_value))
-        composite_e = min(e_candidates)
+        primary_e = min(e_candidates)
 
-        try:
-            online_step = self._controller.step(composite_e)
-        except EvalError as exc:
-            raise _invalid(f"online e-controller step failed: {exc}", code="run.gate") from exc
+        constraint_e_val: float | None = None
+        pareto_mode: ParetoCommitMode | None = None
+        constraint_diag: dict[str, Any] | None = None
 
-        passed = (
-            ctrl_res.verdict == "beat_controls"
-            and online_step.rejected
-            and gate_fb.decision == "pass"
-        )
+        if not has_constraints:
+            composite_e = primary_e
+            try:
+                online_step = self._controller.step(composite_e)
+            except EvalError as exc:
+                raise _invalid(f"online e-controller step failed: {exc}", code="run.gate") from exc
+            passed = (
+                ctrl_res.verdict == "beat_controls"
+                and online_step.rejected
+                and gate_fb.decision == "pass"
+            )
+        else:
+            assert c_deltas is not None
+            runner = grapa_eprocess if method == "grapa" else paired_eb_eprocess
+
+            def _run_regress_ep(
+                deltas: Sequence[float],
+                tol: float,
+                lo_b: float,
+                hi_b: float,
+            ) -> tuple[float, bool]:
+                span = hi_b - lo_b
+                if tol < -lo_b and span > 0.0 and ((tol + hi_b) / span) < 1.0:
+                    ep = runner(
+                        [_canon_zero(-d) for d in deltas],
+                        alpha=self._limits.alpha,
+                        mu0=tol,
+                        low=-hi_b,
+                        high=-lo_b,
+                    )
+                    return _finite_e_cap(ep.max_e_value), ep.rejected
+                return 1.0, False
+
+            def _run_ni_ep(
+                deltas: Sequence[float],
+                tol: float,
+                lo_b: float,
+                hi_b: float,
+            ) -> tuple[float, bool]:
+                span = hi_b - lo_b
+                if tol > -lo_b:
+                    return sys.float_info.max, True
+                if tol == -lo_b:
+                    if any(d > lo_b for d in deltas):
+                        return sys.float_info.max, True
+                    return 1.0, False
+                m0 = (-tol - lo_b) / span
+                if m0 <= 0.0 or not (m0 < 1.0):
+                    return 1.0, False
+                if method == "grapa" and not math.isfinite(0.75 / m0):
+                    return 1.0, False
+                ep = runner(
+                    deltas,
+                    alpha=self._limits.alpha,
+                    mu0=-tol,
+                    low=lo_b,
+                    high=hi_b,
+                )
+                return _finite_e_cap(ep.max_e_value), ep.rejected
+
+            ctrl_base_seq = _float_sequence(ctrl_base, "baseline_gate_scores")
+            p_deltas = [_canon_zero(e - b) for b, e in zip(ctrl_base_seq, ctrl_edit, strict=True)]
+            norm_matched = _normalize_matched_controls(ctrl_matched)
+            matched_deltas_map = {
+                name: [_canon_zero(e - c) for e, c in zip(ctrl_edit, seq, strict=True)]
+                for name, seq in norm_matched.items()
+            }
+            inf_deltas: list[float] | None = None
+            if ctrl_inf is not None:
+                ctrl_inf_seq = _float_sequence(ctrl_inf, "inference_only_scores")
+                inf_deltas = [
+                    _canon_zero(e - inf) for e, inf in zip(ctrl_edit, ctrl_inf_seq, strict=True)
+                ]
+
+            try:
+                constraint_improve_ep = runner(
+                    c_deltas,
+                    alpha=self._limits.alpha,
+                    mu0=0.0,
+                    low=c_lo_val,
+                    high=c_hi_val,
+                )
+                constraint_regress_e_val, constraint_regress_rejected = _run_regress_ep(
+                    c_deltas, c_tol, c_lo_val, c_hi_val
+                )
+                primary_regress_e_val, primary_regress_rejected = _run_regress_ep(
+                    p_deltas, p_tol, low, high
+                )
+
+                constraint_ni_e: float | None = None
+                constraint_ni_rejected: bool | None = None
+                if c_tol > 0.0:
+                    constraint_ni_e, constraint_ni_rejected = _run_ni_ep(
+                        c_deltas, c_tol, c_lo_val, c_hi_val
+                    )
+
+                primary_ni_e: float | None = None
+                primary_ni_rejected: bool | None = None
+                if p_tol > 0.0:
+                    ni_base_e, ni_base_rej = _run_ni_ep(p_deltas, p_tol, low, high)
+                    p_ni_es = [ni_base_e]
+                    p_ni_all_rej = ni_base_rej
+                    for m_deltas in matched_deltas_map.values():
+                        ni_m_e, ni_m_rej = _run_ni_ep(m_deltas, p_tol, low, high)
+                        p_ni_es.append(ni_m_e)
+                        p_ni_all_rej = p_ni_all_rej and ni_m_rej
+                    if inf_deltas is not None:
+                        ni_inf_e, ni_inf_rej = _run_ni_ep(inf_deltas, p_tol, low, high)
+                        p_ni_es.append(ni_inf_e)
+                        p_ni_all_rej = p_ni_all_rej and ni_inf_rej
+                    primary_ni_e = min(p_ni_es)
+                    primary_ni_rejected = p_ni_all_rej
+            except EvalError as exc:
+                raise _invalid(
+                    f"constraint {method} e-process evaluation failed: {exc}",
+                    code="run.gate",
+                ) from exc
+
+            mean_c_delta = _exact_mean(c_deltas)
+            constraint_e_val = _finite_e_cap(constraint_improve_ep.max_e_value)
+            c_eps = 1e-12 if c_tol > 0.0 else 1e-15 * max(1.0, abs(c_hi_val - c_lo_val))
+            p_eps = 1e-12 if p_tol > 0.0 else 1e-15 * max(1.0, abs(high - low))
+
+            constraint_not_worsened = (
+                (not constraint_regress_rejected)
+                and (mean_c_delta >= -c_tol - c_eps)
+                and (True if constraint_ni_rejected is None else constraint_ni_rejected)
+            )
+            primary_beats = ctrl_res.verdict == "beat_controls" and gate_fb.decision == "pass"
+
+            primary_threshold_ok = True
+            if self._gate_threshold is not None:
+                if self._limits.higher_is_better:
+                    primary_threshold_ok = raw_gate_mean >= (self._gate_threshold - p_tol - p_eps)
+                else:
+                    primary_threshold_ok = raw_gate_mean <= (self._gate_threshold + p_tol + p_eps)
+
+            matched_non_inferior = all(
+                g >= (-p_tol - p_eps) for g in ctrl_res.control_mean_gains.values()
+            )
+            inference_non_inferior = (
+                ctrl_res.marginal_gain_over_inference_only is None
+                or ctrl_res.marginal_gain_over_inference_only >= (-p_tol - p_eps)
+            )
+            primary_non_inferior = (
+                (not primary_regress_rejected)
+                and (ctrl_res.mean_gain_over_baseline >= (-p_tol - p_eps))
+                and matched_non_inferior
+                and inference_non_inferior
+                and primary_threshold_ok
+                and (True if primary_ni_rejected is None else primary_ni_rejected)
+            )
+
+            route_a = primary_beats and constraint_not_worsened
+            route_b = primary_non_inferior and constraint_improve_ep.rejected
+
+            # Exact convex-mixture e-value 0.5 * e_route_a + 0.5 * e_route_b under arbitrary
+            # primary/constraint dependence. When c_tol > 0 and p_tol > 0, min(primary_e,
+            # constraint_ni_e) and min(constraint_e, primary_ni_e) certify E[composite_e] <= 1
+            # across the ENTIRE Pareto null region (both intersection and tradeoff nulls).
+            raw_e_route_a = (
+                primary_e if constraint_ni_e is None else min(primary_e, constraint_ni_e)
+            )
+            raw_e_route_b = (
+                constraint_e_val if primary_ni_e is None else min(constraint_e_val, primary_ni_e)
+            )
+            e_route_a = raw_e_route_a if route_a else 0.0
+            e_route_b = raw_e_route_b if route_b else 0.0
+            composite_e = _finite_e_cap(0.5 * e_route_a + 0.5 * e_route_b)
+
+            try:
+                online_step = self._controller.step(composite_e)
+            except EvalError as exc:
+                raise _invalid(f"online e-controller step failed: {exc}", code="run.gate") from exc
+
+            passed = (route_a or route_b) and online_step.rejected
+            if passed:
+                if route_a and route_b:
+                    pareto_mode = "both"
+                elif route_a:
+                    pareto_mode = "primary"
+                else:
+                    pareto_mode = "constraint_pareto"
+
+            pareto_ni_certified = c_tol > 0.0 and p_tol > 0.0
+            constraint_diag = {
+                "constraint_improve_e_value": constraint_e_val,
+                "constraint_improve_rejected": constraint_improve_ep.rejected,
+                "constraint_ni_e_value": constraint_ni_e,
+                "constraint_ni_rejected": constraint_ni_rejected,
+                "constraint_non_inferiority_tol": c_tol,
+                "constraint_not_worsened": constraint_not_worsened,
+                "constraint_regress_e_value": constraint_regress_e_val,
+                "constraint_regress_rejected": constraint_regress_rejected,
+                "mean_constraint_delta": mean_c_delta,
+                "method": method,
+                "pareto_commit_mode": pareto_mode,
+                "pareto_ni_certified": pareto_ni_certified,
+                "primary_ni_e_value": primary_ni_e,
+                "primary_ni_rejected": primary_ni_rejected,
+                "primary_non_inferior": primary_non_inferior,
+                "primary_non_inferiority_tol": p_tol,
+                "primary_regress_e_value": primary_regress_e_val,
+                "primary_regress_rejected": primary_regress_rejected,
+            }
 
         # Seal raw gate diagnostics until close_search()
-        self._sealed_gate_diagnostics.append(
-            {
-                "composite_e_value": composite_e,
-                "control_comparison": ctrl_res.to_json(),
-                "epoch": epoch_index,
-                "gate_decision": _gate_feedback_to_json(gate_fb),
-                "online_step": online_step.to_json(),
-                "passed": passed,
-                "raw_gate_mean": raw_gate_mean,
-            }
-        )
+        sealed_entry: dict[str, Any] = {
+            "composite_e_value": composite_e,
+            "control_comparison": ctrl_res.to_json(),
+            "epoch": epoch_index,
+            "gate_decision": _gate_feedback_to_json(gate_fb),
+            "online_step": online_step.to_json(),
+            "passed": passed,
+            "raw_gate_mean": raw_gate_mean,
+        }
+        if constraint_diag is not None:
+            sealed_entry["constraint_gate"] = constraint_diag
+        self._sealed_gate_diagnostics.append(sealed_entry)
 
-        if ctrl_res.verdict == "inconclusive" or gate_fb.decision == "inconclusive":
+        if not passed and (
+            ctrl_res.verdict == "inconclusive" or gate_fb.decision == "inconclusive"
+        ):
             self._consecutive_inconclusive += 1
         else:
             self._consecutive_inconclusive = 0
 
-        return gate_fb, composite_e, online_step.rejected, ctrl_res.verdict, passed
+        return (
+            gate_fb,
+            composite_e,
+            online_step.rejected,
+            ctrl_res.verdict,
+            passed,
+            constraint_e_val,
+            pareto_mode,
+        )
 
     def _existing_dof_names(self) -> set[str]:
         doc = self._dof_ledger.to_json()
@@ -1170,9 +1855,35 @@ class AuthoringRun:
         high: float = 1.0,
         method: Literal["grapa", "empirical_bernstein"] = "grapa",
         require_beat_inference_only: bool = True,
+        constraint_baseline_scores: Sequence[float] | None = None,
+        constraint_edit_scores: Sequence[float] | None = None,
+        primary_non_inferiority_tol: float = 0.0,
+        constraint_higher_is_better: bool = True,
+        constraint_low: float | None = None,
+        constraint_high: float | None = None,
+        constraint_non_inferiority_tol: float = 0.0,
         notes: str = "",
     ) -> EpochRecord:
-        """Evaluate and record one single-edit epoch through matched controls and online e-GAI."""
+        """Evaluate and record one single-edit epoch through matched controls and online e-GAI.
+
+        When optional ``constraint_baseline_scores`` and ``constraint_edit_scores`` are supplied,
+        enforces Pareto-dominating multi-objective gating using the selected ``method``
+        (``grapa`` or ``empirical_bernstein``): an edit commits iff it either
+        (a) strictly improves the primary metric (beating baseline and matched controls) without
+        worsening constraints beyond ``constraint_non_inferiority_tol``, or
+        (b) maintains primary non-inferiority within ``primary_non_inferiority_tol`` against
+        baseline, matched controls, and inference-only controls (when provided) while
+        significantly improving constraints.
+
+        Statistical scope: when both ``constraint_non_inferiority_tol > 0`` and
+        ``primary_non_inferiority_tol > 0``, formal non-inferiority e-processes certify exact
+        anytime Type-I / online e-FDR control across the entire Pareto null region (both
+        intersection and tradeoff nulls) under arbitrary dependence (``pareto_ni_certified=True``
+        in sealed diagnostics). When either tolerance is ``0.0``, finite-sample point-null
+        non-inferiority (``mu >= 0``) cannot be certified without requiring strict superiority,
+        so that route relies on mean non-negativity and regression-test guards
+        (``pareto_ni_certified=False``).
+        """
         self._require_open()
         if self._active_branch is not None:
             raise _invalid(
@@ -1199,7 +1910,15 @@ class AuthoringRun:
                 code="run.dof",
             )
 
-        gate_fb, composite_e, online_rej, ctrl_verdict, committed = self._evaluate_gate(
+        (
+            gate_fb,
+            composite_e,
+            online_rej,
+            ctrl_verdict,
+            committed,
+            constraint_e,
+            pareto_mode,
+        ) = self._evaluate_gate(
             epoch_index=epoch_idx,
             baseline_gate_scores=baseline_gate_scores,
             edit_gate_scores=edit_gate_scores,
@@ -1211,6 +1930,13 @@ class AuthoringRun:
             high=high,
             method=method,
             require_beat_inference_only=require_beat_inference_only,
+            constraint_baseline_scores=constraint_baseline_scores,
+            constraint_edit_scores=constraint_edit_scores,
+            primary_non_inferiority_tol=primary_non_inferiority_tol,
+            constraint_higher_is_better=constraint_higher_is_better,
+            constraint_low=constraint_low,
+            constraint_high=constraint_high,
+            constraint_non_inferiority_tol=constraint_non_inferiority_tol,
         )
 
         self._total_forward_passes += fp
@@ -1252,6 +1978,8 @@ class AuthoringRun:
             dof_count=self._dof_ledger.dof,
             pathway=self._limits.pathway,
             notes=notes,
+            constraint_e_value=constraint_e,
+            pareto_commit_mode=pareto_mode,
         )
         self._epochs.append(rec)
         return rec
@@ -1409,10 +2137,22 @@ class AuthoringRun:
         high: float = 1.0,
         method: Literal["grapa", "empirical_bernstein"] = "grapa",
         require_beat_inference_only: bool = True,
+        constraint_baseline_scores: Sequence[float] | None = None,
+        constraint_edit_scores: Sequence[float] | None = None,
+        primary_non_inferiority_tol: float = 0.0,
+        constraint_higher_is_better: bool = True,
+        constraint_low: float | None = None,
+        constraint_high: float | None = None,
+        constraint_non_inferiority_tol: float = 0.0,
         notes: str = "",
     ) -> EpochRecord:
         """Apply the full matched-control + online e-GAI promotion gate to the joint exploratory
-        branch transaction."""
+        branch transaction.
+
+        Supports the same multi-objective Pareto gating and statistical certification scope as
+        :meth:`record_epoch` when ``constraint_baseline_scores`` and ``constraint_edit_scores``
+        are provided.
+        """
         self._require_open()
         branch = self._active_branch
         if branch is None:
@@ -1444,7 +2184,15 @@ class AuthoringRun:
                 seen_staged.add(entry_name)
 
         epoch_idx = len(self._epochs)
-        gate_fb, composite_e, online_rej, ctrl_verdict, promoted = self._evaluate_gate(
+        (
+            gate_fb,
+            composite_e,
+            online_rej,
+            ctrl_verdict,
+            promoted,
+            constraint_e,
+            pareto_mode,
+        ) = self._evaluate_gate(
             epoch_index=epoch_idx,
             baseline_gate_scores=baseline_gate_scores,
             edit_gate_scores=edit_gate_scores,
@@ -1456,6 +2204,13 @@ class AuthoringRun:
             high=high,
             method=method,
             require_beat_inference_only=require_beat_inference_only,
+            constraint_baseline_scores=constraint_baseline_scores,
+            constraint_edit_scores=constraint_edit_scores,
+            primary_non_inferiority_tol=primary_non_inferiority_tol,
+            constraint_higher_is_better=constraint_higher_is_better,
+            constraint_low=constraint_low,
+            constraint_high=constraint_high,
+            constraint_non_inferiority_tol=constraint_non_inferiority_tol,
         )
 
         self._total_forward_passes += fp
@@ -1530,6 +2285,8 @@ class AuthoringRun:
             dof_count=self._dof_ledger.dof,
             pathway=self._limits.pathway,
             notes=notes,
+            constraint_e_value=constraint_e,
+            pareto_commit_mode=pareto_mode,
         )
         self._epochs.append(rec)
         return rec
