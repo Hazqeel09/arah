@@ -33,6 +33,8 @@ __all__ = [
 BriefAction = Literal["edit", "explore_branch", "acquire", "stop"]
 
 _TRUNCATED_SUFFIX = "\n...(truncated)"
+_MAX_DIAGNOSTIC_SUMMARY_CHARS = 1000
+_DIAG_TRUNCATED_SUFFIX = "...(truncated)"
 _FORBIDDEN_RAW_GATE_KEYS = frozenset(
     {
         "baseline_gate_scores",
@@ -131,19 +133,47 @@ def _freeze_record_mapping(raw: object, name: str) -> Mapping[str, Any]:
     return MappingProxyType(cleaned)
 
 
+def _strip_unsafe_unicode(text: str) -> str:
+    """Strip Unicode bidi/formatting (``Cf``), control (``Cc``), surrogate/private-use, and
+    collapse line/paragraph separators into spaces."""
+    chars: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            # Drop bidi overrides/isolates/zero-width formatting completely
+            continue
+        if cat in ("Cc", "Zl", "Zp"):
+            if ch in ("\r", "\n", "\t", "\v", "\f", "\x85", "\u2028", "\u2029"):
+                chars.append(" ")
+            # Drop NUL, ESC, BEL, and other non-whitespace control characters
+            continue
+        if cat in ("Cs", "Co"):
+            continue
+        chars.append(ch)
+    return " ".join("".join(chars).split())
+
+
 def _reject_raw_gate_keys(value: Any, path: str) -> None:
     if isinstance(value, Mapping):
         for key, sub in value.items():
-            if isinstance(key, str) and key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
-                raise RunnerError(
-                    f"raw gate key {key!r} at {path} is forbidden in EpochBrief while "
-                    "search is open",
-                    code="run.leak",
-                    hint=(
-                        "expose only coarse gate decision, bucket, and threshold "
-                        "until close_search()"
-                    ),
-                )
+            if isinstance(key, str):
+                raw_k = key.strip().lower()
+                clean_k = _strip_unsafe_unicode(unicodedata.normalize("NFKC", key)).strip().lower()
+                norm_k = re.sub(r"[\s\-./_]+", "_", clean_k)
+                if (
+                    raw_k in _FORBIDDEN_RAW_GATE_KEYS
+                    or clean_k in _FORBIDDEN_RAW_GATE_KEYS
+                    or norm_k in _FORBIDDEN_RAW_GATE_KEYS
+                ):
+                    raise RunnerError(
+                        f"raw gate key {key!r} at {path} is forbidden in EpochBrief while "
+                        "search is open",
+                        code="run.leak",
+                        hint=(
+                            "expose only coarse gate decision, bucket, and threshold "
+                            "until close_search()"
+                        ),
+                    )
             _reject_raw_gate_keys(sub, f"{path}[{key!r}]")
     elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
         for i, item in enumerate(value):
@@ -151,10 +181,12 @@ def _reject_raw_gate_keys(value: Any, path: str) -> None:
 
 
 def _reject_raw_gate_tokens_in_text(text: str, name: str) -> None:
-    lowered = text.lower()
-    normalized = re.sub(r"[\s\-]+", "_", lowered)
+    raw_lower = text.lower()
+    raw_norm = re.sub(r"[\s\-./_]+", "_", raw_lower)
+    clean_lower = _strip_unsafe_unicode(unicodedata.normalize("NFKC", text)).lower()
+    clean_norm = re.sub(r"[\s\-./_]+", "_", clean_lower)
     for key in _FORBIDDEN_RAW_GATE_KEYS:
-        if key in lowered or key in normalized:
+        if key in raw_lower or key in raw_norm or key in clean_lower or key in clean_norm:
             raise RunnerError(
                 f"raw gate token {key!r} in {name} is forbidden in EpochBrief while search is open",
                 code="run.leak",
@@ -255,7 +287,7 @@ def _coerce_diagnostic_verdict(
         if isinstance(value, Mapping):
             raw_mode = value.get("primary_mode", "unknown")
             err = value.get("overall_error_rate")
-            levers = value.get("prescribed_levers", ())
+            levers = value.get("prescribed_levers")
         else:
             val_any = value
             raw_mode = val_any.primary_mode
@@ -265,22 +297,44 @@ def _coerce_diagnostic_verdict(
         if not isinstance(mode_val, str) or not mode_val.strip():
             raise _invalid(f"{name} must provide a non-empty str primary_mode")
         parts = [f"primary_mode={mode_val.strip()}"]
-        if isinstance(err, int | float) and not isinstance(err, bool):
+        if err is not None:
             err_f = _finite_float(err, f"{name}.overall_error_rate")
             parts.append(f"error_rate={err_f:.4g}")
-        if isinstance(levers, Sequence) and not isinstance(levers, str | bytes) and levers:
-            lev_strs: list[str] = []
-            for idx, item in enumerate(levers[:4]):
-                if not isinstance(item, str) or not item.strip():
-                    raise _invalid(f"{name}.prescribed_levers[{idx}] must be a non-empty str")
-                lev_strs.append(item.strip())
-            parts.append("levers=" + ",".join(lev_strs))
+        if levers is not None:
+            if isinstance(levers, str | bytes | bytearray) or not isinstance(levers, Sequence):
+                raise _invalid(
+                    f"{name}.prescribed_levers must be a sequence of non-empty str, "
+                    f"got {type(levers).__name__}"
+                )
+            if levers:
+                lev_strs: list[str] = []
+                for idx, item in enumerate(levers):
+                    if not isinstance(item, str) or not item.strip():
+                        raise _invalid(f"{name}.prescribed_levers[{idx}] must be a non-empty str")
+                    if idx < 4:
+                        lev_strs.append(item.strip())
+                parts.append("levers=" + ",".join(lev_strs))
         text = ", ".join(parts)
     elif kind == "arch_bottleneck" and (
         isinstance(value, Mapping)
         or (hasattr(value, "brief_summary") and hasattr(value, "primary_bottleneck"))
     ):
         if isinstance(value, Mapping):
+            muts = value.get("prescribed_mutations")
+            mut_strs: list[str] = []
+            if muts is not None:
+                if isinstance(muts, str | bytes | bytearray) or not isinstance(muts, Sequence):
+                    raise _invalid(
+                        f"{name}.prescribed_mutations must be a sequence of non-empty str, "
+                        f"got {type(muts).__name__}"
+                    )
+                for idx, item in enumerate(muts):
+                    if not isinstance(item, str) or not item.strip():
+                        raise _invalid(
+                            f"{name}.prescribed_mutations[{idx}] must be a non-empty str"
+                        )
+                    if idx < 4:
+                        mut_strs.append(item.strip())
             raw_sum = value.get("brief_summary")
             if isinstance(raw_sum, str) and raw_sum.strip():
                 text = raw_sum.strip()
@@ -291,20 +345,26 @@ def _coerce_diagnostic_verdict(
                         f"{name} mapping must provide non-empty str 'brief_summary' or "
                         "'primary_bottleneck'"
                     )
-                muts = value.get("prescribed_mutations", ())
                 parts = [f"primary={primary.strip()}"]
-                if isinstance(muts, Sequence) and not isinstance(muts, str | bytes) and muts:
-                    mut_strs: list[str] = []
-                    for idx, item in enumerate(muts[:4]):
-                        if not isinstance(item, str) or not item.strip():
-                            raise _invalid(
-                                f"{name}.prescribed_mutations[{idx}] must be a non-empty str"
-                            )
-                        mut_strs.append(item.strip())
+                if mut_strs:
                     parts.append("prescribed=" + ",".join(mut_strs))
                 text = "; ".join(parts)
         else:
             val_any = value
+            muts_attr = getattr(val_any, "prescribed_mutations", None)
+            if muts_attr is not None:
+                if isinstance(muts_attr, str | bytes | bytearray) or not isinstance(
+                    muts_attr, Sequence
+                ):
+                    raise _invalid(
+                        f"{name}.prescribed_mutations must be a sequence of non-empty str, "
+                        f"got {type(muts_attr).__name__}"
+                    )
+                for idx, item in enumerate(muts_attr):
+                    if not isinstance(item, str) or not item.strip():
+                        raise _invalid(
+                            f"{name}.prescribed_mutations[{idx}] must be a non-empty str"
+                        )
             raw_sum = val_any.brief_summary
             if not isinstance(raw_sum, str) or not raw_sum.strip():
                 raise _invalid(f"{name} must provide a non-empty str brief_summary")
@@ -320,6 +380,9 @@ def _coerce_diagnostic_verdict(
         raise _invalid(f"{name} must be a non-empty str or None")
     if not search_closed:
         _reject_raw_gate_tokens_in_text(text, name)
+    if len(text) > _MAX_DIAGNOSTIC_SUMMARY_CHARS:
+        cutoff = _MAX_DIAGNOSTIC_SUMMARY_CHARS - len(_DIAG_TRUNCATED_SUFFIX)
+        text = text[:cutoff].rstrip() + _DIAG_TRUNCATED_SUFFIX
     return text
 
 
@@ -329,26 +392,6 @@ def _thaw_value(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_thaw_value(v) for v in value]
     return value
-
-
-def _strip_unsafe_unicode(text: str) -> str:
-    """Strip Unicode bidi/formatting (``Cf``), control (``Cc``), surrogate/private-use, and
-    collapse line/paragraph separators into spaces."""
-    chars: list[str] = []
-    for ch in text:
-        cat = unicodedata.category(ch)
-        if cat == "Cf":
-            # Drop bidi overrides/isolates/zero-width formatting completely
-            continue
-        if cat in ("Cc", "Zl", "Zp"):
-            if ch in ("\r", "\n", "\t", "\v", "\f", "\x85", "\u2028", "\u2029"):
-                chars.append(" ")
-            # Drop NUL, ESC, BEL, and other non-whitespace control characters
-            continue
-        if cat in ("Cs", "Co"):
-            continue
-        chars.append(ch)
-    return " ".join("".join(chars).split())
 
 
 def _sanitize_md_inline(text: object) -> str:

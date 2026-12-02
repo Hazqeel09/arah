@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -86,6 +85,21 @@ _MCP_MAX_ARCH_PROPOSALS = 10
 _MCP_MAX_ARCH_BYTES_PER_PARAM = 16
 _MCP_MAX_ARCH_FINDINGS = 32
 _MCP_MAX_ARCH_IMPORTANCES = 128
+_MCP_MAX_ARCH_SPEC_DIM = 16384
+_MCP_MAX_ARCH_MAX_STEPS = 64
+_MCP_MAX_ARCH_REPORT_COLLECTION = 128
+_MCP_ARCH_CONFIG_INT_CAPS: dict[str, int] = {
+    "hidden_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "d_ff": _MCP_MAX_ARCH_SPEC_DIM,
+    "n_heads": _MCP_MAX_ARCH_SPEC_DIM,
+    "latent_dim_dc": _MCP_MAX_ARCH_SPEC_DIM,
+    "kv_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "state_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "memory_slots": _MCP_MAX_ARCH_SPEC_DIM,
+    "memory_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "max_steps": _MCP_MAX_ARCH_MAX_STEPS,
+    "n_iters": _MCP_MAX_ARCH_MAX_STEPS,
+}
 
 _MCP_PARAM_ERROR_CODES = frozenset(
     {
@@ -232,6 +246,27 @@ def _check_mcp_int_bound(
     return value
 
 
+def _to_finite_mcp_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise SourceError(
+            f"{name} must be a finite real number (not bool), got {type(value).__name__}",
+            code="src.mcp_invalid_params",
+        )
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SourceError(
+            f"{name} cannot be converted to finite float64: {exc}",
+            code="src.mcp_invalid_params",
+        ) from exc
+    if not math.isfinite(out):
+        raise SourceError(
+            f"{name} must be finite (no NaN/Inf), got {value!r}",
+            code="src.mcp_invalid_params",
+        )
+    return 0.0 if out == 0.0 else out
+
+
 def _check_mcp_2d_dims(
     raw: Any,
     name: str,
@@ -257,19 +292,9 @@ def _check_mcp_2d_dims(
 
 def _screen_text_for_raw_gate_leaks(text: str, name: str) -> None:
     """Screen text for forbidden raw gate / holdout tokens while search is open."""
-    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+    from arah.run.brief import _reject_raw_gate_tokens_in_text
 
-    lowered = text.lower()
-    normalized = re.sub(r"[\s\-]+", "_", lowered)
-    for token in _FORBIDDEN_RAW_GATE_KEYS:
-        if token in lowered or token in normalized:
-            raise RunnerError(
-                f"raw gate token {token!r} in {name} is forbidden while search is open",
-                code="run.leak",
-                hint=(
-                    "expose only coarse gate decision, bucket, and threshold until close_search()"
-                ),
-            )
+    _reject_raw_gate_tokens_in_text(text, name)
 
 
 def _screen_for_raw_gate_leaks(
@@ -279,42 +304,9 @@ def _screen_for_raw_gate_leaks(
     seen: frozenset[int] = frozenset(),
 ) -> None:
     """Recursively screen mappings, sequences, strings, and report objects for raw gate leaks."""
-    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+    from arah.run.brief import _reject_raw_gate_payload
 
-    if obj is None:
-        return
-    if isinstance(obj, str):
-        _screen_text_for_raw_gate_leaks(obj, path)
-        return
-    if isinstance(obj, Mapping):
-        if id(obj) in seen:
-            return
-        inner = seen | {id(obj)}
-        for key, val in obj.items():
-            if isinstance(key, str):
-                if key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
-                    raise RunnerError(
-                        f"raw gate key {key!r} at {path} is forbidden while search is open",
-                        code="run.leak",
-                        hint=(
-                            "expose only coarse gate decision, bucket, and threshold "
-                            "until close_search()"
-                        ),
-                    )
-                _screen_text_for_raw_gate_leaks(key, f"{path} key")
-            _screen_for_raw_gate_leaks(val, f"{path}[{key!r}]", seen=inner)
-        return
-    if isinstance(obj, Sequence) and not isinstance(obj, bytes | bytearray):
-        if id(obj) in seen:
-            return
-        inner = seen | {id(obj)}
-        for idx, item in enumerate(obj):
-            _screen_for_raw_gate_leaks(item, f"{path}[{idx}]", seen=inner)
-        return
-    if hasattr(obj, "to_json") and callable(obj.to_json):
-        if id(obj) in seen:
-            return
-        _screen_for_raw_gate_leaks(obj.to_json(), path, seen=seen | {id(obj)})
+    _reject_raw_gate_payload(obj, path, seen=seen)
 
 
 def _strict_json_dumps(obj: Any) -> str:
@@ -2663,20 +2655,63 @@ class ArahMCPServer:
                     "spec must be a JSON object representing an ArchSpec",
                     code="src.mcp_invalid_params",
                 )
-            raw_nodes = raw_spec.get("nodes")
-            if isinstance(raw_nodes, list) and len(raw_nodes) > _MCP_MAX_ARCH_NODES:
-                raise SourceError(
-                    f"spec.nodes length ({len(raw_nodes)}) exceeds server cap of "
-                    f"{_MCP_MAX_ARCH_NODES}",
-                    code="src.mcp_invalid_params",
-                )
             raw_mods = raw_spec.get("modalities")
-            if isinstance(raw_mods, list) and len(raw_mods) > _MCP_MAX_ARCH_MODALITIES:
-                raise SourceError(
-                    f"spec.modalities length ({len(raw_mods)}) exceeds server cap of "
-                    f"{_MCP_MAX_ARCH_MODALITIES}",
-                    code="src.mcp_invalid_params",
-                )
+            if isinstance(raw_mods, list):
+                if len(raw_mods) > _MCP_MAX_ARCH_MODALITIES:
+                    raise SourceError(
+                        f"spec.modalities length ({len(raw_mods)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARCH_MODALITIES}",
+                        code="src.mcp_invalid_params",
+                    )
+                for idx, mod in enumerate(raw_mods):
+                    if isinstance(mod, Mapping) and "input_dim" in mod:
+                        _check_mcp_int_bound(
+                            mod["input_dim"],
+                            f"spec.modalities[{idx}].input_dim",
+                            min_value=1,
+                            max_value=_MCP_MAX_ARCH_SPEC_DIM,
+                        )
+            raw_nodes = raw_spec.get("nodes")
+            if isinstance(raw_nodes, list):
+                if len(raw_nodes) > _MCP_MAX_ARCH_NODES:
+                    raise SourceError(
+                        f"spec.nodes length ({len(raw_nodes)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARCH_NODES}",
+                        code="src.mcp_invalid_params",
+                    )
+                for idx, node in enumerate(raw_nodes):
+                    if not isinstance(node, Mapping):
+                        continue
+                    if "in_dim" in node:
+                        _check_mcp_int_bound(
+                            node["in_dim"],
+                            f"spec.nodes[{idx}].in_dim",
+                            min_value=1,
+                            max_value=_MCP_MAX_ARCH_SPEC_DIM,
+                        )
+                    if "out_dim" in node:
+                        _check_mcp_int_bound(
+                            node["out_dim"],
+                            f"spec.nodes[{idx}].out_dim",
+                            min_value=1,
+                            max_value=_MCP_MAX_ARCH_SPEC_DIM,
+                        )
+                    cfg = node.get("config")
+                    if isinstance(cfg, Mapping):
+                        if len(cfg) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                            raise SourceError(
+                                f"spec.nodes[{idx}].config key count ({len(cfg)}) exceeds server "
+                                f"cap of {_MCP_MAX_ARCH_REPORT_COLLECTION}",
+                                code="src.mcp_invalid_params",
+                            )
+                        for field_name, max_cap in _MCP_ARCH_CONFIG_INT_CAPS.items():
+                            if field_name in cfg:
+                                _check_mcp_int_bound(
+                                    cfg[field_name],
+                                    f"spec.nodes[{idx}].config.{field_name}",
+                                    min_value=1,
+                                    max_value=max_cap,
+                                )
             from arah.arch.spec import ArchSpec
 
             return ArchSpec.from_json(raw_spec)
@@ -2703,36 +2738,11 @@ class ArahMCPServer:
                             f"ssm_eigenvalues[{idx}] pair must have length 2 ([re, im])",
                             code="src.mcp_invalid_params",
                         )
-                    re_v, im_v = item
-                    if (
-                        isinstance(re_v, bool)
-                        or isinstance(im_v, bool)
-                        or not isinstance(re_v, int | float)
-                        or not isinstance(im_v, int | float)
-                    ):
-                        raise SourceError(
-                            f"ssm_eigenvalues[{idx}] entries must be finite numbers",
-                            code="src.mcp_invalid_params",
-                        )
-                    re_f, im_f = float(re_v), float(im_v)
-                    if not (math.isfinite(re_f) and math.isfinite(im_f)):
-                        raise SourceError(
-                            f"ssm_eigenvalues[{idx}] must be finite",
-                            code="src.mcp_invalid_params",
-                        )
+                    re_f = _to_finite_mcp_float(item[0], f"ssm_eigenvalues[{idx}][0]")
+                    im_f = _to_finite_mcp_float(item[1], f"ssm_eigenvalues[{idx}][1]")
                     parsed.append(complex(re_f, im_f))
-                elif isinstance(item, bool) or not isinstance(item, int | float):
-                    raise SourceError(
-                        f"ssm_eigenvalues[{idx}] must be a finite number or [re, im] pair",
-                        code="src.mcp_invalid_params",
-                    )
                 else:
-                    val_f = float(item)
-                    if not math.isfinite(val_f):
-                        raise SourceError(
-                            f"ssm_eigenvalues[{idx}] must be finite",
-                            code="src.mcp_invalid_params",
-                        )
+                    val_f = _to_finite_mcp_float(item, f"ssm_eigenvalues[{idx}]")
                     parsed.append(complex(val_f, 0.0))
             return parsed
 
@@ -2881,21 +2891,16 @@ class ArahMCPServer:
             def _parse_metric_map(raw_m: Any, path: str) -> Mapping[str, float]:
                 if not isinstance(raw_m, Mapping):
                     raise SourceError(f"{path} must be a mapping", code="src.mcp_invalid_params")
+                if len(raw_m) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                    raise SourceError(
+                        f"{path} length ({len(raw_m)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARCH_REPORT_COLLECTION}",
+                        code="src.mcp_invalid_params",
+                    )
                 out_m: dict[str, float] = {}
                 for mk, mv in raw_m.items():
                     mk_s = _check_utf8_str(mk, f"{path} key")
-                    if isinstance(mv, bool) or not isinstance(mv, int | float):
-                        raise SourceError(
-                            f"{path}[{mk_s!r}] must be a finite number",
-                            code="src.mcp_invalid_params",
-                        )
-                    mv_f = float(mv)
-                    if not math.isfinite(mv_f):
-                        raise SourceError(
-                            f"{path}[{mk_s!r}] must be finite",
-                            code="src.mcp_invalid_params",
-                        )
-                    out_m[mk_s] = 0.0 if mv_f == 0.0 else mv_f
+                    out_m[mk_s] = _to_finite_mcp_float(mv, f"{path}[{mk_s!r}]")
                 return MappingProxyType(out_m)
 
             finding_req = {
@@ -2920,14 +2925,10 @@ class ArahMCPServer:
                         f"bottleneck_report.bottlenecks[{idx}].kind invalid: {kind!r}",
                         code="src.mcp_invalid_params",
                     )
-                sev = item["severity"]
-                if isinstance(sev, bool) or not isinstance(sev, int | float):
-                    raise SourceError(
-                        f"bottleneck_report.bottlenecks[{idx}].severity must be a finite number",
-                        code="src.mcp_invalid_params",
-                    )
-                sev_f = float(sev)
-                if not (math.isfinite(sev_f) and 0.0 <= sev_f <= 1.0):
+                sev_f = _to_finite_mcp_float(
+                    item["severity"], f"bottleneck_report.bottlenecks[{idx}].severity"
+                )
+                if not (0.0 <= sev_f <= 1.0):
                     raise SourceError(
                         f"bottleneck_report.bottlenecks[{idx}].severity must be in [0, 1]",
                         code="src.mcp_invalid_params",
@@ -2939,6 +2940,12 @@ class ArahMCPServer:
                 if not isinstance(aff, list):
                     raise SourceError(
                         f"bottleneck_report.bottlenecks[{idx}].affected_nodes must be a list",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(aff) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                    raise SourceError(
+                        f"bottleneck_report.bottlenecks[{idx}].affected_nodes length ({len(aff)}) "
+                        f"exceeds server cap of {_MCP_MAX_ARCH_REPORT_COLLECTION}",
                         code="src.mcp_invalid_params",
                     )
                 aff_t = tuple(
@@ -2955,7 +2962,7 @@ class ArahMCPServer:
                 findings.append(
                     BottleneckFinding(
                         kind=kind,  # type: ignore[arg-type]
-                        severity=0.0 if sev_f == 0.0 else sev_f,
+                        severity=sev_f,
                         evidence=ev,
                         affected_nodes=aff_t,
                         prescribed_action=act,
@@ -2965,13 +2972,24 @@ class ArahMCPServer:
 
             spec_name = _check_utf8_str(raw_rep["spec_name"], "bottleneck_report.spec_name")
             spec_digest = _check_utf8_str(raw_rep["spec_digest"], "bottleneck_report.spec_digest")
-            primary_bn = _check_utf8_str(
-                raw_rep["primary_bottleneck"], "bottleneck_report.primary_bottleneck"
-            )
+            valid_primary = valid_kinds | {"none"}
+            primary_bn = raw_rep["primary_bottleneck"]
+            if type(primary_bn) is not str or primary_bn not in valid_primary:
+                raise SourceError(
+                    f"bottleneck_report.primary_bottleneck invalid: {primary_bn!r}; "
+                    f"expected one of {sorted(valid_primary)}",
+                    code="src.mcp_invalid_params",
+                )
             raw_muts = raw_rep["prescribed_mutations"]
             if not isinstance(raw_muts, list):
                 raise SourceError(
                     "bottleneck_report.prescribed_mutations must be a list",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_muts) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                raise SourceError(
+                    f"bottleneck_report.prescribed_mutations length ({len(raw_muts)}) exceeds "
+                    f"server cap of {_MCP_MAX_ARCH_REPORT_COLLECTION}",
                     code="src.mcp_invalid_params",
                 )
             muts_t = tuple(
@@ -2981,14 +2999,11 @@ class ArahMCPServer:
             raw_wm = raw_rep["recommended_width_multiplier"]
             if raw_wm is None:
                 wm_val: float | None = None
-            elif isinstance(raw_wm, bool) or not isinstance(raw_wm, int | float):
-                raise SourceError(
-                    "bottleneck_report.recommended_width_multiplier must be a number or null",
-                    code="src.mcp_invalid_params",
-                )
             else:
-                wm_f = float(raw_wm)
-                if not (math.isfinite(wm_f) and wm_f > 0.0):
+                wm_f = _to_finite_mcp_float(
+                    raw_wm, "bottleneck_report.recommended_width_multiplier"
+                )
+                if wm_f <= 0.0:
                     raise SourceError(
                         "bottleneck_report.recommended_width_multiplier must be finite > 0",
                         code="src.mcp_invalid_params",
@@ -3049,8 +3064,34 @@ class ArahMCPServer:
                 min_value=1,
                 max_value=_MCP_MAX_ARCH_PROPOSALS,
             )
+            _check_mcp_int_bound(
+                args.get("seed", 0),
+                "seed",
+                min_value=0,
+                max_value=(1 << 31) - 1,
+            )
             raw_rep = args.get("bottleneck_report")
             if raw_rep is not None:
+                conflicting = [
+                    k
+                    for k in (
+                        "activations",
+                        "features",
+                        "residuals",
+                        "layer_importances",
+                        "ssm_eigenvalues",
+                    )
+                    if args.get(k) is not None
+                ]
+                for k in ("ssm_dt", "ssm_discretization"):
+                    if k in args:
+                        conflicting.append(k)
+                if conflicting:
+                    raise SourceError(
+                        "arah_propose_architecture_mutations cannot combine 'bottleneck_report' "
+                        f"with raw diagnostic parameter(s): {conflicting}",
+                        code="src.mcp_invalid_params",
+                    )
                 spec_obj = _parse_arch_spec_mcp(args["spec"])
                 bpp = _check_mcp_int_bound(
                     args.get("bytes_per_param", 4),

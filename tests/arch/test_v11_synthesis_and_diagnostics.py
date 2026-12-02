@@ -1565,6 +1565,28 @@ class TestActiveBottleneckDiagnosisAndSynthesis:
             propose_architecture_mutations(single_lin, rep_modern)
         assert exc_mm.value.code == "arch.spec_mismatch"
 
+        # H3: Huge ArchSpec param count or byte footprint raises arch.overflow (not OverflowError)
+        huge_params_spec = ArchSpec(
+            name="huge_params",
+            modalities=(ModalitySpec("x", 10**200),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 10**200, 10**200),),
+            output_node="lin",
+        )
+        with pytest.raises(ArchError) as exc_ov_p:
+            diagnose_architecture_bottlenecks(huge_params_spec)
+        assert exc_ov_p.value.code == "arch.overflow"
+
+        # total_params() fits in float64 (1e308), but total_params() * bytes_per_param overflows
+        huge_bytes_spec = ArchSpec(
+            name="huge_bytes",
+            modalities=(ModalitySpec("x", 10**154),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 10**154, 10**154, config={"bias": False}),),
+            output_node="lin",
+        )
+        with pytest.raises(ArchError) as exc_ov_b:
+            diagnose_architecture_bottlenecks(huge_bytes_spec, bytes_per_param=4)
+        assert exc_ov_b.value.code == "arch.overflow"
+
 
 class TestOffPosixLazyImportsV11:
     def test_v11_pure_numpy_paths_zero_eager_torch_store_or_fcntl(self) -> None:

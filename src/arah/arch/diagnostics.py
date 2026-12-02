@@ -2408,9 +2408,25 @@ def diagnose_architecture_bottlenecks(
             code="arch.invalid",
         )
 
+    total_params_int = spec.total_params()
+    param_bytes_int = total_params_int * bpp
+    try:
+        total_params_f = float(total_params_int)
+        param_bytes_f = float(param_bytes_int)
+    except OverflowError as exc:
+        raise ArchError(
+            "spec parameter count or byte footprint overflows float64",
+            code="arch.overflow",
+        ) from exc
+    if not (math.isfinite(total_params_f) and math.isfinite(param_bytes_f)):
+        raise ArchError(
+            "spec parameter count or byte footprint overflows float64",
+            code="arch.overflow",
+        )
+
     metrics: dict[str, float] = {
-        "total_params": float(spec.total_params()),
-        "param_bytes": float(spec.total_params() * bpp),
+        "total_params": _canonical_zero(total_params_f),
+        "param_bytes": _canonical_zero(param_bytes_f),
         "n_nodes": float(len(spec.nodes)),
     }
     findings: list[BottleneckFinding] = []
@@ -2756,17 +2772,33 @@ def diagnose_architecture_bottlenecks(
 
     # Detector G: hardware_budget_exceeded
     if target is not None and target.vram_bytes > 0:
-        param_bytes = spec.total_params() * bpp
-        vram_ratio = float(param_bytes) / float(target.vram_bytes)
+        try:
+            target_vram_f = float(target.vram_bytes)
+        except OverflowError as exc:
+            raise ArchError(
+                "target.vram_bytes overflows float64",
+                code="arch.overflow",
+            ) from exc
+        if not math.isfinite(target_vram_f) or target_vram_f <= 0.0:
+            raise ArchError(
+                "target.vram_bytes overflows float64",
+                code="arch.overflow",
+            )
+        vram_ratio = param_bytes_f / target_vram_f
+        if not math.isfinite(vram_ratio):
+            raise ArchError(
+                "vram_param_ratio overflows float64",
+                code="arch.overflow",
+            )
         metrics["vram_param_ratio"] = _canonical_zero(vram_ratio)
-        if param_bytes > target.vram_bytes:
+        if param_bytes_int > target.vram_bytes:
             sev_hw = min(1.0, 0.78 + 0.22 * min(1.0, vram_ratio - 1.0))
             findings.append(
                 BottleneckFinding(
                     kind="hardware_budget_exceeded",
                     severity=_canonical_zero(sev_hw),
                     evidence=(
-                        f"Parameter footprint ({param_bytes} B at {bpp} B/param) exceeds "
+                        f"Parameter footprint ({param_bytes_int} B at {bpp} B/param) exceeds "
                         f"target {target.name!r} VRAM budget ({target.vram_bytes} B, "
                         f"ratio={vram_ratio:.2f}x)."
                     ),
@@ -2774,8 +2806,8 @@ def diagnose_architecture_bottlenecks(
                     prescribed_action="carve_sublayers + water_filling_bit_allocation",
                     metrics=MappingProxyType(
                         {
-                            "param_bytes": float(param_bytes),
-                            "target_vram_bytes": float(target.vram_bytes),
+                            "param_bytes": _canonical_zero(param_bytes_f),
+                            "target_vram_bytes": _canonical_zero(target_vram_f),
                             "vram_param_ratio": _canonical_zero(vram_ratio),
                         }
                     ),

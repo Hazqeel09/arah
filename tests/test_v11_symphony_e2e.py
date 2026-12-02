@@ -456,10 +456,12 @@ def test_v11_symphony_4_robotics_lqr_lyapunov_compression_composite_and_fusion(
     assert wf.bits_by_layer["attn"] > wf.bits_by_layer["mlp"] > wf.bits_by_layer["norm"]
     assert wf.avg_bits == pytest.approx(6.0, abs=1e-6)
 
-    # 4. Optimal correlated fusion (including extreme tiny scale) + Bezier simplex + MoE audit
+    # 4. Optimal correlated fusion (including extreme tiny scale & subnormal exact preservation)
     fus = arah.optimal_correlated_fusion(var_a=1e-300, var_b=4e-300, corr_rho=0.25)
     assert fus.min_variance < 1e-300
     assert fus.min_variance > 0.0
+    fus_sub = arah.optimal_correlated_fusion(1e-315, 1e-315, 1.0 - 1e-15)
+    assert fus_sub.min_variance == 1e-315
 
     sd0 = {"w": torch.zeros(2, 2, dtype=torch.float64)}
     sd1 = {"w": torch.full((2, 2), 2.0, dtype=torch.float64)}
@@ -696,7 +698,15 @@ def test_v11_symphony_6_copilot_autopilot_pareto_24_mcp_trace_and_off_posix(
     assert ep_p.committed is True
     assert ep_p.pareto_commit_mode == "constraint_pareto"
 
-    # 4. 24-tool sandboxed ArahMCPServer
+    # 4. 24-tool sandboxed ArahMCPServer + package metadata / uv.lock version consistency (H1)
+    import importlib.metadata
+
+    assert importlib.metadata.version("arah") == arah.__version__ == "1.1.0"
+    lock_file = Path(__file__).resolve().parents[1] / "uv.lock"
+    if lock_file.exists():
+        lock_text = lock_file.read_text(encoding="utf-8")
+        assert 'name = "arah"\nversion = "1.1.0"' in lock_text
+
     mcp = arah.ArahMCPServer(procedure_library=arah.ProcedureLibrary.default_library())
     init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     assert init_resp["result"]["serverInfo"]["version"] == "1.1.0"

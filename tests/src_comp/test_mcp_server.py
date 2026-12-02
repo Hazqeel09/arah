@@ -1597,3 +1597,224 @@ def test_mcp_architecture_copilot_tools_and_dos_caps() -> None:
             arch_bottleneck_report={"brief_summary": "leaked holdout_scores=0.99"},
         )
     assert exc_arch_leak.value.code == "run.leak"
+
+
+def test_mcp_v11_adversarial_hardening_overflow_spec_caps_unicode_and_report_bounds() -> None:
+    import copy
+
+    from arah.arch.shootout import make_bert_encoder_spec
+    from arah.errors import RunnerError
+
+    server = ArahMCPServer(
+        procedure_library=ProcedureLibrary.default_library(),
+        max_request_bytes=4 * 1024 * 1024,
+    )
+    bert = make_bert_encoder_spec(d_model=16, n_layers=1, n_heads=2, d_ff=32)
+    bert_json = bert.to_json()
+
+    def _call_err(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        assert "error" in resp, f"expected error for {name} (id={req_id}), got {resp}"
+        return resp["error"]
+
+    # Baseline valid bottleneck report from arah_diagnose_architecture
+    diag_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 800,
+            "method": "tools/call",
+            "params": {
+                "name": "arah_diagnose_architecture",
+                "arguments": {"spec": bert_json},
+            },
+        }
+    )
+    base_rep = diag_resp["result"]["structuredContent"]
+    assert len(base_rep["bottlenecks"]) >= 1
+
+    # H2: Huge ints (10**400) / bools / invalid types at ALL 5 float sites MUST return -32602
+    # (src.mcp_invalid_params), NEVER -32603 internal error!
+    rep_top_metric_ov = copy.deepcopy(base_rep)
+    rep_top_metric_ov["metrics"]["total_params"] = 10**400
+
+    rep_finding_metric_ov = copy.deepcopy(base_rep)
+    rep_finding_metric_ov["bottlenecks"][0]["metrics"]["mha_count"] = 10**400
+
+    rep_sev_ov = copy.deepcopy(base_rep)
+    rep_sev_ov["bottlenecks"][0]["severity"] = 10**400
+
+    rep_sev_bool = copy.deepcopy(base_rep)
+    rep_sev_bool["bottlenecks"][0]["severity"] = True
+
+    rep_wm_ov = copy.deepcopy(base_rep)
+    rep_wm_ov["recommended_width_multiplier"] = 10**400
+
+    rep_wm_bool = copy.deepcopy(base_rep)
+    rep_wm_bool["recommended_width_multiplier"] = True
+
+    h2_cases: list[tuple[str, dict[str, Any]]] = [
+        ("arah_diagnose_architecture", {"spec": bert_json, "ssm_eigenvalues": [10**400]}),
+        ("arah_diagnose_architecture", {"spec": bert_json, "ssm_eigenvalues": [[10**400, 0.0]]}),
+        ("arah_diagnose_architecture", {"spec": bert_json, "ssm_eigenvalues": [[0.0, 10**400]]}),
+        ("arah_diagnose_architecture", {"spec": bert_json, "ssm_eigenvalues": [True]}),
+        ("arah_diagnose_architecture", {"spec": bert_json, "ssm_eigenvalues": [[False, 1.0]]}),
+        (
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "bottleneck_report": rep_top_metric_ov},
+        ),
+        (
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "bottleneck_report": rep_finding_metric_ov},
+        ),
+        (
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "bottleneck_report": rep_sev_ov},
+        ),
+        (
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "bottleneck_report": rep_sev_bool},
+        ),
+        (
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "bottleneck_report": rep_wm_ov},
+        ),
+        (
+            "arah_propose_architecture_mutations",
+            {"spec": bert_json, "bottleneck_report": rep_wm_bool},
+        ),
+    ]
+    for idx, (tname, targs) in enumerate(h2_cases, start=810):
+        err = _call_err(tname, targs, idx)
+        assert err["code"] == -32602, (idx, err)
+        assert err["data"]["code"] == "src.mcp_invalid_params", (idx, err)
+
+    # H3 (MCP): Cap ArchSpec modality/node dims and numeric config fields in _parse_arch_spec_mcp
+    def _mut_spec(mutator: Any) -> dict[str, Any]:
+        s = copy.deepcopy(bert_json)
+        mutator(s)
+        return s
+
+    h3_specs: list[dict[str, Any]] = [
+        _mut_spec(lambda s: s["modalities"][0].__setitem__("input_dim", 16385)),
+        _mut_spec(lambda s: s["modalities"][0].__setitem__("input_dim", 10**200)),
+        _mut_spec(lambda s: s["nodes"][0].__setitem__("in_dim", 16385)),
+        _mut_spec(lambda s: s["nodes"][0].__setitem__("out_dim", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("hidden_dim", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("d_ff", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("n_heads", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("latent_dim_dc", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("kv_dim", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("state_dim", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("memory_slots", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("memory_dim", 16385)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("max_steps", 65)),
+        _mut_spec(lambda s: s["nodes"][0]["config"].__setitem__("n_iters", 65)),
+    ]
+    for idx, bad_spec in enumerate(h3_specs, start=830):
+        err = _call_err("arah_diagnose_architecture", {"spec": bad_spec}, idx)
+        assert err["code"] == -32602, (idx, err)
+        assert err["data"]["code"] == "src.mcp_invalid_params", (idx, err)
+
+    # H4 (MCP delegation): Unicode Cf/Cc & NFKC leak tokens caught in MCP brief & run_authoring_loop
+    for idx, bad_note in enumerate(
+        (
+            "r\u200baw_gate_score=0.95",
+            "ra\u00adw\u202e_gate\u202c_score=0.95",
+            "\uff52\uff41\uff57_\uff47\uff41\uff54\uff45_\uff53\uff43\uff4f\uff52\uff45=0.95",
+            "holdout.score/0.99",
+        ),
+        start=860,
+    ):
+        err = _call_err(
+            "arah_build_epoch_brief",
+            {"epoch": 0, "search_closed": False, "notes": bad_note},
+            idx,
+        )
+        assert err["code"] == -32002, (idx, err)
+        assert err["data"]["code"] == "run.leak", (idx, err)
+
+        run_u = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=50))
+        with pytest.raises(RunnerError) as exc_u:
+            run_authoring_loop(
+                run_u,
+                lambda _b: {"action": "stop"},
+                lambda _s, _b: {},
+                brief_kwargs_fn=lambda _r, n=bad_note: {"notes": n},
+            )
+        assert exc_u.value.code == "run.leak", bad_note
+
+    # M2: primary_bottleneck validation, collection caps (<= 128), and mutually exclusive diag args
+    rep_bad_primary = copy.deepcopy(base_rep)
+    rep_bad_primary["primary_bottleneck"] = "not_a_real_bottleneck"
+
+    rep_many_metrics = copy.deepcopy(base_rep)
+    rep_many_metrics["metrics"] = {f"m{i}": float(i) for i in range(129)}
+
+    rep_many_finding_metrics = copy.deepcopy(base_rep)
+    rep_many_finding_metrics["bottlenecks"][0]["metrics"] = {f"m{i}": float(i) for i in range(129)}
+
+    rep_many_affected = copy.deepcopy(base_rep)
+    rep_many_affected["bottlenecks"][0]["affected_nodes"] = [f"n{i}" for i in range(129)]
+
+    rep_many_muts = copy.deepcopy(base_rep)
+    rep_many_muts["prescribed_mutations"] = [f"mut{i}" for i in range(129)]
+
+    m2_cases: list[dict[str, Any]] = [
+        {"spec": bert_json, "bottleneck_report": rep_bad_primary},
+        {"spec": bert_json, "bottleneck_report": rep_many_metrics},
+        {"spec": bert_json, "bottleneck_report": rep_many_finding_metrics},
+        {"spec": bert_json, "bottleneck_report": rep_many_affected},
+        {"spec": bert_json, "bottleneck_report": rep_many_muts},
+        # Mutually exclusive diagnostic params alongside bottleneck_report MUST NOT be ignored!
+        {
+            "spec": bert_json,
+            "bottleneck_report": base_rep,
+            "activations": [[1.0] for _ in range(4097)],
+        },
+        {
+            "spec": bert_json,
+            "bottleneck_report": base_rep,
+            "features": [[1.0, 2.0]],
+            "residuals": [0.5],
+        },
+        {
+            "spec": bert_json,
+            "bottleneck_report": base_rep,
+            "ssm_eigenvalues": [-1.0],
+        },
+        {
+            "spec": bert_json,
+            "bottleneck_report": base_rep,
+            "layer_importances": [{"node_id": "n0", "importance_per_flop": 0.1}],
+        },
+    ]
+    for idx, m2_args in enumerate(m2_cases, start=880):
+        err = _call_err("arah_propose_architecture_mutations", m2_args, idx)
+        assert err["code"] == -32602, (idx, err)
+        assert err["data"]["code"] == "src.mcp_invalid_params", (idx, err)
+
+    # Valid primary_bottleneck == "none" is accepted cleanly
+    rep_none = copy.deepcopy(base_rep)
+    rep_none["bottlenecks"] = []
+    rep_none["primary_bottleneck"] = "none"
+    rep_none["prescribed_mutations"] = []
+    ok_none = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 899,
+            "method": "tools/call",
+            "params": {
+                "name": "arah_propose_architecture_mutations",
+                "arguments": {"spec": bert_json, "bottleneck_report": rep_none},
+            },
+        }
+    )
+    assert "result" in ok_none, ok_none
+    assert ok_none["result"]["structuredContent"]["primary_bottleneck"] == "none"
