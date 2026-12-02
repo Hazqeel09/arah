@@ -29,15 +29,23 @@ from torch import nn
 
 from arah.errors import FeedbackError
 from arah.fb.solvers import (
-    _F64_EPS,
+    _LOG_MAX_F64,
     _SUPPORTED_TARGET_DTYPES,
     _as_2d_matrix,
     _as_targets,
     _canonical_zero,
     _check_pos_float,
     _check_pos_int,
+    _gram_inv_eig_factors,
     _inspect_in_memory_dims,
+    _pow2_scale,
+    _report_orig_lambda,
+    _safe_col_mean,
+    _safe_div_scale,
+    _safe_matmul,
     _safe_ratio,
+    _safe_scale,
+    _scale_sq_metric,
     ridge_fit,
     stream_ridge_fit,
 )
@@ -127,6 +135,7 @@ class SolvedResidualBlock(nn.Module):
         activation: ActivationKind = "relu",
         squeeze_1d: bool = False,
         dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
         if activation not in _ACTIVATIONS:
@@ -138,14 +147,14 @@ class SolvedResidualBlock(nn.Module):
         d_out = int(w_out.shape[0])
         self.activation: ActivationKind = activation
         self.squeeze_1d = bool(squeeze_1d)
-        self.linear_in = nn.Linear(d_in, hidden_dim, bias=True, dtype=dtype)
-        self.linear_out = nn.Linear(hidden_dim, d_out, bias=True, dtype=dtype)
-        self.register_buffer("damping", torch.tensor(float(alpha), dtype=dtype))
+        self.linear_in = nn.Linear(d_in, hidden_dim, bias=True, dtype=dtype, device=device)
+        self.linear_out = nn.Linear(hidden_dim, d_out, bias=True, dtype=dtype, device=device)
+        self.register_buffer("damping", torch.tensor(float(alpha), dtype=dtype, device=device))
         with torch.no_grad():
-            self.linear_in.weight.copy_(w_in.detach().to(dtype=dtype))
-            self.linear_in.bias.copy_(b_in.detach().to(dtype=dtype))
-            self.linear_out.weight.copy_(w_out.detach().to(dtype=dtype))
-            self.linear_out.bias.copy_(b_out.detach().to(dtype=dtype))
+            self.linear_in.weight.copy_(w_in.detach().to(device=device, dtype=dtype))
+            self.linear_in.bias.copy_(b_in.detach().to(device=device, dtype=dtype))
+            self.linear_out.weight.copy_(w_out.detach().to(device=device, dtype=dtype))
+            self.linear_out.bias.copy_(b_out.detach().to(device=device, dtype=dtype))
 
     @property
     def alpha(self) -> float:
@@ -209,8 +218,9 @@ class ResidualBlockSolution:
 def _orthogonal_random_rows(
     n_rows: int, d_in: int, rng: np.random.Generator
 ) -> NDArray[np.float64]:
-    """Generate ``(n_rows, d_in)`` stacked Haar-orthogonal random projection rows scaled by
-    ``1 / sqrt(d_in)`` so standardized inputs keep O(1) pre-activation variance."""
+    """Generate ``(n_rows, d_in)`` stacked unit-norm Haar-orthogonal random projection rows
+    (each row has L2 norm 1 so unit-variance standardized inputs keep O(1) pre-activation
+    variance)."""
     blocks: list[NDArray[np.float64]] = []
     remaining = n_rows
     while remaining > 0:
@@ -243,8 +253,9 @@ def _compute_input_stats_and_cov(
     chunk_size: int,
     *,
     need_cov: bool,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None]:
-    """Chunked Chan-parallel mean, std, and optional standardized covariance of ``X``."""
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_], NDArray[np.float64] | None]:
+    """Chunked Chan-parallel mean, scale-invariant std, active-feature mask, and optional
+    standardized covariance of ``X``."""
     count = 0
     mean = np.zeros(d_in, dtype=np.float64)
     m2 = np.zeros(d_in, dtype=np.float64)
@@ -259,18 +270,19 @@ def _compute_input_stats_and_cov(
         m = int(xb.shape[0])
         cx = float(np.max(np.abs(xb)))
         if cx > x_scale:
-            rx = _safe_ratio(x_scale, cx)
-            rx2 = 0.0 if rx == 0.0 else (0.0 if 2.0 * math.log(rx) < -745.0 else rx * rx)
-            mean = mean * rx
-            m2 = m2 * rx2
-            if cov_acc is not None:
-                cov_acc = cov_acc * rx2
-            x_scale = cx
+            new_x_scale = _pow2_scale(cx)
+            if new_x_scale > x_scale:
+                rx = _safe_ratio(x_scale, new_x_scale)
+                rx2 = 0.0 if rx == 0.0 else (0.0 if 2.0 * math.log(rx) < -745.0 else rx * rx)
+                mean = mean * rx
+                m2 = m2 * rx2
+                if cov_acc is not None:
+                    cov_acc = cov_acc * rx2
+                x_scale = new_x_scale
         if x_scale == 0.0:
             count += m
             continue
-        with np.errstate(under="ignore"):
-            xs = xb / x_scale
+        xs = _safe_div_scale(xb, x_scale)
         mb = np.mean(xs, axis=0)
         xc = xs - mb[None, :]
         m2_b = np.sum(xc * xc, axis=0)
@@ -294,21 +306,23 @@ def _compute_input_stats_and_cov(
         return (
             np.zeros(d_in, dtype=np.float64),
             np.ones(d_in, dtype=np.float64),
+            np.zeros(d_in, dtype=np.bool_),
             np.zeros((d_in, d_in), dtype=np.float64) if need_cov else None,
         )
-    mean_orig = mean * x_scale
+    mean_orig = _safe_scale(mean, x_scale)
     var_s = m2 / float(max(n, 1))
     std_s = np.sqrt(np.maximum(var_s, 0.0))
-    std_orig = std_s * x_scale
-    safe_std = np.where(std_orig > 1e-12 * max(1.0, x_scale), std_orig, 1.0)
+    std_orig = _safe_scale(std_s, x_scale)
+    # Strictly scale-invariant constant-feature detection (works at 1e-15 and 1e10 alike)
+    active_mask: NDArray[np.bool_] = (std_s > 1e-12) & (std_orig > 0.0)
+    safe_std = np.where(active_mask, std_orig, 1.0)
 
     std_cov: NDArray[np.float64] | None = None
     if cov_acc is not None:
-        # Standardized covariance: diag(1/std_s) @ (cov_acc / n) @ diag(1/std_s)
-        inv_std_s = np.where(std_s > 1e-12, 1.0 / std_s, 0.0)
+        inv_std_s = np.where(active_mask, 1.0 / np.where(active_mask, std_s, 1.0), 0.0)
         std_cov = (cov_acc / float(max(n, 1))) * np.outer(inv_std_s, inv_std_s)
         std_cov = 0.5 * (std_cov + std_cov.T)
-    return mean_orig, safe_std, std_cov
+    return mean_orig, safe_std, active_mask, std_cov
 
 
 def solve_residual_block(
@@ -380,11 +394,13 @@ def solve_residual_block(
             code="fb.invalid",
         )
 
+    mod_device = X.device if isinstance(X, torch.Tensor) else torch.device("cpu")
+
     rng = np.random.default_rng(s_int)
 
     with torch.no_grad():
         # 1. Input standardization stats (+ standardized covariance for svd_whitened)
-        x_mean, x_std, std_cov = _compute_input_stats_and_cov(
+        x_mean, x_std, active_mask, std_cov = _compute_input_stats_and_cov(
             x_src, n, d_in, c_size, need_cov=(projection_kind == "svd_whitened")
         )
 
@@ -418,16 +434,26 @@ def solve_residual_block(
             p_mat = np.where(row_norms > 1e-12, p_mat / np.maximum(row_norms, 1e-12), p_mat)
             c_vec = _sample_hidden_biases(h_dim, activation, rng)
 
-        # Fold input standardization (x - x_mean) / x_std directly into (W_in, b_in)
-        w_in_np = np.ascontiguousarray(p_mat / x_std[None, :], dtype=np.float64)
-        b_in_np = np.ascontiguousarray(c_vec - (w_in_np @ x_mean), dtype=np.float64)
+        # Fold input standardization (x - x_mean) / x_std directly into (W_in, b_in),
+        # zeroing out constant/near-constant feature columns so huge constant features
+        # (e.g. 1e10 in float32) contribute exactly 0 and never fold into b_in.
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            w_in_np = np.where(active_mask[None, :], p_mat / x_std[None, :], 0.0)
+        w_in_np = np.ascontiguousarray(w_in_np, dtype=np.float64)
+        active_x_mean = np.where(active_mask, x_mean, 0.0)
+        b_shift = _safe_matmul(w_in_np, active_x_mean[:, None]).reshape(h_dim)
+        b_in_np = np.ascontiguousarray(c_vec - b_shift, dtype=np.float64)
         if not (bool(np.all(np.isfinite(w_in_np))) and bool(np.all(np.isfinite(b_in_np)))):
             raise FeedbackError(
                 "residual block input projection overflowed float64", code="fb.overflow"
             )
 
         def _hidden_chunk(xb: NDArray[np.float64]) -> NDArray[np.float64]:
-            pre = xb @ w_in_np.T + b_in_np[None, :]
+            pre = _safe_matmul(xb, w_in_np.T) + b_in_np[None, :]
+            if not bool(np.all(np.isfinite(pre))):
+                raise FeedbackError(
+                    "residual block pre-activations overflowed float64", code="fb.overflow"
+                )
             return _apply_activation_np(pre, activation)
 
         # 3. Solve output projection W_out via streaming/chunked LOO ridge regression
@@ -472,46 +498,69 @@ def solve_residual_block(
         b_out_np = rf.intercept.numpy().reshape(d_out).copy()
         best_lam = rf.best_lambda
 
-        # 4. Compute exact optimal LOO damping alpha* in [0, 1] and before/after MSEs in chunks
-        # Accumulate centered hidden Gram G_h = H_c^T H_c (h_dim x h_dim) to obtain exact h_ii
-        h_mean = np.zeros(h_dim, dtype=np.float64)
-        g_h = np.zeros((h_dim, h_dim), dtype=np.float64)
+        # 4. Compute exact optimal LOO damping alpha* in [0, 1] and before/after MSEs in
+        # scale-normalized chunks so extreme residuals (e.g. 3e153 * Z) never overflow sums.
+        h_scale = 0.0
+        h_mean_s = np.zeros(h_dim, dtype=np.float64)
+        g_h_s = np.zeros((h_dim, h_dim), dtype=np.float64)
         cnt_h = 0
         for start in range(0, n, c_size):
             end = min(start + c_size, n)
             xb = _as_2d_matrix(x_src[start:end], "X")
             hb = _hidden_chunk(xb)
             m = int(hb.shape[0])
-            mb = np.mean(hb, axis=0)
-            hc = hb - mb[None, :]
+            ch = float(np.max(np.abs(hb)))
+            if ch > h_scale:
+                new_h_scale = _pow2_scale(ch)
+                if new_h_scale > h_scale:
+                    rh = _safe_ratio(h_scale, new_h_scale)
+                    rh2 = 0.0 if rh == 0.0 else (0.0 if 2.0 * math.log(rh) < -745.0 else rh * rh)
+                    h_mean_s = h_mean_s * rh
+                    g_h_s = g_h_s * rh2
+                    h_scale = new_h_scale
+            hs = _safe_div_scale(hb, h_scale)
+            mb = np.mean(hs, axis=0)
+            hc = hs - mb[None, :]
             if cnt_h == 0:
-                h_mean = mb
-                g_h = hc.T @ hc
+                h_mean_s = mb
+                g_h_s = hc.T @ hc
                 cnt_h = m
             else:
                 n_new = cnt_h + m
-                dx = mb - h_mean
+                dx = mb - h_mean_s
                 w_chan = (float(cnt_h) * float(m)) / float(n_new)
-                h_mean = h_mean + (float(m) / float(n_new)) * dx
-                g_h += (hc.T @ hc) + w_chan * np.outer(dx, dx)
+                h_mean_s = h_mean_s + (float(m) / float(n_new)) * dx
+                g_h_s += (hc.T @ hc) + w_chan * np.outer(dx, dx)
                 cnt_h = n_new
 
-        g_h = 0.5 * (g_h + g_h.T)
-        eigs_h, v_h = np.linalg.eigh(g_h)
-        eigs_h = np.maximum(eigs_h, 0.0)
-        e_h_max = float(np.max(eigs_h)) if eigs_h.size > 0 else 0.0
-        tol_h = max(n, h_dim) * _F64_EPS * e_h_max if e_h_max > 0.0 else 0.0
-        if best_lam == 0.0:
-            inv_h = np.where(eigs_h > tol_h, 1.0 / np.maximum(eigs_h, tol_h + 1e-300), 0.0)
+        g_h_s = 0.5 * (g_h_s + g_h_s.T)
+        if h_scale == 0.0 or float(np.max(np.abs(g_h_s))) == 0.0:
+            eigs_h_s = np.zeros(h_dim, dtype=np.float64)
+            v_h = np.eye(h_dim, dtype=np.float64)
         else:
-            inv_h = np.where(eigs_h > tol_h, 1.0 / (eigs_h + best_lam), 0.0)
+            raw_eh, raw_vh = np.linalg.eigh(g_h_s)
+            eigs_h_s = np.maximum(raw_eh[::-1], 0.0).copy()
+            v_h = np.ascontiguousarray(raw_vh[:, ::-1], dtype=np.float64)
+        e_h_max = float(eigs_h_s[0]) if eigs_h_s.size > 0 else 0.0
+        _, inv_h_s = _gram_inv_eig_factors(
+            eigs_h_s,
+            e_h_max,
+            h_scale,
+            n,
+            h_dim,
+            lam_orig=best_lam,
+            lam_scaled=None,
+        )
+        inv_h_finite = bool(np.all(np.isfinite(inv_h_s)))
+        inv_h_safe = np.where(np.isfinite(inv_h_s), inv_h_s, 0.0)
 
-        before_ss = 0.0
-        dot_e_ehat = 0.0
-        norm2_ehat = 0.0
-        dot_e_eloo = 0.0
-        norm2_eloo = 0.0
-        loo_singular = False
+        e_scale = 0.0
+        before_ss_s = 0.0
+        dot_e_ehat_s = 0.0
+        norm2_ehat_s = 0.0
+        dot_e_eloo_s = 0.0
+        norm2_eloo_s = 0.0
+        loo_singular = not inv_h_finite
         intercept_h = 1.0 / float(n)
 
         for start in range(0, n, c_size):
@@ -519,52 +568,97 @@ def solve_residual_block(
             xb = _as_2d_matrix(x_src[start:end], "X")
             eb, _ = _as_targets(e_src[start:end], "residuals", int(xb.shape[0]))
             hb = _hidden_chunk(xb)
-            ehat_b = hb @ w_out_ridge + b_out_np[None, :]
-            before_ss += float(np.sum(eb * eb))
-            dot_e_ehat += float(np.sum(eb * ehat_b))
-            norm2_ehat += float(np.sum(ehat_b * ehat_b))
+            ehat_b = _safe_matmul(hb, w_out_ridge) + b_out_np[None, :]
+            if not bool(np.all(np.isfinite(ehat_b))):
+                raise FeedbackError(
+                    "residual block predictions overflowed float64", code="fb.overflow"
+                )
 
-            z_b = (hb - h_mean[None, :]) @ v_h
-            h_diag_b = np.clip((z_b * z_b) @ inv_h + intercept_h, 0.0, 1.0)
+            ce = max(float(np.max(np.abs(eb))), float(np.max(np.abs(ehat_b))))
+            if ce > e_scale:
+                new_e_scale = _pow2_scale(ce)
+                if new_e_scale > e_scale:
+                    re = _safe_ratio(e_scale, new_e_scale)
+                    re2 = 0.0 if re == 0.0 else (0.0 if 2.0 * math.log(re) < -745.0 else re * re)
+                    before_ss_s *= re2
+                    dot_e_ehat_s *= re2
+                    norm2_ehat_s *= re2
+                    dot_e_eloo_s *= re2
+                    norm2_eloo_s *= re2
+                    e_scale = new_e_scale
+
+            eb_s = _safe_div_scale(eb, e_scale)
+            ehat_s = _safe_div_scale(ehat_b, e_scale)
+            before_ss_s += float(np.sum(eb_s * eb_s))
+            dot_e_ehat_s += float(np.sum(eb_s * ehat_s))
+            norm2_ehat_s += float(np.sum(ehat_s * ehat_s))
+
+            hs = _safe_div_scale(hb, h_scale)
+            z_b = (hs - h_mean_s[None, :]) @ v_h
+            h_diag_b = np.clip((z_b * z_b) @ inv_h_safe + intercept_h, 0.0, 1.0)
             if float(np.max(h_diag_b)) >= 1.0 - 1e-12:
                 loo_singular = True
             elif not loo_singular:
-                res_b = eb - ehat_b
-                eloo_b = eb - (res_b / (1.0 - h_diag_b)[:, None])
-                dot_e_eloo += float(np.sum(eb * eloo_b))
-                norm2_eloo += float(np.sum(eloo_b * eloo_b))
+                res_s = eb_s - ehat_s
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    eloo_s = eb_s - (res_s / (1.0 - h_diag_b)[:, None])
+                    d_term = float(np.sum(eb_s * eloo_s))
+                    n_term = float(np.sum(eloo_s * eloo_s))
+                if math.isfinite(d_term) and math.isfinite(n_term):
+                    dot_e_eloo_s += d_term
+                    norm2_eloo_s += n_term
+                else:
+                    loo_singular = True
 
         nk = float(n * d_out)
-        before_mse = _canonical_zero(before_ss / nk)
-        if before_mse == 0.0:
+        before_mse_s = before_ss_s / nk
+        before_mse = _scale_sq_metric(before_mse_s, e_scale)
+        if not math.isfinite(before_mse):
+            raise FeedbackError("solve_residual_block MSE overflowed float64", code="fb.overflow")
+
+        if before_mse_s == 0.0 or e_scale == 0.0:
             alpha_star = 0.0
             after_mse = 0.0
             after_loo_mse = 0.0
             train_r2_gain = 0.0
             loo_r2_gain = 0.0
         else:
-            if not loo_singular and norm2_eloo > 0.0 and math.isfinite(dot_e_eloo):
-                raw_alpha = dot_e_eloo / norm2_eloo
+            if (
+                not loo_singular
+                and norm2_eloo_s > 0.0
+                and math.isfinite(dot_e_eloo_s)
+                and math.isfinite(norm2_eloo_s)
+            ):
+                raw_alpha = dot_e_eloo_s / norm2_eloo_s
                 alpha_star = _canonical_zero(min(1.0, max(0.0, raw_alpha)))
-                loo_ss_damped = max(
+                loo_ss_damped_s = max(
                     0.0,
-                    before_ss - 2.0 * alpha_star * dot_e_eloo + (alpha_star**2) * norm2_eloo,
+                    before_ss_s
+                    - 2.0 * alpha_star * dot_e_eloo_s
+                    + (alpha_star * alpha_star) * norm2_eloo_s,
                 )
-                after_loo_mse = _canonical_zero(loo_ss_damped / nk)
+                after_loo_mse_s = loo_ss_damped_s / nk
+                after_loo_mse = _scale_sq_metric(after_loo_mse_s, e_scale)
             else:
-                alpha_star = 1.0 if norm2_ehat > 0.0 else 0.0
-                after_loo_mse = (
-                    rf.loo_mse
-                    if (rf.loo_mse is not None and math.isfinite(rf.loo_mse))
-                    else before_mse
-                )
-            train_ss_damped = max(
+                # Safe zero-op when LOO leverage is singular or non-finite
+                alpha_star = 0.0
+                after_loo_mse_s = before_mse_s
+                after_loo_mse = before_mse
+
+            train_ss_damped_s = max(
                 0.0,
-                before_ss - 2.0 * alpha_star * dot_e_ehat + (alpha_star**2) * norm2_ehat,
+                before_ss_s
+                - 2.0 * alpha_star * dot_e_ehat_s
+                + (alpha_star * alpha_star) * norm2_ehat_s,
             )
-            after_mse = _canonical_zero(train_ss_damped / nk)
-            train_r2_gain = _canonical_zero((before_mse - after_mse) / before_mse)
-            loo_r2_gain = _canonical_zero((before_mse - after_loo_mse) / before_mse)
+            after_mse_s = train_ss_damped_s / nk
+            after_mse = _scale_sq_metric(after_mse_s, e_scale)
+            if not (math.isfinite(after_mse) and math.isfinite(after_loo_mse)):
+                raise FeedbackError(
+                    "solve_residual_block MSE overflowed float64", code="fb.overflow"
+                )
+            train_r2_gain = _canonical_zero((before_mse_s - after_mse_s) / before_mse_s)
+            loo_r2_gain = _canonical_zero((before_mse_s - after_loo_mse_s) / before_mse_s)
 
         w_in_t = torch.from_numpy(np.where(w_in_np == 0.0, 0.0, w_in_np).copy()).to(torch.float64)
         b_in_t = torch.from_numpy(np.where(b_in_np == 0.0, 0.0, b_in_np).copy()).to(torch.float64)
@@ -585,7 +679,19 @@ def solve_residual_block(
             activation=activation,
             squeeze_1d=y_was_1d,
             dtype=mod_dtype,
+            device=mod_device,
         )
+        if not (
+            bool(torch.isfinite(module.linear_in.weight).all().item())
+            and bool(torch.isfinite(module.linear_in.bias).all().item())
+            and bool(torch.isfinite(module.linear_out.weight).all().item())
+            and bool(torch.isfinite(module.linear_out.bias).all().item())
+            and bool(torch.isfinite(module.damping).all().item())
+        ):
+            raise FeedbackError(
+                f"solve_residual_block parameters overflowed target dtype {mod_dtype}",
+                code="fb.overflow",
+            )
 
     return ResidualBlockSolution(
         module=module,
@@ -657,7 +763,7 @@ class PatchFilterBank:
         }
 
 
-def _to_nd_f64(samples: object) -> tuple[NDArray[np.float64], torch.dtype]:
+def _to_nd_f64(samples: object) -> tuple[NDArray[np.float64], torch.dtype, torch.device]:
     if isinstance(samples, torch.Tensor):
         if samples.dtype == torch.bool or samples.is_complex():
             raise FeedbackError(
@@ -671,6 +777,7 @@ def _to_nd_f64(samples: object) -> tuple[NDArray[np.float64], torch.dtype]:
                 code="fb.invalid",
             )
         out_dtype = samples.dtype if samples.dtype in _SUPPORTED_TARGET_DTYPES else torch.float64
+        out_device = samples.device
         arr = samples.detach().cpu().to(torch.float64).numpy()
     elif isinstance(samples, np.ndarray):
         if samples.dtype == np.bool_ or samples.dtype.kind not in {"i", "u", "f"}:
@@ -685,6 +792,7 @@ def _to_nd_f64(samples: object) -> tuple[NDArray[np.float64], torch.dtype]:
                 code="fb.invalid",
             )
         out_dtype = torch.float64
+        out_device = torch.device("cpu")
         arr = np.ascontiguousarray(samples, dtype=np.float64)
     else:
         raise FeedbackError(
@@ -693,7 +801,7 @@ def _to_nd_f64(samples: object) -> tuple[NDArray[np.float64], torch.dtype]:
         )
     if not bool(np.all(np.isfinite(arr))):
         raise FeedbackError("samples contains non-finite values (NaN or Inf)", code="fb.nonfinite")
-    return arr, out_dtype
+    return arr, out_dtype, out_device
 
 
 def _spherical_kmeans(
@@ -705,7 +813,12 @@ def _spherical_kmeans(
 ) -> NDArray[np.float64]:
     """Coates-Ng (2012) spherical k-means on ZCA-whitened patches (zero autograd)."""
     m, p_dim = int(z_white.shape[0]), int(z_white.shape[1])
+    # Scale-normalize by max row norm at entry so small-scale inputs work identically
     norms = np.linalg.norm(z_white, axis=1)
+    max_norm = float(np.max(norms)) if norms.size > 0 else 0.0
+    if max_norm > 0.0 and math.isfinite(max_norm):
+        z_white = _safe_div_scale(z_white, max_norm)
+        norms = np.linalg.norm(z_white, axis=1)
     nonzero_idx = np.flatnonzero(norms > 1e-12)
 
     # Initialize dictionary D (n_filters, p_dim) with unit-norm rows
@@ -769,7 +882,7 @@ def construct_whitened_patch_filters(
     a ready-to-run :class:`torch.nn.Conv2d` or :class:`torch.nn.Conv3d` layer with explained
     variance and SNR conditioning diagnostics.
     """
-    arr, inferred_dtype = _to_nd_f64(samples)
+    arr, inferred_dtype, conv_device = _to_nd_f64(samples)
     spatial_dims: Literal[2, 3] = 2 if arr.ndim == 4 else 3
 
     if isinstance(patch_shape, str | bytes) or not isinstance(patch_shape, Sequence):
@@ -910,44 +1023,101 @@ def construct_whitened_patch_filters(
                         p_dim
                     )
 
-        # Center patches and compute covariance + ZCA whitening transform
-        mu = np.mean(patches, axis=0)
+        # Center patches and compute scale-invariant covariance + ZCA whitening transform
+        mu = _safe_col_mean(patches).reshape(p_dim)
         p_centered = patches - mu[None, :]
+        if not bool(np.all(np.isfinite(p_centered))):
+            raise FeedbackError("centering patches overflowed float64", code="fb.overflow")
         denom_cov = float(max(m_patches - 1, 1))
-        cov = (p_centered.T @ p_centered) / denom_cov
-        cov = 0.5 * (cov + cov.T)
+        p_scale = float(np.max(np.abs(p_centered)))
 
-        raw_eigs, raw_e = np.linalg.eigh(cov)
-        eigs_desc = np.maximum(raw_eigs[::-1], 0.0).copy()
-        e_desc = np.ascontiguousarray(raw_e[:, ::-1], dtype=np.float64)
+        if p_scale == 0.0:
+            p_unit = np.zeros_like(p_centered)
+            eigs_u = np.zeros(p_dim, dtype=np.float64)
+            e_desc = np.eye(p_dim, dtype=np.float64)
+            white_eigs = np.zeros(p_dim, dtype=np.float64)
+            zca_norm_mat = np.eye(p_dim, dtype=np.float64)
+            zca_mat = (1.0 / math.sqrt(eps_f)) * np.eye(p_dim, dtype=np.float64)
+            z_white_norm = np.zeros_like(p_centered)
+        else:
+            p_unit = _safe_div_scale(p_centered, p_scale)
+            cov_u = (p_unit.T @ p_unit) / denom_cov
+            cov_u = 0.5 * (cov_u + cov_u.T)
+            raw_eigs_u, raw_e = np.linalg.eigh(cov_u)
+            eigs_u = np.maximum(raw_eigs_u[::-1], 0.0).copy()
+            e_desc = np.ascontiguousarray(raw_e[:, ::-1], dtype=np.float64)
 
-        inv_sqrt = 1.0 / np.sqrt(eigs_desc + eps_f)
-        zca_mat = (e_desc * inv_sqrt[None, :]) @ e_desc.T
-        zca_mat = 0.5 * (zca_mat + zca_mat.T)
-        z_white = p_centered @ zca_mat
+            log_p2 = 2.0 * math.log(p_scale)
+            log_eps = math.log(eps_f)
+            log_inv_sqrt = np.empty(p_dim, dtype=np.float64)
+            white_eigs = np.zeros(p_dim, dtype=np.float64)
+            for j in range(p_dim):
+                eu = float(eigs_u[j])
+                if eu <= 0.0:
+                    log_inv_sqrt[j] = -0.5 * log_eps
+                    white_eigs[j] = 0.0
+                else:
+                    log_eig = log_p2 + math.log(eu)
+                    log_denom = float(np.logaddexp(log_eig, log_eps))
+                    log_inv_sqrt[j] = -0.5 * log_denom
+                    diff = log_eps - log_eig
+                    if diff > 709.0:
+                        white_eigs[j] = 0.0
+                    elif diff < -709.0:
+                        white_eigs[j] = 1.0
+                    else:
+                        white_eigs[j] = 1.0 / (1.0 + math.exp(diff))
 
-        # Diagnostics: explained variance, conditioning before/after whitening, effective rank, SNR
-        total_var = float(math.fsum(eigs_desc.tolist()))
+            max_log_inv = float(np.max(log_inv_sqrt))
+            inv_sqrt_rel = np.array(
+                [
+                    0.0 if (float(lv) - max_log_inv) < -745.0 else math.exp(float(lv) - max_log_inv)
+                    for lv in log_inv_sqrt.tolist()
+                ],
+                dtype=np.float64,
+            )
+            zca_norm_mat = (e_desc * inv_sqrt_rel[None, :]) @ e_desc.T
+            zca_norm_mat = 0.5 * (zca_norm_mat + zca_norm_mat.T)
+            if max_log_inv > _LOG_MAX_F64:
+                raise FeedbackError("ZCA matrix overflowed float64", code="fb.overflow")
+            zca_scale_factor = 0.0 if max_log_inv < -745.0 else math.exp(max_log_inv)
+            zca_mat = _safe_scale(zca_norm_mat, zca_scale_factor)
+            z_white_norm = p_unit @ zca_norm_mat
+
+        # Diagnostics: strictly scale-invariant across 1e-100, 1e80, and 1e160
+        e_u_max = float(eigs_u[0]) if eigs_u.size > 0 else 0.0
         k_ev = min(n_filt, p_dim)
-        if total_var > 0.0:
-            ev_ratio = _canonical_zero(
-                min(1.0, float(math.fsum(eigs_desc[:k_ev].tolist())) / total_var)
-            )
-            e_sq_sum = float(math.fsum((eigs_desc * eigs_desc).tolist()))
+        if p_scale > 0.0 and e_u_max > 0.0:
+            e_rel = eigs_u / e_u_max
+            rel_sum = float(math.fsum(e_rel.tolist()))
+            rel_sq_sum = float(math.fsum((e_rel * e_rel).tolist()))
+            ev_ratio = _canonical_zero(min(1.0, float(math.fsum(e_rel[:k_ev].tolist())) / rel_sum))
             eff_rank = _canonical_zero(
-                (total_var * total_var) / e_sq_sum if e_sq_sum > 0.0 else 0.0
+                (rel_sum * rel_sum) / rel_sq_sum if rel_sq_sum > 0.0 else 0.0
             )
-            min_pos_floor = max(float(eigs_desc[-1]), 1e-12 * float(eigs_desc[0]))
-            cond_before = _canonical_zero(float(eigs_desc[0]) / min_pos_floor)
-            white_eigs = eigs_desc / (eigs_desc + eps_f)
-            min_white_floor = max(float(white_eigs[-1]), 1e-12 * float(white_eigs[0]))
-            cond_after = _canonical_zero(float(white_eigs[0]) / min_white_floor)
+            min_pos_floor = max(float(e_rel[-1]), 1e-12)
+            cond_before = _canonical_zero(1.0 / min_pos_floor)
+            w_max = float(white_eigs[0]) if white_eigs.size > 0 else 0.0
+            if w_max > 0.0:
+                min_white_floor = max(float(white_eigs[-1]), 1e-12 * w_max)
+                cond_after = _canonical_zero(w_max / min_white_floor)
+            else:
+                cond_after = 1.0
             split_idx = max(1, p_dim // 2)
-            noise_floor = (
-                float(np.mean(eigs_desc[split_idx:])) if split_idx < p_dim else float(eigs_desc[-1])
+            noise_u = float(np.mean(eigs_u[split_idx:])) if split_idx < p_dim else float(eigs_u[-1])
+            sig_u = float(np.mean(eigs_u[: min(k_ev, split_idx)]))
+            log_eps_u = math.log(eps_f) - 2.0 * math.log(p_scale)
+            eps_u = (
+                math.inf
+                if log_eps_u > _LOG_MAX_F64
+                else (0.0 if log_eps_u < -745.0 else math.exp(log_eps_u))
             )
-            sig_top = float(np.mean(eigs_desc[: min(k_ev, split_idx)]))
-            est_snr = _canonical_zero(max(0.0, sig_top - noise_floor) / max(noise_floor, eps_f))
+            snr_denom = max(noise_u, eps_u, 1e-12 * e_u_max)
+            est_snr = (
+                0.0
+                if not math.isfinite(snr_denom)
+                else _canonical_zero(max(0.0, sig_u - noise_u) / snr_denom)
+            )
         else:
             ev_ratio = 0.0
             eff_rank = 0.0
@@ -957,21 +1127,47 @@ def construct_whitened_patch_filters(
 
         # Extract n_filters normalized conv kernels in input space
         if method == "zca_svd":
-            filt_rows: list[NDArray[np.float64]] = []
+            # Select maximally informative, low-correlation rows of the ZCA whitening matrix via
+            # pivoted Cholesky on the whitened covariance C_w = E diag(white_eigs) E^T so conv(imgs)
+            # genuinely whitens correlated patches and reflects eps cleanly.
+            c_w = (e_desc * white_eigs[None, :]) @ e_desc.T
+            c_w = 0.5 * (c_w + c_w.T)
             take_pos = min(n_filt, p_dim)
-            filt_rows.append(e_desc[:, :take_pos].T.copy())
+            rem_diag = np.maximum(np.diag(c_w).copy(), 0.0)
+            chol_l = np.zeros((p_dim, take_pos), dtype=np.float64)
+            chosen_rows: list[int] = []
+            chosen_set: set[int] = set()
+            zca_row_norms = np.linalg.norm(zca_norm_mat, axis=1)
+            for k_i in range(take_pos):
+                idx_p = int(np.argmax(rem_diag))
+                if rem_diag[idx_p] <= 1e-15 or idx_p in chosen_set:
+                    avail = [i for i in range(p_dim) if i not in chosen_set]
+                    idx_p = max(avail, key=lambda i: float(zca_row_norms[i]))
+                    chosen_rows.append(idx_p)
+                    chosen_set.add(idx_p)
+                    rem_diag[idx_p] = -1.0
+                    continue
+                chosen_rows.append(idx_p)
+                chosen_set.add(idx_p)
+                piv = math.sqrt(float(rem_diag[idx_p]))
+                col = (c_w[:, idx_p] - chol_l[:, :k_i] @ chol_l[idx_p, :k_i]) / piv
+                chol_l[:, k_i] = col
+                rem_diag = np.maximum(rem_diag - col * col, 0.0)
+                rem_diag[idx_p] = -1.0
+
+            filt_rows: list[NDArray[np.float64]] = [zca_norm_mat[chosen_rows].copy()]
             rem_f = n_filt - take_pos
             if rem_f > 0:
-                take_neg = min(rem_f, p_dim)
-                filt_rows.append(-e_desc[:, :take_neg].T.copy())
+                take_neg = min(rem_f, len(chosen_rows))
+                filt_rows.append(-zca_norm_mat[chosen_rows[:take_neg]].copy())
                 rem_f -= take_neg
             if rem_f > 0:
-                extra_proto = _spherical_kmeans(z_white, rem_f, rng)
-                filt_rows.append(extra_proto @ zca_mat)
+                extra_proto = _spherical_kmeans(z_white_norm, rem_f, rng)
+                filt_rows.append(extra_proto @ zca_norm_mat)
             k_flat = np.vstack(filt_rows)
         else:
-            prototypes = _spherical_kmeans(z_white, n_filt, rng)
-            k_flat = prototypes @ zca_mat
+            prototypes = _spherical_kmeans(z_white_norm, n_filt, rng)
+            k_flat = prototypes @ zca_norm_mat
 
         # Unit L2 normalize each conv kernel cleanly
         k_norms = np.linalg.norm(k_flat, axis=1)
@@ -984,7 +1180,9 @@ def construct_whitened_patch_filters(
                 k_flat[j] = unit_v
 
         k_flat = np.where(k_flat == 0.0, 0.0, k_flat)
-        b_np = -(k_flat @ mu)
+        b_np = -_safe_matmul(k_flat, mu[:, None]).reshape(n_filt)
+        if not bool(np.all(np.isfinite(b_np))):
+            raise FeedbackError("patch filter bias overflowed float64", code="fb.overflow")
         b_np = np.where(b_np == 0.0, 0.0, b_np)
 
         kernels_np = k_flat.reshape((n_filt, in_c, *p_shape))
@@ -1003,6 +1201,7 @@ def construct_whitened_patch_filters(
                 padding=(padding_t[0], padding_t[1]),
                 bias=True,
                 dtype=conv_dtype,
+                device=conv_device,
             )
         else:
             conv_layer = nn.Conv3d(
@@ -1013,11 +1212,22 @@ def construct_whitened_patch_filters(
                 padding=(padding_t[0], padding_t[1], padding_t[2]),
                 bias=True,
                 dtype=conv_dtype,
+                device=conv_device,
             )
 
-        conv_layer.weight.copy_(kernels_t.to(dtype=conv_dtype))
+        conv_layer.weight.copy_(kernels_t.to(device=conv_device, dtype=conv_dtype))
         assert conv_layer.bias is not None
-        conv_layer.bias.copy_(bias_t.to(dtype=conv_dtype))
+        conv_layer.bias.copy_(bias_t.to(device=conv_device, dtype=conv_dtype))
+        if not (
+            bool(torch.isfinite(conv_layer.weight).all().item())
+            and bool(torch.isfinite(conv_layer.bias).all().item())
+        ):
+            raise FeedbackError(
+                f"construct_whitened_patch_filters parameters overflowed target dtype {conv_dtype}",
+                code="fb.overflow",
+            )
+
+        reported_eigs = tuple(_report_orig_lambda(float(v), p_scale) for v in eigs_u.tolist())
 
     return PatchFilterBank(
         conv=conv_layer,
@@ -1025,7 +1235,7 @@ def construct_whitened_patch_filters(
         bias=bias_t,
         patch_mean=mu_t,
         zca_matrix=zca_t,
-        eigenvalues=tuple(_canonical_zero(float(v)) for v in eigs_desc.tolist()),
+        eigenvalues=reported_eigs,
         explained_variance_ratio=ev_ratio,
         condition_number_before=cond_before,
         condition_number_after=cond_after,

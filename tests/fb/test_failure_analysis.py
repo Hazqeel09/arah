@@ -4,6 +4,9 @@ failure-slice discovery (src/arah/fb/failure_analysis.py)."""
 from __future__ import annotations
 
 import ast
+import json
+import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -260,3 +263,128 @@ def test_failure_slice_discovery_all_detector_kinds_roundtrip_and_regression() -
         analyze_failures(y_pred, y_true, group_labels=["short"])
     with pytest.raises(FeedbackError):
         FailureDetector.from_json({"bad": 1})
+
+
+def test_failure_analysis_bfloat16_overflow_strict_detector_and_m1_screens() -> None:
+    rng = np.random.default_rng(404)
+    n = 90
+
+    # H7: torch.bfloat16 tensors work cleanly without importing torch
+    p_bf16 = torch.randn(n, dtype=torch.bfloat16)
+    t_bf16 = p_bf16 + 0.1 * torch.randn(n, dtype=torch.bfloat16)
+    x_bf16 = torch.randn(n, 3, dtype=torch.bfloat16)
+    scr_bf16 = preflight_cheating_screen(p_bf16, t_bf16, features=x_bf16)
+    assert json.dumps(scr_bf16.to_json(), allow_nan=False)
+    rep_bf16 = analyze_failures(p_bf16, t_bf16, features=x_bf16)
+    assert json.dumps(rep_bf16.to_json(), allow_nan=False)
+
+    # H7: scale-normalized regression MSE at 3e153 (finite JSON, zero warnings) and 1e200 overflow
+    y_big = rng.normal(size=n) * 3e153
+    p_big = y_big + rng.normal(size=n) * 1e153
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rep_big = analyze_failures(p_big, y_big, features=rng.normal(size=(n, 2)))
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert rep_big.overall_mse is not None
+    assert math.isfinite(rep_big.overall_mse)
+    assert json.dumps(rep_big.to_json(), allow_nan=False)
+
+    with pytest.raises(FeedbackError) as exc_ovf:
+        analyze_failures(rng.normal(size=n) * 1e200, rng.normal(size=n) * 1e200)
+    assert exc_ovf.value.code == "fb.overflow"
+
+    # H7: strict FailureDetector.from_json type validation and str/bytes rejection in evaluate()
+    valid_js = {
+        "category_value": None,
+        "detector_id": "d1",
+        "feature_index": 0,
+        "field_name": "f0",
+        "kind": "feature_range",
+        "lower": 0.0,
+        "lower_inclusive": True,
+        "predicate_expr": "f0 in [0, 1]",
+        "upper": 1.0,
+        "upper_inclusive": True,
+    }
+    assert FailureDetector.from_json(valid_js).lower == 0.0
+    for bad_patch in (
+        {"lower_inclusive": "false"},
+        {"upper_inclusive": 1},
+        {"predicate_expr": 123},
+        {"lower": True},
+        {"upper": False},
+        {"lower": 2.0, "upper": 1.0},
+        {
+            "kind": "target_class",
+            "feature_index": None,
+            "lower": None,
+            "upper": None,
+            "category_value": True,
+        },
+        {
+            "kind": "target_class",
+            "feature_index": None,
+            "lower": None,
+            "upper": None,
+            "category_value": "cls",
+        },
+        {
+            "kind": "group_label",
+            "feature_index": None,
+            "lower": None,
+            "upper": None,
+            "category_value": False,
+        },
+        {
+            "kind": "group_label",
+            "feature_index": None,
+            "lower": None,
+            "upper": None,
+            "category_value": 1.5,
+        },
+    ):
+        with pytest.raises(FeedbackError) as exc_bad:
+            FailureDetector.from_json(dict(valid_js, **bad_patch))
+        assert exc_bad.value.code == "fb.invalid"
+
+    g_det = FailureDetector(
+        detector_id="g1", kind="group_label", field_name="group", category_value="a"
+    )
+    for bad_gl in ("abc", b"abc"):
+        with pytest.raises(FeedbackError) as exc_gl:
+            g_det.evaluate(group_labels=bad_gl)  # type: ignore[arg-type]
+        assert exc_gl.value.code == "fb.invalid"
+
+    # M1: one-vs-rest leakage check for discrete multiclass targets where linear corr == 0
+    y3 = np.array([0] * 30 + [1] * 30 + [2] * 30, dtype=np.int64)
+    x_ovr = np.column_stack([rng.normal(size=n), (y3 == 1).astype(np.float64)])
+    p3 = y3.copy()
+    p3[:6] = (p3[:6] + 1) % 3
+    scr_ovr = preflight_cheating_screen(p3, y3, features=x_ovr)
+    assert "feature_target_leakage" in scr_ovr.flags
+    assert scr_ovr.leaked_feature_indices == (1,)
+    assert json.dumps(scr_ovr.to_json(), allow_nan=False)
+
+    # M1: extreme 1e307 features do not overflow Pearson or coerce NaN to 1.0
+    scr_huge = preflight_cheating_screen(p3, y3, features=rng.normal(size=(n, 2)) * 1e307)
+    assert scr_huge.leaked_feature_indices == ()
+    assert json.dumps(scr_huge.to_json(), allow_nan=False)
+
+    # M1: relative-scale thresholds for constant predictions, NMSE, and label contradictions
+    y_sm = 1e-14 * rng.normal(size=n)
+    p_sm = y_sm + 1e-15 * rng.normal(size=n)
+    scr_sm = preflight_cheating_screen(p_sm, y_sm)
+    assert scr_sm.has_constant_predictions is False
+    assert json.dumps(scr_sm.to_json(), allow_nan=False)
+
+    rep_sm_bad = analyze_failures(rng.normal(size=n) * 1e-14, y_sm)
+    assert rep_sm_bad.primary_mode != FailureMode.CLEAN
+    assert json.dumps(rep_sm_bad.to_json(), allow_nan=False)
+
+    x_dup = np.vstack([np.ones((20, 2)), rng.normal(size=(70, 2))])
+    y_dup = rng.normal(size=n) * 1e-8
+    y_dup[:10] = 1e-8
+    y_dup[10:20] = -1e-8
+    rep_cont = analyze_failures(y_dup + 1e-10 * rng.normal(size=n), y_dup, features=x_dup)
+    assert FailureMode.DATA_OR_LABEL_FAULT in rep_cont.detected_modes
+    assert json.dumps(rep_cont.to_json(), allow_nan=False)

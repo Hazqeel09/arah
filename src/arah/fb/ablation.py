@@ -1319,12 +1319,20 @@ def _check_single_model_callable(
     ]
     has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
     if not positional and not has_varargs:
+        if len(sig.parameters) == 0:
+            raise FeedbackError(
+                f"{name} must accept the model as its first positional argument "
+                f"(Callable[[nn.Module], Any]), got a 0-argument callable",
+                code="fb.invalid",
+                hint=f"pass a 1-argument callable like `lambda m: m(x)` to {name} "
+                "instead of a 0-argument closure `lambda: model(x)`",
+            )
         raise FeedbackError(
             f"{name} must accept the model as its first positional argument "
-            f"(Callable[[nn.Module], Any]), got a 0-argument callable",
+            f"(Callable[[nn.Module], Any]), got a callable with no positional parameters "
+            f"(signature {sig})",
             code="fb.invalid",
-            hint=f"pass a 1-argument callable like `lambda m: m(x)` to {name} "
-            "instead of a 0-argument closure `lambda: model(x)`",
+            hint=f"pass a callable accepting `model` positionally like `lambda m: m(x)` to {name}",
         )
     try:
         sig.bind(model)

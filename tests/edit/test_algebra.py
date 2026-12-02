@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -819,3 +821,77 @@ class TestV11AlgebraUpgrades:
         # ||DeltaW_2 k_1||_2 = |0.4| * ||[3, 4, 0]||_2 = 0.4 * 5 = 2.0
         assert diag_intf.output_drift_norm == pytest.approx(2.0)
         assert canonical_dumps(res_conf.to_json())
+        assert json.dumps(res_conf.to_json(), allow_nan=False)
+
+    def test_rank1_interference_canonical_full_region_and_extreme_write_key_scales(self) -> None:
+        w1 = torch.eye(3, dtype=torch.float64)
+        w2 = torch.eye(3, dtype=torch.float64)
+        model = _TwoLayerNet(w1, w2)
+
+        # M2: region=None matches explicit full-tensor Region in prior_rank1
+        full_reg = Region.parse((slice(0, 3), slice(0, 3)), (3, 3))
+        p_none = BehavioralPatch(
+            patch_id="p_none",
+            ops=(WriteKeyOp("fc1.weight", key=[1.0, 0.0, 0.0], value=[4.0, 0.0, 0.0], lam=0.0),),
+            target_contract_fn=lambda m: True,
+            preserve_contract_fn=lambda m: True,
+        )
+        p_full = BehavioralPatch(
+            patch_id="p_full",
+            ops=(
+                Rank1UpdateOp(
+                    "fc1.weight",
+                    u=[3.0, 4.0, 0.0],
+                    v=[0.8, 0.6, 0.0],
+                    alpha=0.5,
+                    region=full_reg,
+                ),
+            ),
+            target_contract_fn=lambda m: True,
+            preserve_contract_fn=lambda m: True,
+        )
+        res_reg = compose_patches(model, [p_none, p_full])
+        assert len(res_reg.rank1_interferences) == 1
+        assert res_reg.rank1_interferences[0].scaled_interference == pytest.approx(0.4)
+        assert res_reg.rank1_interferences[0].output_drift_norm == pytest.approx(2.0)
+        assert json.dumps(res_reg.to_json(), allow_nan=False)
+
+        # M2: WriteKeyOp cross-interference at 1e+-200 without forming k2_max**2 or warnings
+        for scale in (1e200, 1e-200):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                pw1 = BehavioralPatch(
+                    patch_id="wk1",
+                    ops=(
+                        WriteKeyOp(
+                            "fc1.weight",
+                            key=[scale, 0.0, 0.0],
+                            value=[4.0 * scale, 0.0, 0.0],
+                            lam=0.0,
+                        ),
+                    ),
+                    target_contract_fn=lambda m: True,
+                    preserve_contract_fn=lambda m: True,
+                )
+                pw2 = BehavioralPatch(
+                    patch_id="wk2",
+                    ops=(
+                        WriteKeyOp(
+                            "fc1.weight",
+                            key=[0.8 * scale, 0.6 * scale, 0.0],
+                            value=[5.0 * scale, 0.0, 0.0],
+                            lam=0.0,
+                        ),
+                    ),
+                    target_contract_fn=lambda m: True,
+                    preserve_contract_fn=lambda m: True,
+                )
+                res_sc = compose_patches(model, [pw1, pw2])
+            assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+            assert len(res_sc.rank1_interferences) == 1
+            intf = res_sc.rank1_interferences[0]
+            assert intf.cosine_similarity == pytest.approx(0.8, rel=1e-12)
+            assert intf.scaled_interference == pytest.approx(0.8, rel=1e-12)
+            assert math.isfinite(intf.output_drift_norm)
+            assert intf.output_drift_norm > 0.0
+            assert json.dumps(res_sc.to_json(), allow_nan=False)

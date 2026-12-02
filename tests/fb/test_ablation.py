@@ -3,6 +3,7 @@ counterfactual edit preview, and 1-ULP stability spectrum (src/arah/fb/ablation.
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -853,3 +854,24 @@ def test_empty_tensors_overflow_guards_and_mean_downscaling() -> None:
     )
     assert rep_mean.findings[0].causal_delta == pytest.approx(0.0, abs=1e-12)
     assert _raw_state_bytes(max_f64) == max_before
+    assert json.dumps(rep_mean.to_json(), allow_nan=False)
+
+    # L4: keyword-only callable error wording does not falsely claim "0-argument"
+    with pytest.raises(FeedbackError) as exc_kwonly:
+        ulp_stability_spectrum(simple, lambda *, model: model(torch.ones(1, 2)))
+    assert exc_kwonly.value.code == "fb.invalid"
+    assert "0-argument" not in str(exc_kwonly.value)
+    assert "no positional parameters" in str(exc_kwonly.value)
+
+    # L5: strict allow_nan=False JSON serialization on ULP spectrum and edit preview
+    ulp_rep = ulp_stability_spectrum(
+        simple, lambda m: m(torch.tensor([[1.0, 2.0]], dtype=torch.float64)), n_probes=2
+    )
+    assert json.dumps(ulp_rep.to_json(), allow_nan=False)
+    prev_rep = preview_edit(
+        simple,
+        lambda m: float(m(torch.tensor([[1.0, 2.0]], dtype=torch.float64)).sum().item()),
+        "weight",
+        torch.full((2, 2), 0.1, dtype=torch.float64),
+    )
+    assert json.dumps(prev_rep.to_json(), allow_nan=False)

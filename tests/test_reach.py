@@ -1331,3 +1331,45 @@ def test_large_container_in_place_change_is_caught() -> None:
 def test_equal_but_distinct_scalar_is_not_a_change() -> None:
     m = BigList("equal_copy").eval()
     assert trace_reach(m, lambda: m(torch.ones(1, 2)), max_ablations=8).reached
+
+
+def test_group_depth_view_alias_and_partial_overlap_do_not_cancel_flip() -> None:
+    # H8: two distinct tensors in the same group_depth bucket sharing storage bytes via a view
+    # (starting at all-zeros so zeroing is a no-op and bit-flipping MUST detect reach).
+    class AliasNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blk = nn.Module()
+            base = torch.zeros(6)
+            self.blk.register_buffer("a", base)
+            self.blk.register_buffer("b", base.view(2, 3))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.blk.a.sum() + self.blk.b.sum()
+
+    m = AliasNet()
+    before = _state_of(m)
+    x = torch.ones(2)
+    rep = trace_reach(m, lambda: m(x), max_ablations=10, group_depth=1)
+    assert rep.reached == ("blk.a", "blk.b")
+    assert rep.read_without_effect == ()
+    assert _state_of(m) == before
+
+    # Partially overlapping slices where only the non-overlapping tail of the second slice matters
+    class PartialOverlapNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blk = nn.Module()
+            buf = torch.zeros(6)
+            self.blk.register_buffer("p1", buf[0:4])
+            self.blk.register_buffer("p2", buf[2:6])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + 0.0 * self.blk.p1.sum() + self.blk.p2[2:].sum()
+
+    pm = PartialOverlapNet()
+    pm_before = _state_of(pm)
+    rep_p = trace_reach(pm, lambda: pm(x), max_ablations=10, group_depth=1)
+    assert rep_p.reached == ("blk.p1", "blk.p2")
+    assert rep_p.read_without_effect == ()
+    assert _state_of(pm) == pm_before

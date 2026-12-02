@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -76,6 +77,31 @@ _EDIT_NONFINITE = "edit.nonfinite"
 _EDIT_OVERFLOW = "edit.overflow"
 _EDIT_SHAPE = "edit.shape"
 _MAX_REORDER_CANDIDATES = 24
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+
+
+def _vec_unit_scale(vec: NDArray[np.float64]) -> tuple[NDArray[np.float64], float, float]:
+    """Return ``(unit_vec, max_abs, unit_l2_norm)`` without squaring overflow/underflow."""
+    if vec.size == 0:
+        return np.zeros_like(vec), 0.0, 0.0
+    max_abs = float(np.max(np.abs(vec)))
+    if max_abs == 0.0 or not math.isfinite(max_abs):
+        return np.zeros_like(vec), max_abs, 0.0
+    with np.errstate(under="ignore"):
+        u = vec / max_abs
+    u_norm = math.sqrt(math.fsum((u * u).tolist()))
+    return u, max_abs, u_norm
+
+
+def _exp_signed_log(sign: float, log_mag: float, *, clamp_max: bool = False) -> float:
+    """Evaluate ``sign * exp(log_mag)`` safely in float64."""
+    if sign == 0.0 or (math.isinf(log_mag) and log_mag < 0.0) or math.isnan(log_mag):
+        return 0.0
+    if log_mag < -745.0:
+        return 0.0
+    if log_mag > _LOG_MAX_F64:
+        return math.copysign(sys.float_info.max if clamp_max else math.inf, sign)
+    return _canon_zero(math.copysign(math.exp(log_mag), sign))
 
 
 # --------------------------------------------------------------------------- Validation helpers
@@ -1746,10 +1772,10 @@ def _compute_rank1_cross_interferences(
 ) -> tuple[Rank1CrossInterference, ...]:
     """Compute sequential rank-1 / key-write cross-interference diagnostics
     ``alpha_2 * <u_2, k_1>`` (and resulting key output drift norm ``||DeltaW_2 k_1||_2``)
-    across ordered patches touching the same underlying parameter tensor."""
+    across ordered patches touching the same underlying parameter tensor and canonical region."""
     # Track running float64 parameter state locally so WriteKeyOp residual norms are exact
     running: dict[int, torch.Tensor] = {}
-    prior_rank1: dict[tuple[int, Region | None], list[tuple[str, Rank1UpdateOp | WriteKeyOp]]] = {}
+    prior_rank1: dict[tuple[int, Region], list[tuple[str, Rank1UpdateOp | WriteKeyOp]]] = {}
     findings: list[Rank1CrossInterference] = []
 
     def _get_f64(pid: int) -> torch.Tensor:
@@ -1762,43 +1788,78 @@ def _compute_rank1_cross_interferences(
         for op in patch.ops:
             pid = id(model_params[op.param_name])
             w_before = _get_f64(pid)
-            key_bucket = (pid, op.region)
+            try:
+                canon_region = op.region_reach(tuple(w_before.shape))
+            except TransactionError:
+                continue
+            key_bucket = (pid, canon_region)
 
             if isinstance(op, Rank1UpdateOp | WriteKeyOp):
                 if isinstance(op, Rank1UpdateOp):
-                    u2_right = np.asarray(op.v, dtype=np.float64)
-                    v2_left = np.asarray(op.u, dtype=np.float64)
-                    alpha2 = float(op.alpha)
-                    v2_norm = float(np.linalg.norm(v2_left))
+                    u2_u, u2_max, u2_unorm = _vec_unit_scale(np.asarray(op.v, dtype=np.float64))
+                    _, v2_max, v2_unorm = _vec_unit_scale(np.asarray(op.u, dtype=np.float64))
+                    log_v2_norm = (
+                        (math.log(v2_max) + math.log(v2_unorm))
+                        if (v2_max > 0.0 and v2_unorm > 0.0 and math.isfinite(v2_max))
+                        else -math.inf
+                    )
+                    alpha2_sign = 0.0 if op.alpha == 0.0 else (1.0 if op.alpha > 0.0 else -1.0)
+                    log_alpha2_abs = math.log(abs(op.alpha)) if op.alpha != 0.0 else -math.inf
+                    is_write_key = False
+                    log_denom_s = 0.0
                     later_kind: Literal["rank1_update", "write_key"] = "rank1_update"
                 else:
-                    u2_right = np.asarray(op.key, dtype=np.float64)
+                    u2_u, u2_max, u2_unorm = _vec_unit_scale(np.asarray(op.key, dtype=np.float64))
                     v_tgt = np.asarray(op.value, dtype=np.float64)
-                    # Compute exact WriteKeyOp residual r_2 = value_2 - W_before[region] @ k_2
+                    # Compute exact WriteKeyOp residual norm ||v_2 - W_before[region] @ k_2||_2
+                    # in scaled log-space without ever forming k2_max**2 (handles 1e+-200 cleanly).
                     if op.region is None:
                         block_np = w_before.numpy()
                     else:
                         block_np = w_before[op.region.apply(w_before)].contiguous().numpy()
-                    k2_max = float(np.max(np.abs(u2_right)))
+                    k2_sq_s = u2_unorm * u2_unorm
+                    if op.lam > 0.0:
+                        log_lam_s = math.log(op.lam) - 2.0 * math.log(u2_max)
+                        log_denom_s = float(np.logaddexp(math.log(k2_sq_s), log_lam_s))
+                    else:
+                        log_denom_s = math.log(k2_sq_s)
+
                     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                        k2_s = u2_right / k2_max
-                        k2_sq_s = float(math.fsum((k2_s * k2_s).tolist()))
-                        lam_s = (op.lam / k2_max) / k2_max
-                        denom_s = k2_sq_s + lam_s
-                        r2_vec = v_tgt - (block_np @ u2_right)
-                        alpha2 = (
-                            (1.0 / (denom_s * k2_max * k2_max))
-                            if (math.isfinite(denom_s) and denom_s > 0.0)
-                            else 0.0
+                        wk_u = block_np @ u2_u
+                    wk_u_max = (
+                        float(np.max(np.abs(wk_u)))
+                        if (wk_u.size > 0 and bool(np.all(np.isfinite(wk_u))))
+                        else 0.0
+                    )
+                    v_max = float(np.max(np.abs(v_tgt))) if v_tgt.size > 0 else 0.0
+                    log_wk_max = (
+                        (math.log(u2_max) + math.log(wk_u_max)) if wk_u_max > 0.0 else -math.inf
+                    )
+                    log_v_max = math.log(v_max) if v_max > 0.0 else -math.inf
+                    log_r_ref = max(log_v_max, log_wk_max)
+                    if math.isinf(log_r_ref) and log_r_ref < 0.0:
+                        log_v2_norm = -math.inf
+                    else:
+                        v_part = (
+                            (v_tgt / v_max) * math.exp(log_v_max - log_r_ref)
+                            if (v_max > 0.0 and (log_v_max - log_r_ref) >= -745.0)
+                            else np.zeros_like(v_tgt)
                         )
-                        v2_norm = (
-                            float(np.linalg.norm(r2_vec))
-                            if bool(np.isfinite(r2_vec).all())
-                            else 0.0
+                        wk_part = (
+                            (wk_u / wk_u_max) * math.exp(log_wk_max - log_r_ref)
+                            if (wk_u_max > 0.0 and (log_wk_max - log_r_ref) >= -745.0)
+                            else np.zeros_like(v_tgt)
                         )
+                        r2_ref = v_part - wk_part
+                        r2_ref_norm = math.sqrt(math.fsum((r2_ref * r2_ref).tolist()))
+                        log_v2_norm = (
+                            (log_r_ref + math.log(r2_ref_norm)) if r2_ref_norm > 0.0 else -math.inf
+                        )
+                    alpha2_sign = 1.0
+                    log_alpha2_abs = 0.0
+                    is_write_key = True
                     later_kind = "write_key"
 
-                u2_norm = float(np.linalg.norm(u2_right))
                 for earlier_pid, op1 in prior_rank1.get(key_bucket, ()):
                     if earlier_pid == patch.patch_id:
                         continue
@@ -1808,20 +1869,43 @@ def _compute_rank1_cross_interferences(
                     else:
                         k1_vec = np.asarray(op1.v, dtype=np.float64)
                         earlier_kind = "rank1_update"
-                    if k1_vec.shape != u2_right.shape:
+                    if k1_vec.shape != u2_u.shape:
                         continue
-                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                        cross_ip = float(np.dot(u2_right, k1_vec))
-                        scaled = float(alpha2 * cross_ip)
-                        k1_norm = float(np.linalg.norm(k1_vec))
-                        cos_s = (
-                            max(-1.0, min(1.0, cross_ip / (u2_norm * k1_norm)))
-                            if (
-                                u2_norm > 0.0 and k1_norm > 0.0 and math.isfinite(u2_norm * k1_norm)
-                            )
-                            else 0.0
-                        )
-                        drift = abs(scaled) * v2_norm
+                    k1_u, k1_max, k1_unorm = _vec_unit_scale(k1_vec)
+                    dot_u = float(math.fsum((u2_u * k1_u).tolist()))
+                    if u2_unorm > 0.0 and k1_unorm > 0.0:
+                        cos_s = max(-1.0, min(1.0, dot_u / (u2_unorm * k1_unorm)))
+                    else:
+                        cos_s = 0.0
+
+                    if dot_u == 0.0 or u2_max == 0.0 or k1_max == 0.0:
+                        cross_ip = 0.0
+                        scaled = 0.0
+                        drift = 0.0
+                    else:
+                        dot_sign = 1.0 if dot_u > 0.0 else -1.0
+                        log_dot = math.log(abs(dot_u))
+                        log_ip = log_dot + math.log(u2_max) + math.log(k1_max)
+                        cross_ip = _exp_signed_log(dot_sign, log_ip, clamp_max=True)
+
+                        if is_write_key:
+                            # <k_2, k_1> / (||k_2||^2 + lam)
+                            #   = dot_u * (k1_max / k2_max) / exp(log_denom_s)
+                            log_scaled = log_dot + math.log(k1_max) - math.log(u2_max) - log_denom_s
+                            scaled_sign = dot_sign
+                        elif alpha2_sign == 0.0:
+                            log_scaled = -math.inf
+                            scaled_sign = 0.0
+                        else:
+                            log_scaled = log_alpha2_abs + log_ip
+                            scaled_sign = alpha2_sign * dot_sign
+
+                        scaled = _exp_signed_log(scaled_sign, log_scaled, clamp_max=False)
+                        if scaled_sign == 0.0 or (math.isinf(log_v2_norm) and log_v2_norm < 0.0):
+                            drift = 0.0
+                        else:
+                            drift = _exp_signed_log(1.0, log_scaled + log_v2_norm, clamp_max=False)
+
                     if not (
                         math.isfinite(cross_ip)
                         and math.isfinite(scaled)

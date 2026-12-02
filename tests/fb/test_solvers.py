@@ -3,6 +3,7 @@ AlphaEdit null_space_fit, and exact rational exact_rational_ridge_fit (src/arah/
 
 from __future__ import annotations
 
+import json
 import math
 import warnings
 from fractions import Fraction
@@ -432,6 +433,7 @@ def test_ridge_fit_intercept_centering_null_mode_when_n_leq_d() -> None:
     res = ridge_fit(x, y, lambdas=[1e-40], auto_loo=False, fit_intercept=True)
     assert res.effective_dof <= 5.0
     assert res.null_r2_floor <= 1.0
+    assert res.hat_diag_max is not None
     assert res.hat_diag_max <= 1.0
     assert torch.isfinite(res.weights).all()
     assert res.intercept is not None
@@ -985,6 +987,222 @@ def test_null_space_fit_norm_amplification_and_inconsistent_keys() -> None:
     )
     res_inc = null_space_fit(k_edit_inc, r_target_inc, k_pres, lam=1.0, eps=1e-10)
     assert res_inc.inconsistent_key_indices == (0,)
-    assert math.isinf(res_inc.norm_amplification_ratio)
-    assert math.isinf(res_inc.norm_amplification_ratio_mean)
+    assert res_inc.norm_amplification_ratio is None
+    assert res_inc.norm_amplification_ratio_mean is None
+    assert json.dumps(res_inc.to_json(), allow_nan=False)
     assert canonical_dumps(res_inc.to_json())
+
+    # M4: noise-floor-aware inconsistency check and k_perp==0 with zero target -> amp=1.0
+    r_noise_floor = np.array(
+        [
+            [2.0, 1e-15],
+            [-1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    res_nf = null_space_fit(k_edit_inc[:, 1:], r_noise_floor, k_pres, lam=1.0, eps=1e-10)
+    assert res_nf.inconsistent_key_indices == ()
+    assert res_nf.norm_amplification_ratio == pytest.approx(1.0)
+    assert res_nf.norm_amplification_ratio_mean == pytest.approx(1.0)
+    assert json.dumps(res_nf.to_json(), allow_nan=False)
+
+    # H1: null_rank == 0 with nonzero target produces None (never inf) and valid strict JSON
+    res_full = null_space_fit(k_edit, r_target, np.eye(3, dtype=np.float64), lam=1.0, eps=1e-8)
+    assert res_full.null_projection_rank == 0
+    assert res_full.norm_amplification_ratio is None
+    assert res_full.norm_amplification_ratio_mean is None
+    assert json.dumps(res_full.to_json(), allow_nan=False)
+
+
+def test_ridge_fit_ill_conditioned_tsqr_and_dual_qr_match_thin_svd() -> None:
+    rng = np.random.default_rng(202601)
+
+    # H2 Repro 1: ill-conditioned tall matrix (kappa = 1e9) triggers TSQR fallback
+    n_t, d_t = 120, 4
+    x_ill = rng.normal(size=(n_t, d_t)) * np.array([1.0, 1e-9, 1e-9, 1e-9])
+    w_true = np.array([1.0, 1e8, -2e8, 3e8], dtype=np.float64)
+    y_ill = x_ill @ w_true
+    res_ill = ridge_fit(
+        x_ill, y_ill, lambdas=[0.0], auto_loo=False, fit_intercept=False, chunk_size=32
+    )
+    assert res_ill.train_mse < 1e-24
+    np.testing.assert_allclose(res_ill.weights.numpy(), w_true, rtol=1e-5, atol=1e-5)
+    assert json.dumps(res_ill.to_json(), allow_nan=False)
+
+    # H2 Repro 2: offset-heavy tall matrix X = 1e8 + 1e-4 * Z (both fit_intercept=False and True)
+    z_mat = rng.normal(size=(n_t, d_t))
+    x_off = 1e8 + 1e-4 * z_mat
+    y_off = z_mat @ np.array([1.0, -2.0, 0.5, 3.0]) + 5.0
+    for fi in (False, True):
+        res_off = ridge_fit(
+            x_off, y_off, lambdas=[1e-6], auto_loo=False, fit_intercept=fi, chunk_size=32
+        )
+        xm = x_off.mean(axis=0, keepdims=True) if fi else np.zeros((1, d_t))
+        ym = float(y_off.mean()) if fi else 0.0
+        xc, yc = x_off - xm, y_off - ym
+        u, s, vt = np.linalg.svd(xc, full_matrices=False)
+        w_ref = vt.T @ ((s / (s * s + 1e-6)) * (u.T @ yc))
+        filt_ref = (s * s) / (s * s + 1e-6)
+        h_ref = (u * u) @ filt_ref + (1.0 / n_t if fi else 0.0)
+        y_hat_ref = u @ (filt_ref * (u.T @ yc))
+        mse_ref = float(np.mean((yc - y_hat_ref) ** 2))
+        loo_ref = float(np.mean(((yc - y_hat_ref) / (1.0 - h_ref)) ** 2))
+        w_rel = float(np.linalg.norm(res_off.weights.numpy() - w_ref) / np.linalg.norm(w_ref))
+        assert w_rel < (1e-5 if fi else 1e-4)
+        assert res_off.train_mse == pytest.approx(mse_ref, rel=1e-4)
+        assert res_off.loo_mse is not None
+        assert res_off.loo_mse == pytest.approx(loo_ref, rel=1e-4)
+        assert json.dumps(res_off.to_json(), allow_nan=False)
+
+    # H2 Dual QR + SVD fast path (d > 4*n): kappa = 1e12 and offset 1e8 + 1e-4 * Z
+    n_w, d_w = 10, 80
+    x_w_raw = rng.normal(size=(n_w, d_w))
+    u_w, _, vt_w = np.linalg.svd(x_w_raw, full_matrices=False)
+    s_w = np.geomspace(1.0, 1e-12, n_w)
+    x_w = (u_w * s_w) @ vt_w
+    y_w = rng.normal(size=(n_w,))
+    res_dw = ridge_fit(x_w, y_w, lambdas=[0.0], auto_loo=False, fit_intercept=False)
+    assert res_dw.solver_branch == "dual_woodbury"
+    assert res_dw.train_mse < 1e-24
+    u_r, s_r, vt_r = np.linalg.svd(x_w, full_matrices=False)
+    w_ref_w = vt_r.T @ ((u_r.T @ y_w) / s_r)
+    w_rel_w = float(np.linalg.norm(res_dw.weights.numpy() - w_ref_w) / np.linalg.norm(w_ref_w))
+    assert w_rel_w < 1e-3
+    assert json.dumps(res_dw.to_json(), allow_nan=False)
+
+    x_w_off = 1e8 + 1e-4 * rng.normal(size=(n_w, d_w))
+    y_w_off = rng.normal(size=(n_w,))
+    res_dw_off = ridge_fit(x_w_off, y_w_off, lambdas=[1e-6], auto_loo=False, fit_intercept=False)
+    u_o, s_o, vt_o = np.linalg.svd(x_w_off, full_matrices=False)
+    w_ref_o = vt_o.T @ ((s_o / (s_o * s_o + 1e-6)) * (u_o.T @ y_w_off))
+    assert (
+        float(np.linalg.norm(res_dw_off.weights.numpy() - w_ref_o) / np.linalg.norm(w_ref_o)) < 1e-3
+    )
+    assert json.dumps(res_dw_off.to_json(), allow_nan=False)
+
+
+def test_stream_ridge_fit_non_iterable_overflow_gcv_hat_and_branch() -> None:
+    rng = np.random.default_rng(303)
+
+    # M3: non-iterable factory raises FeedbackError(code="fb.invalid")
+    with pytest.raises(FeedbackError) as exc_int:
+        stream_ridge_fit(lambda: 42)  # type: ignore[arg-type,return-value]
+    assert exc_int.value.code == "fb.invalid"
+
+    with pytest.raises(FeedbackError) as exc_str:
+        stream_ridge_fit(lambda: "not_batches")  # type: ignore[arg-type,return-value]
+    assert exc_str.value.code == "fb.invalid"
+
+    # M3 + L1: 1-pass GCV sets hat_diag_max=None and n < d reports solver_branch="primal_gram"
+    x_small = rng.normal(size=(5, 12))
+    y_small = rng.normal(size=(5,))
+    res_1p = stream_ridge_fit(
+        lambda: [(x_small, y_small)], lambdas=[1.0, 10.0], auto_loo=False, fit_intercept=True
+    )
+    assert res_1p.solver_branch == "primal_gram"
+    assert res_1p.hat_diag_max is None
+    assert res_1p.loo_mse is None
+    assert res_1p.gcv_mse is not None
+    assert json.dumps(res_1p.to_json(), allow_nan=False)
+
+    res_2p = stream_ridge_fit(
+        lambda: [(x_small, y_small)], lambdas=[1.0, 10.0], auto_loo=True, fit_intercept=True
+    )
+    assert res_2p.solver_branch == "primal_gram"
+    assert res_2p.hat_diag_max is not None
+    assert json.dumps(res_2p.to_json(), allow_nan=False)
+
+    # M3: Y = 1e160 triggers zero RuntimeWarnings (raises clean fb.overflow or stays finite)
+    x_ovf = rng.normal(size=(24, 4))
+    y_ovf = rng.normal(size=(24,)) * 1e160
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(FeedbackError) as exc_ovf:
+            stream_ridge_fit(lambda: [(x_ovf, y_ovf)], lambdas=[1.0], auto_loo=True)
+        assert exc_ovf.value.code == "fb.overflow"
+        with pytest.raises(FeedbackError) as exc_ovf1:
+            stream_ridge_fit(lambda: [(x_ovf, y_ovf)], lambdas=[1.0], auto_loo=False)
+        assert exc_ovf1.value.code == "fb.overflow"
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+
+
+def test_rlda_fit_exact_loo_all_gammas_and_scale_invariance() -> None:
+    rng = np.random.default_rng(198902)
+    d = 6
+    a_cov = rng.normal(size=(d, d))
+    chol = np.linalg.cholesky(a_cov @ a_cov.T + 0.2 * np.eye(d))
+    x_all = np.vstack(
+        [
+            rng.normal(size=(16, d)) @ chol.T + np.array([2.0, -1.0, 0.5, 0.0, 1.0, -0.5]),
+            rng.normal(size=(14, d)) @ chol.T + np.array([-1.5, 1.2, -0.5, 1.0, -1.0, 0.5]),
+            rng.normal(size=(12, d)) @ chol.T + np.array([0.0, -1.0, 2.0, -1.5, 0.5, 1.5]),
+        ]
+    )
+    y_all = np.array([0] * 16 + [1] * 14 + [2] * 12, dtype=np.int64)
+    n = len(y_all)
+
+    # H3: Exact brute-force LOO agreement (< 1e-10) for EVERY gamma in [0, 1]
+    for gamma in (0.0, 0.25, 0.5, 0.75, 1.0):
+        res = rlda_fit(x_all, y_all, lambdas=[0.05], shrink_gamma=gamma, auto_loo=False)
+        assert res.loo_nll is not None
+        assert res.loo_accuracy is not None
+        logits = np.zeros((n, 3), dtype=np.float64)
+        for i in range(n):
+            mask = np.ones(n, dtype=bool)
+            mask[i] = False
+            ri = rlda_fit(
+                x_all[mask], y_all[mask], lambdas=[0.05], shrink_gamma=gamma, auto_loo=False
+            )
+            logits[i] = ri.predict_logits(x_all[i : i + 1]).numpy()[0]
+        shifted = logits - logits.max(axis=1, keepdims=True)
+        log_p = shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
+        bf_nll = float(-np.mean(log_p[np.arange(n), y_all]))
+        bf_acc = float(np.mean(np.argmax(logits, axis=1) == y_all))
+        assert res.loo_nll == pytest.approx(bf_nll, rel=1e-10, abs=1e-11)
+        assert res.loo_accuracy == pytest.approx(bf_acc, abs=1e-12)
+        assert json.dumps(res.to_json(), allow_nan=False)
+
+    # H3: Scale invariance across 1e-10, 1e-100, and 1e160 (zero warnings, strict JSON)
+    res_base = rlda_fit(x_all, y_all, auto_loo=True)
+    assert json.dumps(res_base.to_json(), allow_nan=False)
+    for scale in (1e-10, 1e-100, 1e160):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res_s = rlda_fit(x_all * scale, y_all, auto_loo=True)
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        assert res_s.best_shrink_gamma == res_base.best_shrink_gamma
+        assert res_s.train_nll == pytest.approx(res_base.train_nll, rel=1e-10, abs=1e-11)
+        assert res_s.loo_nll == pytest.approx(res_base.loo_nll, rel=1e-10, abs=1e-11)
+        assert res_s.train_accuracy == pytest.approx(res_base.train_accuracy, abs=1e-12)
+        assert res_s.loo_accuracy == pytest.approx(res_base.loo_accuracy, abs=1e-12)
+        assert json.dumps(res_s.to_json(), allow_nan=False)
+
+
+def test_multinomial_irls_fit_honest_converged_and_preconditioning() -> None:
+    rng = np.random.default_rng(199204)
+    n, d, k_cls = 120, 4, 3
+    z = rng.normal(size=(n, d))
+    y = np.argmax(z @ rng.normal(size=(d, k_cls)) + 0.5 * rng.normal(size=(n, k_cls)), axis=1)
+
+    # H4: X = 1e6 + N(0, 1) and X * 1e10 converge cleanly with converged=True and grad_norm <= tol
+    res_base = multinomial_irls_fit(z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
+    assert res_base.converged is True
+    assert res_base.grad_norm <= 1e-6
+    assert json.dumps(res_base.to_json(), allow_nan=False)
+
+    res_off = multinomial_irls_fit(1e6 + z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
+    assert res_off.converged is True
+    assert res_off.grad_norm <= 1e-6
+    assert res_off.final_objective == pytest.approx(res_base.final_objective, rel=1e-9, abs=1e-9)
+    assert json.dumps(res_off.to_json(), allow_nan=False)
+
+    res_big = multinomial_irls_fit(1e10 * z, y, lam=1.0, max_iter=30, tol=1e-6, fit_intercept=True)
+    assert res_big.converged is True
+    assert res_big.grad_norm <= 1e-6
+    assert json.dumps(res_big.to_json(), allow_nan=False)
+
+    # H4: NEVER falsely set converged=True when grad_norm > tol
+    res_short = multinomial_irls_fit(z, y, lam=1.0, max_iter=1, tol=1e-12, fit_intercept=True)
+    assert res_short.converged is False
+    assert res_short.grad_norm > 1e-12
+    assert json.dumps(res_short.to_json(), allow_nan=False)

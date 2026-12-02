@@ -13,6 +13,7 @@ Pure Python stdlib + NumPy + :mod:`arah._canonical` + :mod:`arah.errors`: zero e
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -48,6 +49,23 @@ _DETECTOR_KINDS: frozenset[str] = frozenset(
     {"feature_range", "confidence_bucket", "target_class", "group_label"}
 )
 _LEAKAGE_CORR_THRESHOLD = 0.999
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+
+
+def _scale_sq_float(val_scaled: float, scale: float) -> float:
+    """Compute ``val_scaled * scale^2`` in Python log-space with zero RuntimeWarnings."""
+    v = float(val_scaled)
+    s = float(scale)
+    if not (math.isfinite(v) and math.isfinite(s)):
+        return math.inf
+    if v <= 0.0 or s == 0.0:
+        return 0.0
+    log_res = math.log(v) + 2.0 * math.log(abs(s))
+    if log_res > _LOG_MAX_F64:
+        return math.inf
+    if log_res < -745.0:
+        return 0.0
+    return _canon_zero(math.exp(log_res))
 
 
 class FailureMode(StrEnum):
@@ -81,12 +99,18 @@ def _check_pos_int(value: object, name: str) -> int:
 
 
 def _maybe_tensor_to_numpy(values: object) -> object:
-    """Convert tensor-like objects to NumPy arrays without importing ``torch``."""
+    """Convert tensor-like objects (including ``torch.bfloat16``) to NumPy arrays without
+    importing ``torch``."""
     detach = getattr(values, "detach", None)
     cpu = getattr(values, "cpu", None)
     to_np = getattr(values, "numpy", None)
     if callable(detach) and callable(cpu) and callable(to_np):
-        return detach().cpu().numpy()
+        t = detach().cpu()
+        is_fp = getattr(t, "is_floating_point", None)
+        to_double = getattr(t, "double", None)
+        if callable(is_fp) and bool(is_fp()) and callable(to_double):
+            t = to_double()
+        return t.numpy()
     return values
 
 
@@ -170,21 +194,31 @@ def _safe_abs_pearson(x: NDArray[np.float64], y: NDArray[np.float64]) -> float |
         return None
     xv = x[mask]
     yv = y[mask]
-    xc = xv - float(np.mean(xv))
-    yc = yv - float(np.mean(yv))
+    mx_abs = float(np.max(np.abs(xv)))
+    my_abs = float(np.max(np.abs(yv)))
+    if mx_abs == 0.0 or my_abs == 0.0 or not (math.isfinite(mx_abs) and math.isfinite(my_abs)):
+        return None
+    with np.errstate(under="ignore"):
+        xs = xv / mx_abs
+        ys = yv / my_abs
+    xc = xs - float(np.mean(xs))
+    yc = ys - float(np.mean(ys))
     sx = float(np.max(np.abs(xc)))
     sy = float(np.max(np.abs(yc)))
-    if sx == 0.0 or sy == 0.0:
+    if sx == 0.0 or sy == 0.0 or not (math.isfinite(sx) and math.isfinite(sy)):
         return None
-    xu = xc / sx
-    yu = yc / sy
+    with np.errstate(under="ignore"):
+        xu = xc / sx
+        yu = yc / sy
     nx = math.sqrt(math.fsum((xu * xu).tolist()))
     ny = math.sqrt(math.fsum((yu * yu).tolist()))
-    if nx == 0.0 or ny == 0.0:
+    if nx == 0.0 or ny == 0.0 or not (math.isfinite(nx) and math.isfinite(ny)):
         return None
     num = abs(math.fsum((xu * yu).tolist()))
-    corr = min(1.0, num / (nx * ny))
-    return _canon_zero(corr)
+    raw = num / (nx * ny)
+    if not math.isfinite(raw):
+        return None
+    return _canon_zero(min(1.0, raw))
 
 
 def _is_prob_matrix(arr: NDArray[np.float64]) -> bool:
@@ -309,15 +343,21 @@ def preflight_cheating_screen(
         flags.append("non_finite_features")
         evidence.append(f"features contain {n_bad_f} non-finite (NaN/Inf) entries")
 
-    # 2. Constant / degenerate prediction check
+    # 2. Constant / degenerate prediction check (scale-invariant relative tolerance)
     has_const_preds = False
     if n >= 2:
         if preds.ndim == 1:
             fin_p = preds[pred_finite_mask]
             if fin_p.size >= 2:
-                span = float(np.max(fin_p) - np.min(fin_p))
-                scale = max(1.0, float(np.mean(np.abs(fin_p))))
-                if span <= 1e-12 * scale:
+                p_abs_max = float(np.max(np.abs(fin_p)))
+                if p_abs_max == 0.0:
+                    is_const_1d = True
+                else:
+                    with np.errstate(under="ignore"):
+                        fin_p_u = fin_p / p_abs_max
+                    span_u = float(np.max(fin_p_u) - np.min(fin_p_u))
+                    is_const_1d = span_u <= 1e-12
+                if is_const_1d:
                     has_const_preds = True
                     evidence.append(
                         f"predictions are constant across all {int(fin_p.size)} finite samples "
@@ -327,9 +367,15 @@ def preflight_cheating_screen(
             row_fin = np.all(pred_finite_mask, axis=1)
             fin_rows = preds[row_fin]
             if int(fin_rows.shape[0]) >= 2:
-                max_row_diff = float(np.max(np.abs(fin_rows - fin_rows[0:1])))
-                scale = max(1.0, float(np.mean(np.abs(fin_rows))))
-                if max_row_diff <= 1e-12 * scale:
+                p_abs_max = float(np.max(np.abs(fin_rows)))
+                if p_abs_max == 0.0:
+                    is_const_2d = True
+                else:
+                    with np.errstate(under="ignore"):
+                        fin_rows_u = fin_rows / p_abs_max
+                    max_row_diff_u = float(np.max(np.abs(fin_rows_u - fin_rows_u[0:1])))
+                    is_const_2d = max_row_diff_u <= 1e-12
+                if is_const_2d:
                     has_const_preds = True
                     evidence.append(
                         f"2-D predictions are identical across all {int(fin_rows.shape[0])} "
@@ -351,11 +397,23 @@ def preflight_cheating_screen(
     if has_const_preds:
         flags.append("constant_predictions")
 
-    # 3. Single-feature target leakage screen (|corr| > 0.999)
+    # 3. Single-feature target leakage screen (|corr| > 0.999), including one-vs-rest
+    # indicator checks for discrete integer targets with 2 <= n_unique <= 100
     leaked_indices: list[int] = []
     max_abs_corr: float | None = None
     if feat_2d is not None:
         targ_cols = targs[:, None] if targs.ndim == 1 else targs
+        ovr_targets: list[NDArray[np.float64]] = []
+        if targs.ndim == 1:
+            fin_t_all = targs[targ_finite_mask]
+            if fin_t_all.size >= 3 and bool(np.all(np.floor(fin_t_all) == fin_t_all)):
+                uniq_cls = np.unique(fin_t_all)
+                if 2 <= int(uniq_cls.size) <= 100:
+                    for c_val in uniq_cls.tolist():
+                        ind = np.where(
+                            targ_finite_mask, (targs == c_val).astype(np.float64), math.nan
+                        )
+                        ovr_targets.append(ind)
         for j in range(int(feat_2d.shape[1])):
             col_j = feat_2d[:, j]
             best_j_corr: float | None = None
@@ -363,6 +421,10 @@ def preflight_cheating_screen(
                 corr = _safe_abs_pearson(col_j, targ_cols[:, c_idx])
                 if corr is not None and (best_j_corr is None or corr > best_j_corr):
                     best_j_corr = corr
+            for ovr_ind in ovr_targets:
+                corr_ovr = _safe_abs_pearson(col_j, ovr_ind)
+                if corr_ovr is not None and (best_j_corr is None or corr_ovr > best_j_corr):
+                    best_j_corr = corr_ovr
             if best_j_corr is not None:
                 if max_abs_corr is None or best_j_corr > max_abs_corr:
                     max_abs_corr = best_j_corr
@@ -442,37 +504,106 @@ class FailureDetector:
             raise FeedbackError(
                 "FailureDetector.field_name must be a non-empty str", code="fb.invalid"
             )
+        if type(self.lower_inclusive) is not bool:
+            raise FeedbackError(
+                "FailureDetector.lower_inclusive must be a bool, "
+                f"got {type(self.lower_inclusive).__name__}",
+                code="fb.invalid",
+            )
+        if type(self.upper_inclusive) is not bool:
+            raise FeedbackError(
+                "FailureDetector.upper_inclusive must be a bool, "
+                f"got {type(self.upper_inclusive).__name__}",
+                code="fb.invalid",
+            )
+        if type(self.predicate_expr) is not str:
+            raise FeedbackError(
+                "FailureDetector.predicate_expr must be a str, "
+                f"got {type(self.predicate_expr).__name__}",
+                code="fb.invalid",
+            )
         if self.lower is not None:
+            if isinstance(self.lower, bool | np.bool_) or not isinstance(
+                self.lower, int | float | np.integer | np.floating
+            ):
+                raise FeedbackError(
+                    f"FailureDetector.lower must be a finite real number (not bool), "
+                    f"got {type(self.lower).__name__}",
+                    code="fb.invalid",
+                )
             lv = float(self.lower)
             if not math.isfinite(lv):
                 raise FeedbackError("FailureDetector.lower must be finite", code="fb.nonfinite")
             object.__setattr__(self, "lower", _canon_zero(lv))
         if self.upper is not None:
+            if isinstance(self.upper, bool | np.bool_) or not isinstance(
+                self.upper, int | float | np.integer | np.floating
+            ):
+                raise FeedbackError(
+                    f"FailureDetector.upper must be a finite real number (not bool), "
+                    f"got {type(self.upper).__name__}",
+                    code="fb.invalid",
+                )
             uv = float(self.upper)
             if not math.isfinite(uv):
                 raise FeedbackError("FailureDetector.upper must be finite", code="fb.nonfinite")
             object.__setattr__(self, "upper", _canon_zero(uv))
+        if self.lower is not None and self.upper is not None and self.lower > self.upper:
+            raise FeedbackError(
+                f"FailureDetector.lower ({self.lower}) must be <= upper ({self.upper})",
+                code="fb.invalid",
+            )
         if self.kind == "feature_range":
             if (
-                isinstance(self.feature_index, bool)
-                or type(self.feature_index) is not int
-                or self.feature_index < 0
+                isinstance(self.feature_index, bool | np.bool_)
+                or not isinstance(self.feature_index, int | np.integer)
+                or int(self.feature_index) < 0
             ):
                 raise FeedbackError(
                     "feature_range detector requires non-negative int feature_index",
                     code="fb.invalid",
                 )
+            object.__setattr__(self, "feature_index", int(self.feature_index))
             if self.lower is None and self.upper is None:
                 raise FeedbackError(
                     "feature_range detector requires lower or upper bound", code="fb.invalid"
                 )
         elif self.kind == "confidence_bucket":
+            if self.feature_index is not None:
+                raise FeedbackError(
+                    "confidence_bucket detector must have feature_index=None", code="fb.invalid"
+                )
             if self.lower is None and self.upper is None:
                 raise FeedbackError(
                     "confidence_bucket detector requires lower or upper bound", code="fb.invalid"
                 )
-        elif self.kind in ("target_class", "group_label") and self.category_value is None:
-            raise FeedbackError(f"{self.kind} detector requires category_value", code="fb.invalid")
+        elif self.kind == "target_class":
+            if self.feature_index is not None:
+                raise FeedbackError(
+                    "target_class detector must have feature_index=None", code="fb.invalid"
+                )
+            if isinstance(self.category_value, bool | np.bool_) or not isinstance(
+                self.category_value, int | np.integer
+            ):
+                raise FeedbackError(
+                    "target_class detector requires int (non-bool) category_value",
+                    code="fb.invalid",
+                )
+            object.__setattr__(self, "category_value", int(self.category_value))
+        elif self.kind == "group_label":
+            if self.feature_index is not None:
+                raise FeedbackError(
+                    "group_label detector must have feature_index=None", code="fb.invalid"
+                )
+            if isinstance(self.category_value, bool | np.bool_) or not isinstance(
+                self.category_value, str | int | np.integer
+            ):
+                raise FeedbackError(
+                    "group_label detector requires str or int (non-bool) category_value",
+                    code="fb.invalid",
+                )
+            if isinstance(self.category_value, np.integer):
+                object.__setattr__(self, "category_value", int(self.category_value))
 
     def evaluate(
         self,
@@ -547,7 +678,20 @@ class FailureDetector:
                 "group_labels must be provided to evaluate a group_label detector",
                 code="fb.invalid",
             )
-        return np.array([g == self.category_value for g in group_labels], dtype=np.bool_)
+        if isinstance(group_labels, str | bytes) or not isinstance(group_labels, Sequence):
+            raise FeedbackError(
+                "group_labels must be a sequence (not str/bytes), "
+                f"got {type(group_labels).__name__}",
+                code="fb.invalid",
+            )
+        return np.array(
+            [
+                not isinstance(g, bool | np.bool_)
+                and (g.item() if isinstance(g, np.generic) else g) == self.category_value
+                for g in group_labels
+            ],
+            dtype=np.bool_,
+        )
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -591,10 +735,10 @@ class FailureDetector:
             feature_index=data["feature_index"],
             lower=data["lower"],
             upper=data["upper"],
-            lower_inclusive=bool(data["lower_inclusive"]),
-            upper_inclusive=bool(data["upper_inclusive"]),
+            lower_inclusive=data["lower_inclusive"],
+            upper_inclusive=data["upper_inclusive"],
             category_value=data["category_value"],
-            predicate_expr=str(data["predicate_expr"]),
+            predicate_expr=data["predicate_expr"],
         )
 
 
@@ -707,13 +851,22 @@ def _detect_label_contradictions(
 
     buckets: dict[bytes, list[int]] = {}
     for i in np.flatnonzero(row_ok).tolist():
-        # Round to 12 significant digits via canonical float64 bytes after +0.0 normalization
+        # Canonical exact IEEE-754 float64 bytes after normalizing -0.0 to +0.0
         row_clean = np.where(features[i] == 0.0, 0.0, features[i])
         key = row_clean.tobytes()
         buckets.setdefault(key, []).append(i)
 
     contradicted_samples = 0
-    targ_scale = max(1.0, float(np.std(targets[row_ok]))) if int(np.sum(row_ok)) >= 2 else 1.0
+    t_ok = targets[row_ok]
+    t_abs_max = float(np.max(np.abs(t_ok))) if t_ok.size > 0 else 0.0
+    if t_abs_max > 0.0:
+        with np.errstate(under="ignore"):
+            t_u = t_ok / t_abs_max
+        t_std_u = float(np.std(t_u))
+    else:
+        t_std_u = 0.0
+    reg_span_thresh_u = max(0.25 * t_std_u, 1e-12)
+
     for idxs in buckets.values():
         if len(idxs) < 2:
             continue
@@ -721,9 +874,11 @@ def _detect_label_contradictions(
         if task_type == "classification":
             if np.unique(sub).size >= 2:
                 contradicted_samples += len(idxs)
-        else:
-            span = float(np.max(sub) - np.min(sub))
-            if span > 0.25 * targ_scale:
+        elif t_abs_max > 0.0:
+            with np.errstate(under="ignore"):
+                sub_u = sub / t_abs_max
+            span_u = float(np.max(sub_u) - np.min(sub_u))
+            if span_u > reg_span_thresh_u:
                 contradicted_samples += len(idxs)
     return contradicted_samples, _canon_zero(float(contradicted_samples) / float(n))
 
@@ -853,6 +1008,8 @@ def analyze_failures(
     overall_mse: float | None = None
     ece_val: float | None = None
     overconf_gap: float | None = None
+    reg_d_scale = 1.0
+    overall_err_s = 0.0
 
     if task_type == "classification":
         if preds.ndim == 2:
@@ -876,6 +1033,7 @@ def analyze_failures(
             per_sample_error[~row_fin] = 1.0
 
         overall_err = _canon_zero(float(np.mean(per_sample_error)))
+        overall_err_s = overall_err
         if conf_arr is not None:
             c_ok = valid_sample & np.isfinite(conf_arr) & (conf_arr >= 0.0) & (conf_arr <= 1.0)
             if bool(np.any(c_ok)):
@@ -895,11 +1053,29 @@ def analyze_failures(
         row_fin = np.all(np.isfinite(p2), axis=1) & np.all(np.isfinite(t2), axis=1)
         valid_sample = row_fin
         if bool(np.any(row_fin)):
-            diff = p2[row_fin] - t2[row_fin]
-            per_sample_error[row_fin] = np.mean(diff * diff, axis=1)
-            overall_mse = _canon_zero(float(np.mean(per_sample_error[row_fin])))
+            p_ok = p2[row_fin]
+            t_ok = t2[row_fin]
+            reg_d_scale = max(float(np.max(np.abs(p_ok))), float(np.max(np.abs(t_ok))))
+            if reg_d_scale == 0.0:
+                per_sample_error[row_fin] = 0.0
+                overall_err_s = 0.0
+                overall_mse = 0.0
+            else:
+                with np.errstate(under="ignore"):
+                    diff_s = (p_ok / reg_d_scale) - (t_ok / reg_d_scale)
+                # Store scale-normalized per-sample squared errors so extreme scales (3e153)
+                # never overflow during slice aggregation or ratio computation.
+                per_sample_error[row_fin] = np.mean(diff_s * diff_s, axis=1)
+                overall_err_s = _canon_zero(float(np.mean(per_sample_error[row_fin])))
+                overall_mse = _scale_sq_float(overall_err_s, reg_d_scale)
+                if not math.isfinite(overall_mse):
+                    raise FeedbackError(
+                        "analyze_failures regression MSE overflowed float64",
+                        code="fb.overflow",
+                    )
         else:
             overall_mse = 0.0
+            overall_err_s = 0.0
         overall_err = overall_mse
 
     # 3. Bottom-up failure-slice discovery across quantiles, confidence buckets, classes, groups
@@ -916,13 +1092,23 @@ def analyze_failures(
         if sz < min_sz or sz >= int(np.sum(valid_sample)):
             return
         cov = _canon_zero(float(sz) / float(n))
-        s_err = _canon_zero(float(np.mean(per_sample_error[m_valid])))
-        if s_err <= 0.0 or overall_err <= 0.0:
+        s_err_s = _canon_zero(float(np.mean(per_sample_error[m_valid])))
+        if s_err_s <= 0.0 or overall_err_s <= 0.0:
             return
-        lift = _canon_zero(s_err / overall_err)
-        excess = _canon_zero(s_err - overall_err)
+        lift = _canon_zero(s_err_s / overall_err_s)
         if lift <= 1.0 + 1e-9:
             return
+        if task_type == "regression":
+            s_err = _scale_sq_float(s_err_s, reg_d_scale)
+            excess = _scale_sq_float(max(0.0, s_err_s - overall_err_s), reg_d_scale)
+        else:
+            s_err = s_err_s
+            excess = _canon_zero(s_err - overall_err)
+        if not (math.isfinite(s_err) and math.isfinite(lift) and math.isfinite(excess)):
+            raise FeedbackError(
+                "analyze_failures slice metric overflowed float64",
+                code="fb.overflow",
+            )
         sl = FailureSlice(
             slice_id=f"slice:{detector.detector_id}",
             detector=detector,
@@ -937,11 +1123,11 @@ def analyze_failures(
             rationale=rationale,
         )
         # Rank by lift weighted by sqrt(coverage) so sharp, meaningful slices surface first
-        rank_key = (-(lift * math.sqrt(cov)), -excess, -sz, detector.detector_id)
+        rank_key = (-(lift * math.sqrt(cov)), -(s_err_s - overall_err_s), -sz, detector.detector_id)
         candidate_slices.append((rank_key, m_valid.tobytes(), sl))
 
     # 3a. Feature quantile slices
-    if feat_2d is not None and overall_err > 0.0:
+    if feat_2d is not None and overall_err_s > 0.0:
         feat_levers = (
             ("add_gated_specialist", "rlda_fit")
             if task_type == "classification"
@@ -1002,7 +1188,7 @@ def analyze_failures(
                 )
 
     # 3b. Confidence bucket slices
-    if conf_arr is not None and overall_err > 0.0:
+    if conf_arr is not None and overall_err_s > 0.0:
         buckets_cfg: tuple[tuple[float, float, bool, str], ...] = (
             (0.0, 0.5, False, "low_conf"),
             (0.5, 0.75, False, "mid_conf"),
@@ -1037,7 +1223,7 @@ def analyze_failures(
             )
 
     # 3c. Target class slices (classification)
-    if task_type == "classification" and overall_err > 0.0:
+    if task_type == "classification" and overall_err_s > 0.0:
         fin_t = targs[valid_sample]
         for cls_val in np.unique(fin_t).tolist():
             cls_int = int(cls_val)
@@ -1058,7 +1244,7 @@ def analyze_failures(
             )
 
     # 3d. Group label slices
-    if groups_tuple is not None and overall_err > 0.0:
+    if groups_tuple is not None and overall_err_s > 0.0:
         unique_groups = sorted(set(groups_tuple), key=lambda v: (type(v).__name__, str(v)))
         g_levers = (
             ("add_gated_specialist", "rlda_fit")
@@ -1150,19 +1336,28 @@ def analyze_failures(
     max_slice_lift = max((s.error_lift for s in discovered_slices), default=1.0)
     has_structured_slice = max_slice_lift >= 1.4
 
-    # Measure normalized regression error / R^2 when regression
+    # Measure scale-invariant normalized regression error / R^2 when regression
     reg_nmse: float | None = None
     if task_type == "regression" and overall_mse is not None and bool(np.any(valid_sample)):
-        t_valid = targs[valid_sample]
-        t_var = float(np.var(t_valid))
-        reg_nmse = (
-            (overall_mse / t_var) if t_var > 1e-12 else (0.0 if overall_mse <= 1e-12 else 1.0)
-        )
+        if reg_d_scale == 0.0:
+            reg_nmse = 0.0
+        else:
+            t_valid = targs[valid_sample]
+            with np.errstate(under="ignore"):
+                t_u = t_valid / reg_d_scale
+            t_var_s = float(np.var(t_u))
+            t_max_s = float(np.max(np.abs(t_u)))
+            t_var_tol = 1e-24 * max(t_max_s * t_max_s, 1e-300)
+            reg_nmse = (
+                (overall_err_s / t_var_s)
+                if t_var_s > t_var_tol
+                else (0.0 if overall_err_s <= t_var_tol else 1.0)
+            )
 
     has_meaningful_error = (
         overall_err > 0.02
         if task_type == "classification"
-        else (overall_err > 1e-6 and (reg_nmse is None or reg_nmse > 0.01))
+        else (overall_err_s > 1e-12 and (reg_nmse is None or reg_nmse > 0.01))
     )
 
     is_noise_floor = False

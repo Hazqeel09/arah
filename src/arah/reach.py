@@ -1222,6 +1222,59 @@ def _module_bucket_key(name: str, group_depth: int) -> str:
     return ".".join(parts[: min(group_depth, len(parts) - 1)])
 
 
+def _is_covered_by(sub: _Layout, sup: _Layout) -> bool:
+    """Whether every byte covered by ``sub`` is already contained in ``sup``."""
+    if sub.key != sup.key:
+        return False
+    if sup.dense and sup.lo <= sub.lo and sub.hi <= sup.hi:
+        return True
+    return sub.base == sup.base and sub.dims == sup.dims and sub.itemsize == sup.itemsize
+
+
+def _flip_batches(groups: Sequence[_Group]) -> list[list[_Group]]:
+    """Deduplicate covered view aliases and partition ``groups`` into minimal storage-disjoint
+    batches so no two simultaneously bit-flipped tensors share storage bytes and cancel out."""
+    nonempty = [g for g in groups if g.held.tensor.numel() > 0]
+    if not nonempty:
+        return []
+    # Process dense / larger-span views first so superset tensors cover subset/reshaped views
+    ordered = sorted(
+        enumerate(nonempty),
+        key=lambda item: (
+            -(1 if (item[1].held.layout is not None and item[1].held.layout.dense) else 0),
+            -(
+                (item[1].held.layout.hi - item[1].held.layout.lo)
+                if item[1].held.layout is not None
+                else 0
+            ),
+            item[0],
+        ),
+    )
+    accepted: list[_Group] = []
+    for _, g in ordered:
+        lay = g.held.layout
+        if lay is not None and any(
+            a.held.layout is not None and _is_covered_by(lay, a.held.layout) for a in accepted
+        ):
+            continue
+        accepted.append(g)
+
+    batches: list[list[_Group]] = []
+    for g in accepted:
+        lay = g.held.layout
+        placed = False
+        for batch in batches:
+            if lay is None or not any(
+                b.held.layout is not None and _overlaps(lay, b.held.layout) for b in batch
+            ):
+                batch.append(g)
+                placed = True
+                break
+        if not placed:
+            batches.append([g])
+    return batches
+
+
 def _ablate_flip(
     watch: _Watch, groups: Sequence[_Group], run: Callable[[], Output], base: Any
 ) -> Outcome:
@@ -1452,10 +1505,11 @@ def _trace(
     chosen = {id(by_alias[n]) for n in names} if names is not None else None
     selected = [g for g in touched if chosen is None or id(g) in chosen]
     flippable = [g for g in never if g.held.tensor.numel()]
+    flippable_batches = _flip_batches(flippable)
     budget = _Budget(max_ablations, deadline, allowance)
     # Determinism repeat & blind-spot flip are internal integrity checks: bound them by
     # deadline and external allowance without deducting them from max_ablations.
-    for _ in range((1 + bool(flippable)) if selected or flippable else 0):
+    for _ in range((1 + len(flippable_batches)) if selected or flippable_batches else 0):
         if not budget.spend_integrity():
             raise ReachError(
                 "the forward budget (deadline, allowance) does not cover the determinism "
@@ -1471,8 +1525,8 @@ def _trace(
         )
     watch.check("the repeated forward")
     sandwich = _Sandwich(watch, run, base, sandwich_every, inputs_digest)
-    if flippable:
-        moved = _ablate_flip(watch, flippable, run, base)
+    for f_batch in flippable_batches:
+        moved = _ablate_flip(watch, f_batch, run, base)
         sandwich.after("the blind-spot flip", flippable)
         if moved != "same":
             raise ReachError(
@@ -1498,18 +1552,31 @@ def _trace(
     for label_key, members in buckets:
         outcomes: list[Outcome] = []
         all_have_copy = all(g.held.copy is not None for g in members)
-        steps = 2 if all_have_copy else 1
-        for step in range(steps):
+        if all_have_copy:
             if not budget.spend():
                 exhausted = True
-                break
-            if step == 0 and all_have_copy:
-                outcomes.append(_ablate_zero_many(watch, members, run, base))
             else:
-                outcomes.append(_ablate_flip(watch, members, run, base))
-            sandwich.after(f"the ablation of {label_key}", members)
-            if outcomes[-1] == "changed":
-                break
+                outcomes.append(_ablate_zero_many(watch, members, run, base))
+                sandwich.after(f"the ablation of {label_key}", members)
+        if not exhausted and "changed" not in outcomes:
+            # Partition members into storage-disjoint flip batches so view aliases never cancel out
+            member_flip_batches = _flip_batches(members)
+            if not member_flip_batches:
+                # All members are empty tensors: keep single no-op flip flow
+                if not budget.spend():
+                    exhausted = True
+                else:
+                    outcomes.append(_ablate_flip(watch, members, run, base))
+                    sandwich.after(f"the ablation of {label_key}", members)
+            else:
+                for flip_batch in member_flip_batches:
+                    if not budget.spend():
+                        exhausted = True
+                        break
+                    outcomes.append(_ablate_flip(watch, flip_batch, run, base))
+                    sandwich.after(f"the ablation of {label_key}", members)
+                    if outcomes[-1] == "changed":
+                        break
         for g in members:
             if "changed" in outcomes:
                 verdict[id(g)] = "reached"

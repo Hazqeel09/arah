@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -219,3 +221,176 @@ def test_construct_whitened_patch_filters_2d_and_3d_both_methods() -> None:
         construct_whitened_patch_filters(imgs_t, patch_shape=(3, 3), method="bad")  # type: ignore[arg-type]
     with pytest.raises(FeedbackError):
         construct_whitened_patch_filters(np.zeros((2, 3, 4)), patch_shape=(2, 2))  # 3D array
+
+
+def test_solve_residual_block_constant_features_tiny_huge_scales_and_dtype_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(707)
+
+    # H5: constant 1e10 feature in float32 is zeroed out cleanly (never folded into b_in)
+    x_const = np.column_stack([rng.normal(size=120), np.full(120, 1e10)]).astype(np.float32)
+    e_const = np.sin(2.0 * x_const[:, 0]).astype(np.float32)
+    sol_c = solve_residual_block(
+        torch.from_numpy(x_const), torch.from_numpy(e_const), hidden_dim=32, seed=0
+    )
+    assert np.all(sol_c.w_in[:, 1].numpy() == 0.0)
+    assert float(sol_c.b_in.abs().max().item()) < 10.0
+    assert sol_c.loo_r2_gain > 0.7
+    assert sol_c.module.linear_in.weight.device == torch.device("cpu")
+    assert json.dumps(sol_c.to_json(), allow_nan=False)
+
+    # H5: scale-invariant standardization at X = 1e-15 * Z matches unscaled Z identically
+    z_unit = rng.normal(size=(120, 3))
+    x_tiny = 1e-15 * z_unit
+    e_tiny = np.sin(2.0 * z_unit[:, 0])
+    sol_unit = solve_residual_block(z_unit, e_tiny, hidden_dim=32, seed=0)
+    sol_tiny = solve_residual_block(x_tiny, e_tiny, hidden_dim=32, seed=0)
+    assert sol_tiny.loo_r2_gain > 0.25
+    assert sol_tiny.loo_r2_gain == pytest.approx(sol_unit.loo_r2_gain, rel=1e-10, abs=1e-10)
+    np.testing.assert_allclose(
+        sol_tiny.w_in.numpy() * 1e-15, sol_unit.w_in.numpy(), rtol=1e-10, atol=1e-10
+    )
+    assert json.dumps(sol_tiny.to_json(), allow_nan=False)
+
+    # H5: huge residuals E = 3e153 * Z stay finite with zero RuntimeWarnings & valid strict JSON
+    x_h = rng.normal(size=(80, 3))
+    e_h = 3e153 * np.sin(2.0 * x_h[:, 0])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sol_h = solve_residual_block(x_h, e_h, hidden_dim=16, seed=0)
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert math.isfinite(sol_h.before_mse)
+    assert math.isfinite(sol_h.after_mse)
+    assert math.isfinite(sol_h.after_loo_mse)
+    assert json.dumps(sol_h.to_json(), allow_nan=False)
+
+    # H5: singular LOO defaults alpha to safe zero-op 0.0 (never 1.0)
+    x_sing = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float64)
+    e_sing = np.array([1.0, -1.0], dtype=np.float64)
+    with pytest.raises(FeedbackError) as exc_sing:
+        solve_residual_block(x_sing, e_sing, hidden_dim=8, lambdas=[0.0], seed=0)
+    assert exc_sing.value.code == "fb.singular"
+
+    import arah.fb.construct as _construct_mod
+
+    orig_ridge_fit = _construct_mod.ridge_fit
+
+    def _ridge_no_auto_loo(*args: object, **kwargs: object) -> object:
+        kwargs["auto_loo"] = False
+        return orig_ridge_fit(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_construct_mod, "ridge_fit", _ridge_no_auto_loo)
+    try:
+        sol_sing = solve_residual_block(x_sing, e_sing, hidden_dim=8, lambdas=[0.0], seed=0)
+    finally:
+        monkeypatch.undo()
+    assert sol_sing.alpha == 0.0
+    assert sol_sing.after_loo_mse == pytest.approx(sol_sing.before_mse, rel=1e-12)
+    assert sol_sing.loo_r2_gain == 0.0
+    assert json.dumps(sol_sing.to_json(), allow_nan=False)
+
+    # H5: float16 parameter overflow raises FeedbackError(code="fb.overflow")
+    with pytest.raises(FeedbackError) as exc_fp16:
+        solve_residual_block(x_tiny, e_tiny, hidden_dim=8, seed=0, dtype=torch.float16)
+    assert exc_fp16.value.code == "fb.overflow"
+
+
+def test_construct_whitened_patch_filters_zca_whitening_scales_kmeans_and_overflow() -> None:
+    rng = np.random.default_rng(808)
+
+    # H6: zca_svd genuinely applies ZCA whitening, depends on eps, and reduces actual output cond
+    # on BOTH 2D and 3D correlated inputs
+    n2, c2, h2, w2 = 10, 2, 14, 14
+    yy, xx = np.meshgrid(
+        np.linspace(0, 2 * math.pi, h2), np.linspace(0, 2 * math.pi, w2), indexing="ij"
+    )
+    imgs = np.zeros((n2, c2, h2, w2), dtype=np.float64)
+    for i in range(n2):
+        angle = (i / n2) * math.pi
+        imgs[i, 0] = np.sin(
+            2.0 * (math.cos(angle) * xx + math.sin(angle) * yy)
+        ) + 0.05 * rng.normal(size=(h2, w2))
+        imgs[i, 1] = np.cos(
+            2.0 * (math.cos(angle) * xx - math.sin(angle) * yy)
+        ) + 0.05 * rng.normal(size=(h2, w2))
+
+    b2_lo = construct_whitened_patch_filters(
+        imgs, patch_shape=(5, 5), n_filters=16, method="zca_svd", eps=1e-8, seed=0
+    )
+    b2_hi = construct_whitened_patch_filters(
+        imgs, patch_shape=(5, 5), n_filters=16, method="zca_svd", eps=1e2, seed=0
+    )
+    assert float((b2_lo.kernels - b2_hi.kernels).abs().max().item()) > 0.1
+    with torch.no_grad():
+        out2 = b2_lo.conv(torch.from_numpy(imgs)).numpy().transpose(0, 2, 3, 1).reshape(-1, 16)
+    out2_c = out2 - out2.mean(axis=0)
+    e2 = np.maximum(np.linalg.eigvalsh((out2_c.T @ out2_c) / max(len(out2) - 1, 1)), 0.0)
+    actual_cond_2d = float(e2[-1] / max(float(e2[0]), 1e-12 * float(e2[-1])))
+    assert actual_cond_2d < 0.1 * b2_lo.condition_number_before
+    assert json.dumps(b2_lo.to_json(), allow_nan=False)
+
+    # 3D volumetric correlated check
+    n3, c3, d3, h3, w3 = 4, 1, 8, 8, 8
+    zz, yy3, xx3 = np.meshgrid(
+        np.linspace(-1, 1, d3), np.linspace(-1, 1, h3), np.linspace(-1, 1, w3), indexing="ij"
+    )
+    vols = np.zeros((n3, c3, d3, h3, w3), dtype=np.float64)
+    for i in range(n3):
+        vols[i, 0] = np.exp(-3.0 * ((zz - 0.1 * i) ** 2 + yy3**2 + xx3**2)) + 0.05 * rng.normal(
+            size=(d3, h3, w3)
+        )
+    b3_lo = construct_whitened_patch_filters(
+        vols, patch_shape=(3, 3, 3), n_filters=12, method="zca_svd", eps=1e-8, seed=0
+    )
+    b3_hi = construct_whitened_patch_filters(
+        vols, patch_shape=(3, 3, 3), n_filters=12, method="zca_svd", eps=1e2, seed=0
+    )
+    assert float((b3_lo.kernels - b3_hi.kernels).abs().max().item()) > 0.1
+    with torch.no_grad():
+        out3 = b3_lo.conv(torch.from_numpy(vols)).numpy().transpose(0, 2, 3, 4, 1).reshape(-1, 12)
+    out3_c = out3 - out3.mean(axis=0)
+    e3 = np.maximum(np.linalg.eigvalsh((out3_c.T @ out3_c) / max(len(out3) - 1, 1)), 0.0)
+    actual_cond_3d = float(e3[-1] / max(float(e3[0]), 1e-12 * float(e3[-1])))
+    assert actual_cond_3d < b3_lo.condition_number_before
+    assert json.dumps(b3_lo.to_json(), allow_nan=False)
+
+    # H6: scale invariance across 1e-100, 1e80, 1e160 (zero NaN / LinAlgError / RuntimeWarning)
+    b_ref = construct_whitened_patch_filters(
+        imgs, patch_shape=(3, 3), n_filters=8, method="zca_svd", eps=1e-2, seed=0
+    )
+    for sc in (1e-100, 1e80, 1e160):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            b_sc = construct_whitened_patch_filters(
+                imgs * sc, patch_shape=(3, 3), n_filters=8, method="zca_svd", eps=1e-2, seed=0
+            )
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        assert b_sc.effective_rank == pytest.approx(b_ref.effective_rank, rel=1e-10, abs=1e-10)
+        assert b_sc.condition_number_before == pytest.approx(
+            b_ref.condition_number_before, rel=1e-8
+        )
+        assert json.dumps(b_sc.to_json(), allow_nan=False)
+
+    # M5: _spherical_kmeans scale-normalized for small inputs (imgs * 1e-8)
+    b_km1 = construct_whitened_patch_filters(
+        imgs, patch_shape=(3, 3), n_filters=8, method="spherical_kmeans", eps=1e-2, seed=3
+    )
+    b_km2 = construct_whitened_patch_filters(
+        imgs * 1e-8, patch_shape=(3, 3), n_filters=8, method="spherical_kmeans", eps=1e-18, seed=3
+    )
+    np.testing.assert_allclose(b_km1.kernels.numpy(), b_km2.kernels.numpy(), rtol=1e-10, atol=1e-10)
+    assert json.dumps(b_km2.to_json(), allow_nan=False)
+
+    # Degenerate constant images pass strict JSON
+    b_const = construct_whitened_patch_filters(
+        np.ones((2, 1, 6, 6), dtype=np.float64), patch_shape=(3, 3), n_filters=4, seed=0
+    )
+    assert json.dumps(b_const.to_json(), allow_nan=False)
+
+    # H6: float16 overflow raises FeedbackError(code="fb.overflow")
+    with pytest.raises(FeedbackError) as exc_ovf:
+        construct_whitened_patch_filters(
+            torch.from_numpy(imgs + 1e6), patch_shape=(3, 3), n_filters=8, dtype=torch.float16
+        )
+    assert exc_ovf.value.code == "fb.overflow"
