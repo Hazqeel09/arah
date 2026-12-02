@@ -444,9 +444,28 @@ def test_procedures_token_boundary_allows_benign_identifiers_and_rejects_raw_tok
             compute_procedure_digest(pre, (bad,))
         assert exc_step.value.code == "src.raw_weights_forbidden", bad
 
-    # 'reweight_subset_mass' is a valid model-agnostic operation name
-    reweight_dig = compute_procedure_digest(pre, ("reweight_subset_mass",))
-    assert len(reweight_dig) == 64
+    # 'reweight_subset_mass' and allowlisted reweight variants remain valid operation names
+    for ok_reweight in ("reweight_subset_mass", "reweight", "adaptive_reweighting", "reweighted_x"):
+        reweight_dig = compute_procedure_digest(pre, (ok_reweight,))
+        assert len(reweight_dig) == 64
+
+    # LOW-3: Concatenated / camelCase weight keys and steps MUST still be rejected!
+    for bad_concat in (
+        "rawweights",
+        "weightMatrix",
+        "weightDelta",
+        "fc1weight",
+        "preweight",
+        "reweightMatrix",
+        "reweight_weight_delta",
+    ):
+        with pytest.raises(SourceError) as exc_ck:
+            lib.match({"fault_pattern": "bias", bad_concat: 1})
+        assert exc_ck.value.code == "src.raw_weights_forbidden", bad_concat
+
+        with pytest.raises(SourceError) as exc_cs:
+            compute_procedure_digest(pre, (bad_concat,))
+        assert exc_cs.value.code == "src.raw_weights_forbidden", bad_concat
 
 
 def test_default_library_and_negative_guardrails_backwards_compat() -> None:

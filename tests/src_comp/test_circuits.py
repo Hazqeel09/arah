@@ -1031,3 +1031,118 @@ def test_compile_lqr_circuit_rejects_invalid_and_non_stabilizable_systems() -> N
     with pytest.raises(SourceError) as exc_um:
         compile_lqr_circuit([[0.5]], [[1.0]], [[1.0]], [[1.0]], u_max=-1.0)
     assert exc_um.value.code == "src.lqr_invalid"
+
+
+def test_lqr_scale_invariance_overflow_safety_float32_and_disturbance_shapes() -> None:
+    from arah.src_comp.circuits import LQRCircuit, compile_lqr_circuit
+
+    # HIGH-3a: Strictly reject negative definite tiny Q (NEVER clamp to 0!)
+    for bad_q in ([[-1e-11]], [[1.0, 0.0], [0.0, -1e-11]]):
+        a_dim = len(bad_q)
+        with pytest.raises(SourceError) as exc_neg:
+            compile_lqr_circuit(np.eye(a_dim) * 0.5, np.eye(a_dim), bad_q, np.eye(a_dim))
+        assert exc_neg.value.code == "src.lqr_invalid"
+
+    # HIGH-3b: Strictly reject 100%-asymmetric small matrices in Q and R
+    asym_small = [[1e-9, 1e-9], [0.0, 1e-9]]
+    with pytest.raises(SourceError) as exc_aq:
+        compile_lqr_circuit(np.eye(2) * 0.5, np.eye(2), asym_small, np.eye(2))
+    assert exc_aq.value.code == "src.lqr_invalid"
+    with pytest.raises(SourceError) as exc_ar:
+        compile_lqr_circuit(np.eye(2) * 0.5, np.eye(2), np.eye(2), asym_small)
+    assert exc_ar.value.code == "src.lqr_invalid"
+
+    # HIGH-3c: Scale invariance for small-scale (1e-50, 1e-22) and large-scale (1e200) Q/R
+    ref = compile_lqr_circuit([[1.5]], [[1.0]], [[1.0]], [[1.0]])
+    for scale in (1e-50, 1e200):
+        res_s = compile_lqr_circuit([[1.5]], [[1.0]], [[scale]], [[scale]])
+        assert res_s.is_schur_stable is True
+        assert res_s.K[0, 0] == pytest.approx(ref.K[0, 0], rel=1e-12)
+        assert res_s.P[0, 0] == pytest.approx(ref.P[0, 0] * scale, rel=1e-12)
+        assert res_s.contraction_factor == pytest.approx(ref.contraction_factor, abs=1e-12)
+        assert math.isfinite(res_s.dare_residual)
+        assert res_s.dare_residual / abs(res_s.P[0, 0]) <= 1e-10
+        assert json.dumps(res_s.to_json(), allow_nan=False)
+
+    # HIGH-3d: PBH detectability invariant to tiny positive Q on unstable open-loop A=[[2.0]]
+    for q_tiny in (1e-50, 1e-22):
+        res_tiny = compile_lqr_circuit([[2.0]], [[1.0]], [[q_tiny]], [[1.0]])
+        assert res_tiny.is_schur_stable is True
+        assert res_tiny.K[0, 0] == pytest.approx(1.5, rel=1e-10)
+        assert res_tiny.spectral_radius == pytest.approx(0.5, rel=1e-10)
+        assert res_tiny.contraction_factor < 1.0
+
+    # HIGH-3e: Unconverged huge-scale Q=R=[[1e200]] MUST NOT bypass residual check via inf norm
+    with pytest.raises(SourceError) as exc_unconv:
+        compile_lqr_circuit(
+            [[1.0001]],
+            [[1e-4]],
+            [[1e200]],
+            [[1e200]],
+            tol=1e-14,
+            max_iter=1,
+        )
+    assert exc_unconv.value.code == "src.lqr_not_stabilizable"
+
+    # HIGH-3f: Post-rescaling overflow of P raises src.lqr_invalid cleanly
+    with pytest.raises(SourceError) as exc_ovf:
+        compile_lqr_circuit([[1.5]], [[1.0]], [[1e308]], [[1e308]])
+    assert exc_ovf.value.code == "src.lqr_invalid"
+
+    # MEDIUM-2: LQRCircuit.__init__ rejects float32 cast overflow and u_max underflow to 0
+    with pytest.raises(SourceError) as exc_k32:
+        LQRCircuit([[1e40]], dtype=torch.float32)
+    assert exc_k32.value.code == "src.lqr_invalid"
+
+    with pytest.raises(SourceError) as exc_xref32:
+        LQRCircuit([[1.0]], x_ref=[1e40], dtype=torch.float32)
+    assert exc_xref32.value.code == "src.lqr_invalid"
+
+    with pytest.raises(SourceError) as exc_umax_ovf:
+        LQRCircuit([[1.0]], u_max=1e40, dtype=torch.float32)
+    assert exc_umax_ovf.value.code == "src.lqr_invalid"
+
+    with pytest.raises(SourceError) as exc_umax_unf:
+        LQRCircuit([[1.0]], u_max=1e-50, dtype=torch.float32)
+    assert exc_umax_unf.value.code == "src.lqr_invalid"
+
+    # LOW-1: LQRCircuit.step disturbance shape invariants & 2D Python list support
+    a2 = np.array([[0.8, 0.1], [0.0, 0.8]], dtype=np.float64)
+    b2 = np.eye(2, dtype=np.float64)
+    lqr2 = compile_lqr_circuit(a2, b2, np.eye(2), np.eye(2))
+    x1d = torch.tensor([1.0, -1.0], dtype=torch.float64)
+    x2d = torch.tensor([[1.0, -1.0], [0.5, 0.25]], dtype=torch.float64)
+
+    # Reject silent up-broadcasting of 1D x to 2D via 2D disturbance
+    for bad_w_up in (
+        torch.ones(3, 2, dtype=torch.float64),
+        np.ones((3, 2), dtype=np.float64),
+        [[0.1, 0.2], [0.3, 0.4]],
+    ):
+        with pytest.raises(SourceError) as exc_up:
+            lqr2.circuit.step(x1d, a2, b2, disturbance=bad_w_up)
+        assert exc_up.value.code == "src.lqr_invalid"
+
+    # Reject wrong last dim (1,) when state_dim == 2
+    for bad_w_dim in (
+        torch.tensor([0.1], dtype=torch.float64),
+        np.array([0.1], dtype=np.float64),
+        [0.1],
+    ):
+        with pytest.raises(SourceError) as exc_wd:
+            lqr2.circuit.step(x1d, a2, b2, disturbance=bad_w_dim)
+        assert exc_wd.value.code == "src.lqr_invalid"
+
+    # Reject silent batch expansion of (1, 2) state by (3, 2) disturbance
+    with pytest.raises(SourceError) as exc_bexp:
+        lqr2.circuit.step(
+            x1d.unsqueeze(0), a2, b2, disturbance=torch.ones(3, 2, dtype=torch.float64)
+        )
+    assert exc_bexp.value.code == "src.lqr_invalid"
+
+    # Accept 2D Python list disturbance when x is 2D
+    w_list_2d = [[0.1, -0.2], [0.3, 0.4]]
+    x_no_w = lqr2.circuit.step(x2d, a2, b2)
+    x_with_w = lqr2.circuit.step(x2d, a2, b2, disturbance=w_list_2d)
+    assert x_with_w.shape == (2, 2)
+    assert torch.allclose(x_with_w - x_no_w, torch.tensor(w_list_2d, dtype=torch.float64))

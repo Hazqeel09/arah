@@ -1059,14 +1059,20 @@ def test_lyapunov_stability_analysis_exact_formulas_and_strict_json() -> None:
     assert rep.sqrt_contraction_rate == pytest.approx(0.5, abs=1e-12)
     # R_ISS = (1.5 * 0.2) / (1 - 0.5) = 0.6 in P-norm
     assert rep.iss_tube_radius == pytest.approx(0.6, abs=1e-12)
-    # R_ISS_V = (1.5 * 0.2) / (1 - 0.25) = 0.4 in V-energy
-    assert rep.iss_lyapunov_radius == pytest.approx(0.4, abs=1e-12)
+    # Exact consistent Lyapunov energy bound V(x) = ||x||_P^2 <= R_ISS^2 = 0.36
+    assert rep.iss_lyapunov_radius == pytest.approx(0.36, abs=1e-12)
+    assert rep.iss_additive_lyapunov_radius is None
     # R_esc = 2.5 / (1.25 - 1.0) = 10.0
     assert rep.escape_wall_radius == pytest.approx(10.0, abs=1e-12)
     # Deadzone chattering threshold = 2 * 0.1 = 0.2; 0.18 <= 0.2 -> True
     assert rep.max_chattering_free_step == pytest.approx(0.2, abs=1e-12)
     assert rep.chattering_free is True
     assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Optional additive V-energy offset c_iss = 0.3 -> c_iss / (1 - rho) = 0.3 / 0.75 = 0.4
+    rep_add = lyapunov_stability_analysis([[0.5]], [[4.0]], iss_energy_offset=0.3)
+    assert rep_add.iss_additive_lyapunov_radius == pytest.approx(0.4, abs=1e-12)
+    assert json.dumps(rep_add.to_json(), allow_nan=False)
 
     # Chattering violation when step_perturbation > 2 * deadzone_eps
     rep_chat = lyapunov_stability_analysis(
@@ -1195,3 +1201,103 @@ def test_lyapunov_stability_contract_check_contract_and_counterexamples() -> Non
         [torch.tensor([2.0, -1.0], dtype=torch.float64)],
     )
     assert v_iss.passed is True
+
+
+def test_lyapunov_spd_scale_invariance_iss_simulation_and_linalg_error_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    from arah.eval.contracts import LyapunovStabilityContract, lyapunov_stability_analysis
+    from arah.src_comp.circuits import compile_lqr_circuit
+
+    # HIGH-3: Reject 100%-asymmetric small matrix and tiny negative SPD matrix
+    for bad_p in (
+        [[1e-9, 1e-9], [0.0, 1e-9]],
+        [[-1e-11]],
+        [[0.0]],
+    ):
+        a_dim = len(bad_p)
+        with pytest.raises(EvalError) as exc_bad:
+            lyapunov_stability_analysis(np.eye(a_dim) * 0.5, bad_p)
+        assert exc_bad.value.code == "eval.invalid"
+
+    # HIGH-3: Accept small-scale (1e-50) and large-scale (1e200) well-conditioned SPD P cleanly
+    for p_scale in (1e-50, 1e200):
+        rep_s = lyapunov_stability_analysis([[0.5]], [[p_scale]], disturbance_bound=0.1)
+        assert rep_s.is_contracting is True
+        assert rep_s.contraction_rate == pytest.approx(0.25, abs=1e-12)
+        assert rep_s.p_cond == pytest.approx(1.0, abs=1e-12)
+        assert rep_s.iss_tube_radius == pytest.approx(0.2, abs=1e-12)
+        assert rep_s.iss_lyapunov_radius == pytest.approx(0.04, abs=1e-12)
+
+    c_small_p = LyapunovStabilityContract("tiny_p", p_matrix=[[1e-50]], contraction_rate=0.5)
+    assert c_small_p.p_matrix == ((1e-50,),)
+
+    # LOW-2a: Live simulation verifying exact P-norm tube R_ISS and V-energy tube R_ISS^2
+    # Scalar worst-case disturbance ||w_t||_P = 2.0 (where P = 4 => w_t = 1.0)
+    # Fixed point x_inf = 2.0 => ||x_inf||_P = 4.0 == R_ISS and V(x_inf) = 16.0 == R_ISS^2
+    rep_sc = lyapunov_stability_analysis(
+        [[0.5]],
+        [[4.0]],
+        disturbance_bound=2.0,
+        disturbance_gain=1.0,
+        iss_energy_offset=0.6,
+    )
+    assert rep_sc.iss_tube_radius == pytest.approx(4.0, abs=1e-12)
+    assert rep_sc.iss_lyapunov_radius == pytest.approx(16.0, abs=1e-12)
+    assert rep_sc.iss_additive_lyapunov_radius == pytest.approx(0.6 / 0.75, abs=1e-12)
+
+    x_s = 0.0
+    for _ in range(100):
+        x_s = 0.5 * x_s + 1.0  # ||w_t||_P = sqrt(4 * 1^2) = 2.0 == gamma * d
+        v_s = 4.0 * x_s * x_s
+        p_norm_s = math.sqrt(v_s)
+        assert p_norm_s <= rep_sc.iss_tube_radius + 1e-12
+        assert v_s <= rep_sc.iss_lyapunov_radius + 1e-12
+    assert math.sqrt(4.0 * x_s * x_s) == pytest.approx(rep_sc.iss_tube_radius, abs=1e-12)
+    assert 4.0 * x_s * x_s == pytest.approx(rep_sc.iss_lyapunov_radius, abs=1e-12)
+
+    # Live simulation of additive V-energy recurrence V_{t+1} = rho * V_t + c_iss
+    v_add = 0.0
+    for _ in range(100):
+        v_add = rep_sc.contraction_rate * v_add + 0.6
+        assert rep_sc.iss_additive_lyapunov_radius is not None
+        assert v_add <= rep_sc.iss_additive_lyapunov_radius + 1e-12
+    assert v_add == pytest.approx(rep_sc.iss_additive_lyapunov_radius, abs=1e-12)
+
+    # Multi-dimensional 2D LQR closed-loop live simulation with exact P-norm disturbances
+    a_sys = np.array([[1.0, 0.1], [0.0, 1.0]], dtype=np.float64)
+    b_sys = np.array([[0.005], [0.1]], dtype=np.float64)
+    lqr = compile_lqr_circuit(a_sys, b_sys, np.eye(2), [[0.5]])
+    d_bound = 0.3
+    rep_2d = lyapunov_stability_analysis(lqr.A_cl, lqr.lyapunov_P, disturbance_bound=d_bound)
+    assert rep_2d.iss_tube_radius is not None
+    assert rep_2d.iss_lyapunov_radius is not None
+    assert rep_2d.iss_lyapunov_radius == pytest.approx(rep_2d.iss_tube_radius**2, rel=1e-12)
+
+    rng = np.random.default_rng(42)
+    x_vec = np.zeros(2, dtype=np.float64)
+    p_mat = np.asarray(lqr.lyapunov_P, dtype=np.float64)
+    for _ in range(200):
+        raw_w = rng.normal(size=2)
+        w_pnorm = math.sqrt(float(raw_w @ p_mat @ raw_w))
+        w_vec = raw_w * (d_bound / w_pnorm)
+        x_vec = lqr.A_cl @ x_vec + w_vec
+        v_cur = float(x_vec @ p_mat @ x_vec)
+        assert math.sqrt(v_cur) <= rep_2d.iss_tube_radius + 1e-9
+        assert v_cur <= rep_2d.iss_lyapunov_radius + 1e-9
+
+    # LOW-2b: LinAlgError in eigh/svd/eigvals wrapped cleanly into EvalError(code="eval.invalid")
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise np.linalg.LinAlgError("synthetic LAPACK failure")
+
+    for fn_name in ("eigh", "svd", "eigvals"):
+        with monkeypatch.context() as mp:
+            mp.setattr(np.linalg, fn_name, _boom)
+            with pytest.raises(EvalError) as exc_la:
+                lyapunov_stability_analysis([[0.5]], [[1.0]])
+            assert exc_la.value.code == "eval.invalid"
+
+    # LOW-2c: Docstring no longer claims inaccurate "pure NumPy/stdlib"
+    assert "pure NumPy/stdlib" not in (lyapunov_stability_analysis.__doc__ or "")

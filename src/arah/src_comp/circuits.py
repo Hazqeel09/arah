@@ -2850,6 +2850,18 @@ def _lqr_parse_u_max(
     return vec, tuple(_canon_zero(float(v)) for v in vec.tolist())
 
 
+def _safe_fro_norm(mat: np.ndarray[Any, np.dtype[np.float64]]) -> float:
+    """Overflow- and underflow-safe Frobenius norm ``||mat||_F``."""
+    if mat.size == 0:
+        return 0.0
+    s = float(np.max(np.abs(mat)))
+    if not math.isfinite(s):
+        return s
+    if s == 0.0:
+        return 0.0
+    return float(s * float(np.linalg.norm(mat / s, ord="fro")))
+
+
 def _lqr_validate_symmetric_psd(
     mat: np.ndarray[Any, np.dtype[np.float64]],
     name: str,
@@ -2861,32 +2873,70 @@ def _lqr_validate_symmetric_psd(
     np.ndarray[Any, np.dtype[np.float64]],
 ]:
     max_abs = float(np.max(np.abs(mat)))
-    asym = float(np.max(np.abs(mat - mat.T)))
-    if asym > 1e-8 * max(1.0, max_abs):
+    with np.errstate(over="ignore", under="ignore"):
+        asym = float(np.max(np.abs(mat - mat.T)))
+    if not math.isfinite(asym) or (max_abs > 0.0 and asym > 1e-8 * max_abs):
         raise SourceError(
             f"{name} must be symmetric (max |{name} - {name}^T| = {asym:.3e})",
             code="src.lqr_invalid",
         )
-    sym = 0.5 * (mat + mat.T)
-    eigs, vecs = np.linalg.eigh(sym)
-    eig_scale = max(1.0, float(np.max(np.abs(eigs))))
+    sym = 0.5 * mat + 0.5 * mat.T
+    if max_abs == 0.0:
+        if strictly_pd:
+            raise SourceError(
+                f"{name} must be symmetric positive definite (zero matrix)",
+                code="src.lqr_invalid",
+            )
+        n = int(mat.shape[0])
+        return sym, np.zeros(n, dtype=np.float64), np.eye(n, dtype=np.float64)
+
+    sym_s = sym / max_abs
+    try:
+        eigs_s, vecs = np.linalg.eigh(sym_s)
+    except np.linalg.LinAlgError as exc:
+        raise SourceError(
+            f"{name} eigendecomposition failed: {exc}",
+            code="src.lqr_invalid",
+        ) from exc
+    if not bool(np.all(np.isfinite(eigs_s))) or not bool(np.all(np.isfinite(vecs))):
+        raise SourceError(
+            f"{name} eigendecomposition produced non-finite values",
+            code="src.lqr_invalid",
+        )
+    max_eig_s = float(np.max(np.abs(eigs_s)))
+    min_eig_s = float(eigs_s[0])
+    with np.errstate(over="ignore", under="ignore"):
+        eigs = eigs_s * max_abs
     min_eig = float(eigs[0])
     if strictly_pd:
-        if min_eig <= 1e-12 * eig_scale or min_eig <= 0.0:
+        if (
+            max_eig_s <= 0.0
+            or min_eig_s <= 1e-12 * max_eig_s
+            or min_eig_s <= 0.0
+            or min_eig <= 0.0
+            or not bool(np.all(np.isfinite(eigs)))
+        ):
             raise SourceError(
                 f"{name} must be symmetric positive definite (min eigenvalue = {min_eig:.3e})",
                 code="src.lqr_invalid",
             )
         return sym, eigs, vecs
-    if min_eig < -1e-10 * eig_scale:
+    if min_eig_s < -1e-12 * max_eig_s or float(eigs_s[-1]) <= 0.0:
         raise SourceError(
             f"{name} must be symmetric positive semidefinite (min eigenvalue = {min_eig:.3e})",
             code="src.lqr_invalid",
         )
-    if min_eig < 0.0:
-        eigs = np.maximum(eigs, 0.0)
-        sym = (vecs * eigs[None, :]) @ vecs.T
-        sym = 0.5 * (sym + sym.T)
+    if min_eig_s < 0.0:
+        eigs_s = np.maximum(eigs_s, 0.0)
+        sym_s = (vecs * eigs_s[None, :]) @ vecs.T
+        with np.errstate(over="ignore", under="ignore"):
+            sym = max_abs * (0.5 * sym_s + 0.5 * sym_s.T)
+            eigs = eigs_s * max_abs
+    if not bool(np.all(np.isfinite(sym))) or not bool(np.all(np.isfinite(eigs))):
+        raise SourceError(
+            f"{name} PSD projection overflowed float64",
+            code="src.lqr_invalid",
+        )
     return sym, eigs, vecs
 
 
@@ -2898,26 +2948,82 @@ def _lqr_check_pbh_stabilizable_and_detectable(
 ) -> None:
     n = int(a_mat.shape[0])
     eye_n = np.eye(n, dtype=np.complex128)
-    eigvals = np.linalg.eigvals(a_mat)
-    q_sqrt = np.sqrt(np.maximum(q_eigs, 0.0))[:, None] * q_vecs.T
+    try:
+        eigvals = np.linalg.eigvals(a_mat)
+    except np.linalg.LinAlgError as exc:
+        raise SourceError(
+            f"eigenvalue computation for A failed: {exc}",
+            code="src.lqr_invalid",
+        ) from exc
+    if not bool(np.all(np.isfinite(eigvals))):
+        raise SourceError("eigenvalues of A are non-finite", code="src.lqr_invalid")
+
+    a_abs_max = float(np.max(np.abs(a_mat)))
+    if a_abs_max == 0.0:
+        a_norm2 = 0.0
+    else:
+        try:
+            a_norm2 = a_abs_max * float(np.linalg.svd(a_mat / a_abs_max, compute_uv=False)[0])
+        except np.linalg.LinAlgError as exc:
+            raise SourceError(
+                f"SVD of A failed during PBH check: {exc}",
+                code="src.lqr_invalid",
+            ) from exc
+        if not math.isfinite(a_norm2):
+            raise SourceError("spectral norm of A overflowed float64", code="src.lqr_invalid")
+
+    q_max_eig = float(np.max(q_eigs))
+    if q_max_eig > 0.0:
+        q_rel = np.maximum(q_eigs / q_max_eig, 0.0)
+        q_target_scale = max(1.0, a_norm2)
+        q_sqrt = (q_target_scale * np.sqrt(q_rel))[:, None] * q_vecs.T
+    else:
+        q_sqrt = np.zeros((n, n), dtype=np.float64)
 
     for lam in eigvals:
         if abs(lam) >= 1.0 - 1e-12:
             # PBH stabilizability test: rank([lam*I - A, B]) == n
             pbh_ctrl = np.hstack([lam * eye_n - a_mat, b_mat.astype(np.complex128)])
-            s_ctrl = np.linalg.svd(pbh_ctrl, compute_uv=False)
-            ctrl_scale = max(1.0, float(s_ctrl[0]))
-            if float(s_ctrl[-1]) <= 1e-10 * ctrl_scale:
+            ctrl_max = float(np.max(np.abs(pbh_ctrl)))
+            if ctrl_max == 0.0:
                 raise SourceError(
                     f"linear system (A, B) is not stabilizable: unstable mode |lambda|="
-                    f"{abs(lam):.6g} is uncontrollable (sigma_min={float(s_ctrl[-1]):.3e})",
+                    f"{abs(lam):.6g} is uncontrollable (sigma_min=0.000e+00)",
                     code="src.lqr_not_stabilizable",
                 )
-            # PBH detectability test: rank([lam*I - A; Q^{1/2}]) == n
+            try:
+                s_ctrl_s = np.linalg.svd(pbh_ctrl / ctrl_max, compute_uv=False)
+            except np.linalg.LinAlgError as exc:
+                raise SourceError(
+                    f"PBH stabilizability SVD failed: {exc}",
+                    code="src.lqr_invalid",
+                ) from exc
+            s_ctrl_min = ctrl_max * float(s_ctrl_s[-1])
+            s_ctrl_max = ctrl_max * float(s_ctrl_s[0])
+            ctrl_scale = max(1.0, s_ctrl_max)
+            if not math.isfinite(s_ctrl_min) or s_ctrl_min <= 1e-10 * ctrl_scale:
+                raise SourceError(
+                    f"linear system (A, B) is not stabilizable: unstable mode |lambda|="
+                    f"{abs(lam):.6g} is uncontrollable (sigma_min={s_ctrl_min:.3e})",
+                    code="src.lqr_not_stabilizable",
+                )
+            # PBH detectability test: rank([lam*I - A; Q^{1/2}]) == n (scale-invariant in Q)
             pbh_obs = np.vstack([lam * eye_n - a_mat, q_sqrt.astype(np.complex128)])
-            s_obs = np.linalg.svd(pbh_obs, compute_uv=False)
-            obs_scale = max(1.0, float(s_obs[0]))
-            if float(s_obs[-1]) <= 1e-10 * obs_scale:
+            obs_max = float(np.max(np.abs(pbh_obs)))
+            if obs_max == 0.0:
+                raise SourceError(
+                    f"pair (A, Q^(1/2)) is not detectable: unstable mode |lambda|="
+                    f"{abs(lam):.6g} is unobservable in Q so LQR cannot stabilize it",
+                    code="src.lqr_not_stabilizable",
+                )
+            try:
+                s_obs_s = np.linalg.svd(pbh_obs / obs_max, compute_uv=False)
+            except np.linalg.LinAlgError as exc:
+                raise SourceError(
+                    f"PBH detectability SVD failed: {exc}",
+                    code="src.lqr_invalid",
+                ) from exc
+            if float(s_obs_s[0]) == 0.0 or float(s_obs_s[-1]) <= 1e-10 * float(s_obs_s[0]):
                 raise SourceError(
                     f"pair (A, Q^(1/2)) is not detectable: unstable mode |lambda|="
                     f"{abs(lam):.6g} is unobservable in Q so LQR cannot stabilize it",
@@ -2934,23 +3040,24 @@ def _solve_discrete_lyapunov_smith(
 ) -> np.ndarray[Any, np.dtype[np.float64]]:
     """Solve discrete Lyapunov equation ``X - A_cl^T X A_cl = W`` via Smith doubling."""
     m_cur = np.array(a_cl, dtype=np.float64, copy=True)
-    x_cur = 0.5 * (w_mat + w_mat.T)
+    x_cur = 0.5 * w_mat + 0.5 * w_mat.T
     for _ in range(max_iter):
-        delta = m_cur.T @ x_cur @ m_cur
-        x_next = x_cur + delta
-        x_next = 0.5 * (x_next + x_next.T)
-        m_next = m_cur @ m_cur
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            delta = m_cur.T @ x_cur @ m_cur
+            x_next = x_cur + delta
+            x_next = 0.5 * x_next + 0.5 * x_next.T
+            m_next = m_cur @ m_cur
         if not bool(np.all(np.isfinite(x_next))) or not bool(np.all(np.isfinite(m_next))):
             raise SourceError(
                 "discrete Lyapunov Smith doubling overflowed float64",
                 code="src.lqr_not_stabilizable",
             )
-        diff = float(np.linalg.norm(delta, ord="fro"))
-        x_scale = max(1.0, float(np.linalg.norm(x_next, ord="fro")))
-        m_norm = float(np.linalg.norm(m_next, ord="fro"))
+        diff = _safe_fro_norm(delta)
+        x_scale = _safe_fro_norm(x_next)
+        m_norm = _safe_fro_norm(m_next)
         x_cur = x_next
         m_cur = m_next
-        if diff <= tol * x_scale and m_norm <= 1e-10:
+        if (x_scale == 0.0 or diff <= tol * x_scale) and m_norm <= 1e-10:
             break
     return x_cur
 
@@ -2967,21 +3074,34 @@ def _dare_step_eval(
     np.ndarray[Any, np.dtype[np.float64]],
     float,
 ]:
-    p_sym = 0.5 * (p_mat + p_mat.T)
-    s_mat = r_mat + b_mat.T @ p_sym @ b_mat
-    s_mat = 0.5 * (s_mat + s_mat.T)
-    rhs = b_mat.T @ p_sym @ a_mat
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        p_sym = 0.5 * p_mat + 0.5 * p_mat.T
+        s_mat = r_mat + b_mat.T @ p_sym @ b_mat
+        s_mat = 0.5 * s_mat + 0.5 * s_mat.T
+        rhs = b_mat.T @ p_sym @ a_mat
+    if not bool(np.all(np.isfinite(s_mat))) or not bool(np.all(np.isfinite(rhs))):
+        raise SourceError(
+            "DARE Riccati gain computation overflowed float64",
+            code="src.lqr_invalid",
+        )
     try:
         chol = np.linalg.cholesky(s_mat)
         y_tmp = np.linalg.solve(chol, rhs)
         k_mat = np.linalg.solve(chol.T, y_tmp)
     except np.linalg.LinAlgError:
-        k_mat = np.linalg.solve(s_mat, rhs)
-    a_cl = a_mat - b_mat @ k_mat
-    # Joseph form: Q + K^T R K + A_cl^T P A_cl == Q + A^T P A - A^T P B (R + B^T P B)^{-1} B^T P A
-    p_rhs = q_mat + k_mat.T @ r_mat @ k_mat + a_cl.T @ p_sym @ a_cl
-    p_rhs = 0.5 * (p_rhs + p_rhs.T)
-    residual = float(np.linalg.norm(p_sym - p_rhs, ord="fro"))
+        try:
+            k_mat = np.linalg.solve(s_mat, rhs)
+        except np.linalg.LinAlgError as exc:
+            raise SourceError(
+                f"DARE Riccati gain solve failed (singular R + B^T P B): {exc}",
+                code="src.lqr_not_stabilizable",
+            ) from exc
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        a_cl = a_mat - b_mat @ k_mat
+        # Joseph form: Q + K^T R K + A_cl^T P A_cl == Q + A^T P A - A^T P B S^{-1} B^T P A
+        p_rhs = q_mat + k_mat.T @ r_mat @ k_mat + a_cl.T @ p_sym @ a_cl
+        p_rhs = 0.5 * p_rhs + 0.5 * p_rhs.T
+        residual = _safe_fro_norm(p_sym - p_rhs)
     return k_mat, a_cl, p_rhs, residual
 
 
@@ -2990,13 +3110,27 @@ def _lyapunov_contraction_factor(
     p_mat: np.ndarray[Any, np.dtype[np.float64]],
 ) -> float:
     """Compute exact contraction ``rho_V = lambda_max(P^{-1/2} A_cl^T P A_cl P^{-1/2})``."""
-    eigs, vecs = np.linalg.eigh(0.5 * (p_mat + p_mat.T))
-    sqrt_e = np.sqrt(eigs)
+    p_sym = 0.5 * p_mat + 0.5 * p_mat.T
+    p_abs = float(np.max(np.abs(p_sym)))
+    if not math.isfinite(p_abs) or p_abs <= 0.0:
+        return float("nan")
+    try:
+        eigs_s, vecs = np.linalg.eigh(p_sym / p_abs)
+    except np.linalg.LinAlgError:
+        return float("nan")
+    if not bool(np.all(np.isfinite(eigs_s))) or float(eigs_s[0]) <= 0.0:
+        return float("nan")
+    sqrt_e = np.sqrt(eigs_s)
     inv_sqrt_e = 1.0 / sqrt_e
     p_sqrt = (vecs * sqrt_e[None, :]) @ vecs.T
     p_inv_sqrt = (vecs * inv_sqrt_e[None, :]) @ vecs.T
     t_mat = p_sqrt @ a_cl @ p_inv_sqrt
-    sigma_max = float(np.linalg.svd(t_mat, compute_uv=False)[0])
+    if not bool(np.all(np.isfinite(t_mat))):
+        return float("nan")
+    try:
+        sigma_max = float(np.linalg.svd(t_mat, compute_uv=False)[0])
+    except np.linalg.LinAlgError:
+        return float("nan")
     return _canon_zero(sigma_max * sigma_max)
 
 
@@ -3022,68 +3156,86 @@ def _solve_dare_sda(
     # Compute G = B R^{-1} B^T stably via Cholesky of R > 0
     try:
         l_r = np.linalg.cholesky(r_mat)
+        z_mat = np.linalg.solve(l_r, b_mat.T)
     except np.linalg.LinAlgError as exc:
         raise SourceError(
             "R must be strictly positive definite (Cholesky factorization failed)",
             code="src.lqr_invalid",
         ) from exc
-    z_mat = np.linalg.solve(l_r, b_mat.T)
-    g_raw = z_mat.T @ z_mat
-    g_raw = 0.5 * (g_raw + g_raw.T)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        g_raw = z_mat.T @ z_mat
+        g_raw = 0.5 * g_raw + 0.5 * g_raw.T
+    g_finite = bool(np.all(np.isfinite(g_raw)))
 
-    h_norm = float(np.linalg.norm(q_mat, ord="fro"))
-    g_norm = float(np.linalg.norm(g_raw, ord="fro"))
+    h_norm = _safe_fro_norm(q_mat)
     if h_norm == 0.0:
         p_zero = np.zeros((n, n), dtype=np.float64)
         k_zero, a_cl_zero, _, res_zero = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_zero)
         return p_zero, k_zero, a_cl_zero, _canon_zero(res_zero), 1
 
-    # Rescale (Q, R) -> (alpha Q, alpha R) to balance ||G||_F == ||H||_F (K is invariant!)
-    alpha = 1.0
-    if g_norm > 0.0:
-        raw_alpha = math.sqrt(g_norm / h_norm)
-        if math.isfinite(raw_alpha) and raw_alpha > 0.0:
-            alpha = min(max(raw_alpha, 1e-8), 1e8)
-
-    a_k = np.array(a_mat, dtype=np.float64, copy=True)
-    g_k = g_raw / alpha
-    h_k = q_mat * alpha
-
     iters_used = 0
-    sda_ok = True
-    for it in range(1, max_iter + 1):
-        iters_used = it
-        w_k = eye_n + g_k @ h_k
-        try:
-            x_k = np.linalg.solve(w_k, a_k)
-            y_k = np.linalg.solve(w_k, g_k)
-        except np.linalg.LinAlgError:
-            sda_ok = False
-            break
-        a_next = a_k @ x_k
-        g_next = g_k + a_k @ y_k @ a_k.T
-        g_next = 0.5 * (g_next + g_next.T)
-        h_next = h_k + a_k.T @ h_k @ x_k
-        h_next = 0.5 * (h_next + h_next.T)
-
-        if not (
-            bool(np.all(np.isfinite(a_next)))
-            and bool(np.all(np.isfinite(g_next)))
-            and bool(np.all(np.isfinite(h_next)))
-        ):
-            sda_ok = False
-            break
-
-        diff = float(np.linalg.norm(h_next - h_k, ord="fro"))
-        scale_h = max(1.0, float(np.linalg.norm(h_next, ord="fro")))
-        a_norm = float(np.linalg.norm(a_next, ord="fro"))
-        a_k, g_k, h_k = a_next, g_next, h_next
-        if diff <= min(tol, 1e-13) * scale_h and a_norm <= 1e-8:
-            break
+    sda_ok = g_finite
+    alpha = 1.0
+    h_k = np.array(q_mat, dtype=np.float64, copy=True)
 
     if sda_ok:
-        p_cur = 0.5 * (h_k + h_k.T) / alpha
-    else:
+        g_norm = _safe_fro_norm(g_raw)
+        # Rescale (Q, R) -> (alpha Q, alpha R) to balance ||G||_F == ||H||_F (K is invariant!)
+        if g_norm > 0.0 and math.isfinite(g_norm):
+            raw_alpha = math.sqrt(g_norm / h_norm)
+            if math.isfinite(raw_alpha) and raw_alpha > 0.0:
+                alpha = min(max(raw_alpha, 1e-100), 1e100)
+
+        a_k = np.array(a_mat, dtype=np.float64, copy=True)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            g_k = g_raw / alpha
+            h_k = q_mat * alpha
+        if not bool(np.all(np.isfinite(g_k))) or not bool(np.all(np.isfinite(h_k))):
+            sda_ok = False
+
+        if sda_ok:
+            for it in range(1, max_iter + 1):
+                iters_used = it
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    w_k = eye_n + g_k @ h_k
+                if not bool(np.all(np.isfinite(w_k))):
+                    sda_ok = False
+                    break
+                try:
+                    x_k = np.linalg.solve(w_k, a_k)
+                    y_k = np.linalg.solve(w_k, g_k)
+                except np.linalg.LinAlgError:
+                    sda_ok = False
+                    break
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    a_next = a_k @ x_k
+                    g_next = g_k + a_k @ y_k @ a_k.T
+                    g_next = 0.5 * g_next + 0.5 * g_next.T
+                    h_next = h_k + a_k.T @ h_k @ x_k
+                    h_next = 0.5 * h_next + 0.5 * h_next.T
+
+                if not (
+                    bool(np.all(np.isfinite(a_next)))
+                    and bool(np.all(np.isfinite(g_next)))
+                    and bool(np.all(np.isfinite(h_next)))
+                ):
+                    sda_ok = False
+                    break
+
+                diff = _safe_fro_norm(h_next - h_k)
+                scale_h = _safe_fro_norm(h_next)
+                a_norm = _safe_fro_norm(a_next)
+                a_k, g_k, h_k = a_next, g_next, h_next
+                if scale_h > 0.0 and diff <= min(tol, 1e-13) * scale_h and a_norm <= 1e-8:
+                    break
+
+    if sda_ok:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            p_cur = (0.5 * h_k + 0.5 * h_k.T) / alpha
+        if not bool(np.all(np.isfinite(p_cur))):
+            sda_ok = False
+
+    if not sda_ok:
         # Fallback: Joseph-form Riccati value iteration
         p_cur = np.array(q_mat, dtype=np.float64, copy=True)
         for it_fb in range(1, max(max_iter * 20, 2000) + 1):
@@ -3095,20 +3247,26 @@ def _solve_dare_sda(
                     code="src.lqr_not_stabilizable",
                 )
             p_cur = p_next
-            if res_fb <= tol * max(1.0, float(np.linalg.norm(p_cur, ord="fro"))):
+            p_fb_scale = _safe_fro_norm(p_cur)
+            if p_fb_scale > 0.0 and res_fb <= tol * p_fb_scale:
                 break
 
     k_mat, a_cl, _, dare_res = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_cur)
 
     # Exact Newton-Kleinman polishing (at most 5 steps) when A_cl is Schur stable
-    p_scale = max(1.0, float(np.linalg.norm(p_cur, ord="fro")))
-    if dare_res > min(tol * 0.1, 1e-13) * p_scale:
+    p_scale = _safe_fro_norm(p_cur)
+    if p_scale > 0.0 and dare_res > min(tol * 0.1, 1e-13) * p_scale:
         for _ in range(5):
-            rho_cl = float(np.max(np.abs(np.linalg.eigvals(a_cl))))
+            try:
+                rho_cl = float(np.max(np.abs(np.linalg.eigvals(a_cl))))
+            except np.linalg.LinAlgError:
+                break
             if not math.isfinite(rho_cl) or rho_cl >= 1.0 - 1e-12:
                 break
             w_nk = q_mat + k_mat.T @ r_mat @ k_mat
-            w_nk = 0.5 * (w_nk + w_nk.T)
+            w_nk = 0.5 * w_nk + 0.5 * w_nk.T
+            if not bool(np.all(np.isfinite(w_nk))):
+                break
             try:
                 p_cand = _solve_discrete_lyapunov_smith(a_cl, w_nk, tol=1e-14, max_iter=80)
                 k_cand, a_cl_cand, _, res_cand = _dare_step_eval(a_mat, b_mat, q_mat, r_mat, p_cand)
@@ -3116,13 +3274,13 @@ def _solve_dare_sda(
                 break
             if math.isfinite(res_cand) and res_cand <= dare_res:
                 p_cur, k_mat, a_cl, dare_res = p_cand, k_cand, a_cl_cand, res_cand
-                p_scale = max(1.0, float(np.linalg.norm(p_cur, ord="fro")))
-                if dare_res <= min(tol * 0.1, 1e-13) * p_scale:
+                p_scale = _safe_fro_norm(p_cur)
+                if p_scale > 0.0 and dare_res <= min(tol * 0.1, 1e-13) * p_scale:
                     break
             else:
                 break
 
-    p_cur = np.where(p_cur == 0.0, 0.0, 0.5 * (p_cur + p_cur.T))
+    p_cur = np.where(p_cur == 0.0, 0.0, 0.5 * p_cur + 0.5 * p_cur.T)
     k_mat = np.where(k_mat == 0.0, 0.0, k_mat)
     a_cl = np.where(a_cl == 0.0, 0.0, a_cl)
     return p_cur, k_mat, a_cl, _canon_zero(dare_res), iters_used
@@ -3159,17 +3317,40 @@ class LQRCircuit(nn.Module):
         self._control_dim = m_dim
         self._dtype = dtype
 
-        self.register_buffer("K", torch.tensor(k_np, dtype=dtype))
+        k_t = torch.tensor(k_np, dtype=dtype)
+        if not bool(torch.isfinite(k_t).all().item()):
+            raise SourceError(
+                f"K overflowed to non-finite values when cast to {dtype}",
+                code="src.lqr_invalid",
+            )
+        self.register_buffer("K", k_t)
 
         if x_ref is not None:
             xref_np = _lqr_as_1d_f64(x_ref, "x_ref", expected_len=n_dim)
-            self.register_buffer("_x_ref_buf", torch.tensor(xref_np, dtype=dtype))
+            xref_t = torch.tensor(xref_np, dtype=dtype)
+            if not bool(torch.isfinite(xref_t).all().item()):
+                raise SourceError(
+                    f"x_ref overflowed to non-finite values when cast to {dtype}",
+                    code="src.lqr_invalid",
+                )
+            self.register_buffer("_x_ref_buf", xref_t)
         else:
             self.register_buffer("_x_ref_buf", None)
 
         u_max_np, _ = _lqr_parse_u_max(u_max, m_dim)
         if u_max_np is not None:
-            self.register_buffer("_u_max_buf", torch.tensor(u_max_np, dtype=dtype))
+            u_max_t = torch.tensor(u_max_np, dtype=dtype)
+            if not bool(torch.isfinite(u_max_t).all().item()):
+                raise SourceError(
+                    f"u_max overflowed to non-finite values when cast to {dtype}",
+                    code="src.lqr_invalid",
+                )
+            if not bool((u_max_t > 0.0).all().item()):
+                raise SourceError(
+                    f"u_max underflowed to non-positive values when cast to {dtype}",
+                    code="src.lqr_invalid",
+                )
+            self.register_buffer("_u_max_buf", u_max_t)
         else:
             self.register_buffer("_u_max_buf", None)
 
@@ -3244,9 +3425,8 @@ class LQRCircuit(nn.Module):
         x_next = torch.matmul(xw, a_t.transpose(-1, -2)) + torch.matmul(u, b_t.transpose(-1, -2))
         if disturbance is not None:
             if isinstance(disturbance, torch.Tensor):
-                w_t = _check_float_tensor(disturbance, "disturbance", min_ndim=1).to(
-                    dtype=work_dtype, device=xt.device
-                )
+                w_raw = _check_float_tensor(disturbance, "disturbance", min_ndim=1)
+                w_t = w_raw.to(dtype=work_dtype, device=xt.device)
             elif isinstance(disturbance, np.ndarray):
                 if (
                     disturbance.dtype == np.bool_
@@ -3254,26 +3434,63 @@ class LQRCircuit(nn.Module):
                     or not np.issubdtype(disturbance.dtype, np.number)
                     or disturbance.ndim < 1
                     or disturbance.size == 0
+                    or int(disturbance.shape[-1]) != self._state_dim
                     or not bool(np.all(np.isfinite(disturbance)))
                 ):
                     raise SourceError(
-                        "disturbance must be a non-empty finite real array",
+                        f"disturbance must be a non-empty finite real array with last dim == "
+                        f"{self._state_dim}",
                         code="src.lqr_invalid",
                     )
                 w_t = torch.tensor(
                     np.asarray(disturbance, dtype=np.float64), dtype=work_dtype, device=xt.device
                 )
-            else:
-                w_np = _lqr_as_1d_f64(disturbance, "disturbance", expected_len=self._state_dim)
+            elif isinstance(disturbance, Sequence) and not isinstance(disturbance, str | bytes):
+                if len(disturbance) == 0:
+                    raise SourceError("disturbance must be non-empty", code="src.lqr_invalid")
+                first_elem = disturbance[0]
+                if isinstance(first_elem, Sequence) and not isinstance(first_elem, str | bytes):
+                    w_np = _lqr_as_2d_f64(disturbance, "disturbance")
+                    if int(w_np.shape[-1]) != self._state_dim:
+                        raise SourceError(
+                            f"disturbance last dim ({w_np.shape[-1]}) must match state_dim "
+                            f"({self._state_dim})",
+                            code="src.lqr_invalid",
+                        )
+                else:
+                    w_np = _lqr_as_1d_f64(disturbance, "disturbance", expected_len=self._state_dim)
                 w_t = torch.tensor(w_np, dtype=work_dtype, device=xt.device)
-            try:
-                x_next = x_next + w_t
-            except RuntimeError as exc:
+            else:
                 raise SourceError(
-                    f"disturbance shape {tuple(w_t.shape)} cannot broadcast to "
-                    f"{tuple(x_next.shape)}",
+                    f"disturbance must be a tensor, array, or sequence, "
+                    f"got {type(disturbance).__name__}",
                     code="src.lqr_invalid",
-                ) from exc
+                )
+            if not bool(torch.isfinite(w_t).all().item()):
+                raise SourceError(
+                    f"disturbance overflowed to non-finite values when cast to {work_dtype}",
+                    code="src.lqr_invalid",
+                )
+            if int(w_t.shape[-1]) != self._state_dim:
+                raise SourceError(
+                    f"disturbance last dim ({w_t.shape[-1]}) must match state_dim "
+                    f"({self._state_dim})",
+                    code="src.lqr_invalid",
+                )
+            if w_t.ndim > x_next.ndim:
+                raise SourceError(
+                    f"disturbance ndim ({w_t.ndim}) cannot exceed state x ndim ({x_next.ndim})",
+                    code="src.lqr_invalid",
+                )
+            aligned_x_dims = x_next.shape[x_next.ndim - w_t.ndim :]
+            for x_dim, w_dim in zip(aligned_x_dims[:-1], w_t.shape[:-1], strict=True):
+                if w_dim != x_dim and w_dim != 1:
+                    raise SourceError(
+                        f"disturbance shape {tuple(w_t.shape)} cannot broadcast to "
+                        f"{tuple(x_next.shape)} without expanding state batch dimensions",
+                        code="src.lqr_invalid",
+                    )
+            x_next = x_next + w_t
         out = x_next.to(dtype=out_dtype)
         if not bool(torch.isfinite(out).all().item()):
             raise SourceError(
@@ -3402,19 +3619,71 @@ def compile_lqr_circuit(
 
     _lqr_check_pbh_stabilizable_and_detectable(a_mat, b_mat, q_eigs, q_vecs)
 
-    p_mat, k_mat, a_cl, dare_res, dare_iters = _solve_dare_sda(
-        a_mat, b_mat, q_mat, r_mat, tol=tol_f, max_iter=max_it
+    qr_scale = max(float(np.max(np.abs(q_mat))), float(np.max(np.abs(r_mat))))
+    q_scaled = q_mat / qr_scale
+    r_scaled = r_mat / qr_scale
+
+    p_scaled, k_mat, a_cl, dare_res_scaled, dare_iters = _solve_dare_sda(
+        a_mat, b_mat, q_scaled, r_scaled, tol=tol_f, max_iter=max_it
     )
 
-    p_scale = max(1.0, float(np.linalg.norm(p_mat, ord="fro")))
-    if not math.isfinite(dare_res) or dare_res > tol_f * p_scale:
+    p_s_scale = _safe_fro_norm(p_scaled)
+    if not math.isfinite(p_s_scale):
+        raise SourceError(
+            "DARE solver produced non-finite solution norm",
+            code="src.lqr_invalid",
+        )
+    if (
+        not math.isfinite(dare_res_scaled)
+        or (p_s_scale > 0.0 and (dare_res_scaled / p_s_scale) > tol_f)
+        or (p_s_scale == 0.0 and dare_res_scaled > tol_f)
+    ):
+        raise SourceError(
+            f"DARE solver did not meet residual tolerance {tol_f:.3e} "
+            f"(got scaled residual={dare_res_scaled:.3e}, ||P_scaled||_F={p_s_scale:.3e})",
+            code="src.lqr_not_stabilizable",
+        )
+
+    with np.errstate(over="ignore", under="ignore"):
+        p_mat = p_scaled * qr_scale
+        p_mat = np.where(p_mat == 0.0, 0.0, 0.5 * p_mat + 0.5 * p_mat.T)
+    if not bool(np.all(np.isfinite(p_mat))):
+        raise SourceError(
+            "DARE solution P overflowed float64 after rescaling",
+            code="src.lqr_invalid",
+        )
+    p_scale = _safe_fro_norm(p_mat)
+    if not math.isfinite(p_scale):
+        raise SourceError(
+            "DARE solution norm ||P||_F overflowed float64 after rescaling",
+            code="src.lqr_invalid",
+        )
+    if p_s_scale > 0.0 and p_scale == 0.0:
+        raise SourceError(
+            "DARE solution P underflowed to zero after rescaling",
+            code="src.lqr_invalid",
+        )
+    with np.errstate(over="ignore", under="ignore"):
+        dare_res = _canon_zero(dare_res_scaled * qr_scale)
+    if not math.isfinite(dare_res):
+        raise SourceError(
+            "DARE residual overflowed float64 after rescaling",
+            code="src.lqr_invalid",
+        )
+    if (p_scale > 0.0 and (dare_res / p_scale) > tol_f) or (p_scale == 0.0 and dare_res > tol_f):
         raise SourceError(
             f"DARE solver did not meet residual tolerance {tol_f:.3e} "
             f"(got residual={dare_res:.3e}, ||P||_F={p_scale:.3e})",
             code="src.lqr_not_stabilizable",
         )
 
-    cl_eigs = np.linalg.eigvals(a_cl)
+    try:
+        cl_eigs = np.linalg.eigvals(a_cl)
+    except np.linalg.LinAlgError as exc:
+        raise SourceError(
+            f"closed-loop eigenvalue computation failed: {exc}",
+            code="src.lqr_invalid",
+        ) from exc
     spectral_radius = _canon_zero(float(np.max(np.abs(cl_eigs))))
     if not math.isfinite(spectral_radius) or spectral_radius >= 1.0 - 1e-12:
         raise SourceError(
@@ -3423,10 +3692,25 @@ def compile_lqr_circuit(
             code="src.lqr_not_stabilizable",
         )
 
-    # Certify strictly positive definite Lyapunov matrix P > 0 with rho_V < 1
-    p_eigs = np.linalg.eigvalsh(p_mat)
-    p_max_eig = float(p_eigs[-1]) if n > 0 else 0.0
-    p_is_pd = p_max_eig > 0.0 and float(p_eigs[0]) > 1e-12 * max(1.0, p_max_eig)
+    # Certify strictly positive definite Lyapunov matrix P > 0 with rho_V < 1 (pure relative scale)
+    p_abs_max = float(np.max(np.abs(p_mat)))
+    if p_abs_max > 0.0:
+        try:
+            p_eigs_s = np.linalg.eigvalsh(p_mat / p_abs_max)
+        except np.linalg.LinAlgError as exc:
+            raise SourceError(
+                f"Lyapunov matrix eigendecomposition failed: {exc}",
+                code="src.lqr_invalid",
+            ) from exc
+        p_max_eig_s = float(p_eigs_s[-1])
+        p_min_eig_s = float(p_eigs_s[0])
+        p_is_pd = (
+            p_max_eig_s > 0.0
+            and p_min_eig_s > 1e-12 * p_max_eig_s
+            and (p_min_eig_s * p_abs_max) > 0.0
+        )
+    else:
+        p_is_pd = False
     if p_is_pd:
         rho_v = _lyapunov_contraction_factor(a_cl, p_mat)
         if math.isfinite(rho_v) and rho_v < 1.0 - 1e-12:

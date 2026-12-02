@@ -1022,7 +1022,7 @@ def _lyap_scalar_f64(value: object, field: str) -> float:
 
 
 def _lyap_as_2d_f64(value: Any, field: str) -> np.ndarray[Any, np.dtype[np.float64]]:
-    """Pure NumPy/stdlib 2D finite real float64 matrix validator (also accepts torch.Tensor)."""
+    """Validate a 2D finite real float64 matrix from sequence, NumPy array, or ``torch.Tensor``."""
     if isinstance(value, torch.Tensor):
         if value.dtype == torch.bool or value.is_complex():
             raise EvalError(
@@ -1151,26 +1151,54 @@ def _lyap_validate_spd(
             f"{field} must be square (n, n), got shape {mat.shape}", code="eval.invalid"
         )
     max_abs = float(np.max(np.abs(mat)))
-    asym = float(np.max(np.abs(mat - mat.T)))
-    if asym > 1e-8 * max(1.0, max_abs):
+    with np.errstate(over="ignore", under="ignore"):
+        asym = float(np.max(np.abs(mat - mat.T)))
+    if not math.isfinite(asym) or (max_abs > 0.0 and asym > 1e-8 * max_abs):
         raise EvalError(
             f"{field} must be symmetric (max |P - P^T| = {asym:.3e})",
             code="eval.invalid",
         )
-    sym = 0.5 * (mat + mat.T)
-    eigs, vecs = np.linalg.eigh(sym)
-    eig_scale = max(1.0, float(np.max(np.abs(eigs))))
-    if float(eigs[0]) <= 1e-12 * eig_scale or float(eigs[0]) <= 0.0:
+    if max_abs == 0.0:
         raise EvalError(
-            f"{field} must be symmetric positive definite (min eigenvalue = {float(eigs[0]):.3e})",
+            f"{field} must be symmetric positive definite (zero matrix)",
+            code="eval.invalid",
+        )
+    sym = 0.5 * mat + 0.5 * mat.T
+    try:
+        eigs_s, vecs = np.linalg.eigh(sym / max_abs)
+    except np.linalg.LinAlgError as exc:
+        raise EvalError(
+            f"{field} eigendecomposition failed: {exc}",
+            code="eval.invalid",
+        ) from exc
+    if not bool(np.all(np.isfinite(eigs_s))) or not bool(np.all(np.isfinite(vecs))):
+        raise EvalError(
+            f"{field} eigendecomposition produced non-finite values",
+            code="eval.invalid",
+        )
+    max_eig_s = float(np.max(np.abs(eigs_s)))
+    min_eig_s = float(eigs_s[0])
+    with np.errstate(over="ignore", under="ignore"):
+        eigs = eigs_s * max_abs
+    min_eig = float(eigs[0])
+    if (
+        max_eig_s <= 0.0
+        or min_eig_s <= 1e-12 * max_eig_s
+        or min_eig_s <= 0.0
+        or min_eig <= 0.0
+        or not bool(np.all(np.isfinite(eigs)))
+    ):
+        raise EvalError(
+            f"{field} must be symmetric positive definite (min eigenvalue = {min_eig:.3e})",
             code="eval.invalid",
         )
     return sym, eigs, vecs
 
 
 _ISS_NORM_CONVENTION = (
-    "p_norm: ||x||_P = sqrt(x^T P x), R_ISS = gamma * d / (1 - sqrt(rho)); "
-    "V_energy: V(x) = x^T P x, R_ISS_V = gamma * d / (1 - rho)"
+    "p_norm: ||x||_P = sqrt(x^T P x), ||w_t||_P <= gamma * d => "
+    "R_ISS = gamma * d / (1 - sqrt(rho)), V(x) = ||x||_P^2 <= R_ISS^2; "
+    "additive_v_energy: V(x_{t+1}) <= rho * V(x_t) + c_iss => V <= c_iss / (1 - rho)"
 )
 
 
@@ -1199,6 +1227,8 @@ class LyapunovStabilityReport:
     step_perturbation: float | None = None
     max_chattering_free_step: float | None = None
     chattering_free: bool | None = None
+    iss_energy_offset: float | None = None
+    iss_additive_lyapunov_radius: float | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1216,6 +1246,14 @@ class LyapunovStabilityReport:
             ),
             "is_contracting": self.is_contracting,
             "is_schur_stable": self.is_schur_stable,
+            "iss_additive_lyapunov_radius": (
+                None
+                if self.iss_additive_lyapunov_radius is None
+                else _lyap_canon_zero(self.iss_additive_lyapunov_radius)
+            ),
+            "iss_energy_offset": (
+                None if self.iss_energy_offset is None else _lyap_canon_zero(self.iss_energy_offset)
+            ),
             "iss_lyapunov_radius": (
                 None
                 if self.iss_lyapunov_radius is None
@@ -1258,9 +1296,11 @@ def lyapunov_stability_analysis(
     u_max: float | None = None,
     deadzone_eps: float | None = None,
     step_perturbation: float | None = None,
+    iss_energy_offset: float | None = None,
 ) -> LyapunovStabilityReport:
     """Exact discrete-time Lyapunov contraction, ISS disturbance tube, saturation escape wall,
-    and deadzone chattering analysis (pure NumPy/stdlib, off-POSIX safe).
+    and deadzone chattering analysis (float64 NumPy eigendecomposition/SVD, zero autograd,
+    off-POSIX safe; accepts Python sequences, NumPy arrays, or ``torch.Tensor``).
 
     Norm convention
     ---------------
@@ -1270,11 +1310,16 @@ def lyapunov_stability_analysis(
     ``rho = lambda_max(P^{-1/2} A_cl^T P A_cl P^{-1/2}) = ||P^{1/2} A_cl P^{-1/2}||_2^2``.
 
     When ``is_contracting`` (``rho < 1 - 1e-12``):
-    * ``iss_tube_radius = gamma * d / (1 - sqrt(rho))`` is the exact invariant ``P``-norm tube
-      radius for ``||x_{t+1}||_P <= sqrt(rho) ||x_t||_P + gamma * d``.
-    * ``iss_lyapunov_radius = gamma * d / (1 - rho)`` is the exact invariant Lyapunov-energy
-      bound for ``V(x_{t+1}) <= rho * V(x_t) + gamma * d``.
-    * When non-contracting, both radii are ``None`` (never ``inf``).
+    * For a ``P``-norm disturbance bound ``||w_t||_P <= gamma * d``:
+      * ``iss_tube_radius = R_ISS = gamma * d / (1 - sqrt(rho))`` is the exact invariant
+        ``P``-norm tube radius for ``||x_{t+1}||_P <= sqrt(rho) ||x_t||_P + gamma * d``.
+      * ``iss_lyapunov_radius = R_ISS^2 = (gamma * d / (1 - sqrt(rho)))^2`` is the exact
+        corresponding invariant Lyapunov-energy bound ``V(x_t) = ||x_t||_P^2 <= R_ISS^2``.
+    * When an additive ``V``-energy disturbance offset ``iss_energy_offset = c_iss >= 0`` is
+      supplied (modeling ``V(x_{t+1}) <= rho * V(x_t) + c_iss``):
+      * ``iss_additive_lyapunov_radius = c_iss / (1 - rho)`` is the exact invariant
+        ``V``-energy bound for the additive-energy recurrence.
+    * When non-contracting, all ISS radii are ``None`` (never ``inf``).
     """
     a_arr = _lyap_as_2d_f64(a_cl, "a_cl")
     p_raw = _lyap_as_2d_f64(p_matrix, "p_matrix")
@@ -1294,6 +1339,14 @@ def lyapunov_stability_analysis(
     d_gain = _lyap_scalar_f64(disturbance_gain, "disturbance_gain")
     if d_gain < 0.0:
         raise EvalError(f"disturbance_gain must be >= 0, got {d_gain!r}", code="eval.invalid")
+
+    c_iss_opt: float | None = None
+    if iss_energy_offset is not None:
+        c_iss_opt = _lyap_scalar_f64(iss_energy_offset, "iss_energy_offset")
+        if c_iss_opt < 0.0:
+            raise EvalError(
+                f"iss_energy_offset must be >= 0, got {c_iss_opt!r}", code="eval.invalid"
+            )
 
     ol_rate: float | None = None
     if open_loop_unstable_rate is not None:
@@ -1325,24 +1378,38 @@ def lyapunov_stability_analysis(
 
     p_min_eig = _lyap_canon_zero(float(p_eigs[0]))
     p_max_eig = _lyap_canon_zero(float(p_eigs[-1]))
-    p_cond = _lyap_canon_zero(p_max_eig / p_min_eig)
+    p_eigs_norm = p_eigs / p_max_eig
+    p_cond = _lyap_canon_zero(float(p_eigs_norm[-1]) / float(p_eigs_norm[0]))
     if not math.isfinite(p_cond):
         raise EvalError("p_matrix condition number overflowed float64", code="eval.invalid")
 
-    sqrt_e = np.sqrt(p_eigs)
+    sqrt_e = np.sqrt(p_eigs_norm)
     inv_sqrt_e = 1.0 / sqrt_e
     p_sqrt = (p_vecs * sqrt_e[None, :]) @ p_vecs.T
     p_inv_sqrt = (p_vecs * inv_sqrt_e[None, :]) @ p_vecs.T
-    t_mat = p_sqrt @ a_arr @ p_inv_sqrt
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        t_mat = p_sqrt @ a_arr @ p_inv_sqrt
     if not bool(np.all(np.isfinite(t_mat))):
         raise EvalError("P^{1/2} A_cl P^{-1/2} overflowed float64", code="eval.invalid")
 
-    sqrt_rho = _lyap_canon_zero(float(np.linalg.svd(t_mat, compute_uv=False)[0]))
+    try:
+        sqrt_rho = _lyap_canon_zero(float(np.linalg.svd(t_mat, compute_uv=False)[0]))
+    except np.linalg.LinAlgError as exc:
+        raise EvalError(
+            f"SVD of P^(1/2) A_cl P^(-1/2) failed: {exc}",
+            code="eval.invalid",
+        ) from exc
     rho = _lyap_canon_zero(sqrt_rho * sqrt_rho)
     if not math.isfinite(rho) or not math.isfinite(sqrt_rho):
         raise EvalError("Lyapunov contraction rate overflowed float64", code="eval.invalid")
 
-    spec_rad = _lyap_canon_zero(float(np.max(np.abs(np.linalg.eigvals(a_arr)))))
+    try:
+        spec_rad = _lyap_canon_zero(float(np.max(np.abs(np.linalg.eigvals(a_arr)))))
+    except np.linalg.LinAlgError as exc:
+        raise EvalError(
+            f"eigenvalue computation for a_cl failed: {exc}",
+            code="eval.invalid",
+        ) from exc
     if not math.isfinite(spec_rad):
         raise EvalError("a_cl spectral radius overflowed float64", code="eval.invalid")
 
@@ -1351,16 +1418,23 @@ def lyapunov_stability_analysis(
 
     iss_tube_radius: float | None = None
     iss_lyapunov_radius: float | None = None
+    iss_additive_lyapunov_radius: float | None = None
     if is_contracting:
         num = d_gain * d_bound
         denom_p = 1.0 - sqrt_rho
-        denom_v = 1.0 - rho
         r_p = num / denom_p
-        r_v = num / denom_v
+        r_v = r_p * r_p
         if not math.isfinite(r_p) or not math.isfinite(r_v):
             raise EvalError("ISS disturbance tube radius overflowed float64", code="eval.invalid")
         iss_tube_radius = _lyap_canon_zero(r_p)
         iss_lyapunov_radius = _lyap_canon_zero(r_v)
+        if c_iss_opt is not None:
+            r_add = c_iss_opt / (1.0 - rho)
+            if not math.isfinite(r_add):
+                raise EvalError(
+                    "additive ISS Lyapunov energy radius overflowed float64", code="eval.invalid"
+                )
+            iss_additive_lyapunov_radius = _lyap_canon_zero(r_add)
 
     escape_wall: float | None = None
     if ol_rate is not None and ol_rate > 1.0 and u_max_f is not None:
@@ -1404,6 +1478,8 @@ def lyapunov_stability_analysis(
         step_perturbation=step_pert,
         max_chattering_free_step=max_chat_step,
         chattering_free=chattering_free,
+        iss_energy_offset=c_iss_opt,
+        iss_additive_lyapunov_radius=iss_additive_lyapunov_radius,
     )
 
 

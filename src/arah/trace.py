@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import inspect
 import json
 import math
 import os
@@ -66,6 +67,7 @@ DEFAULT_TRACE_TARGETS: tuple[tuple[str, str], ...] = (
 
 _MAX_CAPTURED_ARGS = 8
 _MAX_CAPTURED_KWARGS = 8
+_MAX_SHAPE_DEPTH = 64
 
 _PATCH_LOCK = threading.RLock()
 _FILE_LOCKS_GUARD = threading.Lock()
@@ -118,7 +120,13 @@ def _check_nonneg_finite(value: object, name: str) -> float:
             f"{name} must be a finite non-negative number, got {type(value).__name__}",
             code="trace.invalid",
         )
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ArahError(
+            f"{name} overflows float64, got {value!r}",
+            code="trace.invalid",
+        ) from exc
     if not math.isfinite(out) or out < 0.0:
         raise ArahError(
             f"{name} must be finite and >= 0, got {value!r}",
@@ -127,12 +135,59 @@ def _check_nonneg_finite(value: object, name: str) -> float:
     return _canon_zero(out)
 
 
-def _freeze_shape_tree(obj: Any) -> Any:
+def _freeze_shape_tree(
+    obj: Any,
+    path: str = "TraceEvent.input_shapes",
+    seen: frozenset[int] = frozenset(),
+    *,
+    _depth: int = 0,
+) -> Any:
+    if _depth > _MAX_SHAPE_DEPTH:
+        raise ArahError(
+            f"{path} exceeds maximum nesting depth ({_MAX_SHAPE_DEPTH})",
+            code="trace.invalid",
+        )
+    if obj is None or type(obj) is bool:
+        return obj
+    if type(obj) is int:
+        try:
+            str(obj)
+        except ValueError as exc:
+            raise ArahError(
+                f"{path} exceeds integer serialization limit",
+                code="trace.invalid",
+            ) from exc
+        return obj
+    if type(obj) is float:
+        if not math.isfinite(obj):
+            raise ArahError(
+                f"{path} must be finite (no NaN/Inf), got {obj!r}",
+                code="trace.invalid",
+            )
+        return _canon_zero(obj)
+    if type(obj) is str:
+        return _check_utf8_str(obj, path, allow_empty=True)
     if isinstance(obj, Mapping):
-        return MappingProxyType({str(k): _freeze_shape_tree(v) for k, v in obj.items()})
+        if id(obj) in seen:
+            raise ArahError(f"{path} contains a cyclic structure", code="trace.invalid")
+        inner = seen | {id(obj)}
+        clean: dict[str, Any] = {}
+        for k, v in obj.items():
+            k_str = _check_utf8_str(k, f"{path} key", allow_empty=True)
+            clean[k_str] = _freeze_shape_tree(v, f"{path}.{k_str}", inner, _depth=_depth + 1)
+        return MappingProxyType(clean)
     if isinstance(obj, list | tuple):
-        return tuple(_freeze_shape_tree(v) for v in obj)
-    return obj
+        if id(obj) in seen:
+            raise ArahError(f"{path} contains a cyclic structure", code="trace.invalid")
+        inner = seen | {id(obj)}
+        return tuple(
+            _freeze_shape_tree(v, f"{path}[{i}]", inner, _depth=_depth + 1)
+            for i, v in enumerate(obj)
+        )
+    raise ArahError(
+        f"{path} has unsupported JSON value type {type(obj).__name__}",
+        code="trace.invalid",
+    )
 
 
 def _thaw_shape_tree(obj: Any) -> Any:
@@ -146,26 +201,48 @@ def _thaw_shape_tree(obj: Any) -> Any:
 def _describe_value_shape(val: Any) -> dict[str, Any]:
     """Extract ONLY lightweight structural metadata (type/shape/dtype/len) without ever
     reading or exposing tensor/array/scalar data values."""
-    tname = type(val).__name__
-    shape_attr = getattr(val, "shape", None)
-    if isinstance(shape_attr, tuple | list) and all(type(d) is int and d >= 0 for d in shape_attr):
-        info: dict[str, Any] = {"shape": list(shape_attr), "type": tname}
-        dtype_attr = getattr(val, "dtype", None)
-        if dtype_attr is not None:
-            info["dtype"] = str(dtype_attr)
-        return info
+    tname = type(val).__name__.encode("utf-8", errors="replace").decode("utf-8")
+    try:
+        shape_attr = getattr(val, "shape", None)
+    except Exception:
+        shape_attr = None
+    if shape_attr is not None:
+        try:
+            if isinstance(shape_attr, tuple | list) and all(
+                type(d) is int and d >= 0 for d in shape_attr
+            ):
+                info: dict[str, Any] = {"shape": list(shape_attr), "type": tname}
+                try:
+                    dtype_attr = getattr(val, "dtype", None)
+                    if dtype_attr is not None:
+                        dt_s = str(dtype_attr).encode("utf-8", errors="replace").decode("utf-8")
+                        info["dtype"] = dt_s
+                except Exception:
+                    pass
+                return info
+        except Exception:
+            pass
     if isinstance(val, str | bytes | bytearray):
-        return {"len": len(val), "type": tname}
+        try:
+            return {"len": len(val), "type": tname}
+        except Exception:
+            return {"type": tname}
     if isinstance(val, Mapping):
-        return {"len": len(val), "type": tname}
+        try:
+            return {"len": len(val), "type": tname}
+        except Exception:
+            return {"type": tname}
     if isinstance(val, list | tuple):
-        n0 = len(val)
-        info = {"len": n0, "type": tname}
-        if n0 > 0 and isinstance(val[0], list | tuple):
-            n1 = len(val[0])
-            if all(isinstance(row, list | tuple) and len(row) == n1 for row in val[:16]):
-                info["shape"] = [n0, n1]
-        return info
+        try:
+            n0 = len(val)
+            info = {"len": n0, "type": tname}
+            if n0 > 0 and isinstance(val[0], list | tuple):
+                n1 = len(val[0])
+                if all(isinstance(row, list | tuple) and len(row) == n1 for row in val[:16]):
+                    info["shape"] = [n0, n1]
+            return info
+        except Exception:
+            return {"type": tname}
     return {"type": tname}
 
 
@@ -320,12 +397,59 @@ class _HookSlot:
         self.wrapper_attr = wrapper_attr
         self.is_class = is_class
         self.sessions: list[TraceSession] = []
+        self.session_qual_names: dict[int, str] = {}
+        self.alias_bindings: list[tuple[Any, str]] = []
         self.child_module_name: str | None = (
             obj.__name__ if isinstance(obj, types.ModuleType) else None
         )
 
 
 _ACTIVE_HOOKS: dict[tuple[int, str], _HookSlot] = {}
+
+
+def _get_trace_slot(candidate: Any) -> _HookSlot | None:
+    if candidate is None:
+        return None
+    slot = getattr(candidate, "_arah_trace_slot", None)
+    if isinstance(slot, _HookSlot):
+        return slot
+    if isinstance(candidate, staticmethod | classmethod | types.MethodType):
+        slot = getattr(candidate.__func__, "_arah_trace_slot", None)
+        if isinstance(slot, _HookSlot):
+            return slot
+    return None
+
+
+def _unwrap_original(candidate: Any) -> Any:
+    cur = candidate
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        slot = _get_trace_slot(cur)
+        if slot is None:
+            return cur
+        seen.add(id(cur))
+        cur = slot.original_attr
+    return cur
+
+
+def _read_static_attr(obj: Any, attr_name: str) -> tuple[bool, Any, Any]:
+    """Return ``(had_own_attr, own_descriptor, static_descriptor)`` without invoking descriptors."""
+    if isinstance(obj, type):
+        had_own = attr_name in obj.__dict__
+        own_desc = obj.__dict__.get(attr_name)
+        try:
+            static_desc = inspect.getattr_static(obj, attr_name)
+        except AttributeError:
+            static_desc = own_desc
+        return had_own, own_desc, static_desc
+    if isinstance(obj, types.ModuleType):
+        had_own = attr_name in obj.__dict__
+        own_desc = obj.__dict__.get(attr_name)
+        return had_own, own_desc, own_desc
+    obj_dict = getattr(obj, "__dict__", None)
+    had_own = isinstance(obj_dict, dict) and attr_name in obj_dict
+    own_desc = obj_dict.get(attr_name) if isinstance(obj_dict, dict) else None
+    return had_own, own_desc, own_desc
 
 
 def _ancestor_modules(mod_name: str) -> list[types.ModuleType]:
@@ -341,18 +465,26 @@ def _ancestor_modules(mod_name: str) -> list[types.ModuleType]:
 
 def _build_slot(obj: Any, attr_name: str, qual_name: str) -> _HookSlot:
     is_cls = isinstance(obj, type)
-    if is_cls:
-        had_own = attr_name in obj.__dict__
-        raw_desc = obj.__dict__.get(attr_name)
-    elif isinstance(obj, types.ModuleType):
-        had_own = True
-        raw_desc = obj.__dict__.get(attr_name)
-    else:
-        obj_dict = getattr(obj, "__dict__", None)
-        had_own = isinstance(obj_dict, dict) and attr_name in obj_dict
-        raw_desc = obj_dict.get(attr_name) if isinstance(obj_dict, dict) else None
+    had_own, own_desc, static_desc = _read_static_attr(obj, attr_name)
 
     orig_callable = getattr(obj, attr_name)
+    # Never wrap an existing trace wrapper inside a second _HookSlot (even if stale)
+    stale_static = _get_trace_slot(static_desc)
+    if stale_static is not None:
+        static_desc = (
+            stale_static.raw_descriptor
+            if stale_static.raw_descriptor is not None
+            else stale_static.original_attr
+        )
+    stale_own = _get_trace_slot(own_desc)
+    if stale_own is not None:
+        own_desc = (
+            stale_own.raw_descriptor
+            if stale_own.raw_descriptor is not None
+            else stale_own.original_attr
+        )
+    orig_callable = _unwrap_original(orig_callable)
+
     if not callable(orig_callable):
         raise ArahError(
             f"trace target {qual_name!r} is not callable (got {type(orig_callable).__name__})",
@@ -364,10 +496,12 @@ def _build_slot(obj: Any, attr_name: str, qual_name: str) -> _HookSlot:
     def _invoke(fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         slot = slot_holder[0]
         with _PATCH_LOCK:
-            active_sessions = tuple(slot.sessions)
-        if not active_sessions:
+            active_pairs = tuple(
+                (s, slot.session_qual_names.get(id(s), slot.qual_name)) for s in slot.sessions
+            )
+        if not active_pairs:
             return fn(*args, **kwargs)
-        want_shapes = any(s.include_shapes for s in active_sessions)
+        want_shapes = any(s.include_shapes for s, _ in active_pairs)
         shapes = _extract_input_shapes(args, kwargs) if want_shapes else None
         t0 = time.perf_counter()
         err_type: str | None = None
@@ -384,10 +518,10 @@ def _build_slot(obj: Any, attr_name: str, qual_name: str) -> _HookSlot:
         finally:
             elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
             ts = _utc_now_iso()
-            for sess in active_sessions:
+            for sess, fn_name in active_pairs:
                 sess._record(
                     ts_utc=ts,
-                    function=slot.qual_name,
+                    function=fn_name,
                     elapsed_ms=elapsed_ms,
                     status=status,
                     error_type=err_type,
@@ -395,22 +529,25 @@ def _build_slot(obj: Any, attr_name: str, qual_name: str) -> _HookSlot:
                     input_shapes=shapes if sess.include_shapes else None,
                 )
 
-    if is_cls and isinstance(raw_desc, staticmethod):
-        inner_fn = raw_desc.__func__
+    marker_target: Any
+    if is_cls and isinstance(static_desc, staticmethod):
+        inner_fn = _unwrap_original(static_desc.__func__)
 
         @functools.wraps(inner_fn)
         def _static_wrapped(*args: Any, **kwargs: Any) -> Any:
             return _invoke(inner_fn, args, kwargs)
 
         wrapper_attr: Any = staticmethod(_static_wrapped)
-    elif is_cls and isinstance(raw_desc, classmethod):
-        inner_fn = raw_desc.__func__
+        marker_target = _static_wrapped
+    elif is_cls and isinstance(static_desc, classmethod):
+        inner_fn = _unwrap_original(static_desc.__func__)
 
         @functools.wraps(inner_fn)
         def _cls_wrapped(cls_arg: Any, *args: Any, **kwargs: Any) -> Any:
             return _invoke(inner_fn, (cls_arg, *args), kwargs)
 
         wrapper_attr = classmethod(_cls_wrapped)
+        marker_target = _cls_wrapped
     else:
         inner_fn = orig_callable
 
@@ -419,18 +556,20 @@ def _build_slot(obj: Any, attr_name: str, qual_name: str) -> _HookSlot:
             return _invoke(inner_fn, args, kwargs)
 
         wrapper_attr = _wrapped
+        marker_target = _wrapped
 
     slot = _HookSlot(
         obj,
         attr_name,
         qual_name,
         original_attr=orig_callable,
-        raw_descriptor=raw_desc,
+        raw_descriptor=own_desc,
         had_own_attr=had_own,
         wrapper_attr=wrapper_attr,
         is_class=is_cls,
     )
     slot_holder.append(slot)
+    marker_target._arah_trace_slot = slot
     return slot
 
 
@@ -442,12 +581,46 @@ def _install_session_on_target(
 ) -> tuple[int, str]:
     key = (id(obj), attr_name)
     slot = _ACTIVE_HOOKS.get(key)
-    if slot is None:
-        slot = _build_slot(obj, attr_name, qual_name)
-        setattr(obj, attr_name, slot.wrapper_attr)
-        _ACTIVE_HOOKS[key] = slot
-    if session not in slot.sessions:
-        slot.sessions.append(session)
+    if slot is not None:
+        if session not in slot.sessions:
+            slot.sessions.append(session)
+            slot.session_qual_names[id(session)] = qual_name
+        return key
+
+    # Check if target attribute already holds an active trace wrapper (e.g., PEP 562 lazy cache,
+    # alias binding, or inherited hooked descriptor) — link directly without double-wrapping!
+    had_own, _, static_desc = _read_static_attr(obj, attr_name)
+    existing_slot = _get_trace_slot(static_desc)
+    if existing_slot is None:
+        existing_slot = _get_trace_slot(getattr(obj, attr_name))
+    if existing_slot is not None:
+        existing_key = (id(existing_slot.obj), existing_slot.attr_name)
+        if _ACTIVE_HOOKS.get(existing_key) is existing_slot:
+            is_distinct = not (existing_slot.obj is obj and existing_slot.attr_name == attr_name)
+            if (
+                is_distinct
+                and (not isinstance(obj, type) or had_own)
+                and not any(o is obj and a == attr_name for o, a in existing_slot.alias_bindings)
+            ):
+                existing_slot.alias_bindings.append((obj, attr_name))
+            if session not in existing_slot.sessions:
+                existing_slot.sessions.append(session)
+                existing_slot.session_qual_names[id(session)] = qual_name
+            return existing_key
+
+    slot = _build_slot(obj, attr_name, qual_name)
+    setattr(obj, attr_name, slot.wrapper_attr)
+    _ACTIVE_HOOKS[key] = slot
+    slot.sessions.append(session)
+    slot.session_qual_names[id(session)] = qual_name
+
+    # Share this exact wrapper with any already-populated ancestor PEP 562 lazy-export caches
+    if isinstance(obj, types.ModuleType):
+        for pmod in _ancestor_modules(obj.__name__):
+            if pmod.__dict__.get(attr_name) is slot.original_attr:
+                pmod.__dict__[attr_name] = slot.wrapper_attr
+                if not any(o is pmod and a == attr_name for o, a in slot.alias_bindings):
+                    slot.alias_bindings.append((pmod, attr_name))
     return key
 
 
@@ -457,6 +630,7 @@ def _uninstall_session_from_key(session: TraceSession, key: tuple[int, str]) -> 
         return
     if session in slot.sessions:
         slot.sessions.remove(session)
+    slot.session_qual_names.pop(id(session), None)
     if slot.sessions:
         return
 
@@ -481,7 +655,16 @@ def _uninstall_session_from_key(session: TraceSession, key: tuple[int, str]) -> 
                 else:
                     delattr(obj, attr_name)
     finally:
-        # Also clean any ancestor PEP 562 lazy-export cache that cached our wrapper during tracing
+        # Restore every recorded alias binding (e.g., PEP 562 lazy-export caches & explicit aliases)
+        for alias_obj, alias_attr in slot.alias_bindings:
+            if isinstance(alias_obj, types.ModuleType):
+                if alias_obj.__dict__.get(alias_attr) is slot.wrapper_attr:
+                    alias_obj.__dict__[alias_attr] = slot.original_attr
+            else:
+                a_dict = getattr(alias_obj, "__dict__", None)
+                if isinstance(a_dict, dict) and a_dict.get(alias_attr) is slot.wrapper_attr:
+                    setattr(alias_obj, alias_attr, slot.original_attr)
+        # Also clean any ancestor PEP 562 lazy-export cache populated dynamically during tracing
         if slot.child_module_name is not None:
             for pmod in _ancestor_modules(slot.child_module_name):
                 if pmod.__dict__.get(attr_name) is slot.wrapper_attr:
@@ -563,43 +746,30 @@ class TraceSession:
 
     @property
     def active(self) -> bool:
-        return self._active
+        with self._state_lock:
+            return self._active
 
     @property
     def wrapped_functions(self) -> tuple[str, ...]:
-        return self._wrapped_names
+        with self._state_lock:
+            return self._wrapped_names
 
     @property
     def events(self) -> tuple[TraceEvent, ...]:
         with self._state_lock:
             return tuple(self._events)
 
-    def _resolve_target_specs(self) -> list[tuple[Any, str, str]]:
-        resolved: list[tuple[Any, str, str]] = []
-        seen_keys: set[tuple[int, str]] = set()
-
+    def _preimport_targets(self) -> list[tuple[Any, str, str]]:
+        """Import target modules outside ``_PATCH_LOCK`` to prevent import-lock inversions."""
+        imported: list[tuple[Any, str, str]] = []
         if self._explicit_targets is None:
             for mod_name, attr_name in DEFAULT_TRACE_TARGETS:
                 try:
                     mod = importlib.import_module(mod_name)
                 except ImportError:
                     continue
-                if not hasattr(mod, attr_name):
-                    continue
-                qual = f"{mod_name}.{attr_name}"
-                orig = getattr(mod, attr_name)
-                key = (id(mod), attr_name)
-                if key not in seen_keys:
-                    resolved.append((mod, attr_name, qual))
-                    seen_keys.add(key)
-                # Also hook any already-populated ancestor package lazy-export cache
-                for pmod in _ancestor_modules(mod_name):
-                    if pmod.__dict__.get(attr_name) is orig:
-                        pkey = (id(pmod), attr_name)
-                        if pkey not in seen_keys:
-                            resolved.append((pmod, attr_name, qual))
-                            seen_keys.add(pkey)
-            return resolved
+                imported.append((mod, attr_name, f"{mod_name}.{attr_name}"))
+            return imported
 
         for target_obj, attr_name in self._explicit_targets:
             if isinstance(target_obj, str):
@@ -612,19 +782,36 @@ class TraceSession:
                     ) from exc
             else:
                 obj = target_obj
-            if not hasattr(obj, attr_name):
-                raise ArahError(
-                    f"trace target {obj!r} has no attribute {attr_name!r}",
-                    code="trace.invalid",
-                )
             if isinstance(obj, types.ModuleType):
                 qual = f"{obj.__name__}.{attr_name}"
             elif isinstance(obj, type):
                 qual = f"{obj.__module__}.{obj.__qualname__}.{attr_name}"
             else:
                 qual = f"{type(obj).__module__}.{type(obj).__qualname__}.{attr_name}"
-            orig = getattr(obj, attr_name)
-            if not callable(orig):
+            imported.append((obj, attr_name, qual))
+        return imported
+
+    def _resolve_target_specs_locked(
+        self, preimported: Sequence[tuple[Any, str, str]]
+    ) -> list[tuple[Any, str, str]]:
+        """Resolve targets and ancestor PEP 562 caches while holding ``_PATCH_LOCK``."""
+        resolved: list[tuple[Any, str, str]] = []
+        seen_keys: set[tuple[int, str]] = set()
+        is_default = self._explicit_targets is None
+
+        for obj, attr_name, qual in preimported:
+            if not hasattr(obj, attr_name):
+                if is_default:
+                    continue
+                raise ArahError(
+                    f"trace target {obj!r} has no attribute {attr_name!r}",
+                    code="trace.invalid",
+                )
+            cur_val = getattr(obj, attr_name)
+            orig_real = _unwrap_original(cur_val)
+            if not callable(orig_real):
+                if is_default:
+                    continue
                 raise ArahError(
                     f"trace target {qual!r} is not callable",
                     code="trace.invalid",
@@ -635,7 +822,8 @@ class TraceSession:
                 seen_keys.add(key)
             if isinstance(obj, types.ModuleType):
                 for pmod in _ancestor_modules(obj.__name__):
-                    if pmod.__dict__.get(attr_name) is orig:
+                    pval = pmod.__dict__.get(attr_name)
+                    if pval is not None and _unwrap_original(pval) is orig_real:
                         pkey = (id(pmod), attr_name)
                         if pkey not in seen_keys:
                             resolved.append((pmod, attr_name, qual))
@@ -654,8 +842,10 @@ class TraceSession:
         input_shapes: Mapping[str, Any] | None,
     ) -> None:
         with self._state_lock:
-            self._counter += 1
-            call_id = f"call-{self._counter:06d}"
+            if not self._active or self._fh is None:
+                return
+            next_counter = self._counter + 1
+            call_id = f"call-{next_counter:06d}"
             ev = TraceEvent(
                 ts_utc=ts_utc,
                 call_id=call_id,
@@ -666,70 +856,82 @@ class TraceSession:
                 error_code=error_code,
                 input_shapes=input_shapes,
             )
-            self._events.append(ev)
-            fh = self._fh
-        if fh is not None:
             line = json.dumps(ev.to_json(), sort_keys=True, separators=(",", ":"), allow_nan=False)
             with self._file_lock:
-                if not fh.closed:
-                    fh.write(line + "\n")
-                    if self._flush:
-                        fh.flush()
+                if self._fh.closed:
+                    return
+                self._fh.write(line + "\n")
+                if self._flush:
+                    self._fh.flush()
+            self._counter = next_counter
+            self._events.append(ev)
 
     def __enter__(self) -> TraceSession:
-        if self._active:
-            raise ArahError("TraceSession is already active", code="trace.invalid")
-        specs = self._resolve_target_specs()
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            if self._append:
-                self._fh = self._path.open("a", encoding="utf-8")
-            else:
-                self._fh = self._path.open("w", encoding="utf-8")
-        except OSError as exc:
-            raise ArahError(
-                f"failed to open trace output {str(self._path)!r}: {exc}",
-                code="trace.io",
-            ) from exc
-
-        installed: list[tuple[int, str]] = []
-        wrapped_qual: list[str] = []
-        try:
+        preimported = self._preimport_targets()
+        with self._state_lock:
+            if self._active:
+                raise ArahError("TraceSession is already active", code="trace.invalid")
             with _PATCH_LOCK:
-                for obj, attr_name, qual_name in specs:
-                    key = _install_session_on_target(self, obj, attr_name, qual_name)
-                    installed.append(key)
-                    if qual_name not in wrapped_qual:
-                        wrapped_qual.append(qual_name)
-        except Exception:
-            with _PATCH_LOCK:
-                for key in reversed(installed):
-                    _uninstall_session_from_key(self, key)
-            if self._fh is not None:
-                self._fh.close()
-                self._fh = None
-            raise
+                specs = self._resolve_target_specs_locked(preimported)
 
-        self._hook_keys = installed
-        self._wrapped_names = tuple(wrapped_qual)
-        self._active = True
-        return self
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                with self._file_lock:
+                    if self._append:
+                        fh = self._path.open("a", encoding="utf-8")
+                    else:
+                        fh = self._path.open("w", encoding="utf-8")
+            except OSError as exc:
+                raise ArahError(
+                    f"failed to open trace output {str(self._path)!r}: {exc}",
+                    code="trace.io",
+                ) from exc
+
+            installed: list[tuple[int, str]] = []
+            wrapped_qual: list[str] = []
+            try:
+                with _PATCH_LOCK:
+                    # Re-resolve atomically right before installing hooks
+                    specs = self._resolve_target_specs_locked(preimported)
+                    for obj, attr_name, qual_name in specs:
+                        key = _install_session_on_target(self, obj, attr_name, qual_name)
+                        if key not in installed:
+                            installed.append(key)
+                        if qual_name not in wrapped_qual:
+                            wrapped_qual.append(qual_name)
+            except Exception:
+                with _PATCH_LOCK:
+                    for key in reversed(installed):
+                        _uninstall_session_from_key(self, key)
+                with self._file_lock:
+                    fh.close()
+                raise
+
+            if not self._append:
+                self._events = []
+                self._counter = 0
+            self._fh = fh
+            self._hook_keys = installed
+            self._wrapped_names = tuple(wrapped_qual)
+            self._active = True
+            return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        try:
-            with _PATCH_LOCK:
-                for key in reversed(self._hook_keys):
-                    _uninstall_session_from_key(self, key)
-                self._hook_keys = []
-        finally:
+        with self._state_lock:
             self._active = False
-            with self._file_lock:
-                if self._fh is not None:
-                    try:
-                        self._fh.flush()
-                    finally:
-                        self._fh.close()
-                        self._fh = None
+            try:
+                with _PATCH_LOCK:
+                    for key in reversed(self._hook_keys):
+                        _uninstall_session_from_key(self, key)
+                    self._hook_keys = []
+            finally:
+                with self._file_lock:
+                    if self._fh is not None:
+                        try:
+                            self._fh.flush()
+                        finally:
+                            self._fh.close()
+                            self._fh = None
 
     def summary(self) -> dict[str, Any]:
         """Return per-function call counts, latency stats (total/max/mean ms), and error counts."""
@@ -833,12 +1035,22 @@ def read_trace(jsonl_path: str | os.PathLike[str]) -> tuple[TraceEvent, ...]:
                     continue
                 try:
                     parsed = json.loads(stripped, parse_constant=_reject_const)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
                     raise ArahError(
                         f"malformed JSON on line {line_no} of {str(p)!r}: {exc}",
                         code="trace.invalid",
                     ) from exc
                 events.append(TraceEvent.from_json(parsed))
+    except UnicodeDecodeError as exc:
+        raise ArahError(
+            f"trace file {str(p)!r} is not valid UTF-8: {exc}",
+            code="trace.invalid",
+        ) from exc
+    except RecursionError as exc:
+        raise ArahError(
+            f"trace file {str(p)!r} exceeded maximum nesting depth: {exc}",
+            code="trace.invalid",
+        ) from exc
     except OSError as exc:
         raise ArahError(f"failed to read trace file {str(p)!r}: {exc}", code="trace.io") from exc
     return tuple(events)

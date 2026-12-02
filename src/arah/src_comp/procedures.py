@@ -70,6 +70,7 @@ _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS = (
 _FORBIDDEN_WEIGHT_TOKEN_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:lora|grads?|gradient|weights?)(?:$|[^a-z0-9])"
 )
+_ALLOWED_REWEIGHT_TOKEN_RE = re.compile(r"(?<![a-z0-9])reweight(?:s|ed|ing)?(?![a-z0-9])")
 
 _MAX_NUMERIC_SEQ_LEN = 8
 _EMBEDDED_NUM_LIST_RE = re.compile(
@@ -179,7 +180,10 @@ def _has_forbidden_weight_identifier(text: str) -> bool:
         return True
     if any(sub in low for sub in _FORBIDDEN_WEIGHT_KEY_SUBSTRINGS):
         return True
-    return _FORBIDDEN_WEIGHT_TOKEN_RE.search(low) is not None
+    stripped_reweight = _ALLOWED_REWEIGHT_TOKEN_RE.sub("", low)
+    if "weight" in stripped_reweight:
+        return True
+    return _FORBIDDEN_WEIGHT_TOKEN_RE.search(stripped_reweight) is not None
 
 
 def _key_is_forbidden_weight(key: str) -> bool:

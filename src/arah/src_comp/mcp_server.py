@@ -23,6 +23,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,34 @@ _JSONRPC_BUDGET_ERROR = -32001
 _JSONRPC_ARAH_ERROR = -32002
 
 _MAX_JSON_DEPTH = 64
+
+# Strict server-side MCP DoS caps enforced before invoking heavy solvers
+_MCP_MAX_HIDDEN_DIM = 1024
+_MCP_MAX_IRLS_ITER = 2000
+_MCP_MAX_LQR_ITER = 500
+_MCP_MAX_LQR_STATE_DIM = 128
+_MCP_MAX_LQR_CONTROL_DIM = 128
+_MCP_MAX_RLDA_GRID_AXIS = 64
+_MCP_MAX_RLDA_GRID_TOTAL = 256
+_MCP_MAX_LAMBDAS_LEN = 256
+_MCP_MAX_RATIONAL_DIM = 256
+_MCP_MAX_SHIFT_BINS = 1024
+_MCP_MAX_CALIBRATION_BINS = 1024
+_MCP_MAX_EPISTASIS_EDITS = 10
+_MCP_MAX_FAILURE_SLICES = 256
+_MCP_MAX_GEOMETRY_DIM = 1024
+_MCP_MAX_STRESS_SAMPLES = 4096
+_MCP_MAX_STRESS_FEATURES = 512
+_MCP_MAX_CHUNK_SIZE = 65536
+
+_MCP_PARAM_ERROR_CODES = frozenset(
+    {
+        "src.mcp_invalid_params",
+        "src.mcp_unknown_param",
+        "src.mcp_missing_param",
+        "src.mcp_type_error",
+    }
+)
 
 _VALID_LOOP_ACTIONS = frozenset(
     {
@@ -169,6 +198,116 @@ def _validate_json_tree(
     )
 
 
+def _check_mcp_int_bound(
+    value: object,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if isinstance(value, bool) or type(value) is not int:
+        raise SourceError(
+            f"{name} must be an int (not bool), got {type(value).__name__}",
+            code="src.mcp_invalid_params",
+        )
+    if min_value is not None and value < min_value:
+        raise SourceError(
+            f"{name} must be >= {min_value}, got {value}",
+            code="src.mcp_invalid_params",
+        )
+    if max_value is not None and value > max_value:
+        raise SourceError(
+            f"{name} exceeds server cap of {max_value}, got {value}",
+            code="src.mcp_invalid_params",
+        )
+    return value
+
+
+def _check_mcp_2d_dims(
+    raw: Any,
+    name: str,
+    *,
+    max_rows: int | None = None,
+    max_cols: int | None = None,
+) -> None:
+    if not isinstance(raw, list):
+        return
+    if max_rows is not None and len(raw) > max_rows:
+        raise SourceError(
+            f"{name} row count ({len(raw)}) exceeds server cap of {max_rows}",
+            code="src.mcp_invalid_params",
+        )
+    if max_cols is not None:
+        for idx, row in enumerate(raw):
+            if isinstance(row, list) and len(row) > max_cols:
+                raise SourceError(
+                    f"{name}[{idx}] column count ({len(row)}) exceeds server cap of {max_cols}",
+                    code="src.mcp_invalid_params",
+                )
+
+
+def _screen_text_for_raw_gate_leaks(text: str, name: str) -> None:
+    """Screen text for forbidden raw gate / holdout tokens while search is open."""
+    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+
+    lowered = text.lower()
+    normalized = re.sub(r"[\s\-]+", "_", lowered)
+    for token in _FORBIDDEN_RAW_GATE_KEYS:
+        if token in lowered or token in normalized:
+            raise RunnerError(
+                f"raw gate token {token!r} in {name} is forbidden while search is open",
+                code="run.leak",
+                hint=(
+                    "expose only coarse gate decision, bucket, and threshold until close_search()"
+                ),
+            )
+
+
+def _screen_for_raw_gate_leaks(
+    obj: Any,
+    path: str,
+    *,
+    seen: frozenset[int] = frozenset(),
+) -> None:
+    """Recursively screen mappings, sequences, strings, and report objects for raw gate leaks."""
+    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+
+    if obj is None:
+        return
+    if isinstance(obj, str):
+        _screen_text_for_raw_gate_leaks(obj, path)
+        return
+    if isinstance(obj, Mapping):
+        if id(obj) in seen:
+            return
+        inner = seen | {id(obj)}
+        for key, val in obj.items():
+            if isinstance(key, str):
+                if key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
+                    raise RunnerError(
+                        f"raw gate key {key!r} at {path} is forbidden while search is open",
+                        code="run.leak",
+                        hint=(
+                            "expose only coarse gate decision, bucket, and threshold "
+                            "until close_search()"
+                        ),
+                    )
+                _screen_text_for_raw_gate_leaks(key, f"{path} key")
+            _screen_for_raw_gate_leaks(val, f"{path}[{key!r}]", seen=inner)
+        return
+    if isinstance(obj, Sequence) and not isinstance(obj, bytes | bytearray):
+        if id(obj) in seen:
+            return
+        inner = seen | {id(obj)}
+        for idx, item in enumerate(obj):
+            _screen_for_raw_gate_leaks(item, f"{path}[{idx}]", seen=inner)
+        return
+    if hasattr(obj, "to_json") and callable(obj.to_json):
+        if id(obj) in seen:
+            return
+        _screen_for_raw_gate_leaks(obj.to_json(), path, seen=seen | {id(obj)})
+
+
 def _strict_json_dumps(obj: Any) -> str:
     clean = _validate_json_tree(obj, "payload")
     try:
@@ -244,9 +383,18 @@ def _autopilot_select_action(
     guardrails: tuple[RepairProcedure, ...],
     tried_non_prior_procs: set[str],
 ) -> dict[str, Any]:
-    """Deterministic autonomous action selector for ``run_authoring_loop(..., author_fn=None)``."""
+    """Deterministic autonomous action selector for ``run_authoring_loop(..., author_fn=None)``.
+
+    Never emits ``"edit"`` while ``brief.active_branch is not None`` (emitting
+    ``"explore_branch"`` on an unblocked candidate or ``"abort_branch"`` when candidates are
+    blocked/exhausted), and stops cleanly once all unblocked non-prior procedures are exhausted
+    and no unblocked prior family remains.
+    """
     if rec_action == "acquire":
         return {"action": "acquire", "reason": rec_reason}
+
+    on_branch = brief.active_branch is not None
+    step_action = "explore_branch" if on_branch else "edit"
 
     blocked: set[str] = set()
     for g in guardrails:
@@ -277,7 +425,7 @@ def _autopilot_select_action(
             unblocked_prior[0][0],
         )
         chosen_proc = matched_by_primary.get(chosen_fam)
-        spec: dict[str, Any] = {"action": "edit", "edit_family": chosen_fam}
+        spec: dict[str, Any] = {"action": step_action, "edit_family": chosen_fam}
         if chosen_proc is not None:
             spec["procedure_id"] = chosen_proc.procedure_id
             spec["edit_pipeline"] = list(chosen_proc.edit_pipeline)
@@ -287,7 +435,7 @@ def _autopilot_select_action(
     for proc in unblocked_procs:
         if proc.procedure_id not in tried_non_prior_procs:
             return {
-                "action": "edit",
+                "action": step_action,
                 "edit_family": proc.edit_pipeline[0],
                 "procedure_id": proc.procedure_id,
                 "edit_pipeline": list(proc.edit_pipeline),
@@ -295,19 +443,21 @@ def _autopilot_select_action(
 
     # 3. Otherwise choose top-ranked unblocked family from brief prior ranking (UCB1 / Hedge).
     if unblocked_prior:
-        return {"action": "edit", "edit_family": unblocked_prior[0][0]}
+        return {"action": step_action, "edit_family": unblocked_prior[0][0]}
 
-    # 4. If all procedures were tried and no unblocked prior remains, retry best unblocked proc.
-    if unblocked_procs:
-        proc0 = unblocked_procs[0]
+    # 4. No unblocked prior remains and all unblocked non-prior procedures were exhausted (or
+    #    every candidate was blocked by guardrails): abort an active branch or stop cleanly.
+    exhausted_reason = (
+        "all_procedures_exhausted" if unblocked_procs else "all_candidates_blocked_by_guardrails"
+    )
+    if on_branch:
         return {
-            "action": "edit",
-            "edit_family": proc0.edit_pipeline[0],
-            "procedure_id": proc0.procedure_id,
-            "edit_pipeline": list(proc0.edit_pipeline),
+            "action": "abort_branch",
+            "reason": exhausted_reason,
+            "notes": f"autopilot aborted active branch ({exhausted_reason})",
         }
 
-    return {"action": "stop", "reason": "all_candidates_blocked_by_guardrails"}
+    return {"action": "stop", "reason": exhausted_reason}
 
 
 def verify_run_protocol(
@@ -466,6 +616,12 @@ def run_authoring_loop(
     When ``run.limits.pathway == "no-training-observed"`` and ``model is not None``, every
     ``execute_action_fn(action_spec, brief)`` call runs inside training-free certification so
     hidden autograd/optimizer updates raise ``RunnerError(code="run.pathway_violation")``.
+    When ``fast_hash=True`` is requested and ``run.certify_step_training_free`` does not yet
+    accept a ``fast_hash`` keyword argument, the loop falls back to invoking
+    :func:`arah.training_free.certify_training_free` directly with ``fast_hash=True``: this
+    enforces the identical ``run.pathway_violation`` gate on every step, while bypassing
+    ``AuthoringRun``'s internal training-free verdict ledger until ``certify_step_training_free``
+    exposes ``fast_hash``.
     """
     from arah.run.brief import build_epoch_brief
     from arah.run.loop import AuthoringRun as _AuthoringRun
@@ -561,6 +717,9 @@ def run_authoring_loop(
             elif not fast_hash_flag:
                 run.certify_step_training_free(_wrapped, model=model)
             else:
+                # Direct-certification fallback when AuthoringRun.certify_step_training_free does
+                # not accept fast_hash: enforces identical run.pathway_violation checks via
+                # certify_training_free(..., fast_hash=True) without mutating run's verdict ledger.
                 from arah.training_free import certify_training_free
 
                 verdict = certify_training_free(_wrapped, model=model, fast_hash=True)
@@ -599,11 +758,18 @@ def run_authoring_loop(
 
         notes_parts: list[str] = []
         if extra_brief.get("notes"):
-            notes_parts.append(_check_utf8_str(extra_brief.pop("notes"), "brief notes"))
+            extra_note = _check_utf8_str(extra_brief.pop("notes"), "brief notes")
+            if not run.search_closed:
+                _screen_text_for_raw_gate_leaks(extra_note, "brief notes")
+            notes_parts.append(extra_note)
 
         cur_failure = failure_fn(run) if failure_fn is not None else failure_report
+        if cur_failure is not None and not run.search_closed:
+            _screen_for_raw_gate_leaks(cur_failure, "failure_report")
         fail_note = _format_failure_summary(cur_failure)
         if fail_note:
+            if not run.search_closed:
+                _screen_text_for_raw_gate_leaks(fail_note, "failure summary")
             notes_parts.append(fail_note)
 
         matched_procs: tuple[RepairProcedure, ...] = ()
@@ -625,6 +791,10 @@ def run_authoring_loop(
             if proc_note:
                 notes_parts.append(proc_note)
 
+        joined_notes = " | ".join(notes_parts)
+        if joined_notes and not run.search_closed:
+            _screen_text_for_raw_gate_leaks(joined_notes, "brief notes")
+
         brief = build_epoch_brief(
             run,
             top_error_regions=extra_brief.get("top_error_regions", ()),
@@ -633,7 +803,7 @@ def run_authoring_loop(
             three_axis_verdict=extra_brief.get("three_axis_verdict"),
             readout_verdict=extra_brief.get("readout_verdict"),
             recommendation=rec,
-            notes=" | ".join(notes_parts),
+            notes=joined_notes,
         )
 
         if author_fn is None:
@@ -751,6 +921,8 @@ def run_authoring_loop(
                         dof_name=res.get("dof_name"),
                         notes=res.get("notes", ""),
                     )
+                    if is_autopilot and isinstance(action_spec.get("procedure_id"), str):
+                        tried_non_prior_procs.add(str(action_spec["procedure_id"]))
             elif action == "promote_branch":
                 res = _exec_step(action_spec, brief)
                 if not isinstance(res, Mapping):
@@ -1226,9 +1398,14 @@ class ArahMCPServer:
                     data={"code": exc.code, "hint": exc.hint, "path": exc.path},
                 )
             except ArahError as exc:
+                rpc_code = (
+                    _JSONRPC_INVALID_PARAMS
+                    if exc.code in _MCP_PARAM_ERROR_CODES
+                    else _JSONRPC_ARAH_ERROR
+                )
                 return _jsonrpc_error(
                     req_id,
-                    _JSONRPC_ARAH_ERROR,
+                    rpc_code,
                     str(exc),
                     data={"code": exc.code, "hint": exc.hint, "path": exc.path},
                 )
@@ -1272,12 +1449,19 @@ class ArahMCPServer:
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
         def _tool_ridge_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_lams = args.get("lambdas")
+            if isinstance(raw_lams, list) and len(raw_lams) > _MCP_MAX_LAMBDAS_LEN:
+                raise SourceError(
+                    f"lambdas length ({len(raw_lams)}) exceeds server cap of "
+                    f"{_MCP_MAX_LAMBDAS_LEN}",
+                    code="src.mcp_invalid_params",
+                )
             from arah.fb.solvers import ridge_fit
 
             res = ridge_fit(
                 args["X"],
                 args["Y"],
-                lambdas=args.get("lambdas"),
+                lambdas=raw_lams,
                 auto_loo=args.get("auto_loo", True),
                 fit_intercept=args.get("fit_intercept", False),
             )
@@ -1340,6 +1524,13 @@ class ArahMCPServer:
 
         # 3. arah_exact_rational_ridge_fit
         def _tool_exact_rational_ridge_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_dim = _check_mcp_int_bound(
+                args.get("max_dim", 256),
+                "max_dim",
+                min_value=1,
+                max_value=_MCP_MAX_RATIONAL_DIM,
+            )
+            _check_mcp_2d_dims(args["X"], "X", max_cols=_MCP_MAX_RATIONAL_DIM)
             import torch
 
             from arah.fb.solvers import exact_rational_ridge_fit
@@ -1360,7 +1551,7 @@ class ArahMCPServer:
                 args["X"],
                 args["Y"],
                 lam=args.get("lam", 0.0),
-                max_dim=args.get("max_dim", 256),
+                max_dim=max_dim,
                 target_dtype=dtype_map[dt_name],
             )
             return res.to_json()
@@ -1437,13 +1628,19 @@ class ArahMCPServer:
 
         # 5. arah_check_shift
         def _tool_check_shift(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            n_bins = _check_mcp_int_bound(
+                args.get("n_bins", 10),
+                "n_bins",
+                min_value=1,
+                max_value=_MCP_MAX_SHIFT_BINS,
+            )
             from arah.eval.shift import check_shift
 
             report = check_shift(
                 args["source_covariates"],
                 args["target_covariates"],
                 lipschitz_bounds=args.get("lipschitz_bounds"),
-                n_bins=args.get("n_bins", 10),
+                n_bins=n_bins,
             )
             return {
                 "covariates": {
@@ -1515,7 +1712,10 @@ class ArahMCPServer:
             from arah.run.brief import EpochBrief, build_epoch_brief
 
             max_chars = args.get("max_chars", 8000)
+            notes_val = args.get("notes", "")
             if self._authoring_run is not None and "epoch" not in args:
+                if notes_val and not self._authoring_run.search_closed:
+                    _screen_text_for_raw_gate_leaks(notes_val, "brief notes")
                 brief = build_epoch_brief(
                     self._authoring_run,
                     top_error_regions=args.get("top_error_regions", ()),
@@ -1523,9 +1723,12 @@ class ArahMCPServer:
                     capacity_diagnosis=args.get("capacity_diagnosis"),
                     three_axis_verdict=args.get("three_axis_verdict"),
                     readout_verdict=args.get("readout_verdict"),
-                    notes=args.get("notes", ""),
+                    notes=notes_val,
                 )
             else:
+                search_closed_val = bool(args.get("search_closed", False))
+                if notes_val and not search_closed_val:
+                    _screen_text_for_raw_gate_leaks(notes_val, "brief notes")
                 raw_rankings = args.get("edit_family_rankings", ())
                 parsed_rankings: list[tuple[str, float]] = []
                 for idx, pair in enumerate(raw_rankings):
@@ -1822,14 +2025,48 @@ class ArahMCPServer:
 
         # 13. arah_rlda_fit
         def _tool_rlda_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            auto_loo = args.get("auto_loo", True)
+            raw_lams = args.get("lambdas")
+            raw_gammas = args.get("shrink_gamma")
+            if isinstance(raw_lams, list):
+                if len(raw_lams) > _MCP_MAX_RLDA_GRID_AXIS:
+                    raise SourceError(
+                        f"lambdas length ({len(raw_lams)}) exceeds server cap of "
+                        f"{_MCP_MAX_RLDA_GRID_AXIS}",
+                        code="src.mcp_invalid_params",
+                    )
+                n_lam = len(raw_lams)
+            elif raw_lams is None:
+                n_lam = 9 if auto_loo else 1
+            else:
+                n_lam = 1
+            if isinstance(raw_gammas, list):
+                if len(raw_gammas) > _MCP_MAX_RLDA_GRID_AXIS:
+                    raise SourceError(
+                        f"shrink_gamma length ({len(raw_gammas)}) exceeds server cap of "
+                        f"{_MCP_MAX_RLDA_GRID_AXIS}",
+                        code="src.mcp_invalid_params",
+                    )
+                n_gamma = len(raw_gammas)
+            elif raw_gammas is None:
+                n_gamma = 5 if auto_loo else 1
+            else:
+                n_gamma = 1
+            if n_lam * n_gamma > _MCP_MAX_RLDA_GRID_TOTAL:
+                raise SourceError(
+                    f"rlda_fit grid size len(lambdas) * len(shrink_gamma) = "
+                    f"{n_lam} * {n_gamma} = {n_lam * n_gamma} exceeds server cap of "
+                    f"{_MCP_MAX_RLDA_GRID_TOTAL}",
+                    code="src.mcp_invalid_params",
+                )
             from arah.fb.solvers import rlda_fit
 
             res = rlda_fit(
                 args["X"],
                 args["y"],
-                lambdas=args.get("lambdas"),
-                shrink_gamma=args.get("shrink_gamma"),
-                auto_loo=args.get("auto_loo", True),
+                lambdas=raw_lams,
+                shrink_gamma=raw_gammas,
+                auto_loo=auto_loo,
             )
             return res.to_json()
 
@@ -1854,13 +2091,19 @@ class ArahMCPServer:
 
         # 14. arah_multinomial_irls_fit
         def _tool_multinomial_irls_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_iter = _check_mcp_int_bound(
+                args.get("max_iter", 25),
+                "max_iter",
+                min_value=1,
+                max_value=_MCP_MAX_IRLS_ITER,
+            )
             from arah.fb.solvers import multinomial_irls_fit
 
             res = multinomial_irls_fit(
                 args["X"],
                 args["y"],
                 lam=args.get("lam", 1.0),
-                max_iter=args.get("max_iter", 25),
+                max_iter=max_iter,
                 tol=args.get("tol", 1e-6),
                 fit_intercept=args.get("fit_intercept", True),
             )
@@ -1887,17 +2130,36 @@ class ArahMCPServer:
 
         # 15. arah_solve_residual_block
         def _tool_solve_residual_block(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            hidden_dim = _check_mcp_int_bound(
+                args.get("hidden_dim", 64),
+                "hidden_dim",
+                min_value=1,
+                max_value=_MCP_MAX_HIDDEN_DIM,
+            )
+            chunk_size = _check_mcp_int_bound(
+                args.get("chunk_size", 2048),
+                "chunk_size",
+                min_value=1,
+                max_value=_MCP_MAX_CHUNK_SIZE,
+            )
+            raw_lams = args.get("lambdas")
+            if isinstance(raw_lams, list) and len(raw_lams) > _MCP_MAX_RLDA_GRID_AXIS:
+                raise SourceError(
+                    f"lambdas length ({len(raw_lams)}) exceeds server cap of "
+                    f"{_MCP_MAX_RLDA_GRID_AXIS}",
+                    code="src.mcp_invalid_params",
+                )
             from arah.fb.construct import solve_residual_block
 
             res = solve_residual_block(
                 args["X"],
                 args["residuals"],
-                hidden_dim=args.get("hidden_dim", 64),
+                hidden_dim=hidden_dim,
                 activation=args.get("activation", "relu"),
                 projection_kind=args.get("projection_kind", "orthogonal_random"),
-                lambdas=args.get("lambdas"),
+                lambdas=raw_lams,
                 seed=args.get("seed", 0),
-                chunk_size=args.get("chunk_size", 2048),
+                chunk_size=chunk_size,
             )
             full = res.to_json()
             out: dict[str, Any] = {
@@ -1954,6 +2216,17 @@ class ArahMCPServer:
 
         # 16. arah_analyze_failures
         def _tool_analyze_failures(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            top_k_slices = _check_mcp_int_bound(
+                args.get("top_k_slices", 5),
+                "top_k_slices",
+                min_value=1,
+                max_value=_MCP_MAX_FAILURE_SLICES,
+            )
+            min_slice_size = _check_mcp_int_bound(
+                args.get("min_slice_size", 5),
+                "min_slice_size",
+                min_value=1,
+            )
             from arah.fb.failure_analysis import analyze_failures
 
             rep = analyze_failures(
@@ -1964,8 +2237,8 @@ class ArahMCPServer:
                 confidences=args.get("confidences"),
                 group_labels=args.get("group_labels"),
                 harness_errors=args.get("harness_errors", ()),
-                top_k_slices=args.get("top_k_slices", 5),
-                min_slice_size=args.get("min_slice_size", 5),
+                top_k_slices=top_k_slices,
+                min_slice_size=min_slice_size,
                 sample_ids=args.get("sample_ids"),
             )
             return rep.to_json()
@@ -1996,6 +2269,11 @@ class ArahMCPServer:
 
         # 17. arah_audit_geometric_cleanliness
         def _tool_audit_geometric_cleanliness(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_2d_dims(args["donor_states"], "donor_states", max_cols=_MCP_MAX_GEOMETRY_DIM)
+            if args.get("recipient_states") is not None:
+                _check_mcp_2d_dims(
+                    args["recipient_states"], "recipient_states", max_cols=_MCP_MAX_GEOMETRY_DIM
+                )
             from arah.xfer.geometry import audit_geometric_cleanliness
 
             rep = audit_geometric_cleanliness(
@@ -2030,11 +2308,17 @@ class ArahMCPServer:
 
         # 18. arah_summarize_calibration
         def _tool_summarize_calibration(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            n_bins = _check_mcp_int_bound(
+                args.get("n_bins", 10),
+                "n_bins",
+                min_value=1,
+                max_value=_MCP_MAX_CALIBRATION_BINS,
+            )
             from arah.eval.panels import summarize_calibration
 
             res = summarize_calibration(
                 args["panels"],
-                n_bins=args.get("n_bins", 10),
+                n_bins=n_bins,
                 method=args.get("method", "empirical"),
                 calibration_n=args.get("calibration_n"),
                 conformal_verified=args.get("conformal_verified", False),
@@ -2064,10 +2348,37 @@ class ArahMCPServer:
 
         # 19. arah_paired_eb_eprocess
         def _tool_paired_eb_eprocess(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_deltas = args["deltas"]
+            if not isinstance(raw_deltas, list) or not raw_deltas:
+                raise SourceError(
+                    "deltas must be a non-empty array of finite numbers",
+                    code="src.invalid",
+                )
+            clean_deltas: list[float] = []
+            for idx, item in enumerate(raw_deltas):
+                if isinstance(item, bool) or not isinstance(item, int | float):
+                    raise SourceError(
+                        f"deltas[{idx}] must be a finite real number, got {type(item).__name__}",
+                        code="src.invalid",
+                    )
+                try:
+                    val = float(item)
+                except OverflowError as exc:
+                    raise SourceError(
+                        f"deltas[{idx}] overflows float64",
+                        code="src.invalid",
+                    ) from exc
+                if not math.isfinite(val):
+                    raise SourceError(
+                        f"deltas[{idx}] must be finite (no NaN/Inf)",
+                        code="src.invalid",
+                    )
+                clean_deltas.append(0.0 if val == 0.0 else val)
+
             from arah.eval.sequential import paired_eb_eprocess
 
             res = paired_eb_eprocess(
-                args["deltas"],
+                clean_deltas,
                 alpha=args.get("alpha", 0.05),
                 mu0=args.get("mu0", 0.0),
                 low=args.get("low", -1.0),
@@ -2100,9 +2411,23 @@ class ArahMCPServer:
 
         # 20. arah_walsh_hadamard_epistasis
         def _tool_walsh_hadamard_epistasis(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            edit_names = args["edit_names"]
+            outcomes = args["outcomes"]
+            if len(edit_names) > _MCP_MAX_EPISTASIS_EDITS:
+                raise SourceError(
+                    f"edit_names length ({len(edit_names)}) exceeds server cap of "
+                    f"{_MCP_MAX_EPISTASIS_EDITS}",
+                    code="src.mcp_invalid_params",
+                )
+            max_outcomes = 1 << _MCP_MAX_EPISTASIS_EDITS
+            if len(outcomes) > max_outcomes:
+                raise SourceError(
+                    f"outcomes length ({len(outcomes)}) exceeds server cap of {max_outcomes}",
+                    code="src.mcp_invalid_params",
+                )
             from arah.fb.epistasis import walsh_hadamard_epistasis
 
-            res = walsh_hadamard_epistasis(args["outcomes"], args["edit_names"])
+            res = walsh_hadamard_epistasis(outcomes, edit_names)
             return res.to_json()
 
         self.register_tool(
@@ -2123,6 +2448,12 @@ class ArahMCPServer:
 
         # 21. arah_stress_test_regimes
         def _tool_stress_test_regimes(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_2d_dims(
+                args["X"],
+                "X",
+                max_rows=_MCP_MAX_STRESS_SAMPLES,
+                max_cols=_MCP_MAX_STRESS_FEATURES,
+            )
             import numpy as np
 
             from arah.eval.controls import stress_test_regimes
@@ -2138,7 +2469,7 @@ class ArahMCPServer:
                 _reject_bools(raw, name)
                 try:
                     arr = np.asarray(raw, dtype=np.float64)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise SourceError(f"{name} must be numeric: {exc}", code="src.invalid") from exc
                 ndims = (expected_ndim,) if isinstance(expected_ndim, int) else expected_ndim
                 if arr.ndim not in ndims or arr.size == 0 or not bool(np.all(np.isfinite(arr))):
@@ -2147,6 +2478,34 @@ class ArahMCPServer:
                         code="src.invalid",
                     )
                 return arr
+
+            def _parse_bias(raw_b_val: Any, w_matrix: Any) -> Any:
+                if raw_b_val is None:
+                    return None
+                if isinstance(raw_b_val, int | float) and not isinstance(raw_b_val, bool):
+                    try:
+                        b_scalar = float(raw_b_val)
+                    except OverflowError as exc:
+                        raise SourceError("bias overflows float64", code="src.invalid") from exc
+                    if not math.isfinite(b_scalar):
+                        raise SourceError("bias must be finite", code="src.invalid")
+                    return b_scalar
+                b_arr = _as_real_f64(raw_b_val, "bias", 1)
+                if w_matrix.ndim == 1:
+                    if int(b_arr.shape[0]) != 1:
+                        raise SourceError(
+                            f"bias length ({b_arr.shape[0]}) is incompatible with 1D weights "
+                            "(expected scalar or length 1)",
+                            code="src.invalid",
+                        )
+                    return float(b_arr[0])
+                out_dim = int(w_matrix.shape[1])
+                if int(b_arr.shape[0]) != out_dim:
+                    raise SourceError(
+                        f"bias length ({b_arr.shape[0]}) must match weights output dim ({out_dim})",
+                        code="src.invalid",
+                    )
+                return b_arr
 
             x_arr = _as_real_f64(args["X"], "X", 2)
             y_arr = _as_real_f64(args["y"], "y", 1)
@@ -2165,11 +2524,7 @@ class ArahMCPServer:
                 fit = ridge_fit(x_arr, y_arr, auto_loo=True, fit_intercept=True)
                 w_arr = np.asarray(fit.weights.detach().cpu().numpy(), dtype=np.float64)
                 if raw_b is not None:
-                    b_val: Any = (
-                        float(raw_b)
-                        if isinstance(raw_b, int | float) and not isinstance(raw_b, bool)
-                        else _as_real_f64(raw_b, "bias", 1)
-                    )
+                    b_val: Any = _parse_bias(raw_b, w_arr)
                 elif fit.intercept is not None:
                     b_val = np.asarray(fit.intercept.detach().cpu().numpy(), dtype=np.float64)
                 else:
@@ -2181,12 +2536,8 @@ class ArahMCPServer:
                         f"weights first dim ({w_arr.shape[0]}) must match X cols ({d_feat})",
                         code="src.invalid",
                     )
-                if raw_b is None:
-                    b_val = 0.0
-                elif isinstance(raw_b, int | float) and not isinstance(raw_b, bool):
-                    b_val = float(raw_b)
-                else:
-                    b_val = _as_real_f64(raw_b, "bias", 1)
+                parsed_b = _parse_bias(raw_b, w_arr)
+                b_val = 0.0 if parsed_b is None else parsed_b
 
             mode = args.get("mode", "inductive")
 
@@ -2262,6 +2613,36 @@ class ArahMCPServer:
 
         # 22. arah_compile_lqr_circuit
         def _tool_compile_lqr_circuit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_iter = _check_mcp_int_bound(
+                args.get("max_iter", 100),
+                "max_iter",
+                min_value=1,
+                max_value=_MCP_MAX_LQR_ITER,
+            )
+            _check_mcp_2d_dims(
+                args["A"],
+                "A",
+                max_rows=_MCP_MAX_LQR_STATE_DIM,
+                max_cols=_MCP_MAX_LQR_STATE_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["B"],
+                "B",
+                max_rows=_MCP_MAX_LQR_STATE_DIM,
+                max_cols=_MCP_MAX_LQR_CONTROL_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["Q"],
+                "Q",
+                max_rows=_MCP_MAX_LQR_STATE_DIM,
+                max_cols=_MCP_MAX_LQR_STATE_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["R"],
+                "R",
+                max_rows=_MCP_MAX_LQR_CONTROL_DIM,
+                max_cols=_MCP_MAX_LQR_CONTROL_DIM,
+            )
             from arah.src_comp.circuits import compile_lqr_circuit
 
             res = compile_lqr_circuit(
@@ -2272,7 +2653,7 @@ class ArahMCPServer:
                 x_ref=args.get("x_ref"),
                 u_max=args.get("u_max"),
                 tol=args.get("tol", 1e-10),
-                max_iter=args.get("max_iter", 100),
+                max_iter=max_iter,
             )
             return res.to_json()
 

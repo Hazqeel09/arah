@@ -497,8 +497,10 @@ def test_src_comp_off_posix_and_lazy_import_isolation() -> None:
     from pathlib import Path
 
     # 1. Subprocess check with fcntl=None verifying zero eager store/submodule imports
+    src_root = str(Path(__file__).resolve().parents[2] / "src")
     code = (
         "import sys\n"
+        f"sys.path.insert(0, {src_root!r})\n"
         "sys.modules['fcntl'] = None\n"
         "import arah.src_comp as sc\n"
         "for forbidden in ('arah.store', 'arah.store.repo', 'arah.src_comp.circuits', "
@@ -1091,3 +1093,338 @@ def test_mcp_server_all_ten_new_v11_tools_end_to_end() -> None:
     )
     assert bad_lqr["error"]["code"] == -32002
     assert bad_lqr["error"]["data"]["code"] == "src.lqr_not_stabilizable"
+
+
+def test_mcp_server_dos_caps_and_clean_validation_errors() -> None:
+    server = ArahMCPServer(max_request_bytes=4 * 1024 * 1024)
+
+    def _call_err(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+        assert "error" in resp, f"expected error for {name}, got {resp}"
+        return resp["error"]
+
+    # HIGH-1: Strict server-side DoS caps enforced BEFORE invoking solvers
+    cap_cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "arah_solve_residual_block",
+            {"X": [[1.0], [2.0]], "residuals": [[0.5], [-0.5]], "hidden_dim": 1025},
+        ),
+        (
+            "arah_solve_residual_block",
+            {"X": [[1.0], [2.0]], "residuals": [[0.5], [-0.5]], "chunk_size": 100_000},
+        ),
+        (
+            "arah_multinomial_irls_fit",
+            {"X": [[-1.0], [1.0]], "y": [0, 1], "max_iter": 2001},
+        ),
+        (
+            "arah_compile_lqr_circuit",
+            {"A": [[0.5]], "B": [[1.0]], "Q": [[1.0]], "R": [[1.0]], "max_iter": 501},
+        ),
+        (
+            "arah_compile_lqr_circuit",
+            {
+                "A": [[0.0] * 129 for _ in range(129)],
+                "B": [[0.0] for _ in range(129)],
+                "Q": [[0.0] * 129 for _ in range(129)],
+                "R": [[1.0]],
+            },
+        ),
+        (
+            "arah_compile_lqr_circuit",
+            {
+                "A": [[0.5]],
+                "B": [[1.0] * 129],
+                "Q": [[1.0]],
+                "R": [[0.0] * 129 for _ in range(129)],
+            },
+        ),
+        (
+            "arah_rlda_fit",
+            {"X": [[-1.0], [1.0]], "y": [0, 1], "lambdas": [0.1] * 65, "shrink_gamma": 0.5},
+        ),
+        (
+            "arah_rlda_fit",
+            {"X": [[-1.0], [1.0]], "y": [0, 1], "lambdas": 0.1, "shrink_gamma": [0.5] * 65},
+        ),
+        (
+            "arah_rlda_fit",
+            {
+                "X": [[-1.0], [1.0]],
+                "y": [0, 1],
+                "lambdas": [0.1] * 20,
+                "shrink_gamma": [0.5] * 20,
+            },
+        ),
+        (
+            "arah_rlda_fit",
+            # 60 lambdas * default 5 shrink_gamma = 300 > 256
+            {"X": [[-1.0], [1.0]], "y": [0, 1], "lambdas": [0.1] * 60},
+        ),
+        (
+            "arah_summarize_calibration",
+            {
+                "panels": {"dev": {"confidences": [0.2, 0.8], "outcomes": [0, 1]}},
+                "n_bins": 1025,
+            },
+        ),
+        (
+            "arah_check_shift",
+            {
+                "source_covariates": {"x": [0.0, 1.0]},
+                "target_covariates": {"x": [0.5, 1.5]},
+                "n_bins": 1025,
+            },
+        ),
+        (
+            "arah_walsh_hadamard_epistasis",
+            {"outcomes": [0.0, 1.0], "edit_names": [f"e{i}" for i in range(11)]},
+        ),
+        (
+            "arah_analyze_failures",
+            {"predictions": [0, 1, 0, 1], "targets": [0, 1, 1, 0], "top_k_slices": 257},
+        ),
+        (
+            "arah_exact_rational_ridge_fit",
+            {"X": [[1, 0], [0, 1]], "Y": [1, 2], "max_dim": 257},
+        ),
+        (
+            "arah_stress_test_regimes",
+            {"X": [[0.0] * 513, [1.0] * 513], "y": [0, 1]},
+        ),
+    ]
+    for idx, (tool_name, tool_args) in enumerate(cap_cases, start=300):
+        err = _call_err(tool_name, tool_args, idx)
+        assert err["code"] == -32602, (tool_name, err)
+        assert err["data"]["code"] == "src.mcp_invalid_params", (tool_name, err)
+
+    # MEDIUM-1: OverflowError in _as_real_f64, bias shape mismatch, and huge deltas
+    # MUST return -32002 with code='src.invalid' (NEVER -32603 internal error!)
+    x_ok = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+    y_ok = [1, 1, 0, 0]
+    medium1_cases: list[tuple[str, dict[str, Any]]] = [
+        ("arah_stress_test_regimes", {"X": [[10**400, 0.0], [0.0, 1.0]], "y": [0, 1]}),
+        ("arah_stress_test_regimes", {"X": x_ok, "y": [10**400, 1, 0, 0]}),
+        (
+            "arah_stress_test_regimes",
+            {"X": x_ok, "y": y_ok, "weights": [10**400, 1.0], "bias": 0.0},
+        ),
+        (
+            "arah_stress_test_regimes",
+            {"X": x_ok, "y": y_ok, "weights": [1.0, 0.0], "bias": [10**400]},
+        ),
+        # Mismatched bias shape against 1D weights
+        (
+            "arah_stress_test_regimes",
+            {"X": x_ok, "y": y_ok, "weights": [1.0, 0.0], "bias": [0.0, 1.0, 2.0]},
+        ),
+        # Mismatched bias shape against 2D weights (out_dim=2 vs bias len=3)
+        (
+            "arah_stress_test_regimes",
+            {
+                "X": x_ok,
+                "y": y_ok,
+                "weights": [[1.0, 0.0], [0.0, 1.0]],
+                "bias": [0.0, 1.0, 2.0],
+            },
+        ),
+        # Huge integer overflow in paired_eb_eprocess deltas
+        ("arah_paired_eb_eprocess", {"deltas": [10**400, 0.1]}),
+        ("arah_paired_eb_eprocess", {"deltas": [True, 0.1]}),
+    ]
+    for idx, (tool_name, tool_args) in enumerate(medium1_cases, start=400):
+        err = _call_err(tool_name, tool_args, idx)
+        assert err["code"] == -32002, (tool_name, err)
+        assert err["data"]["code"] == "src.invalid", (tool_name, err)
+
+
+def test_run_authoring_loop_leak_screening_active_branch_and_exhaustion_stop() -> None:
+    from arah.errors import RunnerError
+
+    base, _win, ctrl = _winning_scores()
+    lose = [0.15] * len(base)
+
+    # HIGH-2: Leak screening on failure_report (keys + string values) and extra_brief['notes']
+    for label, kw in (
+        (
+            "failure_dict_key",
+            {
+                "failure_report": {
+                    "primary_mode": "model_fault",
+                    "nested": {"raw_gate_scores": [0.91, 0.92]},
+                }
+            },
+        ),
+        (
+            "failure_dict_val",
+            {
+                "failure_report": {
+                    "primary_mode": "model_fault",
+                    "prescribed_levers": ["leak_holdout_score_now"],
+                }
+            },
+        ),
+        (
+            "failure_str",
+            {"failure_report": "observed holdout_scores = 0.99"},
+        ),
+        (
+            "extra_notes",
+            {"brief_kwargs_fn": lambda _r: {"notes": "leaked raw_gate_mean=0.95"}},
+        ),
+    ):
+        run_lk = AuthoringRun(RunLimits(max_epochs=2, max_forward_passes=100))
+        with pytest.raises(RunnerError) as exc_lk:
+            run_authoring_loop(
+                run_lk,
+                lambda _b: {"action": "stop"},
+                lambda _s, _b: {},
+                **kw,
+            )
+        assert exc_lk.value.code == "run.leak", label
+
+    # Also verify arah_build_epoch_brief MCP tool rejects leaked notes while search is open
+    server = ArahMCPServer()
+    leak_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 501,
+            "method": "tools/call",
+            "params": {
+                "name": "arah_build_epoch_brief",
+                "arguments": {"epoch": 0, "search_closed": False, "notes": "holdout_score=0.99"},
+            },
+        }
+    )
+    assert leak_resp["error"]["code"] == -32002
+    assert leak_resp["error"]["data"]["code"] == "run.leak"
+
+    # MEDIUM-5a: Autopilot while active_branch is open emits 'explore_branch' (NEVER 'edit'!)
+    run_br = AuthoringRun(
+        RunLimits(max_epochs=4, max_forward_passes=200, target_metric=0.90, higher_is_better=True),
+        edit_families=("rlda_fit",),
+    )
+    run_br.begin_exploratory_branch("existing_branch")
+    seen_actions: list[str] = []
+
+    def _branch_exec(spec: Any, _brief: EpochBrief) -> dict[str, Any]:
+        seen_actions.append(str(spec["action"]))
+        return {
+            "edit_family": spec.get("edit_family", "rlda_fit"),
+            "practice_metric": 0.95,
+            "forward_passes": 5,
+        }
+
+    sum_br = run_authoring_loop(run_br, None, _branch_exec)
+    assert seen_actions == ["explore_branch"]
+    assert "edit" not in seen_actions
+    assert sum_br.stop_reason == "target_metric_reached"
+    assert sum_br.search_closed is True
+
+    # MEDIUM-5b: Active branch with all candidates blocked -> aborts branch cleanly then stops!
+    pre_blk = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="branch_blocked")
+    guard_blk = RepairProcedure(
+        procedure_id="guard-br-blk",
+        name="block_br_fam",
+        precondition=pre_blk,
+        edit_pipeline=("only_fam",),
+        preservation_checks=(),
+        source_families=("mlp",),
+        verified_families=(),
+        successes=0,
+        failures=3,
+        false_repairs=3,
+        mean_eval_cost_ratio=1.0,
+        procedure_digest=compute_procedure_digest(pre_blk, ("only_fam",)),
+        is_negative_guardrail=True,
+        guardrail_reason="unsafe on branch",
+    )
+    run_br_blk = AuthoringRun(
+        RunLimits(max_epochs=4, max_forward_passes=100),
+        edit_families=("only_fam",),
+    )
+    run_br_blk.begin_exploratory_branch("doomed_branch")
+    blk_actions: list[str] = []
+
+    def _blk_exec(spec: Any, _brief: EpochBrief) -> dict[str, Any]:
+        blk_actions.append(str(spec["action"]))
+        return {"notes": "aborted by autopilot"}
+
+    sum_br_blk = run_authoring_loop(
+        run_br_blk,
+        None,
+        _blk_exec,
+        procedure_library=ProcedureLibrary([guard_blk]),
+        diagnostic_signature={"fault_pattern": "branch_blocked"},
+    )
+    assert blk_actions == ["abort_branch"]
+    assert sum_br_blk.stop_reason == "all_candidates_blocked_by_guardrails"
+    assert any(ep.action == "rollback_branch" for ep in sum_br_blk.epochs)
+
+    # LOW-4: Exhausted non-prior procedures stop cleanly instead of retrying until max_epochs
+    pre_ex = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="exhaust_case")
+    guard_ex = RepairProcedure(
+        procedure_id="guard-ex",
+        name="block_prior_fam",
+        precondition=pre_ex,
+        edit_pipeline=("blocked_prior",),
+        preservation_checks=(),
+        source_families=("mlp",),
+        verified_families=(),
+        successes=0,
+        failures=3,
+        false_repairs=3,
+        mean_eval_cost_ratio=1.0,
+        procedure_digest=compute_procedure_digest(pre_ex, ("blocked_prior",)),
+        is_negative_guardrail=True,
+        guardrail_reason="blocked",
+    )
+    proc_ex = RepairProcedure(
+        procedure_id="proc-ex-only",
+        name="only_non_prior_proc",
+        precondition=pre_ex,
+        edit_pipeline=("fallback_non_prior",),
+        preservation_checks=(),
+        source_families=("mlp",),
+        verified_families=("mlp",),
+        successes=3,
+        failures=0,
+        false_repairs=0,
+        mean_eval_cost_ratio=0.5,
+        procedure_digest=compute_procedure_digest(pre_ex, ("fallback_non_prior",)),
+    )
+    run_ex = AuthoringRun(
+        RunLimits(max_epochs=5, max_forward_passes=200),
+        edit_families=("blocked_prior",),
+    )
+    ex_calls: list[str] = []
+
+    def _failing_exec(spec: Any, _brief: EpochBrief) -> dict[str, Any]:
+        fam = str(spec["edit_family"])
+        ex_calls.append(fam)
+        return {
+            "edit_family": fam,
+            "practice_metric": 0.40,
+            "baseline_gate_scores": base,
+            "edit_gate_scores": lose,
+            "matched_control_scores": ctrl,
+            "forward_passes": 10,
+        }
+
+    sum_ex = run_authoring_loop(
+        run_ex,
+        None,
+        _failing_exec,
+        procedure_library=ProcedureLibrary([guard_ex, proc_ex]),
+        diagnostic_signature={"fault_pattern": "exhaust_case"},
+    )
+    assert ex_calls == ["fallback_non_prior"]  # tried ONCE, never retried until max_epochs=5!
+    assert sum_ex.stop_reason == "all_procedures_exhausted"
+    assert len(sum_ex.epochs) == 1
