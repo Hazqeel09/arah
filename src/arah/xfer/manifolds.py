@@ -84,26 +84,53 @@ def _to_writable_torch(
     """Lazily convert a read-only float64 NumPy array to a writable PyTorch tensor."""
     import torch
 
-    if dtype is not None and not isinstance(dtype, torch.dtype):
+    if dtype is not None and (not isinstance(dtype, torch.dtype) or not dtype.is_floating_point):
         raise XferError(
-            f"dtype must be a torch.dtype or None, got {type(dtype).__name__}",
+            f"dtype must be a real floating torch.dtype or None, got {dtype!r}",
             code="xfer.invalid",
         )
+    target_dev: torch.device | None = None
+    if device is not None:
+        try:
+            target_dev = torch.device(device)
+        except (TypeError, RuntimeError, ValueError) as exc:
+            raise XferError(
+                f"invalid target device {device!r} for {what}: {exc}",
+                code="xfer.invalid",
+            ) from exc
+
     t = torch.from_numpy(np.array(arr, copy=True))
     try:
-        if dtype is not None and device is not None:
-            t = t.to(dtype=dtype, device=device)
-        elif dtype is not None:
-            t = t.to(dtype=dtype)
-        elif device is not None:
-            t = t.to(device=device)
-    except (TypeError, RuntimeError, ValueError) as exc:
+        if target_dev is not None and target_dev.type == "meta":
+            if dtype is not None:
+                t = t.to(dtype=dtype)
+            if (
+                t.device.type != "meta"
+                and t.is_floating_point()
+                and not bool(torch.isfinite(t).all().item())
+            ):
+                raise XferError(f"{what} overflowed target dtype {dtype!r}", code="xfer.overflow")
+            t = t.to(device=target_dev)
+        else:
+            if dtype is not None and target_dev is not None:
+                t = t.to(dtype=dtype, device=target_dev)
+            elif dtype is not None:
+                t = t.to(dtype=dtype)
+            elif target_dev is not None:
+                t = t.to(device=target_dev)
+            if (
+                t.device.type != "meta"
+                and t.is_floating_point()
+                and not bool(torch.isfinite(t).all().item())
+            ):
+                raise XferError(f"{what} overflowed target dtype {dtype!r}", code="xfer.overflow")
+    except XferError:
+        raise
+    except (TypeError, RuntimeError, ValueError, NotImplementedError) as exc:
         raise XferError(
             f"failed to convert {what} to dtype={dtype!r}, device={device!r}: {exc}",
             code="xfer.invalid",
         ) from exc
-    if t.is_floating_point() and not bool(torch.isfinite(t).all().item()):
-        raise XferError(f"{what} overflowed target dtype {dtype!r}", code="xfer.overflow")
     return t
 
 
@@ -311,7 +338,7 @@ def _relative_gram_distortion(
     rel_scale = math.exp(log_r) / x_fro
     pn_rel = p_unit * rel_scale  # exact P_c / ||X_c||_F
 
-    if n <= 1024 or max(d_x, d_p) >= n:
+    if n <= 1024 or (d_x + d_p) >= n:
         gx = xn @ xn.T
         gp = pn_rel @ pn_rel.T
         denom = _safe_fro_norm(gx)
@@ -320,18 +347,24 @@ def _relative_gram_distortion(
         num = _safe_fro_norm(gp - gx)
         val = num / denom
     else:
-        # Memory-safe O(d^2) identity for large N > 1024:
-        # ||A A^T - B B^T||_F^2 = ||A^T A||_F^2 + ||B^T B||_F^2 - 2 ||A^T B||_F^2
-        xx = xn.T @ xn
-        pp = pn_rel.T @ pn_rel
-        xp = xn.T @ pn_rel
-        nx = _safe_fro_norm(xx)
-        if nx == 0.0:
+        # Exact O(n d^2) / O(n d) memory reduced QR: [xn, pn_rel] = Q [R_A, R_B]
+        # gives ||xn xn^T - pn_rel pn_rel^T||_F == ||R_A R_A^T - R_B R_B^T||_F.
+        try:
+            _, r_cat = np.linalg.qr(np.hstack([xn, pn_rel]), mode="reduced")
+        except np.linalg.LinAlgError as exc:
+            raise XferError(
+                f"QR failed in relative geometric distortion: {exc}",
+                code="xfer.linalg",
+            ) from exc
+        r_a = r_cat[:, :d_x]
+        r_b = r_cat[:, d_x:]
+        ga = r_a @ r_a.T
+        gb = r_b @ r_b.T
+        denom = _safe_fro_norm(ga)
+        if denom == 0.0:
             return 0.0
-        np_norm = _safe_fro_norm(pp)
-        nxp = _safe_fro_norm(xp)
-        diff_sq = max(0.0, nx * nx + np_norm * np_norm - 2.0 * nxp * nxp)
-        val = math.sqrt(diff_sq) / nx
+        num = _safe_fro_norm(gb - ga)
+        val = num / denom
 
     if not math.isfinite(val):
         raise XferError("relative geometric distortion overflowed float64", code="xfer.overflow")
@@ -459,7 +492,13 @@ def build_concept_manifold(
         ks = np.arange(k_num, dtype=np.float64)
         circ_r = rad / math.sqrt(float(n_harm))
         for j, p_val in enumerate(parsed_p):
-            ang = (2.0 * math.pi / p_val) * ks
+            freq = 2.0 * math.pi / p_val
+            if not math.isfinite(freq) or not math.isfinite(freq * float(k_num - 1)):
+                raise XferError(
+                    f"helix angular frequency for periods[{j}] overflowed float64",
+                    code="xfer.overflow",
+                )
+            ang = freq * ks
             pts[:, 2 * j] = circ_r * np.cos(ang)
             pts[:, 2 * j + 1] = circ_r * np.sin(ang)
         # Centered linear progression in [-0.5, 0.5] with constant step pitch / (K - 1)
@@ -487,7 +526,13 @@ def build_concept_manifold(
         ks = np.arange(k_num, dtype=np.float64)
         circ_scale = rad / math.sqrt(float(m_circles))
         for j, p_val in enumerate(parsed_t):
-            ang = (2.0 * math.pi / p_val) * ks
+            freq = 2.0 * math.pi / p_val
+            if not math.isfinite(freq) or not math.isfinite(freq * float(k_num - 1)):
+                raise XferError(
+                    f"torus angular frequency for periods[{j}] overflowed float64",
+                    code="xfer.overflow",
+                )
+            ang = freq * ks
             pts[:, 2 * j] = circ_scale * np.cos(ang)
             pts[:, 2 * j + 1] = circ_scale * np.sin(ang)
         used_periods = parsed_t
@@ -501,12 +546,17 @@ def build_concept_manifold(
                 f"simplex ETF manifold of {k_num} concepts requires dim >= {k_num - 1}, got {d}",
                 code="xfer.invalid",
             )
+        etf_scale = rad * math.sqrt(float(k_num) / float(k_num - 1))
+        if not math.isfinite(etf_scale):
+            raise XferError(
+                "simplex ETF scale radius * sqrt(K / (K - 1)) overflowed float64",
+                code="xfer.overflow",
+            )
         helmert = np.zeros((k_num, k_num - 1), dtype=np.float64)
         for j in range(k_num - 1):
             denom = math.sqrt(float((j + 1) * (j + 2)))
             helmert[: j + 1, j] = 1.0 / denom
             helmert[j + 1, j] = -float(j + 1) / denom
-        etf_scale = rad * math.sqrt(float(k_num) / float(k_num - 1))
         pts[:, : k_num - 1] = etf_scale * helmert
 
     if not bool(np.all(np.isfinite(pts))):
@@ -687,7 +737,10 @@ def project_to_concept_manifold(
         projected = _safe_add_broadcast(mapped_c, mu_t, "projected_representations")
         bias = _safe_sub_vec(mu_t, _safe_matmul(mu_x.reshape(1, -1), proj_mat).reshape(d_tgt))
     else:
-        # Scale-safe SVD ridge projection: P = (t_scale / x_scale) V diag(s / (s^2 + lam_s)) U^T T_u
+        # Scale-safe log-space SVD ridge projection:
+        # P = (t_scale / x_scale) V diag(s / (s^2 + lam_s)) U^T T_u
+        # Keep log_filt_p = log_tx + log_f and log_sf = log_si + log_f in log-space,
+        # shifting each by its max entry before exp() and flushing only after combining scales.
         try:
             u_x, s_x, vt_x = np.linalg.svd(x_unit, full_matrices=False)
         except np.linalg.LinAlgError as exc:
@@ -697,12 +750,17 @@ def project_to_concept_manifold(
             ) from exc
         s_max = float(s_x[0]) if s_x.size > 0 else 0.0
         log_tx = math.log(t_scale) - math.log(x_scale)
-        filt = np.zeros_like(s_x)
+        log_t = math.log(t_scale)
+        log_f = np.full(s_x.shape, -math.inf, dtype=np.float64)
+        log_sf = np.full(s_x.shape, -math.inf, dtype=np.float64)
         if s_max > 0.0:
             if lam_f == 0.0:
                 tol_s = max(n, d_in) * _F64_EPS * s_max
-                pos = s_x > tol_s
-                filt[pos] = 1.0 / s_x[pos]
+                for i in range(s_x.size):
+                    si = float(s_x[i])
+                    if si > tol_s:
+                        log_f[i] = -math.log(si)
+                        log_sf[i] = 0.0
             else:
                 log_lam_s = math.log(lam_f) - 2.0 * math.log(x_scale)
                 for i in range(s_x.size):
@@ -711,43 +769,45 @@ def project_to_concept_manifold(
                         continue
                     log_si = math.log(si)
                     log_denom = float(np.logaddexp(2.0 * log_si, log_lam_s))
-                    log_f = log_si - log_denom
-                    if log_f > _LOG_MAX_F64:
-                        raise XferError(
-                            "ridge manifold filter overflowed float64",
-                            code="xfer.overflow",
-                        )
-                    filt[i] = 0.0 if log_f < -745.0 else math.exp(log_f)
+                    log_fi = log_si - log_denom
+                    log_f[i] = log_fi
+                    log_sf[i] = log_si + log_fi
 
-        ut_t = _safe_matmul(u_x.T, t_unit)
-        # Scale filt safely if large before matmul
-        f_max = float(np.max(np.abs(filt))) if filt.size > 0 else 0.0
-        if f_max == 0.0:
+        active = np.isfinite(log_f)
+        if not bool(np.any(active)):
             proj_mat = np.zeros((d_in, d_tgt), dtype=np.float64)
             projected = np.broadcast_to(mu_t[None, :], (n, d_tgt)).copy()
             bias = mu_t.copy()
         else:
-            sf = _pow2_scale(f_max)
-            p_unit_mat = _safe_matmul(vt_x.T * (filt / sf)[None, :], ut_t)
-            pm_max = float(np.max(np.abs(p_unit_mat)))
-            if pm_max == 0.0:
-                proj_mat = np.zeros((d_in, d_tgt), dtype=np.float64)
-            else:
-                log_p_total = log_tx + math.log(sf) + math.log(pm_max)
-                if log_p_total > _LOG_MAX_F64:
-                    raise XferError(
-                        "ridge projection_matrix overflowed float64",
-                        code="xfer.overflow",
-                    )
-                if log_p_total < -745.0:
-                    proj_mat = np.zeros((d_in, d_tgt), dtype=np.float64)
-                else:
-                    spm = _pow2_scale(pm_max)
-                    proj_mat = (p_unit_mat / spm) * math.exp(log_tx + math.log(sf) + math.log(spm))
-            # Compute projected = t_scale * (u_x @ ((s_x * filt)[:, None] * ut_t)) + mu_t stably
-            s_filt = s_x * filt
-            mapped_u = _safe_matmul(u_x * s_filt[None, :], ut_t)
-            mapped_c = _safe_scale(mapped_u, t_scale)
+            ut_t = _safe_matmul(u_x.T, t_unit)
+
+            # 1. Materialize proj_mat using shifted log_filt_p = log_tx + log_f
+            log_filt_p = np.where(active, log_tx + log_f, -math.inf)
+            max_log_p = float(np.max(log_filt_p))
+            delta_p = log_filt_p - max_log_p
+            keep_p = active & (delta_p >= -745.0)
+            with np.errstate(under="ignore"):
+                filt_p_shifted = np.where(keep_p, np.exp(np.where(keep_p, delta_p, -745.0)), 0.0)
+            p_unit_mat = _safe_matmul(vt_x.T * filt_p_shifted[None, :], ut_t)
+            proj_mat = _materialize_from_log_scale(
+                p_unit_mat,
+                max_log_p,
+                "ridge projection_matrix",
+            )
+
+            # 2. Materialize mapped_c using shifted log_mapped_sf = log(t_scale) + log_sf
+            log_mapped_sf = np.where(active, log_t + log_sf, -math.inf)
+            max_log_sf = float(np.max(log_mapped_sf))
+            delta_sf = log_mapped_sf - max_log_sf
+            keep_sf = active & (delta_sf >= -745.0)
+            with np.errstate(under="ignore"):
+                sf_shifted = np.where(keep_sf, np.exp(np.where(keep_sf, delta_sf, -745.0)), 0.0)
+            mapped_u = _safe_matmul(u_x * sf_shifted[None, :], ut_t)
+            mapped_c = _materialize_from_log_scale(
+                mapped_u,
+                max_log_sf,
+                "projected_representations",
+            )
             projected = _safe_add_broadcast(mapped_c, mu_t, "projected_representations")
             bias = _safe_sub_vec(mu_t, _safe_matmul(mu_x.reshape(1, -1), proj_mat).reshape(d_tgt))
 
@@ -780,6 +840,36 @@ def project_to_concept_manifold(
         ridge_lam=lam_f if mode == "ridge" else None,
         manifold_kind=m_kind,
     )
+
+
+def _materialize_from_log_scale(
+    arr: NDArray[np.float64],
+    log_scale: float,
+    what: str,
+) -> NDArray[np.float64]:
+    """Scale ``arr * exp(log_scale)`` stably with overflow check and late underflow flush."""
+    if arr.size == 0:
+        return np.zeros_like(arr)
+    a_max = float(np.max(np.abs(arr)))
+    if a_max == 0.0:
+        return np.zeros_like(arr)
+    log_total = log_scale + math.log(a_max)
+    if log_total > _LOG_MAX_F64:
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    if log_total < -745.0:
+        return np.zeros_like(arr)
+    sa = _pow2_scale(a_max)
+    arr_u = arr / sa
+    log_rest = log_scale + math.log(sa)
+    with np.errstate(over="ignore", under="ignore"):
+        if log_rest < -700.0:
+            half = 0.5 * log_rest
+            out = (arr_u * math.exp(half)) * math.exp(log_rest - half)
+        else:
+            out = arr_u * math.exp(log_rest)
+    if not bool(np.all(np.isfinite(out))):
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    return out
 
 
 def _safe_add_broadcast(

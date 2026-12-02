@@ -56,7 +56,14 @@ def test_xfer_ast_no_eager_store_fcntl_or_torch_in_pure_modules() -> None:
     import ast
 
     xfer_dir = Path(__file__).resolve().parents[2] / "src" / "arah" / "xfer"
-    pure_numpy_files = ("__init__.py", "geometry.py", "manifolds.py", "procrustes.py", "rotate.py")
+    pure_numpy_files = (
+        "__init__.py",
+        "dark_fold.py",
+        "geometry.py",
+        "manifolds.py",
+        "procrustes.py",
+        "rotate.py",
+    )
     for filename in pure_numpy_files:
         tree = ast.parse((xfer_dir / filename).read_text(encoding="utf-8"))
         for node in tree.body:
@@ -421,3 +428,47 @@ def test_welch_coherence_bound_and_donoho_elad_wall() -> None:
         )
         assert rep_sc.donoho_elad_max_sparsity == rep_etf.donoho_elad_max_sparsity
         assert json.dumps(rep_sc.to_json(), allow_nan=False)
+
+
+def test_donoho_elad_tight_ulp_guard_boundaries() -> None:
+    """M2 regression: tight few-ULP guard below 1e10 prevents false ceil rounding."""
+    from arah.xfer.geometry import _F64_EPS, _donoho_elad_max_sparsity
+
+    # 1. Above 1e10: strictly exact floor (no false rounding from 1e-12 relative tol)
+    mu_huge = 1.0 / (2.0 * (10**12) + 0.4)
+    assert _donoho_elad_max_sparsity(mu_huge) == 10**12
+
+    # 2. Strictly above 1/3 by 1e-13 (> few ULPs): ceiling < 2 -> floor is 1, NOT 2
+    assert _donoho_elad_max_sparsity(1.0 / 3.0 + 1e-13) == 1
+
+    # 3. Exact simplex ETF mu = 1 / (2k - 1) with few-ULP noise still rounds cleanly to k
+    for k in (2, 3, 5, 10, 50):
+        mu_exact = 1.0 / float(2 * k - 1)
+        assert _donoho_elad_max_sparsity(mu_exact) == k
+        assert _donoho_elad_max_sparsity(mu_exact * (1.0 + 2.0 * _F64_EPS)) == k
+        assert _donoho_elad_max_sparsity(mu_exact * (1.0 - 2.0 * _F64_EPS)) == k
+
+
+def test_debiased_linear_cka_small_n_high_dim_gram_path() -> None:
+    """L1 regression: N < 4 with N < d uses n x n Gram path without allocating d x d matrices."""
+    from arah.xfer.procrustes import fit_trajectory_maps
+
+    rng = np.random.default_rng(1111)
+    for n in (2, 3):
+        x = rng.normal(size=(n, 2048))
+        rep_neg = audit_geometric_cleanliness(x, -x)
+        assert rep_neg.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+        assert rep_neg.cka_transfer_decoupled is True
+
+        # Rectangular high-dim pair (N=n, d_x=2) vs (N=n, d_y=2048)
+        x_low = rng.normal(size=(n, 2))
+        q_emb, _ = np.linalg.qr(rng.normal(size=(2048, 2)))
+        y_hi = x_low @ q_emb.T
+        rep_rect = audit_geometric_cleanliness(x_low, y_hi)
+        assert rep_rect.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+
+    # End-to-end subspace trajectory map with N=3, d=2048, subspace_dim=2 stays fast & exact
+    x3 = rng.normal(size=(3, 2048))
+    traj = fit_trajectory_maps([x3], [-x3], subspace_dim=2, auto_whiten_on_sink=False)
+    assert traj.entries[0].geometry_report.debiased_linear_cka == pytest.approx(1.0, abs=1e-12)
+    assert traj.entries[0].procrustes_map.fit_r2 == pytest.approx(1.0, abs=1e-12)

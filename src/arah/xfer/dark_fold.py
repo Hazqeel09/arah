@@ -928,11 +928,23 @@ class FoldedAmplificationResult:
         """
         import torch
 
-        if dtype is not None and not isinstance(dtype, torch.dtype):
+        if dtype is not None and (
+            not isinstance(dtype, torch.dtype) or not dtype.is_floating_point
+        ):
             raise XferError(
-                f"dtype must be a torch.dtype or None, got {type(dtype).__name__}",
+                f"dtype must be a real floating torch.dtype or None, got {dtype!r}",
                 code="xfer.invalid",
             )
+
+        target_dev: torch.device | None = None
+        if device is not None:
+            try:
+                target_dev = torch.device(device)
+            except (TypeError, RuntimeError, ValueError) as exc:
+                raise XferError(
+                    f"invalid target device {device!r}: {exc}",
+                    code="xfer.invalid",
+                ) from exc
 
         def _convert(val: Any, what: str) -> torch.Tensor | None:
             if val is None:
@@ -948,23 +960,43 @@ class FoldedAmplificationResult:
                 t = torch.from_numpy(np.array(val, dtype=np.float64, copy=True))
 
             try:
-                if dtype is not None and device is not None:
-                    t = t.to(dtype=dtype, device=device)
-                elif dtype is not None:
-                    t = t.to(dtype=dtype)
-                elif device is not None:
-                    t = t.to(device=device)
-            except (TypeError, RuntimeError, ValueError) as exc:
+                if target_dev is not None and target_dev.type == "meta":
+                    if dtype is not None:
+                        t = t.to(dtype=dtype)
+                    if (
+                        t.device.type != "meta"
+                        and t.is_floating_point()
+                        and not bool(torch.isfinite(t).all().item())
+                    ):
+                        raise XferError(
+                            f"{what} overflowed target dtype {dtype!r}",
+                            code="xfer.overflow",
+                        )
+                    t = t.to(device=target_dev)
+                else:
+                    if dtype is not None and target_dev is not None:
+                        t = t.to(dtype=dtype, device=target_dev)
+                    elif dtype is not None:
+                        t = t.to(dtype=dtype)
+                    elif target_dev is not None:
+                        t = t.to(device=target_dev)
+                    if (
+                        t.device.type != "meta"
+                        and t.is_floating_point()
+                        and not bool(torch.isfinite(t).all().item())
+                    ):
+                        raise XferError(
+                            f"{what} overflowed target dtype {dtype!r}",
+                            code="xfer.overflow",
+                        )
+            except XferError:
+                raise
+            except (TypeError, RuntimeError, ValueError, NotImplementedError) as exc:
                 raise XferError(
                     f"failed to convert {what} to dtype={dtype!r}, device={device!r}: {exc}",
                     code="xfer.invalid",
                 ) from exc
 
-            if t.is_floating_point() and not bool(torch.isfinite(t).all().item()):
-                raise XferError(
-                    f"{what} overflowed target dtype {dtype!r}",
-                    code="xfer.overflow",
-                )
             return t
 
         return {

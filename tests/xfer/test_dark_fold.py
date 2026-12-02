@@ -1067,6 +1067,35 @@ def test_folded_amplification_to_torch_writable_no_warning() -> None:
         res_big.to_torch(dtype=torch.float16)
     assert exc_ovf.value.code == "xfer.overflow"
 
+    # 5. M4 regression: reject non-floating dtypes and handle device="meta" cleanly
+    for bad_dt in (torch.int32, torch.int64, torch.bool, torch.complex64, torch.complex128):
+        with pytest.raises(XferError) as exc_bad_dt:
+            res_np.to_torch(dtype=bad_dt)
+        assert exc_bad_dt.value.code == "xfer.invalid"
+
+    t_meta = res_np.to_torch(dtype=torch.float32, device="meta")
+    assert t_meta["new_weight"] is not None
+    assert t_meta["new_weight"].device.type == "meta"
+    assert t_meta["new_weight"].dtype == torch.float32
+    assert tuple(t_meta["new_weight"].shape) == (6, 4)
+    assert t_meta["new_bias"] is not None
+    assert t_meta["new_bias"].device.type == "meta"
+
+    t_meta_nobias = res_nobias.to_torch(device="meta")
+    assert t_meta_nobias["new_weight"] is not None
+    assert t_meta_nobias["new_weight"].device.type == "meta"
+    assert t_meta_nobias["new_bias"] is None
+
+    # Cast overflow still detected on CPU even when target device="meta"
+    with pytest.raises(XferError) as exc_meta_ovf:
+        res_big.to_torch(dtype=torch.float16, device="meta")
+    assert exc_meta_ovf.value.code == "xfer.overflow"
+
+    # Invalid device raises clean XferError(code="xfer.invalid")
+    with pytest.raises(XferError) as exc_dev:
+        res_np.to_torch(device="notadevice")
+    assert exc_dev.value.code == "xfer.invalid"
+
 
 def test_transfer_linear_probe_supports_subspace_procrustes_map() -> None:
     from arah.xfer.procrustes import fit_trajectory_maps

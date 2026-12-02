@@ -336,7 +336,8 @@ def _safe_scale(arr: NDArray[np.float64], factor: float) -> NDArray[np.float64]:
     if log_total < -745.0:
         return np.zeros_like(arr)
     scale_eff = math.copysign(math.exp(log_total), factor)
-    out = arr_u * scale_eff
+    with np.errstate(over="ignore", under="ignore"):
+        out = arr_u * scale_eff
     if not bool(np.all(np.isfinite(out))):
         raise XferError("array scaling overflowed float64", code="xfer.overflow")
     return out
@@ -368,7 +369,15 @@ def _safe_matmul(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np.f
         return np.zeros_like(prod_u)
     sp = _pow2_scale(p_max)
     log_rest = math.log(sp) + math.log(sa) + math.log(sb)
-    return (prod_u / sp) * math.exp(log_rest)
+    with np.errstate(over="ignore", under="ignore"):
+        if log_rest < -700.0:
+            half = 0.5 * log_rest
+            out = ((prod_u / sp) * math.exp(half)) * math.exp(log_rest - half)
+        else:
+            out = (prod_u / sp) * math.exp(log_rest)
+    if not bool(np.all(np.isfinite(out))):
+        raise XferError("matrix multiplication overflowed float64", code="xfer.overflow")
+    return out
 
 
 # --------------------------------------------------------------------------- Geometric metrics
@@ -496,10 +505,12 @@ def _donoho_elad_max_sparsity(mu: float) -> int | None:
         ceiling = 0.5 * (1.0 + inv_mu)
     if not math.isfinite(ceiling):
         return None
-    # Guard exact integer boundaries (e.g. simplex ETF mu = 1 / (2k - 1)) against 1-ULP roundoff
-    nearest = round(ceiling)
-    if abs(ceiling - nearest) <= 1e-12 * max(1.0, abs(ceiling)):
-        return nearest
+    # Guard exact integer boundaries (e.g. simplex ETF mu = 1 / (2k - 1)) against few-ULP roundoff
+    if ceiling < 1e10:
+        nearest = round(ceiling)
+        tol = 64.0 * _F64_EPS * max(1.0, abs(ceiling))
+        if abs(ceiling - nearest) <= tol:
+            return nearest
     return math.floor(ceiling)
 
 
@@ -606,12 +617,21 @@ def _debiased_linear_cka_from_unit(
         return _canonical_zero(min(1.0, max(-1.0, cka)))
 
     # Fallback for N in {2, 3} where unbiased HSIC denominator n(n-3) <= 0
-    cross = xn.T @ yn
-    xx = xn.T @ xn
-    yy = yn.T @ yn
-    num = math.fsum((cross * cross).ravel().tolist())
-    den_x = math.sqrt(math.fsum((xx * xx).ravel().tolist()))
-    den_y = math.sqrt(math.fsum((yy * yy).ravel().tolist()))
+    d_x = int(xn.shape[1])
+    d_y = int(yn.shape[1])
+    if n < max(d_x, d_y):
+        k_mat = xn @ xn.T
+        l_mat = yn @ yn.T
+        num = math.fsum((k_mat * l_mat).ravel().tolist())
+        den_x = _safe_fro_norm(k_mat)
+        den_y = _safe_fro_norm(l_mat)
+    else:
+        cross = xn.T @ yn
+        xx = xn.T @ xn
+        yy = yn.T @ yn
+        num = math.fsum((cross * cross).ravel().tolist())
+        den_x = math.sqrt(math.fsum((xx * xx).ravel().tolist()))
+        den_y = math.sqrt(math.fsum((yy * yy).ravel().tolist()))
     if den_x <= 0.0 or den_y <= 0.0:
         return 0.0
     return _canonical_zero(min(1.0, max(0.0, num / (den_x * den_y))))

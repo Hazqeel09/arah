@@ -381,3 +381,145 @@ print("OK_PURE_MANIFOLDS")
     proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     assert proc.stdout.strip() == "OK_PURE_MANIFOLDS"
+
+
+def test_project_to_concept_manifold_ridge_log_space_extreme_opposite_scales() -> None:
+    """M3 regression: ridge log-space filter recovers exact O(1) P on 1e-200 -> 1e200."""
+    rng = np.random.default_rng(3001)
+    mf = build_concept_manifold("simplex", n_concepts=6, dim=5)
+    x = rng.normal(size=(6, 5))
+
+    # For X_c ~ 1e-200, T_c ~ 1e200, lam = 1.0:
+    # P = (X_c^T X_c + I)^{-1} X_c^T T_c == X_c^T T_c (up to 1e-400) == x_c^T @ mf_c ~ O(1)!
+    res = project_to_concept_manifold(x * 1e-200, mf.points * 1e200, mode="ridge", ridge_lam=1.0)
+    x_c = x - np.mean(x, axis=0)
+    t_c = mf.points - np.mean(mf.points, axis=0)
+    expected_p = x_c.T @ t_c
+    assert float(np.max(np.abs(res.projection_matrix))) > 1.0
+    assert np.allclose(res.projection_matrix, expected_p, rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(res.projected_representations))
+    assert float(np.max(np.abs(res.projected_representations))) > 0.0
+    assert np.allclose(
+        res.projected_representations / 1e-200,
+        x_c @ expected_p,
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    assert json.dumps(res.to_json(), allow_nan=False)
+
+    # Reverse extreme: X_c ~ 1e200, T_c ~ 1e-200 -> P underflows to 0 cleanly, projected recovers T!
+    res_rev = project_to_concept_manifold(
+        x * 1e200, mf.points * 1e-200, mode="ridge", ridge_lam=1.0
+    )
+    assert np.all(np.isfinite(res_rev.projection_matrix))
+    assert np.allclose(res_rev.projected_representations / 1e-200, mf.points, rtol=1e-11)
+
+    # Genuine overflow when ridge_lam=0.0 on 1e-200 -> 1e200 raises clean xfer.overflow
+    with pytest.raises(XferError) as exc_ovf:
+        project_to_concept_manifold(x * 1e-200, mf.points * 1e200, mode="ridge", ridge_lam=0.0)
+    assert exc_ovf.value.code == "xfer.overflow"
+
+
+def test_manifolds_to_torch_dtype_validation_and_meta_device() -> None:
+    """M4 regression: reject non-floating dtypes and handle device='meta' cleanly."""
+    mf = build_concept_manifold("simplex", n_concepts=5, dim=4)
+    proj = project_to_concept_manifold(mf.points, mf, mode="orthogonal")
+    init = spectral_initialize_student(mf.points, target_dim=6)
+
+    for bad_dt in (torch.int32, torch.int64, torch.bool, torch.complex64, torch.complex128, "f32"):
+        with pytest.raises(XferError) as e1:
+            mf.to_torch(dtype=bad_dt)
+        assert e1.value.code == "xfer.invalid"
+        with pytest.raises(XferError) as e2:
+            proj.to_torch(dtype=bad_dt)
+        assert e2.value.code == "xfer.invalid"
+        with pytest.raises(XferError) as e3:
+            init.to_torch(dtype=bad_dt)
+        assert e3.value.code == "xfer.invalid"
+
+    # device="meta" succeeds cleanly (finiteness verified on CPU before meta transfer)
+    t_mf_meta = mf.to_torch(dtype=torch.float32, device="meta")
+    assert t_mf_meta.device.type == "meta"
+    assert t_mf_meta.dtype == torch.float32
+    assert tuple(t_mf_meta.shape) == (5, 4)
+
+    t_proj_meta = proj.to_torch(dtype=torch.float32, device="meta")
+    assert t_proj_meta["projection_matrix"].device.type == "meta"
+    assert t_proj_meta["projection_matrix"].dtype == torch.float32
+
+    t_init_meta = init.to_torch(device="meta")
+    assert t_init_meta.device.type == "meta"
+    assert t_init_meta.dtype == torch.float64
+
+    # Cast overflow is caught on CPU even when target device="meta"
+    mf_big = build_concept_manifold("circle", n_concepts=4, dim=2, radius=1e50)
+    with pytest.raises(XferError) as e_meta_ovf:
+        mf_big.to_torch(dtype=torch.float16, device="meta")
+    assert e_meta_ovf.value.code == "xfer.overflow"
+
+    # Invalid device raises clean XferError(code="xfer.invalid")
+    with pytest.raises(XferError) as e_dev:
+        mf.to_torch(device="notadevice")
+    assert e_dev.value.code == "xfer.invalid"
+
+
+def test_build_concept_manifold_extreme_overflow_zero_warnings() -> None:
+    """L2 regression: extreme periods=1e-308 and radius=1.5e308 raise xfer.overflow, zero warns."""
+    with pytest.raises(XferError) as e_hlx:
+        build_concept_manifold("helix", n_concepts=6, dim=4, periods=1e-308)
+    assert e_hlx.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as e_hlx2:
+        build_concept_manifold("helix", n_concepts=100, dim=4, periods=1e-307)
+    assert e_hlx2.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as e_tor:
+        build_concept_manifold("torus", n_concepts=6, dim=4, periods=(1e-308, 3.0))
+    assert e_tor.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as e_etf3:
+        build_concept_manifold("simplex", n_concepts=3, dim=2, radius=1.5e308)
+    assert e_etf3.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as e_etf4:
+        build_concept_manifold("simplex", n_concepts=4, dim=3, radius=1.6e308)
+    assert e_etf4.value.code == "xfer.overflow"
+
+    # Finite simplex just under float64 max succeeds cleanly with zero warnings
+    etf_ok = build_concept_manifold("simplex", n_concepts=4, dim=3, radius=1.5e308)
+    assert np.all(np.isfinite(etf_ok.points))
+
+
+def test_relative_gram_distortion_large_n_qr_machine_precision() -> None:
+    """L3 regression: reduced QR gives ~1e-15 accuracy for N > 1024 exact orthogonal isometries."""
+    from arah.xfer.geometry import _center_scaled
+    from arah.xfer.manifolds import _relative_gram_distortion
+
+    rng = np.random.default_rng(3002)
+    n, d = 1500, 16
+    x = rng.normal(size=(n, d)) + 2.0
+    q = _rand_orth(rng, d)
+    p = (x - np.mean(x, axis=0)) @ q - 1.5
+
+    res_orth = project_to_concept_manifold(x, p, mode="orthogonal")
+    assert res_orth.relative_distortion < 1e-13
+
+    # Rectangular exact isometry d_x=12 -> d_p=20 for N=1500
+    x12 = rng.normal(size=(n, 12))
+    q_rect, _ = np.linalg.qr(rng.normal(size=(20, 12)))
+    p20 = x12 @ q_rect.T
+    xu, _, xs = _center_scaled(x12)
+    pu, _, ps = _center_scaled(p20)
+    dist_iso = _relative_gram_distortion(xu, xs, pu, ps)
+    assert dist_iso < 1e-13
+
+    # Non-isometric perturbation matches explicit Gram norm to machine precision
+    p_pert = p20 + 0.05 * rng.normal(size=(n, 20))
+    pu_p, _, ps_p = _center_scaled(p_pert)
+    dist_qr = _relative_gram_distortion(xu, xs, pu_p, ps_p)
+    xc = x12 - np.mean(x12, axis=0)
+    pc = p_pert - np.mean(p_pert, axis=0)
+    gx = xc @ xc.T
+    gp = pc @ pc.T
+    expected = float(np.linalg.norm(gp - gx, ord="fro") / np.linalg.norm(gx, ord="fro"))
+    assert dist_qr == pytest.approx(expected, rel=1e-12, abs=1e-13)

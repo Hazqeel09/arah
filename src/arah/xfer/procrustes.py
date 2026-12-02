@@ -484,7 +484,7 @@ def fit_procrustes_map(
         raise XferError(
             f"proper_rotation=True requires square dimensions "
             f"(source_dim={d_src} != target_dim={d_tgt})",
-            code="xfer.shape_mismatch",
+            code="xfer.invalid",
         )
     if type(optimal_scale_mode) is not str or optimal_scale_mode not in _SCALE_MODES:
         raise XferError(
@@ -495,6 +495,18 @@ def fit_procrustes_map(
     eff_rank_req: int | None = None
     if rank is not None:
         eff_rank_req = _check_int(rank, "rank", min_value=1, max_value=max_possible_rank)
+    if proper_rot:
+        if eff_rank_req is not None and eff_rank_req < d_src:
+            raise XferError(
+                f"proper_rotation=True requires full rank (rank={eff_rank_req} < dim={d_src})",
+                code="xfer.invalid",
+            )
+        if alpha > 0.0 and n < d_src:
+            raise XferError(
+                f"proper_rotation=True with whitening_alpha > 0 requires n_samples >= dim "
+                f"(n={n} < dim={d_src})",
+                code="xfer.invalid",
+            )
 
     x_unit, mu_src, x_scale = _center_scaled(x_arr)
     y_unit, mu_tgt, y_scale = _center_scaled(y_arr)
@@ -565,6 +577,12 @@ def fit_procrustes_map(
             u_b, s_b_all, vt_b = np.linalg.svd(y_unit, full_matrices=False)
             r_avail = min(int(s_a_all.size), int(s_b_all.size))
             used_rank = r_avail if eff_rank_req is None else min(eff_rank_req, r_avail)
+            if proper_rot and used_rank < d_src:
+                raise XferError(
+                    f"proper_rotation=True requires full rank "
+                    f"(used_rank={used_rank} < dim={d_src})",
+                    code="xfer.invalid",
+                )
 
             u_a_r = u_a[:, :used_rank]
             s_a = s_a_all[:used_rank]
@@ -573,6 +591,20 @@ def fit_procrustes_map(
             u_b_r = u_b[:, :used_rank]
             s_b = s_b_all[:used_rank]
             v_b = vt_b[:used_rank, :].T  # (d_tgt, r)
+
+            if proper_rot:
+                # Orient both square bases into SO(d) before forming c_tilde so
+                # det(V_A) = det(V_B) = +1 and det(M_unit) > 0 <=> det(R_inner) = +1.
+                if float(np.linalg.slogdet(v_a)[0]) < 0.0:
+                    v_a = v_a.copy()
+                    u_a_r = u_a_r.copy()
+                    v_a[:, 0] *= -1.0
+                    u_a_r[:, 0] *= -1.0
+                if float(np.linalg.slogdet(v_b)[0]) < 0.0:
+                    v_b = v_b.copy()
+                    u_b_r = u_b_r.copy()
+                    v_b[:, 0] *= -1.0
+                    u_b_r[:, 0] *= -1.0
 
             if alpha == 0.0:
                 x_tilde = u_a_r * s_a[None, :]
@@ -649,7 +681,7 @@ def fit_procrustes_map(
                         s_r,
                         vt_r,
                         proper_rotation=proper_rot,
-                        log_sigma_scale=0.0,
+                        log_sigma_scale=(1.0 - alpha) * log_xy_scale,
                     )
                     orth_defect = _orthogonality_defect(r_mat)
 
@@ -711,7 +743,7 @@ def fit_procrustes_map(
         # "pythagorean": exact global minimizer s* = <X_c M_raw, Y_c> / ||X_c M_raw||_F^2
         inner_s = math.fsum((z_s * y_unit).ravel().tolist()) if z_norm_s_sq > 0.0 else 0.0
         s_u_scaled = (inner_s / z_norm_s_sq) if z_norm_s_sq > 0.0 else 0.0
-        if proper_rot and d_src == 1 and s_u_scaled < 0.0:
+        if proper_rot and (d_src % 2 == 1) and s_u_scaled < 0.0:
             s_u_scaled = 0.0
         sgn_m = 1.0 if s_u_scaled >= 0.0 else -1.0
         sgn_pred = sgn_m
@@ -840,6 +872,12 @@ def _fit_subspace_procrustes_map(
             code="xfer.invalid",
         )
     proper_rot = _check_bool(proper_rotation, "proper_rotation")
+    if proper_rot and d_src != d_tgt:
+        raise XferError(
+            f"proper_rotation=True requires square dimensions "
+            f"(source_dim={d_src} != target_dim={d_tgt})",
+            code="xfer.invalid",
+        )
     if type(optimal_scale_mode) is not str or optimal_scale_mode not in _SCALE_MODES:
         raise XferError(
             f"optimal_scale_mode must be one of {sorted(_SCALE_MODES)}, got {optimal_scale_mode!r}",
@@ -850,6 +888,18 @@ def _fit_subspace_procrustes_map(
     eff_rank_req: int | None = None
     if rank is not None:
         eff_rank_req = _check_int(rank, "rank", min_value=1, max_value=eff_k)
+    if proper_rot:
+        if eff_k < d_src:
+            raise XferError(
+                f"proper_rotation=True requires full-dimension subspace "
+                f"(effective subspace_dim={eff_k} < dim={d_src})",
+                code="xfer.invalid",
+            )
+        if eff_rank_req is not None and eff_rank_req < d_src:
+            raise XferError(
+                f"proper_rotation=True requires full rank (rank={eff_rank_req} < dim={d_src})",
+                code="xfer.invalid",
+            )
 
     x_unit, mu_src, x_scale = _center_scaled(x_arr)
     y_unit, mu_tgt, y_scale = _center_scaled(y_arr)
@@ -912,6 +962,15 @@ def _fit_subspace_procrustes_map(
         seed=subspace_seed + 1,
     )
 
+    if proper_rot:
+        # Orient square full-dimension subspace bases into SO(d) before projecting
+        if float(np.linalg.slogdet(v_a)[0]) < 0.0:
+            v_a = v_a.copy()
+            v_a[:, 0] *= -1.0
+        if float(np.linalg.slogdet(v_b)[0]) < 0.0:
+            v_b = v_b.copy()
+            v_b[:, 0] *= -1.0
+
     x_sub_u = x_unit @ v_a  # (n, eff_k)
     y_sub_u = y_unit @ v_b  # (n, eff_k)
 
@@ -940,6 +999,12 @@ def _fit_subspace_procrustes_map(
             u_b, s_b_all, vt_b = np.linalg.svd(y_sub_u, full_matrices=False)
             r_avail = min(int(s_a_all.size), int(s_b_all.size))
             used_rank = r_avail if eff_rank_req is None else min(eff_rank_req, r_avail)
+            if proper_rot and used_rank < d_src:
+                raise XferError(
+                    f"proper_rotation=True requires full rank "
+                    f"(used_rank={used_rank} < dim={d_src})",
+                    code="xfer.invalid",
+                )
 
             u_a_r = u_a[:, :used_rank]
             s_a = s_a_all[:used_rank]
@@ -948,6 +1013,18 @@ def _fit_subspace_procrustes_map(
             u_b_r = u_b[:, :used_rank]
             s_b = s_b_all[:used_rank]
             vb_k = vt_b[:used_rank, :].T
+
+            if proper_rot:
+                if float(np.linalg.slogdet(va_k)[0]) < 0.0:
+                    va_k = va_k.copy()
+                    u_a_r = u_a_r.copy()
+                    va_k[:, 0] *= -1.0
+                    u_a_r[:, 0] *= -1.0
+                if float(np.linalg.slogdet(vb_k)[0]) < 0.0:
+                    vb_k = vb_k.copy()
+                    u_b_r = u_b_r.copy()
+                    vb_k[:, 0] *= -1.0
+                    u_b_r[:, 0] *= -1.0
 
             if alpha == 0.0:
                 x_tilde = u_a_r * s_a[None, :]
@@ -1022,7 +1099,7 @@ def _fit_subspace_procrustes_map(
                         s_r,
                         vt_r,
                         proper_rotation=proper_rot,
-                        log_sigma_scale=0.0,
+                        log_sigma_scale=(1.0 - alpha) * log_xy_scale,
                     )
                     orth_defect = _orthogonality_defect(r_mat)
                     m_k_unit = _safe_matmul(
@@ -1075,7 +1152,7 @@ def _fit_subspace_procrustes_map(
     else:
         inner_s = float(np.sum(z_s * y_sub_u)) if z_norm_s_sq > 0.0 else 0.0
         s_u_scaled = (inner_s / z_norm_s_sq) if z_norm_s_sq > 0.0 else 0.0
-        if proper_rot and eff_k == 1 and s_u_scaled < 0.0:
+        if proper_rot and (eff_k % 2 == 1) and s_u_scaled < 0.0:
             s_u_scaled = 0.0
         sgn_m = 1.0 if s_u_scaled >= 0.0 else -1.0
         sgn_pred = sgn_m
@@ -1420,6 +1497,20 @@ def fit_trajectory_maps(
         idx_a = 0 if l_b == 1 else round(idx_b * (l_a - 1) / (l_b - 1))
         d_src = int(donor_mats[idx_a].shape[1])
         d_tgt = int(recip_mats[idx_b].shape[1])
+        if proper_rot:
+            if d_src != d_tgt:
+                raise XferError(
+                    f"proper_rotation=True requires square dimensions for layer pair "
+                    f"({idx_a}, {idx_b}) (source_dim={d_src} != target_dim={d_tgt})",
+                    code="xfer.invalid",
+                )
+            if sub_dim_req is not None and min(sub_dim_req, n_ref, d_src, d_tgt) < d_src:
+                raise XferError(
+                    f"proper_rotation=True requires full-dimension subspace for layer pair "
+                    f"({idx_a}, {idx_b}) (effective subspace_dim="
+                    f"{min(sub_dim_req, n_ref, d_src, d_tgt)} < dim={d_src})",
+                    code="xfer.invalid",
+                )
         if sub_dim_req is not None and sub_dim_req > min(d_src, d_tgt):
             raise XferError(
                 f"subspace_dim ({sub_dim_req}) exceeds min(d_src={d_src}, d_tgt={d_tgt}) "
@@ -1433,6 +1524,7 @@ def fit_trajectory_maps(
         )
         auto_whitened = auto_whiten_on_sink and geom.sink_collapse_detected and base_alpha == 0.0
         eff_alpha = 0.5 if auto_whitened else base_alpha
+        eff_gamma = 1e-3 if (auto_whitened and gamma == 0.0) else gamma
         if sub_dim_req is not None:
             pmap = _fit_subspace_procrustes_map(
                 donor_mats[idx_a],
@@ -1441,7 +1533,7 @@ def fit_trajectory_maps(
                 subspace_oversample=sub_oversample,
                 subspace_seed=sub_seed + 2 * step_idx,
                 whitening_alpha=eff_alpha,
-                damping_gamma=gamma,
+                damping_gamma=eff_gamma,
                 rank=rank,
                 optimal_scale_mode=optimal_scale_mode,
                 proper_rotation=proper_rot,
@@ -1451,7 +1543,7 @@ def fit_trajectory_maps(
                 donor_mats[idx_a],
                 recip_mats[idx_b],
                 whitening_alpha=eff_alpha,
-                damping_gamma=gamma,
+                damping_gamma=eff_gamma,
                 rank=rank,
                 optimal_scale_mode=optimal_scale_mode,
                 proper_rotation=proper_rot,
@@ -2370,6 +2462,36 @@ def _translate_fb_error(exc: FeedbackError) -> XferError:
     return XferError(str(exc), code=code_map.get(exc.code or "", "xfer.invalid"), hint=exc.hint)
 
 
+def _safe_add_bias(
+    mat: NDArray[np.float64],
+    bias: NDArray[np.float64],
+    what: str,
+) -> NDArray[np.float64]:
+    """Compute ``mat + bias[None, :]`` with power-of-2 scaling and zero RuntimeWarnings."""
+    m_max = max(
+        float(np.max(np.abs(mat))) if mat.size > 0 else 0.0,
+        float(np.max(np.abs(bias))) if bias.size > 0 else 0.0,
+    )
+    if m_max == 0.0:
+        return np.zeros_like(mat)
+    if m_max <= 1e150:
+        out = mat + bias[None, :]
+        if not bool(np.all(np.isfinite(out))):
+            raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+        return out
+    sc = _pow2_scale(m_max)
+    sum_u = (mat / sc) + (bias / sc)[None, :]
+    u_max = float(np.max(np.abs(sum_u)))
+    if u_max == 0.0:
+        return np.zeros_like(mat)
+    if u_max > sys.float_info.max / sc:
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    out = sum_u * sc
+    if not bool(np.all(np.isfinite(out))):
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    return out
+
+
 def _score_canonical_probe(
     z_mat: NDArray[np.float64],
     weights: NDArray[np.float64],
@@ -2378,9 +2500,11 @@ def _score_canonical_probe(
     y_true: NDArray[np.int64],
 ) -> tuple[float, float | None]:
     """Compute ``(accuracy, binary_auroc_or_none)`` inside the canonical space."""
-    logits = _safe_matmul(z_mat, weights) + bias[None, :]
-    if not bool(np.all(np.isfinite(logits))):
-        raise XferError("SharedCanonicalProbe logits overflowed float64", code="xfer.overflow")
+    logits = _safe_add_bias(
+        _safe_matmul(z_mat, weights),
+        bias,
+        "SharedCanonicalProbe logits",
+    )
     pred_idx = np.argmax(logits, axis=1)
     cls_arr = np.asarray(classes, dtype=np.int64)
     preds = cls_arr[pred_idx]
@@ -2391,12 +2515,7 @@ def _score_canonical_probe(
         y_bin = (y_true == classes[1]).astype(np.int8)
         n_pos = int(np.sum(y_bin == 1))
         if 0 < n_pos < int(y_bin.shape[0]):
-            margin = logits[:, 1] - logits[:, 0]
-            if not bool(np.all(np.isfinite(margin))):
-                raise XferError(
-                    "SharedCanonicalProbe binary margin overflowed float64",
-                    code="xfer.overflow",
-                )
+            margin = (0.5 * logits[:, 1]) - (0.5 * logits[:, 0])
             auroc = _exact_mann_whitney_auroc_arrays(margin, y_bin)
     return acc, auroc
 
@@ -2518,9 +2637,11 @@ class SharedCanonicalProbe:
                 f"Z_canonical dim ({z_arr.shape[1]}) != probe canonical_dim ({self.canonical_dim})",
                 code="xfer.shape_mismatch",
             )
-        logits = _safe_matmul(z_arr, self.weights) + self.bias[None, :]
-        if not bool(np.all(np.isfinite(logits))):
-            raise XferError("SharedCanonicalProbe logits overflowed float64", code="xfer.overflow")
+        logits = _safe_add_bias(
+            _safe_matmul(z_arr, self.weights),
+            self.bias,
+            "SharedCanonicalProbe logits",
+        )
         return np.ascontiguousarray(np.where(logits == 0.0, 0.0, logits), dtype=np.float64)
 
     def predict_canonical(self, Z_canonical: Any) -> NDArray[np.int64]:
