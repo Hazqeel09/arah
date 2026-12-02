@@ -1215,6 +1215,309 @@ def _to_complex_ndarray(
     return arr
 
 
+_PADE13_COEFFS: tuple[float, ...] = (
+    64764752532480000.0,
+    32382376266240000.0,
+    7771770303897600.0,
+    1187353796428800.0,
+    129060195264000.0,
+    10559470521600.0,
+    670442572800.0,
+    33522128640.0,
+    1323241920.0,
+    40840800.0,
+    960960.0,
+    16380.0,
+    182.0,
+    1.0,
+)
+_PADE13_THETA: float = 5.371920351148152
+
+
+def _scale_complex_pow2(
+    mat: np.ndarray[Any, np.dtype[np.complex128]],
+    exp: int,
+) -> np.ndarray[Any, np.dtype[np.complex128]] | None:
+    """Multiply a complex128 matrix by ``2**exp`` safely without overflow warnings."""
+    if exp < -1075:
+        return np.zeros_like(mat)
+    if exp > 2048:
+        if bool(np.all(mat == 0.0)):
+            return np.zeros_like(mat)
+        return None
+    with np.errstate(over="ignore", under="ignore"):
+        re = np.ldexp(mat.real, exp)
+        im = np.ldexp(mat.imag, exp)
+    if not (bool(np.isfinite(re).all()) and bool(np.isfinite(im).all())):
+        return None
+    return np.asarray(re + 1j * im, dtype=np.complex128)
+
+
+def _expm_pade13_scaled(
+    base: np.ndarray[Any, np.dtype[np.complex128]],
+    e_total: int,
+) -> np.ndarray[Any, np.dtype[np.complex128]] | None:
+    """Compute ``exp(base * 2**e_total)`` via trace-shifted Padé [13/13] scaling-and-squaring."""
+    n = int(base.shape[0])
+    eye = np.eye(n, dtype=np.complex128)
+    mu_base = complex(np.trace(base)) / float(n)
+    b0 = base - mu_base * eye
+    norm1_b0 = float(np.linalg.norm(b0, ord=1))
+
+    if norm1_b0 == 0.0:
+        r_mat = eye.copy()
+        s_sq = 0
+        e_r = 0
+    else:
+        m_n, e_n = math.frexp(norm1_b0)
+        log2_ratio = float(e_total + e_n) + math.log2(m_n / _PADE13_THETA)
+        s_sq = max(0, math.ceil(log2_ratio))
+        x_mat = _scale_complex_pow2(b0, e_total - s_sq)
+        if x_mat is None:
+            return None
+        b = _PADE13_COEFFS
+        with np.errstate(over="ignore", under="ignore"):
+            x2 = x_mat @ x_mat
+            x4 = x2 @ x2
+            x6 = x2 @ x4
+            u_mat = x_mat @ (
+                x6 @ (b[13] * x6 + b[11] * x4 + b[9] * x2)
+                + b[7] * x6
+                + b[5] * x4
+                + b[3] * x2
+                + b[1] * eye
+            )
+            v_mat = (
+                x6 @ (b[12] * x6 + b[10] * x4 + b[8] * x2)
+                + b[6] * x6
+                + b[4] * x4
+                + b[2] * x2
+                + b[0] * eye
+            )
+        try:
+            r_mat = np.linalg.solve(v_mat - u_mat, v_mat + u_mat)
+        except np.linalg.LinAlgError:
+            return None
+        if not (bool(np.isfinite(r_mat.real).all()) and bool(np.isfinite(r_mat.imag).all())):
+            return None
+        m_abs = float(max(np.max(np.abs(r_mat.real)), np.max(np.abs(r_mat.imag))))
+        if m_abs == 0.0:
+            return None
+        sc_e, sc_v = _pow2_exp_scale(m_abs)
+        r_mat = r_mat / sc_v
+        e_r = sc_e
+        for _ in range(s_sq):
+            with np.errstate(over="ignore", under="ignore"):
+                r_mat = r_mat @ r_mat
+            if not (bool(np.isfinite(r_mat.real).all()) and bool(np.isfinite(r_mat.imag).all())):
+                return None
+            m_abs = float(max(np.max(np.abs(r_mat.real)), np.max(np.abs(r_mat.imag))))
+            if m_abs == 0.0:
+                return None
+            sc_e, sc_v = _pow2_exp_scale(m_abs)
+            r_mat = r_mat / sc_v
+            e_r = 2 * e_r + sc_e
+            if e_r > 0 and e_r.bit_length() > 2100:
+                return None
+
+    mu_re = _ldexp_or_none(float(mu_base.real), e_total)
+    if mu_re is None:
+        if mu_base.real < 0.0 and (e_r <= 0 or e_r.bit_length() < e_total - 2):
+            return np.zeros((n, n), dtype=np.complex128)
+        return None
+    if e_r != 0 and e_r.bit_length() > 1000:
+        return None
+    final_log = float(e_r) * math.log(2.0) + mu_re
+    if final_log < -746.0:
+        return np.zeros((n, n), dtype=np.complex128)
+    if final_log > 709.0:
+        return None
+    mu_im = _ldexp_or_none(float(mu_base.imag), e_total)
+    phase = 1.0 + 0.0j if mu_im is None else complex(math.cos(mu_im), math.sin(mu_im))
+    with np.errstate(over="ignore", under="ignore"):
+        out = np.asarray(r_mat * (math.exp(final_log) * phase), dtype=np.complex128)
+    if not (bool(np.isfinite(out.real).all()) and bool(np.isfinite(out.imag).all())):
+        return None
+    return out
+
+
+def _discrete_operator_scaled(
+    a_s: np.ndarray[Any, np.dtype[np.complex128]],
+    exp_s: int,
+    dt_val: float,
+    discretization: SSMDiscretization,
+) -> np.ndarray[Any, np.dtype[np.complex128]] | None:
+    """Compute exact discrete transition operator ``A_bar`` from ``A = a_s * 2**exp_s``."""
+    n = int(a_s.shape[0])
+    eye = np.eye(n, dtype=np.complex128)
+    m_dt, e_dt = math.frexp(dt_val)
+    base = np.asarray(m_dt * a_s, dtype=np.complex128)
+    e_total = e_dt + exp_s
+
+    if discretization == "euler":
+        dt_a = _scale_complex_pow2(base, e_total)
+        if dt_a is None:
+            return None
+        with np.errstate(over="ignore", under="ignore"):
+            out = np.asarray(eye + dt_a, dtype=np.complex128)
+        if not (bool(np.isfinite(out.real).all()) and bool(np.isfinite(out.imag).all())):
+            return None
+        return out
+
+    if discretization == "bilinear":
+        if e_total <= 0:
+            half_dt_a = _scale_complex_pow2(base, e_total - 1)
+            if half_dt_a is None:
+                return None
+            lhs = eye - half_dt_a
+            rhs = eye + half_dt_a
+        else:
+            inv_s = _ldexp_or_none(1.0, 1 - e_total)
+            assert inv_s is not None
+            lhs = inv_s * eye - base
+            rhs = inv_s * eye + base
+        try:
+            out = np.asarray(np.linalg.solve(lhs, rhs), dtype=np.complex128)
+        except np.linalg.LinAlgError:
+            return None
+        if not (bool(np.isfinite(out.real).all()) and bool(np.isfinite(out.imag).all())):
+            return None
+        return out
+
+    # zoh: expm(dt * A)
+    return _expm_pade13_scaled(base, e_total)
+
+
+def _non_normal_bibo_and_horizon(
+    a_bar: np.ndarray[Any, np.dtype[np.complex128]],
+    eps_val: float,
+    rho: float,
+) -> tuple[float | None, int | None]:
+    """Compute certified submultiplicative block-geometric BIBO gain and memory horizon."""
+    max_ab = float(max(np.max(np.abs(a_bar.real)), np.max(np.abs(a_bar.imag))))
+    if max_ab == 0.0:
+        if rho > 0.0:
+            return None, None
+        return 1.0, 0
+
+    n = int(a_bar.shape[0])
+    cap = 2048 if n <= 32 else 256
+    log_rho = None if rho <= 0.0 else (math.log1p(rho - 1.0) if rho > 0.5 else math.log(rho))
+    e_ab, s_ab = _pow2_exp_scale(max_ab)
+    if rho > 0.0:
+        _, e_rho = math.frexp(rho)
+        # If ||A_bar|| / rho > 2^450, float64 matrix powers would underflow the diagonal modes
+        if (e_ab - e_rho) > 450:
+            return None, None
+    ab_u = a_bar / s_ab
+
+    p_u = np.eye(n, dtype=np.complex128)
+    e_p = 0
+    norms: list[float] = [1.0]
+    first_k: int | None = None
+    best_k: int | None = None
+    best_bibo: float | None = None
+    best_log_r: float | None = None
+    tighten_limit = cap
+
+    def _step_power() -> tuple[float | None, float | None, bool]:
+        nonlocal p_u, e_p
+        with np.errstate(over="ignore", under="ignore"):
+            p_next = p_u @ ab_u
+        if not (bool(np.isfinite(p_next.real).all()) and bool(np.isfinite(p_next.imag).all())):
+            return None, None, False
+        m_p = float(max(np.max(np.abs(p_next.real)), np.max(np.abs(p_next.imag))))
+        if m_p == 0.0:
+            return 0.0, None, True
+        sc_e, sc_v = _pow2_exp_scale(m_p)
+        p_u = p_next / sc_v
+        e_p = e_p + e_ab + sc_e
+        s0 = float(np.linalg.svd(p_u, compute_uv=False)[0])
+        if s0 == 0.0:
+            return 0.0, None, True
+        n_k = _ldexp_or_none(s0, e_p)
+        log_nk = math.log(s0) + float(e_p) * math.log(2.0)
+        return n_k, log_nk, False
+
+    for k in range(1, cap + 1):
+        n_k, log_nk, exact_zero = _step_power()
+        if exact_zero:
+            # By Gelfand's theorem ||A_bar^k||_2 >= rho^k; unexpected zero implies float64 underflow
+            if log_rho is not None and float(k) * log_rho > -700.0:
+                return None, None
+            total_sum = math.fsum(norms)
+            bibo_exact = _canonical_zero(total_sum) if math.isfinite(total_sum) else None
+            h_exact = max((j for j, nj in enumerate(norms) if nj > eps_val), default=0)
+            return bibo_exact, h_exact
+        if n_k is None or log_nk is None:
+            return None, None
+        if (
+            log_rho is not None
+            and float(k) * log_rho > -700.0
+            and log_nk < float(k) * log_rho - 1e-3
+        ):
+            return None, None
+        norms.append(n_k)
+
+        if n_k < 1.0 - 1e-12:
+            if first_k is None:
+                first_k = k
+                tighten_limit = min(cap, max(2 * first_k, first_k + 32))
+            prefix_sum = math.fsum(norms[:k])
+            cand_bibo = prefix_sum / (1.0 - n_k) if math.isfinite(prefix_sum) else float("inf")
+            if math.isfinite(cand_bibo) and (best_bibo is None or cand_bibo < best_bibo):
+                best_bibo = cand_bibo
+                best_k = k
+                best_log_r = log_nk
+            if k >= tighten_limit or n_k < 1e-3:
+                break
+
+    if best_k is None or best_bibo is None or best_log_r is None:
+        return None, None
+
+    # Certified memory horizon via tail envelope r_K^m * n_j <= eps_val for all k = m*K + j
+    log_eps = math.log(eps_val)
+    h_env: int | None = 0
+    for j in range(best_k):
+        nj = norms[j]
+        if nj > eps_val:
+            ratio = (log_eps - math.log(nj)) / best_log_r
+            if not math.isfinite(ratio):
+                h_env = None
+                break
+            m_j = max(0, math.floor(ratio))
+            cand_h = m_j * best_k + j
+            if h_env is not None and cand_h > h_env:
+                h_env = cand_h
+
+    if h_env is None:
+        return _canonical_zero(best_bibo), None
+
+    # When certified tail cutoff lies within cap, inspect exact norms up to h_env so
+    # the reported step is tight while remaining permanently certified for all k > h.
+    if h_env <= cap:
+        while len(norms) - 1 < h_env:
+            next_idx = len(norms)
+            n_k, log_nk, exact_zero = _step_power()
+            if exact_zero:
+                if log_rho is not None and float(next_idx) * log_rho > -700.0:
+                    return _canonical_zero(best_bibo), h_env
+                break
+            if n_k is None or (
+                log_rho is not None
+                and log_nk is not None
+                and float(next_idx) * log_rho > -700.0
+                and log_nk < float(next_idx) * log_rho - 1e-3
+            ):
+                return _canonical_zero(best_bibo), h_env
+            norms.append(n_k)
+        limit = min(h_env, len(norms) - 1)
+        h_cert = max((k for k in range(limit + 1) if norms[k] > eps_val), default=0)
+        return _canonical_zero(best_bibo), h_cert
+
+    return _canonical_zero(best_bibo), h_env
+
+
 @dataclass(frozen=True)
 class SSMStabilityReport:
     """Exact continuous-to-discrete stability report for state-space discretizations."""
@@ -1234,6 +1537,7 @@ class SSMStabilityReport:
     memory_horizon_steps: int | None
     discretization_safe: bool
     recommendation: str
+    is_normal_operator: bool = True
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1252,6 +1556,7 @@ class SSMStabilityReport:
             "memory_horizon_steps": self.memory_horizon_steps,
             "discretization_safe": self.discretization_safe,
             "recommendation": self.recommendation,
+            "is_normal_operator": self.is_normal_operator,
         }
 
 
@@ -1286,6 +1591,12 @@ def ssm_stability_diagnostic(
 
     # Extract continuous modes as (real_part_scaled, imag_part_scaled, scale_exp)
     modes: list[tuple[float, float, int]] = []
+    is_normal = True
+    is_skew_hermitian = False
+    scaled_a: np.ndarray[Any, np.dtype[np.complex128]] | None = None
+    scaled_a_exp = 0
+    from_matrix = a_matrix is not None
+
     if eigenvalues is not None:
         eig_arr = _to_complex_ndarray(eigenvalues, "eigenvalues", allowed_ndims=(1,))
         for z in eig_arr.tolist():
@@ -1303,8 +1614,34 @@ def ssm_stability_diagnostic(
                 modes.append((0.0, 0.0, 0))
         else:
             exp_s, scale_s = _pow2_exp_scale(max_abs)
+            a_s = np.asarray(a_arr / scale_s, dtype=np.complex128)
+            scaled_a = a_s
+            scaled_a_exp = exp_s
+
+            # Scale-invariant normality and skew-Hermitian checks
+            ah = a_s.conj().T
+            frob_a_sq = math.fsum(
+                float(v.real * v.real + v.imag * v.imag) for v in a_s.reshape(-1).tolist()
+            )
+            comm = ah @ a_s - a_s @ ah
+            frob_comm = math.sqrt(
+                math.fsum(
+                    float(v.real * v.real + v.imag * v.imag) for v in comm.reshape(-1).tolist()
+                )
+            )
+            is_normal = frob_comm <= 1e-12 * frob_a_sq
+
+            sym_part = a_s + ah
+            frob_sym = math.sqrt(
+                math.fsum(
+                    float(v.real * v.real + v.imag * v.imag) for v in sym_part.reshape(-1).tolist()
+                )
+            )
+            frob_a = math.sqrt(frob_a_sq)
+            is_skew_hermitian = (frob_a > 0.0) and (frob_sym <= 1e-14 * frob_a)
+
             with np.errstate(over="ignore", under="ignore"):
-                eig_scaled = np.linalg.eigvals(a_arr / scale_s)
+                eig_scaled = np.linalg.eigvals(a_s)
             if not (
                 bool(np.isfinite(eig_scaled.real).all())
                 and bool(np.isfinite(eig_scaled.imag).all())
@@ -1321,10 +1658,12 @@ def ssm_stability_diagnostic(
     n_modes = len(modes)
 
     # Hurwitz stability and exact max continuous real part
-    hurwitz = True
+    hurwitz = not is_skew_hermitian
     max_re: float | None = None
-    for re_s, _im_s, exp_s in modes:
-        if re_s >= 0.0:
+    for re_s, im_s, exp_s in modes:
+        mode_max = max(abs(re_s), abs(im_s))
+        re_tol = -1e-14 * max(1.0, mode_max) if from_matrix else -1e-14 * mode_max
+        if re_s >= re_tol:
             hurwitz = False
         re_full = _ldexp_or_none(re_s, exp_s)
         if re_full is None:
@@ -1431,20 +1770,26 @@ def ssm_stability_diagnostic(
 
     bibo_gain: float | None = None
     horizon_steps: int | None = None
-    if rho is not None and rho < 1.0:
-        one_minus_rho = 1.0 - rho
-        if one_minus_rho > 0.0:
-            gain_val = 1.0 / one_minus_rho
-            if math.isfinite(gain_val):
-                bibo_gain = _canonical_zero(gain_val)
-        if rho == 0.0:
-            horizon_steps = 0
+    if schur_stable:
+        assert rho is not None
+        if is_normal or scaled_a is None:
+            one_minus_rho = 1.0 - rho
+            if one_minus_rho > 0.0:
+                gain_val = 1.0 / one_minus_rho
+                if math.isfinite(gain_val):
+                    bibo_gain = _canonical_zero(gain_val)
+            if rho == 0.0:
+                horizon_steps = 0
+            else:
+                log_rho = math.log1p(rho - 1.0) if rho > 0.5 else math.log(rho)
+                if log_rho < 0.0:
+                    steps_f = math.log(eps_val) / log_rho
+                    if math.isfinite(steps_f):
+                        horizon_steps = max(0, math.floor(steps_f))
         else:
-            log_rho = math.log1p(rho - 1.0) if rho > 0.5 else math.log(rho)
-            if log_rho < 0.0:
-                steps_f = math.log(eps_val) / log_rho
-                if math.isfinite(steps_f):
-                    horizon_steps = max(0, math.floor(steps_f))
+            a_bar = _discrete_operator_scaled(scaled_a, scaled_a_exp, dt_val, discretization)
+            if a_bar is not None:
+                bibo_gain, horizon_steps = _non_normal_bibo_and_horizon(a_bar, eps_val, rho)
 
     discretization_safe = bool(schur_stable)
     if has_pole:
@@ -1477,6 +1822,7 @@ def ssm_stability_diagnostic(
         memory_horizon_steps=horizon_steps,
         discretization_safe=discretization_safe,
         recommendation=recommendation,
+        is_normal_operator=is_normal,
     )
 
 
@@ -1656,7 +2002,7 @@ def audit_loop_self_correction(
         u_cur = _clone_state(init_state)
         for _ in range(k_loops + e_loops):
             u_cur = base_step_fn(u_cur)
-            u_states.append(u_cur)
+            u_states.append(_clone_state(u_cur))
 
         u_step1 = u_states[0]
         u_base_end = u_states[k_loops - 1]
@@ -1765,6 +2111,22 @@ class ArchitectureBottleneckReport:
         }
 
 
+def _shift_by_row0_pow2(
+    mat: np.ndarray[Any, np.dtype[np.float64]],
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], int]:
+    """Shift each column by row 0 without overflow or mixed-scale underflow.
+
+    Any constant column (including non-binary constants like ``0.1``, ``0.3``, ``1/3``,
+    ``1e300``) becomes identically ``0.0`` with zero IEEE-754 1-ULP rounding artifact.
+    """
+    with np.errstate(over="ignore"):
+        d = mat - mat[:1, :]
+    if bool(np.isfinite(d).all()):
+        return d, 0
+    d_half = (mat * 0.5) - (mat[:1, :] * 0.5)
+    return d_half, 1
+
+
 def _activation_spectral_stats(
     mat: np.ndarray[Any, np.dtype[np.float64]],
 ) -> tuple[float, float, float, float]:
@@ -1774,16 +2136,19 @@ def _activation_spectral_stats(
     """
     n_samples, width = int(mat.shape[0]), int(mat.shape[1])
     min_dim = min(n_samples, width)
-    max_abs = float(np.max(np.abs(mat)))
-    if max_abs == 0.0:
+    if n_samples <= 1:
         return 1.0, 0.0, 0.0, 0.0
 
-    s_global = _pow2_scale(max_abs)
-    x_s = mat / s_global
-    xc = x_s - np.mean(x_s, axis=0, keepdims=True)
+    d, _ = _shift_by_row0_pow2(mat)
+    d_max = float(np.max(np.abs(d)))
+    if d_max == 0.0:
+        # Constant activations across all samples -> complete cone/rank collapse
+        return 1.0, 0.0, 0.0, 0.0
+
+    d_s = d / _pow2_scale(d_max)
+    xc = d_s - np.mean(d_s, axis=0, keepdims=True)
     c_max = float(np.max(np.abs(xc)))
     if c_max == 0.0:
-        # Constant activations across all samples -> complete cone/rank collapse
         return 1.0, 0.0, 0.0, 0.0
 
     s_c = _pow2_scale(c_max)
@@ -1834,21 +2199,28 @@ def _scale_standardize_2d(
     arr: np.ndarray[Any, np.dtype[np.float64]],
 ) -> np.ndarray[Any, np.dtype[np.float64]]:
     """Center and unit-RMS standardize columns safely across extreme scales and offsets."""
-    max_abs = float(np.max(np.abs(arr)))
-    if max_abs == 0.0:
-        return np.zeros_like(arr, dtype=np.float64)
-    s = _pow2_scale(max_abs)
-    x_s = arr / s
-    xc = x_s - np.mean(x_s, axis=0, keepdims=True)
-    out = np.zeros_like(xc, dtype=np.float64)
-    n_rows = int(xc.shape[0])
-    for j in range(int(xc.shape[1])):
-        col = xc[:, j]
-        c_max = float(np.max(np.abs(col)))
+    n_rows, n_cols = int(arr.shape[0]), int(arr.shape[1])
+    out = np.zeros((n_rows, n_cols), dtype=np.float64)
+    if n_rows <= 1:
+        return out
+    for j in range(n_cols):
+        col = arr[:, j]
+        col_max = float(np.max(np.abs(col)))
+        if col_max == 0.0:
+            continue
+        # Per-column power-of-2 scaling prevents mixed-scale underflow and overflow
+        col_s = col / _pow2_scale(col_max)
+        # Shift by row 0 before centering so any constant column is identically 0.0
+        d = col_s - col_s[0]
+        d_max = float(np.max(np.abs(d)))
+        if d_max == 0.0:
+            continue
+        d_u = d / _pow2_scale(d_max)
+        dc = d_u - (math.fsum(d_u.tolist()) / float(n_rows))
+        c_max = float(np.max(np.abs(dc)))
         if c_max == 0.0:
             continue
-        cs = _pow2_scale(c_max)
-        col_u = col / cs
+        col_u = dc / _pow2_scale(c_max)
         rms_u = math.sqrt(math.fsum(float(v * v) for v in col_u.tolist()) / float(n_rows))
         if rms_u > 0.0:
             out[:, j] = col_u / rms_u
@@ -1867,16 +2239,17 @@ def _residual_nonlinear_loo_r2(
     if float(np.max(np.abs(x_std))) == 0.0:
         return 0.0
 
-    # Center and unit-Frobenius-normalize residuals safely
-    r_max = float(np.max(np.abs(residuals)))
-    if r_max == 0.0:
+    # Shift per column by row 0 before scaling/centering to zero constant cols and avoid underflow
+    r_d, _ = _shift_by_row0_pow2(residuals)
+    r_d_max = float(np.max(np.abs(r_d)))
+    if r_d_max == 0.0:
         return 0.0
-    r_s = _pow2_scale(r_max)
-    r_c = (residuals / r_s) - np.mean(residuals / r_s, axis=0, keepdims=True)
-    _, _, r_norm = _scaled_l2_norm(r_c)
-    if r_norm == 0.0:
+    r_d_s = r_d / _pow2_scale(r_d_max)
+    r_c = r_d_s - np.mean(r_d_s, axis=0, keepdims=True)
+    r_c_scale, r_c_norm_s, _ = _scaled_l2_norm(r_c)
+    if r_c_norm_s == 0.0:
         return 0.0
-    e_unit = r_c / r_norm
+    e_unit = (r_c / r_c_scale) / r_c_norm_s
 
     rng = np.random.default_rng(seed)
     hidden = min(96, max(32, 4 * d_in), max(4, n_samples - 2))
@@ -1902,7 +2275,12 @@ def _residual_nonlinear_loo_r2(
             feats.append(np.maximum(0.0, x_std - knot))
             feats.append(np.maximum(0.0, -x_std - knot))
     phi = np.concatenate(feats, axis=1)
-    phi_c = phi - np.mean(phi, axis=0, keepdims=True)
+    phi_d, _ = _shift_by_row0_pow2(phi)
+    p_d_max = float(np.max(np.abs(phi_d)))
+    if p_d_max == 0.0:
+        return 0.0
+    phi_ds = phi_d / _pow2_scale(p_d_max)
+    phi_c = phi_ds - np.mean(phi_ds, axis=0, keepdims=True)
     p_max = float(np.max(np.abs(phi_c)))
     if p_max == 0.0:
         return 0.0

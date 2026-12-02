@@ -41,7 +41,6 @@ import numpy as np
 
 from arah.arch.diagnostics import (
     ArchitectureBottleneckReport,
-    _scaled_l2_norm,
     _to_real_ndarray,
 )
 from arah.arch.spec import (
@@ -1496,23 +1495,24 @@ def _get_torch_trmp_block_class() -> type[Any]:
             device: Any,
             dtype: Any,
         ) -> Any:
+            work_dtype = torch.float64 if device.type != "mps" else dtype
             if isinstance(adj, torch.Tensor):
                 if adj.dtype == torch.bool or adj.is_complex():
                     raise ArchError(
                         f"adj must be real numeric (not bool/complex), got {adj.dtype}",
                         code="arch.invalid",
                     )
-                adj_t = adj.to(device=device, dtype=dtype)
+                adj_t = adj.to(device=device, dtype=work_dtype)
             elif isinstance(adj, np.ndarray):
                 if adj.dtype == np.bool_ or np.iscomplexobj(adj) or adj.dtype.kind not in "iuf":
                     raise ArchError(
                         f"adj must be real numeric (not bool/complex), got dtype {adj.dtype}",
                         code="arch.invalid",
                     )
-                adj_t = torch.as_tensor(adj, device=device, dtype=dtype)
+                adj_t = torch.as_tensor(adj, device=device, dtype=work_dtype)
             else:
                 arr = _to_real_ndarray(adj, "adj", allowed_ndims=(2, 3))
-                adj_t = torch.as_tensor(arr, device=device, dtype=dtype)
+                adj_t = torch.as_tensor(arr, device=device, dtype=work_dtype)
 
             if not bool(torch.isfinite(adj_t).all().item()):
                 raise ArchError("adj must contain only finite values", code="arch.invalid")
@@ -1535,9 +1535,16 @@ def _get_torch_trmp_block_class() -> type[Any]:
                     code="arch.dim_mismatch",
                 )
 
-            row_sum = adj_t.abs().sum(dim=-1, keepdim=True)
-            safe_den = torch.clamp(row_sum, min=1e-12)
-            return torch.where(row_sum > 0.0, adj_t / safe_den, torch.zeros_like(adj_t))
+            # Scale-invariant row-L1 normalization: divide each non-zero row by row_max first
+            # so tiny (1e-20) and extreme (2e38 fp32 / 1e308 fp64) weights never distort or overflow
+            row_max = adj_t.abs().amax(dim=-1, keepdim=True)
+            nonzero = row_max > 0.0
+            safe_max = torch.where(nonzero, row_max, torch.ones_like(row_max))
+            scaled = adj_t / safe_max
+            row_sum = scaled.abs().sum(dim=-1, keepdim=True)
+            safe_sum = torch.where(nonzero, row_sum, torch.ones_like(row_sum))
+            normed = torch.where(nonzero, scaled / safe_sum, torch.zeros_like(adj_t))
+            return normed.to(dtype=dtype)
 
         def forward_with_trace(
             self,
@@ -1569,6 +1576,11 @@ def _get_torch_trmp_block_class() -> type[Any]:
                 raise ArchError(
                     f"TRMPBlock expected last dim {self.d_model}, got {int(x.shape[-1])}",
                     code="arch.dim_mismatch",
+                )
+            if not bool(torch.isfinite(x).all().item()):
+                raise ArchError(
+                    "TRMPBlock input must contain only finite values",
+                    code="arch.nonfinite",
                 )
 
             squeeze_node = x.ndim == 2
@@ -1718,6 +1730,22 @@ def _count_unique_params(module: Any) -> int:
     return total
 
 
+def _vec_l2_pow2(vec: np.ndarray[Any, np.dtype[np.float64]]) -> tuple[float, int]:
+    """Return ``(mantissa, exp)`` such that ``||vec||_2 == mantissa * 2**exp`` without overflow."""
+    max_abs = float(np.max(np.abs(vec))) if vec.size > 0 else 0.0
+    if max_abs == 0.0:
+        return 0.0, 0
+    e_s, scale = _pow2_exp(max_abs)
+    scaled = vec / scale
+    try:
+        sum_sq = math.fsum(float(v * v) for v in scaled.tolist())
+    except OverflowError as exc:
+        raise ArchError("output drift L2 norm overflowed float64", code="arch.overflow") from exc
+    norm_s = math.sqrt(sum_sq)
+    m, e_m = math.frexp(norm_s)
+    return m, e_s + e_m
+
+
 def _normalized_l2_drift(y_ref: Any, y_pert: Any, torch_mod: Any) -> float:
     """Scale-invariant normalized L2 output drift ``||y_pert - y_ref||_2 / ||y_ref||_2``."""
     if not isinstance(y_ref, torch_mod.Tensor) or not isinstance(y_pert, torch_mod.Tensor):
@@ -1735,23 +1763,35 @@ def _normalized_l2_drift(y_ref: Any, y_pert: Any, torch_mod: Any) -> float:
     if not (bool(np.isfinite(ref_np).all()) and bool(np.isfinite(pert_np).all())):
         raise ArchError("model produced non-finite calibration outputs", code="arch.invalid")
 
-    max_ref = float(np.max(np.abs(ref_np))) if ref_np.size > 0 else 0.0
-    max_pert = float(np.max(np.abs(pert_np))) if pert_np.size > 0 else 0.0
-    max_both = max(max_ref, max_pert)
-    if max_both == 0.0:
+    if ref_np.size == 0:
         return 0.0
-    scale = _pow2_scale(max_both)
-    diff_s = (pert_np / scale) - (ref_np / scale)
-    _, _, diff_norm_s = _scaled_l2_norm(diff_s)
-    if max_ref == 0.0:
-        drift = diff_norm_s * scale
-        if not math.isfinite(drift):
-            raise ArchError("output drift overflowed float64", code="arch.overflow")
-        return _canonical_zero(drift)
-    _, _, ref_norm_s = _scaled_l2_norm(ref_np / scale)
-    if ref_norm_s == 0.0:
+
+    # Compute (diff_m, diff_e) and (ref_m, ref_e) independently via power-of-2 exponent tracking
+    with np.errstate(over="ignore"):
+        diff = pert_np - ref_np
+    if bool(np.isfinite(diff).all()):
+        diff_m, diff_e = _vec_l2_pow2(diff)
+    else:
+        half_diff = (pert_np * 0.5) - (ref_np * 0.5)
+        diff_m, diff_e = _vec_l2_pow2(half_diff)
+        diff_e += 1
+
+    if diff_m == 0.0:
         return 0.0
-    return _canonical_zero(diff_norm_s / ref_norm_s)
+
+    ref_m, ref_e = _vec_l2_pow2(ref_np)
+    if ref_m == 0.0:
+        return _safe_ldexp(diff_m, diff_e, "output drift")
+
+    rm, re = math.frexp(diff_m / ref_m)
+    total_exp = re + diff_e - ref_e
+    if total_exp > 1024:
+        raise ArchError("output drift overflowed float64", code="arch.overflow")
+    drift = _safe_ldexp(rm, total_exp, "output drift")
+    if drift == 0.0:
+        # Never return 0.0 when diff is strictly non-zero
+        return math.nextafter(0.0, 1.0)
+    return drift
 
 
 def _estimate_leaf_flops(mod: Any, inputs: tuple[Any, ...], output: Any, torch_mod: Any) -> int:
@@ -1997,7 +2037,7 @@ def _copy_dag_weights(src_dag: Any, dst_dag: Any) -> None:
             and hasattr(dst_blk, "set_memory_bank")
             and tuple(src_blk.memory_bank.shape) != tuple(dst_blk.memory_bank.shape)
         ):
-            dst_blk.set_memory_bank(src_blk.memory_bank)
+            dst_blk.set_memory_bank(src_blk.memory_bank.detach().clone())
         dst_blk.load_state_dict(src_blk.state_dict())
 
 
@@ -2005,7 +2045,18 @@ def _infer_module_dtype(module: Any, torch_mod: Any) -> Any:
     for p in module.parameters():
         if p.is_floating_point():
             return p.dtype
+    for b in module.buffers():
+        if b.is_floating_point():
+            return b.dtype
     return torch_mod.float32
+
+
+def _infer_module_device(module: Any, torch_mod: Any) -> Any:
+    for p in module.parameters():
+        return p.device
+    for b in module.buffers():
+        return b.device
+    return torch_mod.device("cpu")
 
 
 def _discover_non_dag_candidates(
@@ -2053,12 +2104,6 @@ def _physically_prune_non_dag(
     if not carved_set:
         return pruned
 
-    if isinstance(pruned, nn.Sequential):
-        kept = OrderedDict(
-            (name, child) for name, child in pruned.named_children() if name not in carved_set
-        )
-        return nn.Sequential(kept)
-
     # Group carved paths by parent path so Sequential / ModuleList containers are physically shrunk
     by_parent: dict[str, set[str]] = {}
     for full_name in carved_names:
@@ -2068,14 +2113,20 @@ def _physically_prune_non_dag(
             p_path, attr = "", full_name
         by_parent.setdefault(p_path, set()).add(attr)
 
-    for p_path, attrs in by_parent.items():
+    # Prune deepest containers first so nested edits apply before any ancestor container rebuilds
+    ordered_parents = sorted(
+        by_parent.items(),
+        key=lambda kv: (kv[0] == "", -kv[0].count("."), kv[0]),
+    )
+    for p_path, attrs in ordered_parents:
         parent = pruned if p_path == "" else pruned.get_submodule(p_path)
         if isinstance(parent, nn.Sequential):
             kept_seq = nn.Sequential(
                 OrderedDict((k, ch) for k, ch in parent.named_children() if k not in attrs)
             )
             if p_path == "":
-                return kept_seq
+                pruned = kept_seq
+                continue
             gp_path, p_attr = p_path.rsplit(".", 1) if "." in p_path else ("", p_path)
             gp = pruned if gp_path == "" else pruned.get_submodule(gp_path)
             setattr(gp, p_attr, kept_seq)
@@ -2083,6 +2134,9 @@ def _physically_prune_non_dag(
             kept_list = nn.ModuleList(
                 [ch for idx_k, ch in parent.named_children() if idx_k not in attrs]
             )
+            if p_path == "":
+                pruned = kept_list
+                continue
             gp_path, p_attr = p_path.rsplit(".", 1) if "." in p_path else ("", p_path)
             gp = pruned if gp_path == "" else pruned.get_submodule(gp_path)
             setattr(gp, p_attr, kept_list)
@@ -2150,9 +2204,18 @@ def carve_sublayers(
             raise ArchError("sublayer_names must be a sequence of str", code="arch.invalid")
         if len(sublayer_names) == 0:
             raise ArchError("sublayer_names must not be empty", code="arch.invalid")
-        req_names = tuple(
-            _req_nonempty_str(s, f"sublayer_names[{i}]") for i, s in enumerate(sublayer_names)
-        )
+        seen_sublayers: set[str] = set()
+        parsed_sublayers: list[str] = []
+        for i, s in enumerate(sublayer_names):
+            name_s = _req_nonempty_str(s, f"sublayer_names[{i}]")
+            if name_s in seen_sublayers:
+                raise ArchError(
+                    f"duplicate sublayer name {name_s!r} in sublayer_names",
+                    code="arch.invalid",
+                )
+            seen_sublayers.add(name_s)
+            parsed_sublayers.append(name_s)
+        req_names = tuple(parsed_sublayers)
 
     is_dag = isinstance(model, DAGModule)
     effective_spec: ArchSpec | None = None
@@ -2209,10 +2272,12 @@ def carve_sublayers(
         for entry, _p_i, fl_i, _drift_i, _ipf_i in scored_dag:
             if max_carve is not None and len(carved_entries) >= max_carve:
                 break
-            if (
-                target_red is not None
-                and flops_before > 0
-                and (float(est_carved_flops) / float(flops_before)) >= target_red
+            if target_red is not None and (
+                target_red == 0.0
+                or (
+                    flops_before > 0
+                    and (float(est_carved_flops) / float(flops_before)) >= target_red
+                )
             ):
                 break
             trial = [*carved_entries, entry]
@@ -2229,12 +2294,13 @@ def carve_sublayers(
         carved_spec = _build_carved_spec(effective_spec, carved_entries)
         assert carved_spec is not None
 
-        if carved_entries:
-            orig_dtype = _infer_module_dtype(model, torch)
-            pruned_model = build_module(carved_spec, seed=0, dtype=orig_dtype)
-            _copy_dag_weights(model, pruned_model)
-        else:
-            pruned_model = copy.deepcopy(model)
+        orig_dtype = _infer_module_dtype(model, torch)
+        orig_device = _infer_module_device(model, torch)
+        pruned_model = build_module(carved_spec, seed=0, dtype=orig_dtype)
+        if orig_device != torch.device("cpu"):
+            pruned_model = pruned_model.to(device=orig_device)
+        _copy_dag_weights(model, pruned_model)
+        pruned_model.train(model.training)
 
         y_pruned, flops_after, _ = _measure_model_and_sublayer_flops(
             pruned_model, calibration_inputs, {}, torch
@@ -2309,25 +2375,14 @@ def carve_sublayers(
         if shape_match.get(cname, False) and _count_unique_params(cmod) > 0
     ]
 
-    def _run_with_bypass_hooks(names_to_bypass: Sequence[str]) -> Any:
-        b_hooks: list[Any] = []
-        try:
-            for bname in names_to_bypass:
-                bmod = cand_map[bname]
-
-                def _bypass_hook(_m: Any, inp: tuple[Any, ...], _out: Any) -> Any:
-                    return inp[0]
-
-                b_hooks.append(bmod.register_forward_hook(_bypass_hook))
-            with torch.no_grad():
-                return _call_model(model, calibration_inputs)
-        finally:
-            for bh in b_hooks:
-                bh.remove()
+    def _eval_non_dag_carve(names_to_carve: Sequence[str]) -> Any:
+        trial_model = _physically_prune_non_dag(model, names_to_carve, torch)
+        with torch.no_grad():
+            return _call_model(trial_model, calibration_inputs)
 
     scored_mod: list[tuple[str, str, int, int, float, float]] = []
     for cname, cmod in bypassable:
-        y_pert = _run_with_bypass_hooks((cname,))
+        y_pert = _eval_non_dag_carve((cname,))
         drift_i = _normalized_l2_drift(y_ref, y_pert, torch)
         fl_i = per_flops[cname]
         p_i = _count_unique_params(cmod)
@@ -2342,14 +2397,13 @@ def carve_sublayers(
     for cname, _opk, _p_i, fl_i, _drift_i, _ipf_i in scored_mod:
         if max_carve is not None and len(carved_names) >= max_carve:
             break
-        if (
-            target_red is not None
-            and flops_before > 0
-            and (float(est_carved_flops) / float(flops_before)) >= target_red
+        if target_red is not None and (
+            target_red == 0.0
+            or (flops_before > 0 and (float(est_carved_flops) / float(flops_before)) >= target_red)
         ):
             break
         trial_names = [*carved_names, cname]
-        y_joint = _run_with_bypass_hooks(trial_names)
+        y_joint = _eval_non_dag_carve(trial_names)
         joint_drift = _normalized_l2_drift(y_ref, y_joint, torch)
         if max_drift is not None and joint_drift > max_drift:
             continue
@@ -2507,6 +2561,7 @@ class LosslessSpeculativeDecoder:
         if not callable(target_probs_fn):
             raise ArchError("target_probs_fn must be callable", code="arch.invalid")
         seed_int = _req_int(seed, "seed", min_value=0)
+        max_gamma_int = _req_int(max_gamma, "max_gamma", min_value=0)
 
         plan_args = (draft_latency_ms, target_latency_ms, estimated_alpha)
         any_plan = any(a is not None for a in plan_args)
@@ -2530,7 +2585,7 @@ class LosslessSpeculativeDecoder:
                     estimated_alpha,
                     draft_latency_ms,
                     target_latency_ms,
-                    max_gamma=max_gamma,
+                    max_gamma=max_gamma_int,
                 )
             except TargetError as exc:
                 raise ArchError(str(exc), code="arch.invalid") from exc
@@ -2823,7 +2878,7 @@ def _synth_widen_bottleneck(
                 output_node=spec.output_node,
             )
         else:
-            anchor = spec.topological_order[-1]
+            anchor = spec.output_node
             d_anchor = spec.node_map()[anchor].out_dim
             rid = _unique_node_id(spec, "widen_ridge")
             widened_ids.append(rid)
@@ -2939,6 +2994,8 @@ def _synth_carve_and_reinvest(
     spec: ArchSpec,
     report: ArchitectureBottleneckReport,
     target: TargetProfile | None,
+    *,
+    bytes_per_param: int = 4,
 ) -> tuple[ArchSpec, dict[str, Any], str]:
     hw_exceeded = any(f.kind == "hardware_budget_exceeded" for f in report.bottlenecks)
     bypass_cands = _find_dag_bypass_candidates(spec)
@@ -2972,14 +3029,16 @@ def _synth_carve_and_reinvest(
                 continue
             carve_list = trial
             if not hw_exceeded or (
-                target is not None and built.total_params() * 4 <= target.vram_bytes
+                target is not None and built.total_params() * bytes_per_param <= target.vram_bytes
             ):
                 break
 
     carved_spec = _build_carved_spec(spec, carve_list) if carve_list else None
     carved_ids = [e[0] for e in carve_list]
 
-    if carved_spec is not None and carved_spec.digest != spec.digest:
+    if carved_spec is not None and (
+        carved_spec.nodes != spec.nodes or carved_spec.output_node != spec.output_node
+    ):
         if not hw_exceeded:
             # Reinvest freed parameter budget into widening a surviving bottleneck block or glu
             freed = spec.total_params() - carved_spec.total_params()
@@ -3332,6 +3391,12 @@ def propose_architecture_mutations(
             f"got {type(bottleneck_report).__name__}",
             code="arch.invalid",
         )
+    if bottleneck_report.spec_digest != spec.digest:
+        raise ArchError(
+            f"bottleneck_report.spec_digest ({bottleneck_report.spec_digest!r}) does not match "
+            f"spec.digest ({spec.digest!r})",
+            code="arch.spec_mismatch",
+        )
     if target is not None and not isinstance(target, TargetProfile):
         raise ArchError(
             f"target must be a TargetProfile or None, got {type(target).__name__}",
@@ -3371,14 +3436,12 @@ def propose_architecture_mutations(
             cand_spec, recipe, rationale = _synth_insert_solved_residual(spec, bottleneck_report)
         elif mk == "carve_and_reinvest":
             cand_spec, recipe, rationale = _synth_carve_and_reinvest(
-                spec, bottleneck_report, target
+                spec, bottleneck_report, target, bytes_per_param=bpp
             )
         elif mk == "upgrade_attention_mla_glu":
             from arah.arch.shootout import propose_better_bert_spec
 
             cand_spec = propose_better_bert_spec(spec)
-            if cand_spec.digest == spec.digest:
-                continue
             recipe = {
                 "operation": "propose_better_bert_spec",
                 "attention_op": "mha_to_mla",
@@ -3404,6 +3467,14 @@ def propose_architecture_mutations(
                 "Keep backbone intact and replace/recalibrate readout head in closed form via "
                 "rlda_fit, multinomial_irls_fit, and fit_temperature_oof."
             )
+
+        # Reject structural no-op proposals (comparing nodes/output_node, not only spec.name digest)
+        if (
+            mk != "swap_readout_solver"
+            and cand_spec.nodes == spec.nodes
+            and cand_spec.output_node == spec.output_node
+        ):
+            continue
 
         params_after = cand_spec.total_params()
         delta_p = params_after - params_before

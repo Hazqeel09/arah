@@ -1498,22 +1498,38 @@ def _build_torch_block(
                 a_f64 = -torch.exp(torch.clamp(self.log_a.to(torch.float64), min=-20.0, max=20.0))
                 dt_f64 = float(self.dt)
                 if self.discretization == "zoh":
-                    z = dt_f64 * a_f64
-                    a_bar = torch.exp(z)
-                    b_scale = torch.where(
-                        torch.abs(z) > 1e-8,
-                        torch.expm1(z) / a_f64,
-                        dt_f64 * (1.0 + 0.5 * z + (z * z) / 6.0),
-                    )
+                    if dt_f64 > 1e12:
+                        a_bar = torch.zeros_like(a_f64)
+                        b_scale = -1.0 / a_f64
+                    else:
+                        z = dt_f64 * a_f64
+                        a_bar = torch.exp(z)
+                        b_scale = torch.where(
+                            torch.abs(z) > 1e-8,
+                            torch.expm1(z) / a_f64,
+                            dt_f64 * (1.0 + 0.5 * z + (z * z) / 6.0),
+                        )
                 else:
-                    half_z = 0.5 * dt_f64 * a_f64
-                    denom = 1.0 - half_z
-                    a_bar = (1.0 + half_z) / denom
-                    b_scale = dt_f64 / denom
+                    if dt_f64 > 1.0:
+                        inv_dt = 1.0 / dt_f64
+                        denom = inv_dt - 0.5 * a_f64
+                        a_bar = (inv_dt + 0.5 * a_f64) / denom
+                        b_scale = 1.0 / denom
+                    else:
+                        half_z = 0.5 * dt_f64 * a_f64
+                        denom = 1.0 - half_z
+                        a_bar = (1.0 + half_z) / denom
+                        b_scale = dt_f64 / denom
                 out_dt = self.log_a.dtype
                 return a_bar.to(dtype=out_dt), b_scale.to(dtype=out_dt)
 
             def forward(self, x: Any) -> Any:
+                if x.ndim >= 3 and int(x.shape[-2]) == 0:
+                    raise ArchError(
+                        f"SSM block requires non-empty sequence dimension (T >= 1), "
+                        f"got shape {tuple(x.shape)}",
+                        code="arch.invalid",
+                    )
                 a_bar, b_scale = self.discrete_params()
                 a_bar = a_bar.to(device=x.device, dtype=x.dtype)
                 b_scale = b_scale.to(device=x.device, dtype=x.dtype)

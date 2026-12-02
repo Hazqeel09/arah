@@ -247,6 +247,49 @@ class TestTRMPBlock:
             TRMPBlock(4, max_steps=0)
         with pytest.raises(ArchError):
             TRMPBlock(4, halt_eps=1.0)
+        # LOW-15: non-finite x rejected with arch.nonfinite
+        x_nan = x.clone()
+        x_nan[0, 0, 0] = float("nan")
+        with pytest.raises(ArchError) as exc_nan:
+            blk.forward_with_trace(x_nan)
+        assert exc_nan.value.code == "arch.nonfinite"
+        x_inf = x.clone()
+        x_inf[0, 1, 2] = float("inf")
+        with pytest.raises(ArchError) as exc_inf:
+            blk.forward_with_trace(x_inf)
+        assert exc_inf.value.code == "arch.nonfinite"
+
+    def test_trmp_adj_scale_invariance_extreme_magnitudes(self) -> None:
+        # MEDIUM-12: adj normalization must be scale-invariant across 1e-20, 1e-200, 2e38, 1e308
+        blk64 = TRMPBlock(6, hidden_dim=8, max_steps=4, seed=9, dtype=torch.float64)
+        gen = torch.Generator().manual_seed(13)
+        x64 = torch.randn((2, 4, 6), generator=gen, dtype=torch.float64)
+        adj_base = torch.tensor(
+            [
+                [0.0, 1.0, 2.0, 0.0],
+                [1.0, 0.0, 1.0, 1.0],
+                [2.0, 1.0, 0.0, 3.0],
+                [0.0, 0.0, 0.0, 0.0],  # isolated zero row
+            ],
+            dtype=torch.float64,
+        )
+        y_base = blk64(x64, adj=adj_base)
+        for scale in (1e-20, 1e-200, 1e200, 1e307):
+            y_scaled = blk64(x64, adj=adj_base * scale)
+            assert bool(torch.isfinite(y_scaled).all().item())
+            assert torch.allclose(y_scaled, y_base, atol=1e-12, rtol=1e-12)
+
+        # Also fp32 with 2e38 (raw row sum 6e38 would overflow float32 without row_max scaling)
+        blk32 = TRMPBlock(6, hidden_dim=8, max_steps=4, seed=9, dtype=torch.float32)
+        x32 = x64.to(torch.float32)
+        adj_f32 = torch.full((4, 4), 1.0, dtype=torch.float32)
+        y32_base = blk32(x32, adj=adj_f32)
+        y32_huge = blk32(x32, adj=adj_f32 * 2e38)
+        y32_tiny = blk32(x32, adj=adj_f32 * 1e-20)
+        assert bool(torch.isfinite(y32_huge).all().item())
+        assert bool(torch.isfinite(y32_tiny).all().item())
+        assert torch.allclose(y32_huge, y32_base, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(y32_tiny, y32_base, atol=1e-6, rtol=1e-6)
 
 
 class TestSSMStabilityDiagnostic:
@@ -276,24 +319,135 @@ class TestSSMStabilityDiagnostic:
         json.dumps(rep_euler_bad.to_json(), allow_nan=False)
 
         rep_zoh = ssm_stability_diagnostic(a_matrix=a_mat, dt=0.35, discretization="zoh")
+        assert rep_zoh.is_normal_operator is False
         assert rep_zoh.is_schur_stable is True
         assert rep_zoh.discretization_safe is True
         expected_zoh_rho = math.exp(-0.5 * 0.35)
         assert rep_zoh.discrete_spectral_radius == pytest.approx(expected_zoh_rho, rel=1e-12)
-        assert rep_zoh.bibo_l1_gain_bound == pytest.approx(
-            1.0 / (1.0 - expected_zoh_rho), rel=1e-12
+        # Non-normal damped oscillator: exact exp(dt*A) has empirical sum > 1 / (1 - rho)
+        w = math.sqrt(15.0) / 2.0
+        a_bar_zoh = math.exp(-0.5 * 0.35) * (
+            math.cos(w * 0.35) * np.eye(2) + (math.sin(w * 0.35) / w) * (a_mat + 0.5 * np.eye(2))
         )
-        assert rep_zoh.memory_horizon_steps == math.floor(
-            math.log(1e-2) / math.log(expected_zoh_rho)
-        )
+        emp_sum_zoh = 0.0
+        p_cur = np.eye(2, dtype=np.float64)
+        zoh_norms: list[float] = []
+        for _ in range(400):
+            nk = float(np.linalg.norm(p_cur, ord=2))
+            zoh_norms.append(nk)
+            emp_sum_zoh += nk
+            p_cur = p_cur @ a_bar_zoh
+        assert rep_zoh.bibo_l1_gain_bound is not None
+        assert rep_zoh.bibo_l1_gain_bound >= emp_sum_zoh - 1e-9
+        assert rep_zoh.bibo_l1_gain_bound > 1.0 / (1.0 - expected_zoh_rho)
+        assert rep_zoh.memory_horizon_steps is not None
+        assert all(nk <= 1e-2 + 1e-12 for nk in zoh_norms[rep_zoh.memory_horizon_steps + 1 :])
         json.dumps(rep_zoh.to_json(), allow_nan=False)
 
         rep_bil = ssm_stability_diagnostic(a_matrix=a_mat, dt=0.35, discretization="bilinear")
+        assert rep_bil.is_normal_operator is False
         assert rep_bil.is_schur_stable is True
         assert rep_bil.discretization_safe is True
         assert rep_bil.discrete_spectral_radius is not None
         assert rep_bil.discrete_spectral_radius < 1.0
+        assert rep_bil.bibo_l1_gain_bound is not None
+        assert rep_bil.memory_horizon_steps is not None
         json.dumps(rep_bil.to_json(), allow_nan=False)
+
+        # Normal/diagonal operators retain exact 1/(1-rho) and floor(log(eps)/log(rho))
+        rep_norm_eigs = ssm_stability_diagnostic(
+            [-0.5 + 1j * w, -0.5 - 1j * w], dt=0.35, discretization="zoh"
+        )
+        assert rep_norm_eigs.is_normal_operator is True
+        assert rep_norm_eigs.bibo_l1_gain_bound == pytest.approx(
+            1.0 / (1.0 - expected_zoh_rho), rel=1e-12
+        )
+        assert rep_norm_eigs.memory_horizon_steps == math.floor(
+            math.log(1e-2) / math.log(expected_zoh_rho)
+        )
+        rep_diag_mat = ssm_stability_diagnostic(
+            a_matrix=np.diag([-0.5, -2.0]), dt=0.35, discretization="zoh"
+        )
+        assert rep_diag_mat.is_normal_operator is True
+        assert rep_diag_mat.bibo_l1_gain_bound == pytest.approx(
+            1.0 / (1.0 - expected_zoh_rho), rel=1e-12
+        )
+        assert rep_diag_mat.memory_horizon_steps == math.floor(
+            math.log(1e-2) / math.log(expected_zoh_rho)
+        )
+
+    def test_non_normal_jordan_bibo_schur_gating_and_skew_symmetric_tolerance(self) -> None:
+        # HIGH-6: Defective Jordan block [[-1, 100], [0, -1]] has massive transient amplification
+        j_mat = np.array([[-1.0, 100.0], [0.0, -1.0]], dtype=np.float64)
+        dt = 0.5
+        for disc, a_bar_exact in (
+            ("euler", np.eye(2) + dt * j_mat),
+            ("zoh", math.exp(-dt) * np.array([[1.0, 100.0 * dt], [0.0, 1.0]], dtype=np.float64)),
+            (
+                "bilinear",
+                np.linalg.solve(np.eye(2) - 0.5 * dt * j_mat, np.eye(2) + 0.5 * dt * j_mat),
+            ),
+        ):
+            rep = ssm_stability_diagnostic(a_matrix=j_mat, dt=dt, discretization=disc)  # type: ignore[arg-type]
+            assert rep.is_normal_operator is False
+            assert rep.continuous_hurwitz_stable is True
+            assert rep.is_schur_stable is True
+            assert rep.bibo_l1_gain_bound is not None
+            assert rep.memory_horizon_steps is not None
+
+            p_cur = np.eye(2, dtype=np.float64)
+            emp_sum = 0.0
+            emp_norms: list[float] = []
+            for _ in range(400):
+                nk = float(np.linalg.norm(p_cur, ord=2))
+                emp_norms.append(nk)
+                emp_sum += nk
+                p_cur = p_cur @ a_bar_exact
+            assert rep.discrete_spectral_radius is not None
+            naive = 1.0 / (1.0 - rep.discrete_spectral_radius)
+            assert emp_sum > 20.0 * naive
+            assert rep.bibo_l1_gain_bound >= emp_sum - 1e-9
+            assert all(nk <= 1e-2 + 1e-12 for nk in emp_norms[rep.memory_horizon_steps + 1 :])
+            payload = rep.to_json()
+            assert payload["is_normal_operator"] is False
+            json.dumps(payload, allow_nan=False)
+
+        # HIGH-6: Strict schur_stable gating fixes [-1e-13] contradiction
+        for disc in ("euler", "zoh", "bilinear"):
+            rep_border = ssm_stability_diagnostic([-1e-13], dt=1.0, discretization=disc)  # type: ignore[arg-type]
+            assert rep_border.is_schur_stable is False
+            assert rep_border.bibo_l1_gain_bound is None
+            assert rep_border.memory_horizon_steps is None
+            json.dumps(rep_border.to_json(), allow_nan=False)
+
+        # MEDIUM-11: Skew-symmetric matrices must NEVER be flagged Hurwitz stable
+        rng = np.random.default_rng(7)
+        q, _ = np.linalg.qr(rng.standard_normal((4, 4)))
+        s_raw = np.array(
+            [
+                [0.0, 2.0, 0.0, 0.0],
+                [-2.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 5.0],
+                [0.0, 0.0, -5.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        for scale in (1.0, 1e100, 1e-100):
+            rot_skew = (q @ s_raw @ q.T) * scale
+            rep_skew = ssm_stability_diagnostic(a_matrix=rot_skew, dt=0.1, discretization="zoh")
+            assert rep_skew.continuous_hurwitz_stable is False
+            assert rep_skew.euler_max_stable_dt == 0.0
+            assert rep_skew.is_schur_stable is False
+            assert rep_skew.bibo_l1_gain_bound is None
+            assert rep_skew.memory_horizon_steps is None
+            json.dumps(rep_skew.to_json(), allow_nan=False)
+
+        # Block-diagonal with a rotated skew block + Hurwitz block (not globally skew-symmetric)
+        q3, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+        mixed_mat = q3 @ np.array([[0.0, 3.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 0.0, -2.0]]) @ q3.T
+        rep_mixed = ssm_stability_diagnostic(a_matrix=mixed_mat, dt=0.1, discretization="euler")
+        assert rep_mixed.continuous_hurwitz_stable is False
+        assert rep_mixed.euler_max_stable_dt == 0.0
 
     def test_bilinear_pole_zero_radius_and_extreme_scales(self) -> None:
         # Exact Bilinear pole: 1 - 0.5 * dt * lam == 0 at lam = +2.0, dt = 1.0
@@ -457,6 +611,71 @@ class TestAuditLoopSelfCorrection:
         json.dumps(r_hi.to_json(), allow_nan=False)
         json.dumps(r_lo.to_json(), allow_nan=False)
 
+        # HIGH-5: In-place mutating base_step_fn / edited_step_fn (NumPy and PyTorch)
+        x0_np = np.array([2.0, -1.0, 0.5, 1.5], dtype=np.float64)
+        x0_np_orig = x0_np.copy()
+        edit_np_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        def base_inplace_np(x: np.ndarray[Any, np.dtype[np.float64]]) -> Any:
+            x *= 0.5
+            return x
+
+        def edit_inplace_np(x: np.ndarray[Any, np.dtype[np.float64]]) -> Any:
+            x *= 0.5
+            x += edit_np_vec
+            return x
+
+        rep_oop_np = audit_loop_self_correction(
+            lambda x: 0.5 * x,
+            lambda x: 0.5 * x + edit_np_vec,
+            x0_np,
+            base_loops=3,
+            extra_clean_loops=4,
+        )
+        rep_inp_np = audit_loop_self_correction(
+            base_inplace_np,
+            edit_inplace_np,
+            x0_np,
+            base_loops=3,
+            extra_clean_loops=4,
+        )
+        assert np.array_equal(x0_np, x0_np_orig)
+        assert rep_inp_np.immediate_edit_effect == pytest.approx(
+            rep_oop_np.immediate_edit_effect, rel=1e-12
+        )
+        assert rep_inp_np.single_loop_retained_effect == pytest.approx(
+            rep_oop_np.single_loop_retained_effect, rel=1e-12
+        )
+        assert rep_inp_np.all_loop_effect == pytest.approx(rep_oop_np.all_loop_effect, rel=1e-12)
+        assert rep_inp_np.retention_ratio == pytest.approx(rep_oop_np.retention_ratio, rel=1e-12)
+        assert rep_inp_np.decay_trajectory == pytest.approx(rep_oop_np.decay_trajectory, rel=1e-12)
+
+        t0_pt = torch.tensor([2.0, -1.0, 0.5, 1.5], dtype=torch.float64)
+        t0_pt_orig = t0_pt.clone()
+        edit_pt_vec = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+
+        def base_inplace_pt(s: torch.Tensor) -> torch.Tensor:
+            s.mul_(0.5)
+            return s
+
+        def edit_inplace_pt(s: torch.Tensor) -> torch.Tensor:
+            s.mul_(0.5).add_(edit_pt_vec)
+            return s
+
+        rep_inp_pt = audit_loop_self_correction(
+            base_inplace_pt,
+            edit_inplace_pt,
+            t0_pt,
+            base_loops=3,
+            extra_clean_loops=4,
+        )
+        assert torch.equal(t0_pt, t0_pt_orig)
+        assert rep_inp_pt.immediate_edit_effect == pytest.approx(
+            rep_oop_np.immediate_edit_effect, rel=1e-12
+        )
+        assert rep_inp_pt.retention_ratio == pytest.approx(rep_oop_np.retention_ratio, rel=1e-12)
+        assert rep_inp_pt.decay_trajectory == pytest.approx(rep_oop_np.decay_trajectory, rel=1e-12)
+
         with pytest.raises(ArchError):
             audit_loop_self_correction("bad", lambda x: x, base_x, base_loops=2)  # type: ignore[arg-type]
         with pytest.raises(ArchError):
@@ -567,6 +786,123 @@ class TestCarveSublayers:
             carve_sublayers(seq, x, max_output_drift=-0.01)
         with pytest.raises(ArchError):
             carve_sublayers(seq, x, sublayer_names=["missing_layer"])
+        # LOW-13: duplicate sublayer_names rejected with arch.invalid
+        with pytest.raises(ArchError) as exc_dup:
+            carve_sublayers(seq, x, sublayer_names=["0", "0"])
+        assert exc_dup.value.code == "arch.invalid"
+
+    def test_dag_zero_carved_copy_extreme_drift_and_modulelist_external_skip(self) -> None:
+        from arah.arch.ops import _normalized_l2_drift
+
+        # HIGH-1: DAGModule 0-carved cases succeed without MappingProxyType pickle crash or mutation
+        spec = make_bert_encoder_spec(d_model=16, n_layers=1, n_heads=4, d_ff=24)
+        dag = build_module(spec, seed=5, dtype=torch.float64)
+        dag.eval()
+        x = torch.randn(2, 4, 16, generator=torch.Generator().manual_seed(1), dtype=torch.float64)
+        y_orig = dag(x).detach().clone()
+
+        for kwargs in (
+            {"max_carve_count": 0},
+            {"target_flops_reduction": 0.0},
+            {"max_output_drift": 0.0},
+        ):
+            res0 = carve_sublayers(dag, x, **kwargs)  # type: ignore[arg-type]
+            assert res0.carved_nodes == ()
+            assert res0.measured_output_drift == 0.0
+            assert isinstance(res0.pruned_model, DAGModule)
+            assert res0.pruned_model is not dag
+            assert res0.pruned_model.training is False
+            assert torch.allclose(res0.pruned_model(x), y_orig, atol=1e-12, rtol=1e-12)
+            # Mutating pruned_model must NOT mutate original dag
+            with torch.no_grad():
+                for p in res0.pruned_model.parameters():
+                    p.add_(1.0)
+            assert torch.equal(dag(x), y_orig)
+            json.dumps(res0.to_json(), allow_nan=False)
+
+        # 0-carvable DAGModule (non-shape-preserving single linear)
+        spec_uncarvable = ArchSpec(
+            name="uncarvable",
+            modalities=(ModalitySpec("x", 8),),
+            nodes=(BlockSpec("lin", "linear", ("x",), 8, 4),),
+            output_node="lin",
+        )
+        dag_unc = build_module(spec_uncarvable, seed=2)
+        res_unc = carve_sublayers(dag_unc, torch.randn(2, 8), max_carve_count=1)
+        assert res_unc.carved_nodes == ()
+        assert res_unc.measured_output_drift == 0.0
+        assert isinstance(res_unc.pruned_model, DAGModule)
+        assert res_unc.pruned_model is not dag_unc
+
+        # LOW-13 on DAGModule
+        with pytest.raises(ArchError) as exc_dag_dup:
+            carve_sublayers(dag, x, sublayer_names=["l0_ffn", "l0_ffn"])
+        assert exc_dag_dup.value.code == "arch.invalid"
+
+        # HIGH-2: _normalized_l2_drift extreme ratios raise arch.overflow, never 0.0 or inf
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ArchError) as exc_ov1:
+                _normalized_l2_drift(
+                    torch.tensor([1e-200], dtype=torch.float64),
+                    torch.tensor([1e200], dtype=torch.float64),
+                    torch,
+                )
+            assert exc_ov1.value.code == "arch.overflow"
+
+            with pytest.raises(ArchError) as exc_ov2:
+                _normalized_l2_drift(
+                    torch.tensor([1e-200], dtype=torch.float64),
+                    torch.tensor([1e115], dtype=torch.float64),
+                    torch,
+                )
+            assert exc_ov2.value.code == "arch.overflow"
+
+            # Strictly > 0.0 even when ratio underflows float64
+            tiny_drift = _normalized_l2_drift(
+                torch.tensor([1e200, 0.0], dtype=torch.float64),
+                torch.tensor([1e200, 1e-200], dtype=torch.float64),
+                torch,
+            )
+            assert tiny_drift > 0.0
+            assert math.isfinite(tiny_drift)
+            json.dumps({"d": tiny_drift}, allow_nan=False)
+
+            # Opposite-signed 1e308 without overflow warning -> exact 2.0
+            d_308 = _normalized_l2_drift(
+                torch.tensor([1e308], dtype=torch.float64),
+                torch.tensor([-1e308], dtype=torch.float64),
+                torch,
+            )
+            assert d_308 == pytest.approx(2.0, rel=1e-12)
+
+        # MEDIUM-7: nn.ModuleList with external residual skips x = x + b(x)
+        class _ExternalSkipNet(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                b_zero = torch.nn.Linear(8, 8, bias=False)
+                b_active = torch.nn.Linear(8, 8, bias=False)
+                with torch.no_grad():
+                    b_zero.weight.zero_()
+                    b_active.weight.copy_(torch.eye(8) * 0.5)
+                self.blocks = torch.nn.ModuleList([b_zero, b_active])
+
+            def forward(self, inp: torch.Tensor) -> torch.Tensor:
+                h = inp
+                for b in self.blocks:
+                    h = h + b(h)
+                return h
+
+        ext_net = _ExternalSkipNet()
+        x_ext = torch.randn(4, 8, generator=torch.Generator().manual_seed(7))
+        res_ext = carve_sublayers(ext_net, x_ext, max_carve_count=1, max_output_drift=0.05)
+        assert res_ext.carved_nodes == ("blocks.0",)
+        imp_by_id = {s.node_id: s for s in res_ext.sublayer_importances}
+        assert imp_by_id["blocks.0"].individual_drift == 0.0
+        assert res_ext.measured_output_drift == 0.0
+        assert len(res_ext.pruned_model.blocks) == 1
+        assert res_ext.params_after < res_ext.params_before
+        json.dumps(res_ext.to_json(), allow_nan=False)
 
 
 class TestLosslessSpeculativeDecoder:
@@ -693,6 +1029,14 @@ class TestLosslessSpeculativeDecoder:
         with pytest.raises(ArchError) as exc_v:
             bad_vocab.decode(max_new_tokens=2)
         assert exc_v.value.code == "arch.dim_mismatch"
+
+        # LOW-15: max_gamma validated unconditionally (int >= 0, not bool)
+        with pytest.raises(ArchError) as exc_mg_neg:
+            LosslessSpeculativeDecoder(lambda _p: good, lambda _p: good, max_gamma=-1)
+        assert exc_mg_neg.value.code == "arch.invalid"
+        with pytest.raises(ArchError) as exc_mg_bool:
+            LosslessSpeculativeDecoder(lambda _p: good, lambda _p: good, max_gamma=True)
+        assert exc_mg_bool.value.code == "arch.invalid"
 
 
 class TestActiveBottleneckDiagnosisAndSynthesis:
@@ -839,6 +1183,50 @@ class TestActiveBottleneckDiagnosisAndSynthesis:
         for rep in (r_base, r_hi, r_lo, r_shift, r_zero):
             json.dumps(rep.to_json(), allow_nan=False)
 
+        # HIGH-3: Constant non-binary values (0.1, 0.3, 1/3, 1e300) must yield r2 == 0.0, erank == 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for const_val in (0.1, 0.3, 1.0 / 3.0, 1e300):
+                r_const = diagnose_architecture_bottlenecks(
+                    spec,
+                    activations=np.full((40, 8), const_val, dtype=np.float64),
+                    features=np.full((40, 6), const_val, dtype=np.float64),
+                    residuals=np.full((40, 2), const_val, dtype=np.float64),
+                    seed=0,
+                )
+                assert r_const.metrics["residual_nonlinear_r2"] == 0.0
+                assert r_const.metrics["max_top1_energy_ratio"] == 1.0
+                assert r_const.metrics["min_effective_rank_ratio"] == 0.0
+                assert "capacity_rank_starved" not in {f.kind for f in r_const.bottlenecks}
+                json.dumps(r_const.to_json(), allow_nan=False)
+
+            # MEDIUM-10: Mixed-scale cols (1e200 constant + 1e-200 active) must never underflow
+            x_mixed = np.hstack([np.full((80, 1), 1e200, dtype=np.float64), x[:, :5] * 1e-200])
+            e_mixed = np.hstack([np.full((80, 1), 1e200, dtype=np.float64), e[:, :1] * 1e-200])
+            act_mixed = np.hstack([np.full((40, 1), 1e200, dtype=np.float64), act[:, :7] * 1e-200])
+            r_mixed_ref = diagnose_architecture_bottlenecks(
+                spec,
+                activations=np.hstack([np.zeros((40, 1)), act[:, :7]]),
+                features=np.hstack([np.zeros((80, 1)), x[:, :5]]),
+                residuals=np.hstack([np.zeros((80, 1)), e[:, :1]]),
+                seed=0,
+            )
+            r_mixed = diagnose_architecture_bottlenecks(
+                spec,
+                activations=act_mixed,
+                features=x_mixed,
+                residuals=e_mixed,
+                seed=0,
+            )
+            assert r_mixed.metrics["residual_nonlinear_r2"] > 0.5
+            assert r_mixed.metrics["residual_nonlinear_r2"] == pytest.approx(
+                r_mixed_ref.metrics["residual_nonlinear_r2"], rel=1e-9, abs=1e-9
+            )
+            assert r_mixed.metrics["max_top1_energy_ratio"] == pytest.approx(
+                r_mixed_ref.metrics["max_top1_energy_ratio"], rel=1e-9, abs=1e-9
+            )
+            json.dumps(r_mixed.to_json(), allow_nan=False)
+
     def test_propose_architecture_mutations_all_seven_kinds_build_and_run(self) -> None:
         rng = np.random.default_rng(71)
         x_feat = rng.standard_normal((90, 6))
@@ -928,6 +1316,125 @@ class TestActiveBottleneckDiagnosisAndSynthesis:
             "insert_trmp_recurrence",
             "swap_readout_solver",
         }
+
+    def test_synthesis_noop_rejection_bpp_threading_anchor_and_digest_mismatch(self) -> None:
+        rng = np.random.default_rng(19)
+        # MEDIUM-8: Already-modern MLA+GLU+RMSNorm spec never emits fake upgrade_attention_mla_glu
+        bert_legacy = make_bert_encoder_spec(d_model=16, n_layers=1, n_heads=4, d_ff=24)
+        modern_spec = propose_better_bert_spec(bert_legacy)
+        cone_act = rng.standard_normal((30, 1)) @ np.ones((1, 16))
+        rep_modern = diagnose_architecture_bottlenecks(modern_spec, activations=cone_act)
+        props_modern = propose_architecture_mutations(modern_spec, rep_modern, max_proposals=10)
+        assert all(p.mutation_kind != "upgrade_attention_mla_glu" for p in props_modern)
+        for p in props_modern:
+            if p.mutation_kind != "swap_readout_solver":
+                assert p.candidate_spec.nodes != modern_spec.nodes
+
+        # MEDIUM-8: Already-ZOH safe-dt SSM spec never emits fake replace_with_ssm no-op
+        zoh_ssm_spec = ArchSpec(
+            name="already_zoh_ssm",
+            modalities=(ModalitySpec("seq", 8, "sequence"),),
+            nodes=(
+                BlockSpec(
+                    "s0",
+                    "ssm",
+                    ("seq",),
+                    8,
+                    8,
+                    config={"state_dim": 16, "dt": 0.05, "discretization": "zoh"},
+                ),
+            ),
+            output_node="s0",
+        )
+        ssm_bad = ssm_stability_diagnostic([-5.0], dt=0.5, discretization="euler")
+        rep_zoh = diagnose_architecture_bottlenecks(zoh_ssm_spec, ssm_report=ssm_bad)
+        props_zoh = propose_architecture_mutations(zoh_ssm_spec, rep_zoh, max_proposals=10)
+        assert all(p.mutation_kind != "replace_with_ssm" for p in props_zoh)
+
+        # MEDIUM-8: Single non-carvable linear never emits fake carve_and_reinvest no-op
+        tiny_target = TargetProfile(
+            name="tiny",
+            peak_flops_fp32=1e9,
+            peak_flops_bf16=1e9,
+            peak_flops_int8=1e9,
+            memory_bandwidth_bytes_s=1e9,
+            pcie_bandwidth_bytes_s=1e9,
+            vram_bytes=16,
+            host_ram_bytes=64,
+            native_dtypes=("fp32",),
+        )
+        single_lin = ArchSpec(
+            name="single_lin",
+            modalities=(ModalitySpec("x", 8),),
+            nodes=(BlockSpec("l0", "linear", ("x",), 8, 4),),
+            output_node="l0",
+        )
+        rep_lin = diagnose_architecture_bottlenecks(single_lin, target=tiny_target)
+        props_lin = propose_architecture_mutations(single_lin, rep_lin, target=tiny_target)
+        assert all(p.mutation_kind != "carve_and_reinvest" for p in props_lin)
+
+        # MEDIUM-9: bytes_per_param is threaded into _synth_carve_and_reinvest
+        two_res_spec = ArchSpec(
+            name="two_res",
+            modalities=(ModalitySpec("x", 8),),
+            nodes=(
+                BlockSpec("r0", "mlp", ("x",), 8, 8, config={"hidden_dim": 16}),
+                BlockSpec("a0", "add", ("x", "r0"), 8, 8),
+                BlockSpec("r1", "mlp", ("a0",), 8, 8, config={"hidden_dim": 16}),
+                BlockSpec("a1", "add", ("a0", "r1"), 8, 8),
+                BlockSpec("head", "linear", ("a1",), 8, 4),
+            ),
+            output_node="head",
+        )
+        # params: r0=280, r1=280, head=36 -> total=596; carving 1 -> 316; carving 2 -> 36
+        # With bpp=8 and vram_bytes=2000: 316*4=1264 <= 2000 (wrong if hardcoded 4!),
+        # whereas 316*8=2528 > 2000 so bpp=8 MUST carve both blocks (36*8=288 <= 2000)!
+        target_bpp8 = TargetProfile(
+            name="fp64_budget",
+            peak_flops_fp32=1e9,
+            peak_flops_bf16=1e9,
+            peak_flops_int8=1e9,
+            memory_bandwidth_bytes_s=1e9,
+            pcie_bandwidth_bytes_s=1e9,
+            vram_bytes=2000,
+            host_ram_bytes=4096,
+            native_dtypes=("fp32",),
+        )
+        rep_bpp8 = diagnose_architecture_bottlenecks(
+            two_res_spec, target=target_bpp8, bytes_per_param=8
+        )
+        props_bpp8 = propose_architecture_mutations(
+            two_res_spec, rep_bpp8, target=target_bpp8, bytes_per_param=8
+        )
+        carve_prop = next(p for p in props_bpp8 if p.mutation_kind == "carve_and_reinvest")
+        assert carve_prop.params_after * 8 <= target_bpp8.vram_bytes
+        assert carve_prop.preserves_budget is True
+
+        # LOW-14: _synth_widen_bottleneck fallback anchors to spec.output_node (not dead tail)
+        branch_spec = ArchSpec(
+            name="dead_tail_branch",
+            modalities=(ModalitySpec("x", 8),),
+            nodes=(
+                BlockSpec("out_norm", "rmsnorm", ("x",), 8, 8),
+                BlockSpec("dead_branch", "rmsnorm", ("out_norm",), 8, 8),
+            ),
+            output_node="out_norm",
+        )
+        assert branch_spec.topological_order[-1] == "dead_branch"
+        x_f = rng.standard_normal((60, 4))
+        e_f = np.sin(2.0 * x_f[:, :2])
+        rep_branch = diagnose_architecture_bottlenecks(branch_spec, features=x_f, residuals=e_f)
+        props_branch = propose_architecture_mutations(branch_spec, rep_branch, max_proposals=5)
+        widen_prop = next(p for p in props_branch if p.mutation_kind == "widen_bottleneck")
+        assert widen_prop.candidate_spec.output_node != "out_norm"
+        assert widen_prop.candidate_spec.node_map()[
+            widen_prop.candidate_spec.output_node
+        ].inputs == ("out_norm",)
+
+        # LOW-15: mismatched bottleneck_report.spec_digest rejected with arch.spec_mismatch
+        with pytest.raises(ArchError) as exc_mm:
+            propose_architecture_mutations(single_lin, rep_modern)
+        assert exc_mm.value.code == "arch.spec_mismatch"
 
 
 class TestOffPosixLazyImportsV11:

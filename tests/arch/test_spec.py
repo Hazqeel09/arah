@@ -608,6 +608,83 @@ class TestArchSpecAndBlocks:
         with pytest.raises(ArchError):
             BlockSpec("t", "trmp", ("x", "y"), 4, 4)
 
+    def test_ssm_huge_dt_bilinear_zoh_asymptotics_and_empty_seq_rejection(self) -> None:
+        # HIGH-4: Bilinear and ZOH stay finite up to sys.float_info.max and hit exact asymptotics
+        for disc in ("bilinear", "zoh"):
+            for dtype in (torch.float64, torch.float32):
+                for dt_val in (1e200, 1e308, sys.float_info.max):
+                    spec = ArchSpec(
+                        name=f"ssm_huge_{disc}",
+                        modalities=(ModalitySpec("seq", 4, "sequence"),),
+                        nodes=(
+                            BlockSpec(
+                                node_id="ssm0",
+                                op_kind="ssm",
+                                inputs=("seq",),
+                                in_dim=4,
+                                out_dim=4,
+                                config={
+                                    "state_dim": 6,
+                                    "dt": dt_val,
+                                    "discretization": disc,
+                                    "bias": True,
+                                },
+                            ),
+                        ),
+                        output_node="ssm0",
+                    )
+                    mod = build_module(spec, seed=3, dtype=dtype)
+                    ssm_blk = mod.blocks["ssm0"]
+                    a_cont = ssm_blk.continuous_a().to(torch.float64)
+                    a_bar, b_scale = ssm_blk.discrete_params()
+                    assert bool(torch.isfinite(a_bar).all().item())
+                    assert bool(torch.isfinite(b_scale).all().item())
+
+                    if dt_val == sys.float_info.max:
+                        if disc == "bilinear":
+                            assert torch.allclose(
+                                a_bar.to(torch.float64),
+                                torch.full_like(a_cont, -1.0),
+                                atol=1e-6,
+                                rtol=1e-6,
+                            )
+                            assert torch.allclose(
+                                b_scale.to(torch.float64),
+                                -2.0 / a_cont,
+                                atol=1e-5,
+                                rtol=1e-5,
+                            )
+                        else:
+                            assert torch.equal(a_bar, torch.zeros_like(a_bar))
+                            assert torch.allclose(
+                                b_scale.to(torch.float64),
+                                -1.0 / a_cont,
+                                atol=1e-5,
+                                rtol=1e-5,
+                            )
+
+                    x = torch.randn(
+                        (2, 3, 4), dtype=dtype, generator=torch.Generator().manual_seed(1)
+                    )
+                    y = mod(x)
+                    assert bool(torch.isfinite(y).all().item())
+                    y.sum().backward()
+                    assert ssm_blk.log_a.grad is not None
+                    assert bool(torch.isfinite(ssm_blk.log_a.grad).all().item())
+
+        # LOW-15: Direct _SSMBlock.forward rejects empty sequence T == 0 with ArchError
+        spec_empty = ArchSpec(
+            name="ssm_empty_seq",
+            modalities=(ModalitySpec("seq", 4, "sequence"),),
+            nodes=(BlockSpec("ssm0", "ssm", ("seq",), 4, 4, config={"state_dim": 4}),),
+            output_node="ssm0",
+        )
+        ssm_blk = build_module(spec_empty, seed=0).blocks["ssm0"]
+        for bad_shape in ((2, 0, 4), (2, 3, 0, 4)):
+            with pytest.raises(ArchError) as exc_empty:
+                ssm_blk(torch.randn(bad_shape))
+            assert exc_empty.value.code == "arch.invalid"
+
 
 class TestLazyOffPosixExports:
     def test_off_posix_lazy_import_and_all_symbols(self) -> None:
