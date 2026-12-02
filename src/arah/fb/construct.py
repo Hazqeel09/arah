@@ -329,7 +329,8 @@ def _compute_input_stats_and_cov(
     std_cov: NDArray[np.float64] | None = None
     if cov_acc is not None:
         inv_std_s = np.where(active_mask, 1.0 / np.where(active_mask, std_s, 1.0), 0.0)
-        std_cov = (cov_acc / float(max(n, 1))) * np.outer(inv_std_s, inv_std_s)
+        with np.errstate(under="ignore"):
+            std_cov = ((cov_acc / float(max(n, 1))) * inv_std_s[:, None]) * inv_std_s[None, :]
         std_cov = 0.5 * (std_cov + std_cov.T)
     return mean_orig, safe_std, active_mask, std_cov
 

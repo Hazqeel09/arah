@@ -330,6 +330,29 @@ def test_solve_residual_block_per_column_activity_gating_huge_constant_and_mixed
         assert sol_m.loo_r2_gain > 0.80
         assert json.dumps(sol_m.to_json(), allow_nan=False)
 
+    # 3. Ultra-extreme mixed active feature scale [1e155 * z0, z1, z2] under svd_whitened:
+    # factored std_cov scaling avoids np.outer(inv_std_s, inv_std_s) overflow (1e155^2 > f64 max)
+    x_extreme = np.column_stack([1e155 * z[:, 0], z[:, 1], z[:, 2]])
+    with warnings.catch_warnings(record=True) as caught_ext:
+        warnings.simplefilter("always")
+        sol_ext = solve_residual_block(
+            x_extreme, e, hidden_dim=128, projection_kind="svd_whitened", seed=0
+        )
+    assert [w for w in caught_ext if issubclass(w.category, RuntimeWarning)] == []
+    assert torch.isfinite(sol_ext.w_in).all()
+    assert torch.isfinite(sol_ext.b_in).all()
+    assert float(torch.linalg.vector_norm(sol_ext.w_in[:, 0])) > 0.0
+    assert float(torch.linalg.vector_norm(sol_ext.w_in[:, 1:])) > 0.0
+    assert sol_ext.train_r2_gain > 0.90
+    assert sol_ext.loo_r2_gain > 0.80
+    with torch.no_grad():
+        pred_ext = sol_ext.module(torch.from_numpy(x_extreme))
+    assert torch.isfinite(pred_ext).all()
+    assert float(np.mean((e - pred_ext.numpy()) ** 2)) == pytest.approx(
+        sol_ext.after_mse, rel=1e-7, abs=1e-9
+    )
+    assert json.dumps(sol_ext.to_json(), allow_nan=False)
+
 
 def test_construct_whitened_patch_filters_zca_whitening_scales_kmeans_and_overflow() -> None:
     rng = np.random.default_rng(808)

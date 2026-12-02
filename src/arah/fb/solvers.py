@@ -1633,9 +1633,13 @@ def _solve_ridge_stream_chan_tsqr_one_pass(
 
             gcv_s = _compute_gcv_mse(tr_mse_s, eff_d, n)
             gcv_orig = (
-                0.0
-                if (gcv_s == 0.0 or y_eff_scale == 0.0)
-                else (None if gcv_s is None else _scale_sq_metric(gcv_s, y_eff_scale))
+                None
+                if gcv_s is None
+                else (
+                    0.0
+                    if (gcv_s == 0.0 or y_eff_scale == 0.0)
+                    else _scale_sq_metric(gcv_s, y_eff_scale)
+                )
             )
             if gcv_orig is not None and not math.isfinite(gcv_orig):
                 gcv_orig = None
@@ -4805,7 +4809,7 @@ def multinomial_irls_fit(
 
         def _eval_obj_and_grad(
             w_cur: NDArray[np.float64],
-        ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64]]:
+        ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
             with np.errstate(over="ignore", invalid="ignore"):
                 z_mat = x_aug @ w_cur
             if not bool(np.all(np.isfinite(z_mat))):
@@ -4815,7 +4819,8 @@ def multinomial_irls_fit(
                 )
             log_p = _log_softmax_f64(z_mat)
             probs = np.exp(log_p)
-            data_nll = float(-math.fsum(log_p[rows, y_idx].tolist()))
+            log_p_y = np.ascontiguousarray(log_p[rows, y_idx], dtype=np.float64)
+            data_nll = float(-math.fsum(log_p_y.tolist()))
             w_reg_part = w_cur[:d]
             reg_pen = 0.5 * float(
                 math.fsum((lam_scaled[:, None] * (w_reg_part * w_reg_part)).ravel().tolist())
@@ -4830,7 +4835,7 @@ def multinomial_irls_fit(
             if lam_f > 0.0:
                 grad[:d] += lam_scaled[:, None] * w_reg_part
             grad -= np.mean(grad, axis=1, keepdims=True)
-            return obj, data_nll, grad, z_mat
+            return obj, data_nll, grad, z_mat, log_p_y
 
         def _unscaled_grad(grad_pre: NDArray[np.float64]) -> NDArray[np.float64]:
             """Map preconditioned gradient ``grad_pre`` to exact unscaled objective gradient."""
@@ -4847,7 +4852,7 @@ def multinomial_irls_fit(
             return g_orig
 
         w_cur = np.zeros((p_dim, k_cls), dtype=np.float64)
-        obj_cur, data_nll_cur, grad_cur, logits_cur = _eval_obj_and_grad(w_cur)
+        obj_cur, data_nll_cur, grad_cur, logits_cur, log_p_y_cur = _eval_obj_and_grad(w_cur)
         grad_norm = _safe_fro_norm(_unscaled_grad(grad_cur))
         grad_pre_norm = _safe_fro_norm(grad_cur)
         history: list[float] = [obj_cur]
@@ -4859,6 +4864,67 @@ def multinomial_irls_fit(
             y_hist: list[NDArray[np.float64]] = []
             rho_hist: list[float] = []
             m_lbfgs = 12
+
+            def _exact_delta_obj(
+                w_next: NDArray[np.float64],
+                log_p_y_next: NDArray[np.float64],
+                p_cur_mat: NDArray[np.float64],
+            ) -> float:
+                dw = w_next - w_cur
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    dz = x_aug @ dw
+                    mean_dz = np.sum(p_cur_mat * dz, axis=1, keepdims=True)
+                    dz_c = dz - mean_dz
+                max_abs_dz = float(np.max(np.abs(dz_c))) if dz_c.size > 0 else 0.0
+                if not math.isfinite(max_abs_dz) or max_abs_dz > 50.0:
+                    delta_nll = float(math.fsum((log_p_y_cur - log_p_y_next).tolist()))
+                    if lam_f > 0.0:
+                        dw_reg = w_next[:d] - w_cur[:d]
+                        sw_reg = w_next[:d] + w_cur[:d]
+                        with np.errstate(under="ignore"):
+                            delta_reg = 0.5 * float(
+                                math.fsum((lam_scaled[:, None] * dw_reg * sw_reg).ravel().tolist())
+                            )
+                    else:
+                        delta_reg = 0.0
+                    return delta_nll + delta_reg
+
+                # Exact zero-cancellation Bregman identity for Delta J = J(W_next) - J(W_cur):
+                #   <grad J(W_cur), dW>
+                #   + sum_i log1p(sum_c P_{cur,i,c} * psi(dZ_c_{i,c}))
+                #   + 0.5 * sum_{j,c} lam_scaled_j * dW_{j,c}^2
+                # where psi(u) = exp(u) - 1 - u >= 0 is evaluated via 8-term Taylor for |u| <= 1e-2
+                # so neither O(N) summation rounding nor per-row log-softmax cancellation corrupts
+                # the sign of Delta J even down to 1e-25.
+                with np.errstate(under="ignore"):
+                    lin = float(math.fsum((grad_cur * dw).ravel().tolist()))
+                    u2 = dz_c * dz_c
+                    psi_small = u2 * (
+                        0.5
+                        + dz_c
+                        * (
+                            1.0 / 6.0
+                            + dz_c
+                            * (
+                                1.0 / 24.0
+                                + dz_c
+                                * (
+                                    1.0 / 120.0
+                                    + dz_c * (1.0 / 720.0 + dz_c * (1.0 / 5040.0 + dz_c / 40320.0))
+                                )
+                            )
+                        )
+                    )
+                    psi = np.where(np.abs(dz_c) <= 1e-2, psi_small, np.expm1(dz_c) - dz_c)
+                    breg = float(math.fsum(np.log1p(np.sum(p_cur_mat * psi, axis=1)).tolist()))
+                    if lam_f > 0.0:
+                        dw_reg = dw[:d]
+                        reg_quad = 0.5 * float(
+                            math.fsum((lam_scaled[:, None] * (dw_reg * dw_reg)).ravel().tolist())
+                        )
+                    else:
+                        reg_quad = 0.0
+                return lin + breg + reg_quad
 
             for _ in range(iters):
                 # Preconditioned Böhning MM step using the SINGLE precomputed Cholesky factor
@@ -4900,12 +4966,12 @@ def multinomial_irls_fit(
                 ):
                     search_dir = s_mm
 
+                p_cur = np.exp(_log_softmax_f64(logits_cur))
                 g_dot_d = float(-math.fsum((grad_cur * search_dir).ravel().tolist()))
                 eta = 1.0
                 if g_dot_d > 0.0:
                     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                         dz = x_aug @ search_dir
-                        p_cur = np.exp(_log_softmax_f64(logits_cur))
                         mean_dz = np.sum(p_cur * dz, axis=1, keepdims=True)
                         var_dz = np.sum(p_cur * ((dz - mean_dz) ** 2), axis=1)
                         curv_data = float(math.fsum(var_dz.tolist()))
@@ -4917,8 +4983,8 @@ def multinomial_irls_fit(
                     if math.isfinite(curv_total) and curv_total > 0.0:
                         eta = min(64.0, max(1e-4, g_dot_d / curv_total))
 
-                # Strictly monotone safeguard with float64 ULP-plateau refinement so unscaled
-                # KKT gradient converges even after obj reaches float64 precision floor.
+                # Strictly monotone safeguard with exact differential Delta J <= 0.0 plateau
+                # verification so unscaled KKT gradient converges even at float64 precision floor.
                 obj_ulp = 16.0 * _F64_EPS * max(1.0, abs(obj_cur))
                 cands: list[
                     tuple[
@@ -4929,6 +4995,7 @@ def multinomial_irls_fit(
                         NDArray[np.float64],
                         float,
                         float,
+                        NDArray[np.float64],
                     ]
                 ] = []
                 step_scales = (1.0, eta, 0.5 * eta) if s_hist else (eta, 1.0)
@@ -4936,7 +5003,9 @@ def multinomial_irls_fit(
                     w_acc = w_cur + scale_try * search_dir
                     w_acc -= np.mean(w_acc, axis=1, keepdims=True)
                     try:
-                        obj_acc, data_nll_acc, grad_acc, logits_acc = _eval_obj_and_grad(w_acc)
+                        obj_acc, data_nll_acc, grad_acc, logits_acc, log_p_y_acc = (
+                            _eval_obj_and_grad(w_acc)
+                        )
                     except FeedbackError:
                         continue
                     cands.append(
@@ -4948,17 +5017,19 @@ def multinomial_irls_fit(
                             logits_acc,
                             _safe_fro_norm(_unscaled_grad(grad_acc)),
                             _safe_fro_norm(grad_acc),
+                            log_p_y_acc,
                         )
                     )
 
-                obj_mm = math.inf
                 if not cands or s_hist:
                     w_mm = w_cur + s_mm
                     w_mm -= np.mean(w_mm, axis=1, keepdims=True)
                     try:
-                        obj_mm, data_nll_mm, grad_mm, logits_mm = _eval_obj_and_grad(w_mm)
+                        obj_mm, data_nll_mm, grad_mm, logits_mm, log_p_y_mm = _eval_obj_and_grad(
+                            w_mm
+                        )
                     except FeedbackError:
-                        obj_mm = math.inf
+                        pass
                     else:
                         cands.append(
                             (
@@ -4969,35 +5040,9 @@ def multinomial_irls_fit(
                                 logits_mm,
                                 _safe_fro_norm(_unscaled_grad(grad_mm)),
                                 _safe_fro_norm(grad_mm),
+                                log_p_y_mm,
                             )
                         )
-                elif cands:
-                    obj_mm = cands[-1][1]
-
-                if not cands or obj_mm > obj_cur + obj_ulp:
-                    alpha_bt = 0.5
-                    while alpha_bt >= 1e-6:
-                        w_try = w_cur + alpha_bt * s_mm
-                        w_try -= np.mean(w_try, axis=1, keepdims=True)
-                        try:
-                            obj_try, data_nll_try, grad_try, logits_try = _eval_obj_and_grad(w_try)
-                        except FeedbackError:
-                            alpha_bt *= 0.5
-                            continue
-                        if obj_try <= obj_cur:
-                            cands.append(
-                                (
-                                    w_try,
-                                    obj_try,
-                                    data_nll_try,
-                                    grad_try,
-                                    logits_try,
-                                    _safe_fro_norm(_unscaled_grad(grad_try)),
-                                    _safe_fro_norm(grad_try),
-                                )
-                            )
-                            break
-                        alpha_bt *= 0.5
 
                 def _plateau_rank(
                     cand: tuple[
@@ -5008,6 +5053,7 @@ def multinomial_irls_fit(
                         NDArray[np.float64],
                         float,
                         float,
+                        NDArray[np.float64],
                     ],
                 ) -> tuple[int, float]:
                     return (0, cand[5]) if cand[5] <= tol_f else (1, cand[6])
@@ -5022,33 +5068,96 @@ def multinomial_irls_fit(
                         NDArray[np.float64],
                         float,
                         float,
+                        NDArray[np.float64],
                     ]
                     | None
-                )
+                ) = None
                 if drop_cands:
                     min_obj = min(c[1] for c in drop_cands)
                     near_best = [c for c in drop_cands if c[1] <= min_obj + obj_ulp]
                     best_cand = min(near_best, key=_plateau_rank)
                 else:
-                    plat_le = [
-                        c
-                        for c in cands
-                        if c[1] <= obj_cur and (c[6] < grad_pre_norm or c[5] < grad_norm)
-                    ]
-                    if plat_le:
-                        best_cand = min(plat_le, key=_plateau_rank)
-                    else:
-                        plat_ulp = [
-                            c
-                            for c in cands
-                            if c[1] <= obj_cur + obj_ulp
-                            and (c[6] < grad_pre_norm or c[5] < grad_norm)
+                    valid_plat: list[
+                        tuple[
+                            tuple[
+                                NDArray[np.float64],
+                                float,
+                                float,
+                                NDArray[np.float64],
+                                NDArray[np.float64],
+                                float,
+                                float,
+                                NDArray[np.float64],
+                            ],
+                            float,
                         ]
-                        if plat_ulp:
-                            best_cand = min(plat_ulp, key=_plateau_rank)
-                        else:
-                            strict_le = [c for c in cands if c[1] < obj_cur]
-                            best_cand = min(strict_le, key=lambda c: c[1]) if strict_le else None
+                    ] = []
+                    for c in cands:
+                        if c[1] <= obj_cur + obj_ulp:
+                            dj = _exact_delta_obj(c[0], c[7], p_cur)
+                            if dj <= 0.0:
+                                valid_plat.append((c, dj))
+
+                    plat_grad = [
+                        c for c, _dj in valid_plat if c[6] < grad_pre_norm or c[5] < grad_norm
+                    ]
+                    if plat_grad:
+                        best_cand = min(plat_grad, key=_plateau_rank)
+                    else:
+                        strict_dec = [(c, dj) for c, dj in valid_plat if dj < 0.0]
+                        if strict_dec:
+                            best_cand = min(strict_dec, key=lambda pair: pair[1])[0]
+
+                    if best_cand is None:
+                        alpha_bt = 0.5
+                        while alpha_bt >= 1e-6:
+                            w_try = w_cur + alpha_bt * s_mm
+                            w_try -= np.mean(w_try, axis=1, keepdims=True)
+                            try:
+                                (
+                                    obj_try,
+                                    data_nll_try,
+                                    grad_try,
+                                    logits_try,
+                                    log_p_y_try,
+                                ) = _eval_obj_and_grad(w_try)
+                            except FeedbackError:
+                                alpha_bt *= 0.5
+                                continue
+                            if obj_try < obj_cur - obj_ulp:
+                                best_cand = (
+                                    w_try,
+                                    obj_try,
+                                    data_nll_try,
+                                    grad_try,
+                                    logits_try,
+                                    _safe_fro_norm(_unscaled_grad(grad_try)),
+                                    _safe_fro_norm(grad_try),
+                                    log_p_y_try,
+                                )
+                                break
+                            if obj_try <= obj_cur + obj_ulp:
+                                dj_try = _exact_delta_obj(w_try, log_p_y_try, p_cur)
+                                if dj_try <= 0.0:
+                                    gn_orig_try = _safe_fro_norm(_unscaled_grad(grad_try))
+                                    gn_pre_try = _safe_fro_norm(grad_try)
+                                    if (
+                                        gn_pre_try < grad_pre_norm
+                                        or gn_orig_try < grad_norm
+                                        or dj_try < 0.0
+                                    ):
+                                        best_cand = (
+                                            w_try,
+                                            obj_try,
+                                            data_nll_try,
+                                            grad_try,
+                                            logits_try,
+                                            gn_orig_try,
+                                            gn_pre_try,
+                                            log_p_y_try,
+                                        )
+                                        break
+                            alpha_bt *= 0.5
 
                 if best_cand is None:
                     # Stalled without reaching KKT tolerance: never falsely report converged=True!
@@ -5062,7 +5171,9 @@ def multinomial_irls_fit(
                     logits_next,
                     gn_orig_next,
                     gn_pre_next,
+                    log_p_y_next,
                 ) = best_cand
+                obj_next = min(obj_cur, obj_next)
                 sk = w_next - w_cur
                 yk = grad_next - grad_cur
                 sy = float(math.fsum((sk * yk).ravel().tolist()))
@@ -5082,6 +5193,7 @@ def multinomial_irls_fit(
                 data_nll_cur = data_nll_next
                 grad_cur = grad_next
                 logits_cur = logits_next
+                log_p_y_cur = log_p_y_next
                 grad_norm = gn_orig_next
                 grad_pre_norm = gn_pre_next
                 n_iter_done += 1

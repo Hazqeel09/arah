@@ -913,9 +913,9 @@ def test_multinomial_irls_fit_monotonic_nll_and_global_kkt_optimum() -> None:
             assert res.grad_norm <= 1e-7
             assert res.train_accuracy > 0.80
             assert len(res.objective_history) >= 2
-            # Strictly monotonically non-increasing objective at EVERY step!
+            # Strictly monotonically non-increasing objective at EVERY step (0.0 tolerance)!
             for t in range(len(res.objective_history) - 1):
-                assert res.objective_history[t + 1] <= res.objective_history[t] + 1e-12
+                assert res.objective_history[t + 1] <= res.objective_history[t]
 
             # Verify global optimum: random perturbation strictly increases convex objective!
             probs = res.predict_proba(x).numpy()
@@ -1270,6 +1270,8 @@ def test_multinomial_irls_fit_honest_converged_and_preconditioning() -> None:
             gn_c = _direct_unscaled_grad_norm(x_case, res_c, 1.0, True)
             assert res_c.converged == (res_c.grad_norm <= tol_v)
             assert res_c.converged == (gn_c <= tol_v)
+            for t in range(len(res_c.objective_history) - 1):
+                assert res_c.objective_history[t + 1] <= res_c.objective_history[t]
             assert json.dumps(res_c.to_json(), allow_nan=False)
 
     # X = 1e10 * Z: float64 ULP limits achievable unscaled gradient norm -> NEVER falsely
@@ -1281,6 +1283,8 @@ def test_multinomial_irls_fit_honest_converged_and_preconditioning() -> None:
     assert res_big.grad_norm > 1e-6
     assert res_big.converged is False
     assert res_big.converged == (res_big.grad_norm <= 1e-6)
+    for t in range(len(res_big.objective_history) - 1):
+        assert res_big.objective_history[t + 1] <= res_big.objective_history[t]
     assert json.dumps(res_big.to_json(), allow_nan=False)
 
     res_big_ok = multinomial_irls_fit(x_big, y, lam=1.0, max_iter=30, tol=1e-3, fit_intercept=True)
@@ -1288,6 +1292,8 @@ def test_multinomial_irls_fit_honest_converged_and_preconditioning() -> None:
     assert res_big_ok.converged is True
     assert res_big_ok.grad_norm <= 1e-3
     assert gn_big_ok <= 1e-3
+    for t in range(len(res_big_ok.objective_history) - 1):
+        assert res_big_ok.objective_history[t + 1] <= res_big_ok.objective_history[t]
     assert json.dumps(res_big_ok.to_json(), allow_nan=False)
 
     # NEVER falsely set converged=True when stopped before tol
@@ -1295,6 +1301,32 @@ def test_multinomial_irls_fit_honest_converged_and_preconditioning() -> None:
     assert res_short.converged is False
     assert res_short.grad_norm > 1e-12
     assert json.dumps(res_short.to_json(), allow_nan=False)
+
+    # Strict zero-tolerance objective_history monotonicity across 40 seeds AND N=20,000
+    for seed in range(40):
+        rng_s = np.random.default_rng(seed)
+        x_s = rng_s.normal(size=(200, 6))
+        y_s = np.argmax(x_s @ rng_s.normal(size=(6, 4)) + 0.4 * rng_s.normal(size=(200, 4)), axis=1)
+        res_s = multinomial_irls_fit(x_s, y_s, lam=0.5, max_iter=60, tol=1e-8, fit_intercept=True)
+        assert res_s.converged is True
+        assert res_s.grad_norm <= 1e-8
+        for t in range(len(res_s.objective_history) - 1):
+            assert res_s.objective_history[t + 1] <= res_s.objective_history[t]
+
+    rng_large = np.random.default_rng(1)
+    x_large = rng_large.normal(size=(20_000, 6))
+    y_large = np.argmax(
+        x_large @ rng_large.normal(size=(6, 3)) + 0.5 * rng_large.normal(size=(20_000, 3)),
+        axis=1,
+    )
+    res_large = multinomial_irls_fit(
+        x_large, y_large, lam=1.0, max_iter=80, tol=1e-6, fit_intercept=True
+    )
+    assert res_large.converged is True
+    assert res_large.grad_norm <= 1e-6
+    for t in range(len(res_large.objective_history) - 1):
+        assert res_large.objective_history[t + 1] <= res_large.objective_history[t]
+    assert json.dumps(res_large.to_json(), allow_nan=False)
 
 
 def test_ridge_fit_tsqr_threshold_and_stream_1pass_chan_tsqr() -> None:
@@ -1409,3 +1441,30 @@ def test_ridge_fit_tsqr_threshold_and_stream_1pass_chan_tsqr() -> None:
     assert res_ram.n_samples == 80_000
     assert res_ram.train_mse < 0.02
     assert json.dumps(res_ram.to_json(), allow_nan=False)
+
+    # 6. Degenerate zero-dof-denominator GCV returns None (not 0.0), matching ridge_fit:
+    #    (a) n=1, d=3, fit_intercept=True (y_eff_scale == 0 and eff_dof == n == 1)
+    x_one = np.array([[1.0, 2.0, 3.0]], dtype=np.float64)
+    y_one = np.array([4.0], dtype=np.float64)
+    res_one_stream = stream_ridge_fit(
+        lambda: [(x_one, y_one)], lambdas=[1.0], fit_intercept=True, auto_loo=False
+    )
+    res_one_mem = ridge_fit(x_one, y_one, lambdas=[1.0], fit_intercept=True, auto_loo=False)
+    assert res_one_mem.gcv_mse is None
+    assert res_one_stream.gcv_mse is None
+    assert json.dumps(res_one_stream.to_json(), allow_nan=False)
+
+    #    (b) n=4, d=5, Y=zeros((4, 2)), lam=0.0, fit_intercept=False
+    #        (y_eff_scale == 0 and eff_dof == n == 4)
+    x_deg = rng.normal(size=(4, 5))
+    y_deg = np.zeros((4, 2), dtype=np.float64)
+    res_deg_stream = stream_ridge_fit(
+        lambda: [(x_deg[:2], y_deg[:2]), (x_deg[2:], y_deg[2:])],
+        lambdas=[0.0],
+        fit_intercept=False,
+        auto_loo=False,
+    )
+    res_deg_mem = ridge_fit(x_deg, y_deg, lambdas=[0.0], fit_intercept=False, auto_loo=False)
+    assert res_deg_mem.gcv_mse is None
+    assert res_deg_stream.gcv_mse is None
+    assert json.dumps(res_deg_stream.to_json(), allow_nan=False)
