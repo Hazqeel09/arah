@@ -443,3 +443,128 @@ def test_procedures_token_boundary_allows_benign_identifiers_and_rejects_raw_tok
         with pytest.raises(SourceError) as exc_step:
             compute_procedure_digest(pre, (bad,))
         assert exc_step.value.code == "src.raw_weights_forbidden", bad
+
+    # 'reweight_subset_mass' and allowlisted reweight variants remain valid operation names
+    for ok_reweight in ("reweight_subset_mass", "reweight", "adaptive_reweighting", "reweighted_x"):
+        reweight_dig = compute_procedure_digest(pre, (ok_reweight,))
+        assert len(reweight_dig) == 64
+
+    # LOW-3: Concatenated / camelCase weight keys and steps MUST still be rejected!
+    for bad_concat in (
+        "rawweights",
+        "weightMatrix",
+        "weightDelta",
+        "fc1weight",
+        "preweight",
+        "reweightMatrix",
+        "reweight_weight_delta",
+    ):
+        with pytest.raises(SourceError) as exc_ck:
+            lib.match({"fault_pattern": "bias", bad_concat: 1})
+        assert exc_ck.value.code == "src.raw_weights_forbidden", bad_concat
+
+        with pytest.raises(SourceError) as exc_cs:
+            compute_procedure_digest(pre, (bad_concat,))
+        assert exc_cs.value.code == "src.raw_weights_forbidden", bad_concat
+
+
+def test_default_library_and_negative_guardrails_backwards_compat() -> None:
+    # 1. Backwards compatibility: standard RepairProcedure omits guardrail keys in to_json()
+    pre = DiagnosticPrecondition(capacity_verdicts=(), fault_pattern="data_starved_classification")
+    pos = RepairProcedure(
+        procedure_id="proc-pos-compat",
+        name="compat_pos",
+        precondition=pre,
+        edit_pipeline=("rlda_fit",),
+        preservation_checks=("matched_controls",),
+        source_families=("mlp",),
+        verified_families=("mlp",),
+        successes=3,
+        failures=0,
+        false_repairs=0,
+        mean_eval_cost_ratio=0.5,
+        procedure_digest=compute_procedure_digest(pre, ("rlda_fit",), ("matched_controls",)),
+    )
+    pos_json = pos.to_json()
+    assert "is_negative_guardrail" not in pos_json
+    assert "guardrail_reason" not in pos_json
+    assert RepairProcedure.from_json(pos_json) == pos
+
+    # Invalid: guardrail_reason without is_negative_guardrail=True
+    with pytest.raises(SourceError) as exc_gr:
+        RepairProcedure(
+            procedure_id="proc-bad-gr",
+            name="bad_gr",
+            precondition=pre,
+            edit_pipeline=("rlda_fit",),
+            preservation_checks=(),
+            source_families=(),
+            verified_families=(),
+            successes=1,
+            failures=0,
+            false_repairs=0,
+            mean_eval_cost_ratio=1.0,
+            procedure_digest=compute_procedure_digest(pre, ("rlda_fit",)),
+            is_negative_guardrail=False,
+            guardrail_reason="not allowed on positive proc",
+        )
+    assert exc_gr.value.code == "src.invalid"
+
+    # 2. ProcedureLibrary.default_library() contains >= 10 positive + 4 negative guardrails
+    lib = ProcedureLibrary.default_library()
+    lib2 = ProcedureLibrary.default_library()
+    assert lib is not lib2
+
+    positives = [p for p in lib.procedures if not p.is_negative_guardrail]
+    guardrails = [p for p in lib.procedures if p.is_negative_guardrail]
+    assert len(positives) >= 10
+    assert len(guardrails) == 4
+
+    expected_positive_pipelines = {
+        "data_starved_classification": ("rlda_fit",),
+        "high_ece_miscalibration": ("fit_temperature_oof",),
+        "representation_sink_collapse": ("auto_whitened_procrustes",),
+        "localized_class_confusion": ("reweight_subset_mass",),
+        "multiclass_nll_optimization": ("multinomial_irls_fit",),
+        "capacity_rank_starved": ("solve_residual_block", "stream_ridge_fit"),
+        "redundant_sublayer_depth": ("carve_sublayers",),
+        "correlated_model_ensemble": ("optimal_correlated_fusion",),
+        "high_sign_epistasis": ("joint_edit",),
+        "robotics_linear_stabilization": ("compile_lqr_circuit",),
+    }
+    for pattern, expected_pipe in expected_positive_pipelines.items():
+        matched = lib.match({"fault_pattern": pattern})
+        assert len(matched) >= 1, f"missing default positive procedure for {pattern}"
+        assert all(not p.is_negative_guardrail for p in matched)
+        assert any(p.edit_pipeline == expected_pipe for p in matched), (
+            f"expected pipeline {expected_pipe} for {pattern}, "
+            f"got {[p.edit_pipeline for p in matched]}"
+        )
+
+    expected_guardrail_names = {
+        "block_uncentered_project_out_dense",
+        "block_unprotected_multi_donor_imprint",
+        "block_raw_mse_ridge_data_starved_clf",
+        "block_transductive_batch_norm_under_shift",
+    }
+    assert {g.name for g in guardrails} == expected_guardrail_names
+    assert all(g.guardrail_reason for g in guardrails)
+
+    # match(sig) omits guardrails by default; include_guardrails=True includes them;
+    # matched_guardrails(sig) returns active guardrails directly.
+    sig = {"fault_pattern": "data_starved_classification"}
+    pos_only = lib.match(sig)
+    assert all(not p.is_negative_guardrail for p in pos_only)
+    with_guards = lib.match(sig, include_guardrails=True)
+    assert any(p.is_negative_guardrail for p in with_guards)
+    guards = lib.matched_guardrails(sig)
+    assert len(guards) == 1
+    assert guards[0].name == "block_raw_mse_ridge_data_starved_clf"
+    assert "ridge_fit" in guards[0].edit_pipeline
+
+    # Canonical JSON round-trip preserves both positive procedures and negative guardrails
+    raw = lib.to_json()
+    assert json.dumps(raw, allow_nan=False)
+    reloaded = ProcedureLibrary.from_json(raw)
+    assert reloaded.to_json() == raw
+    assert len(reloaded.matched_guardrails(sig)) == 1

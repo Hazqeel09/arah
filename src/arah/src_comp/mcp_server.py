@@ -4,14 +4,14 @@
 Provides:
 
 * :func:`run_authoring_loop` — clean turnkey outer-epoch driver over
-  :class:`~arah.run.loop.AuthoringRun` that builds deterministic bounded
-  :class:`~arah.run.brief.EpochBrief`s (optionally enriched with matched
-  :class:`~arah.src_comp.procedures.RepairProcedure` recommendations), invokes the caller's
-  author callback (e.g. an LLM client), executes inner closed-form math and controls locally,
-  and stops cleanly on ``target_metric``, ``voi_stopping_bound``, ``"stop"``, or ``RunLimits``
-  exhaustion.
+  :class:`~arah.run.loop.AuthoringRun` supporting both Copilot mode (caller-supplied
+  ``author_fn``) and autonomous Autopilot mode (``author_fn=None`` using
+  :class:`~arah.src_comp.procedures.ProcedureLibrary`, negative guardrails, and
+  :class:`~arah.run.loop.UCB1EditPrior` / :class:`~arah.run.loop.EditFamilyPrior` rankings),
+  with optional training-free certification enforcement when ``model`` is supplied on
+  ``"no-training-observed"`` runs.
 * :class:`ArahMCPServer` — zero-dependency, sandboxed JSON-RPC 2.0 / MCP tool server exposing
-  twelve real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
+  twenty-two real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
   UTF-8 and finite-number checks, bounded request/response payloads, zero ``eval``/``exec`` or
   shell execution, and structured JSON-RPC error mapping.
 
@@ -20,14 +20,16 @@ Off-POSIX safe: zero eager ``torch``, ``arah.store``, or ``fcntl`` imports at mo
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from arah.errors import ArahError, BudgetError, RunnerError, SourceError
-from arah.src_comp.procedures import ProcedureLibrary
+from arah.src_comp.procedures import ProcedureLibrary, RepairProcedure
 
 if TYPE_CHECKING:
     from arah.claim.protocol import ProtocolComplianceCertificate, ProtocolSpec
@@ -56,6 +58,34 @@ _JSONRPC_BUDGET_ERROR = -32001
 _JSONRPC_ARAH_ERROR = -32002
 
 _MAX_JSON_DEPTH = 64
+
+# Strict server-side MCP DoS caps enforced before invoking heavy solvers
+_MCP_MAX_HIDDEN_DIM = 1024
+_MCP_MAX_IRLS_ITER = 2000
+_MCP_MAX_LQR_ITER = 500
+_MCP_MAX_LQR_STATE_DIM = 128
+_MCP_MAX_LQR_CONTROL_DIM = 128
+_MCP_MAX_RLDA_GRID_AXIS = 64
+_MCP_MAX_RLDA_GRID_TOTAL = 256
+_MCP_MAX_LAMBDAS_LEN = 256
+_MCP_MAX_RATIONAL_DIM = 256
+_MCP_MAX_SHIFT_BINS = 1024
+_MCP_MAX_CALIBRATION_BINS = 1024
+_MCP_MAX_EPISTASIS_EDITS = 10
+_MCP_MAX_FAILURE_SLICES = 256
+_MCP_MAX_GEOMETRY_DIM = 1024
+_MCP_MAX_STRESS_SAMPLES = 4096
+_MCP_MAX_STRESS_FEATURES = 512
+_MCP_MAX_CHUNK_SIZE = 65536
+
+_MCP_PARAM_ERROR_CODES = frozenset(
+    {
+        "src.mcp_invalid_params",
+        "src.mcp_unknown_param",
+        "src.mcp_missing_param",
+        "src.mcp_type_error",
+    }
+)
 
 _VALID_LOOP_ACTIONS = frozenset(
     {
@@ -168,6 +198,116 @@ def _validate_json_tree(
     )
 
 
+def _check_mcp_int_bound(
+    value: object,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if isinstance(value, bool) or type(value) is not int:
+        raise SourceError(
+            f"{name} must be an int (not bool), got {type(value).__name__}",
+            code="src.mcp_invalid_params",
+        )
+    if min_value is not None and value < min_value:
+        raise SourceError(
+            f"{name} must be >= {min_value}, got {value}",
+            code="src.mcp_invalid_params",
+        )
+    if max_value is not None and value > max_value:
+        raise SourceError(
+            f"{name} exceeds server cap of {max_value}, got {value}",
+            code="src.mcp_invalid_params",
+        )
+    return value
+
+
+def _check_mcp_2d_dims(
+    raw: Any,
+    name: str,
+    *,
+    max_rows: int | None = None,
+    max_cols: int | None = None,
+) -> None:
+    if not isinstance(raw, list):
+        return
+    if max_rows is not None and len(raw) > max_rows:
+        raise SourceError(
+            f"{name} row count ({len(raw)}) exceeds server cap of {max_rows}",
+            code="src.mcp_invalid_params",
+        )
+    if max_cols is not None:
+        for idx, row in enumerate(raw):
+            if isinstance(row, list) and len(row) > max_cols:
+                raise SourceError(
+                    f"{name}[{idx}] column count ({len(row)}) exceeds server cap of {max_cols}",
+                    code="src.mcp_invalid_params",
+                )
+
+
+def _screen_text_for_raw_gate_leaks(text: str, name: str) -> None:
+    """Screen text for forbidden raw gate / holdout tokens while search is open."""
+    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+
+    lowered = text.lower()
+    normalized = re.sub(r"[\s\-]+", "_", lowered)
+    for token in _FORBIDDEN_RAW_GATE_KEYS:
+        if token in lowered or token in normalized:
+            raise RunnerError(
+                f"raw gate token {token!r} in {name} is forbidden while search is open",
+                code="run.leak",
+                hint=(
+                    "expose only coarse gate decision, bucket, and threshold until close_search()"
+                ),
+            )
+
+
+def _screen_for_raw_gate_leaks(
+    obj: Any,
+    path: str,
+    *,
+    seen: frozenset[int] = frozenset(),
+) -> None:
+    """Recursively screen mappings, sequences, strings, and report objects for raw gate leaks."""
+    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+
+    if obj is None:
+        return
+    if isinstance(obj, str):
+        _screen_text_for_raw_gate_leaks(obj, path)
+        return
+    if isinstance(obj, Mapping):
+        if id(obj) in seen:
+            return
+        inner = seen | {id(obj)}
+        for key, val in obj.items():
+            if isinstance(key, str):
+                if key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
+                    raise RunnerError(
+                        f"raw gate key {key!r} at {path} is forbidden while search is open",
+                        code="run.leak",
+                        hint=(
+                            "expose only coarse gate decision, bucket, and threshold "
+                            "until close_search()"
+                        ),
+                    )
+                _screen_text_for_raw_gate_leaks(key, f"{path} key")
+            _screen_for_raw_gate_leaks(val, f"{path}[{key!r}]", seen=inner)
+        return
+    if isinstance(obj, Sequence) and not isinstance(obj, bytes | bytearray):
+        if id(obj) in seen:
+            return
+        inner = seen | {id(obj)}
+        for idx, item in enumerate(obj):
+            _screen_for_raw_gate_leaks(item, f"{path}[{idx}]", seen=inner)
+        return
+    if hasattr(obj, "to_json") and callable(obj.to_json):
+        if id(obj) in seen:
+            return
+        _screen_for_raw_gate_leaks(obj.to_json(), path, seen=seen | {id(obj)})
+
+
 def _strict_json_dumps(obj: Any) -> str:
     clean = _validate_json_tree(obj, "payload")
     try:
@@ -182,16 +322,142 @@ def _strict_json_dumps(obj: Any) -> str:
 def _format_procedure_recommendations(
     library: ProcedureLibrary,
     sig: Mapping[str, Any],
-) -> str:
+) -> tuple[str, tuple[RepairProcedure, ...], tuple[RepairProcedure, ...]]:
     matched = library.match(sig)
-    if not matched:
+    guardrails = library.matched_guardrails(sig)
+    chunks: list[str] = []
+    if matched:
+        parts = [
+            f"{p.name} (id={p.procedure_id}, pipeline={'->'.join(p.edit_pipeline)}, "
+            f"sr={p.success_rate:.2f})"
+            for p in matched[:3]
+        ]
+        chunks.append("Matched procedures: " + "; ".join(parts))
+    if guardrails:
+        g_parts = [
+            f"{g.name} (avoid={'->'.join(g.edit_pipeline)}"
+            + (f": {g.guardrail_reason}" if g.guardrail_reason else "")
+            + ")"
+            for g in guardrails[:4]
+        ]
+        chunks.append("Active guardrails (AVOID): " + "; ".join(g_parts))
+    return " | ".join(chunks), matched, guardrails
+
+
+def _format_failure_summary(report: Any) -> str:
+    if report is None:
         return ""
-    parts = [
-        f"{p.name} (id={p.procedure_id}, pipeline={'->'.join(p.edit_pipeline)}, "
-        f"sr={p.success_rate:.2f})"
-        for p in matched[:3]
+    if isinstance(report, str):
+        text = _check_utf8_str(report, "failure_report")
+        return f"Failure summary: {text}"
+    if isinstance(report, Mapping):
+        mode = report.get("primary_mode", "unknown")
+        err = report.get("overall_error_rate")
+        levers = report.get("prescribed_levers", ())
+    elif hasattr(report, "primary_mode") and hasattr(report, "prescribed_levers"):
+        raw_mode = report.primary_mode
+        mode = raw_mode.value if hasattr(raw_mode, "value") else str(raw_mode)
+        err = getattr(report, "overall_error_rate", None)
+        levers = report.prescribed_levers
+    else:
+        raise SourceError(
+            "failure_report must be a FailureAnalysisReport, mapping, str, or None",
+            code="src.invalid",
+        )
+    mode_s = _check_utf8_str(str(mode), "failure_report.primary_mode")
+    parts = [f"primary_mode={mode_s}"]
+    if isinstance(err, int | float) and not isinstance(err, bool) and math.isfinite(float(err)):
+        parts.append(f"error_rate={float(err):.4g}")
+    if isinstance(levers, Sequence) and not isinstance(levers, str | bytes) and levers:
+        lev_strs = [_check_utf8_str(str(x), "failure_report.prescribed_levers") for x in levers[:4]]
+        parts.append("levers=" + ",".join(lev_strs))
+    return "Failure summary: " + ", ".join(parts)
+
+
+def _autopilot_select_action(
+    *,
+    rec_action: str,
+    rec_reason: str,
+    brief: EpochBrief,
+    matched_procs: tuple[RepairProcedure, ...],
+    guardrails: tuple[RepairProcedure, ...],
+    tried_non_prior_procs: set[str],
+) -> dict[str, Any]:
+    """Deterministic autonomous action selector for ``run_authoring_loop(..., author_fn=None)``.
+
+    Never emits ``"edit"`` while ``brief.active_branch is not None`` (emitting
+    ``"explore_branch"`` on an unblocked candidate or ``"abort_branch"`` when candidates are
+    blocked/exhausted), and stops cleanly once all unblocked non-prior procedures are exhausted
+    and no unblocked prior family remains.
+    """
+    if rec_action == "acquire":
+        return {"action": "acquire", "reason": rec_reason}
+
+    on_branch = brief.active_branch is not None
+    step_action = "explore_branch" if on_branch else "edit"
+
+    blocked: set[str] = set()
+    for g in guardrails:
+        blocked.update(g.edit_pipeline)
+
+    unblocked_procs = [
+        p for p in matched_procs if not any(step in blocked for step in p.edit_pipeline)
     ]
-    return "Matched procedures: " + "; ".join(parts)
+    raw_rankings: Sequence[tuple[str, float]] = getattr(
+        brief, "prior_ranking", brief.edit_family_rankings
+    )
+    unblocked_prior = [(fam, w) for fam, w in raw_rankings if fam not in blocked]
+    prior_family_set = {fam for fam, _ in unblocked_prior}
+
+    matched_by_primary: dict[str, RepairProcedure] = {}
+    for proc in unblocked_procs:
+        primary = proc.edit_pipeline[0]
+        if primary not in matched_by_primary:
+            matched_by_primary[primary] = proc
+
+    # 1. If any matched procedure aligns with run.prior's families, combine prior + procedure rank.
+    overlapping = [p for p in unblocked_procs if p.edit_pipeline[0] in prior_family_set]
+    if overlapping and unblocked_prior:
+        top_w = unblocked_prior[0][1]
+        tied_top = [fam for fam, w in unblocked_prior if abs(w - top_w) <= 1e-12]
+        chosen_fam = next(
+            (fam for fam in tied_top if fam in matched_by_primary),
+            unblocked_prior[0][0],
+        )
+        chosen_proc = matched_by_primary.get(chosen_fam)
+        spec: dict[str, Any] = {"action": step_action, "edit_family": chosen_fam}
+        if chosen_proc is not None:
+            spec["procedure_id"] = chosen_proc.procedure_id
+            spec["edit_pipeline"] = list(chosen_proc.edit_pipeline)
+        return spec
+
+    # 2. If matched procedures exist outside run.prior.families, try untried ones in rank order.
+    for proc in unblocked_procs:
+        if proc.procedure_id not in tried_non_prior_procs:
+            return {
+                "action": step_action,
+                "edit_family": proc.edit_pipeline[0],
+                "procedure_id": proc.procedure_id,
+                "edit_pipeline": list(proc.edit_pipeline),
+            }
+
+    # 3. Otherwise choose top-ranked unblocked family from brief prior ranking (UCB1 / Hedge).
+    if unblocked_prior:
+        return {"action": step_action, "edit_family": unblocked_prior[0][0]}
+
+    # 4. No unblocked prior remains and all unblocked non-prior procedures were exhausted (or
+    #    every candidate was blocked by guardrails): abort an active branch or stop cleanly.
+    exhausted_reason = (
+        "all_procedures_exhausted" if unblocked_procs else "all_candidates_blocked_by_guardrails"
+    )
+    if on_branch:
+        return {
+            "action": "abort_branch",
+            "reason": exhausted_reason,
+            "notes": f"autopilot aborted active branch ({exhausted_reason})",
+        }
+
+    return {"action": "stop", "reason": exhausted_reason}
 
 
 def verify_run_protocol(
@@ -316,8 +582,8 @@ def verify_run_protocol(
 
 def run_authoring_loop(
     run: AuthoringRun,
-    author_fn: Callable[[EpochBrief], Mapping[str, Any]],
-    execute_action_fn: Callable[[Mapping[str, Any], EpochBrief], Mapping[str, Any]],
+    author_fn: Callable[[EpochBrief], Mapping[str, Any]] | None = None,
+    execute_action_fn: Callable[[Mapping[str, Any], EpochBrief], Mapping[str, Any]] | None = None,
     *,
     procedure_library: ProcedureLibrary | None = None,
     diagnostic_signature: (
@@ -329,24 +595,33 @@ def run_authoring_loop(
     voi_kwargs: Mapping[str, Any] | None = None,
     protocol_spec: ProtocolSpec | None = None,
     on_protocol_certificate: Callable[[ProtocolComplianceCertificate], None] | None = None,
+    model: Any = None,
+    fast_hash: bool = False,
+    failure_report: Any = None,
+    failure_fn: Callable[[AuthoringRun], Any] | None = None,
 ) -> RunSummary:
     """Turnkey outer-epoch driver over :class:`~arah.run.loop.AuthoringRun`.
 
-    On each iteration:
-    1. Queries ``run.recommend_next_action(**voi_kwargs)`` and stops cleanly on
-       ``target_metric``, ``voi_stopping_bound``, or ``RunLimits`` exhaustion.
-    2. Builds a deterministic bounded :class:`~arah.run.brief.EpochBrief` (enriched with
-       matched :class:`~arah.src_comp.procedures.RepairProcedure` recommendations when
-       ``procedure_library`` and ``diagnostic_signature`` are supplied).
-    3. Invokes ``author_fn(brief)`` to obtain the next structured action dict with ``"action"``
-       in ``{"edit", "explore_branch", "promote_branch", "abort_branch", "rollback_branch",
-       "acquire", "stop"}``.
-    4. Executes inner closed-form math and matched controls locally via
-       ``execute_action_fn(action_spec, brief)`` and records the epoch into ``run``.
-    5. When ``protocol_spec`` is provided, compiles and verifies the run's execution transcript
-       via :func:`verify_run_protocol`, delivering the sealed certificate to
-       ``on_protocol_certificate`` and raising :class:`~arah.errors.SourceError`
-       (``code="src.protocol_violation"``) on any violation.
+    Supports two operating modes:
+    * **Copilot mode** (``author_fn`` provided): enriches :class:`~arah.run.brief.EpochBrief`
+      with matched positive procedures, active negative guardrails, and optional failure-analysis
+      summaries, then delegates action selection to ``author_fn(brief)``.
+    * **Autonomous Autopilot mode** (``author_fn=None``): automatically selects the next action
+      using ``procedure_library`` (defaulting to :meth:`ProcedureLibrary.default_library`),
+      filtering out any edit family blocked by active negative guardrails and ranking remaining
+      candidates with the brief's prior ranking (:class:`~arah.run.loop.UCB1EditPrior` or
+      :class:`~arah.run.loop.EditFamilyPrior`).
+
+    Training-free enforcement:
+    When ``run.limits.pathway == "no-training-observed"`` and ``model is not None``, every
+    ``execute_action_fn(action_spec, brief)`` call runs inside training-free certification so
+    hidden autograd/optimizer updates raise ``RunnerError(code="run.pathway_violation")``.
+    When ``fast_hash=True`` is requested and ``run.certify_step_training_free`` does not yet
+    accept a ``fast_hash`` keyword argument, the loop falls back to invoking
+    :func:`arah.training_free.certify_training_free` directly with ``fast_hash=True``: this
+    enforces the identical ``run.pathway_violation`` gate on every step, while bypassing
+    ``AuthoringRun``'s internal training-free verdict ledger until ``certify_step_training_free``
+    exposes ``fast_hash``.
     """
     from arah.run.brief import build_epoch_brief
     from arah.run.loop import AuthoringRun as _AuthoringRun
@@ -356,9 +631,9 @@ def run_authoring_loop(
             f"run must be an AuthoringRun, got {type(run).__name__}",
             code="src.invalid",
         )
-    if not callable(author_fn):
-        raise SourceError("author_fn must be callable", code="src.invalid")
-    if not callable(execute_action_fn):
+    if author_fn is not None and not callable(author_fn):
+        raise SourceError("author_fn must be callable or None", code="src.invalid")
+    if execute_action_fn is None or not callable(execute_action_fn):
         raise SourceError("execute_action_fn must be callable", code="src.invalid")
     if procedure_library is not None and not isinstance(procedure_library, ProcedureLibrary):
         raise SourceError(
@@ -394,16 +669,76 @@ def run_authoring_loop(
         else _check_int(max_iterations, "max_iterations", min_value=1)
     )
     close_flag = _check_bool(close_on_exit, "close_on_exit")
+    fast_hash_flag = _check_bool(fast_hash, "fast_hash")
     if brief_kwargs_fn is not None and not callable(brief_kwargs_fn):
         raise SourceError("brief_kwargs_fn must be callable or None", code="src.invalid")
+    if failure_fn is not None and not callable(failure_fn):
+        raise SourceError("failure_fn must be callable or None", code="src.invalid")
+    if model is not None:
+        from torch import nn as _nn
+
+        if not isinstance(model, _nn.Module):
+            raise SourceError(
+                f"model must be a torch.nn.Module or None, got {type(model).__name__}",
+                code="src.invalid",
+            )
     voi_opts: dict[str, Any] = {}
     if voi_kwargs is not None:
         if not isinstance(voi_kwargs, Mapping):
             raise SourceError("voi_kwargs must be a mapping or None", code="src.invalid")
         voi_opts = dict(voi_kwargs)
 
+    is_autopilot = author_fn is None
+    active_library: ProcedureLibrary | None = (
+        procedure_library
+        if procedure_library is not None
+        else (ProcedureLibrary.default_library() if is_autopilot else None)
+    )
+
+    certify_has_fast_hash = (
+        "fast_hash" in inspect.signature(run.certify_step_training_free).parameters
+        if model is not None
+        else False
+    )
+
+    def _exec_step(spec: Mapping[str, Any], cur_brief: EpochBrief) -> Any:
+        if run.limits.pathway == "no-training-observed" and model is not None:
+            result_box: list[Any] = []
+
+            def _wrapped() -> None:
+                result_box.append(execute_action_fn(spec, cur_brief))
+
+            if certify_has_fast_hash:
+                run.certify_step_training_free(
+                    _wrapped,
+                    model=model,
+                    fast_hash=fast_hash_flag,  # type: ignore[call-arg]
+                )
+            elif not fast_hash_flag:
+                run.certify_step_training_free(_wrapped, model=model)
+            else:
+                # Direct-certification fallback when AuthoringRun.certify_step_training_free does
+                # not accept fast_hash: enforces identical run.pathway_violation checks via
+                # certify_training_free(..., fast_hash=True) without mutating run's verdict ledger.
+                from arah.training_free import certify_training_free
+
+                verdict = certify_training_free(_wrapped, model=model, fast_hash=True)
+                if verdict.verdict in ("trained", "fitted-at-inference"):
+                    raise RunnerError(
+                        f"gradient/optimizer activity detected ({verdict.verdict}) during a "
+                        "'no-training-observed' authoring run",
+                        code="run.pathway_violation",
+                        hint=(
+                            "switch RunLimits.pathway to 'write-then-polish' or remove "
+                            "gradient updates"
+                        ),
+                    )
+            return result_box[0]
+        return execute_action_fn(spec, cur_brief)
+
     stop_reason = "completed"
     hard_cap = iter_cap if iter_cap is not None else max(1, run.limits.max_epochs * 4)
+    tried_non_prior_procs: set[str] = set()
 
     for iteration in range(hard_cap):
         rec = run.recommend_next_action(**voi_opts)
@@ -423,9 +758,23 @@ def run_authoring_loop(
 
         notes_parts: list[str] = []
         if extra_brief.get("notes"):
-            notes_parts.append(_check_utf8_str(extra_brief.pop("notes"), "brief notes"))
+            extra_note = _check_utf8_str(extra_brief.pop("notes"), "brief notes")
+            if not run.search_closed:
+                _screen_text_for_raw_gate_leaks(extra_note, "brief notes")
+            notes_parts.append(extra_note)
 
-        if procedure_library is not None and diagnostic_signature is not None:
+        cur_failure = failure_fn(run) if failure_fn is not None else failure_report
+        if cur_failure is not None and not run.search_closed:
+            _screen_for_raw_gate_leaks(cur_failure, "failure_report")
+        fail_note = _format_failure_summary(cur_failure)
+        if fail_note:
+            if not run.search_closed:
+                _screen_text_for_raw_gate_leaks(fail_note, "failure summary")
+            notes_parts.append(fail_note)
+
+        matched_procs: tuple[RepairProcedure, ...] = ()
+        active_guardrails: tuple[RepairProcedure, ...] = ()
+        if active_library is not None and diagnostic_signature is not None:
             sig = (
                 diagnostic_signature(run)
                 if callable(diagnostic_signature)
@@ -436,9 +785,15 @@ def run_authoring_loop(
                     "diagnostic_signature(run) must return a mapping",
                     code="src.invalid",
                 )
-            proc_note = _format_procedure_recommendations(procedure_library, sig)
+            proc_note, matched_procs, active_guardrails = _format_procedure_recommendations(
+                active_library, sig
+            )
             if proc_note:
                 notes_parts.append(proc_note)
+
+        joined_notes = " | ".join(notes_parts)
+        if joined_notes and not run.search_closed:
+            _screen_text_for_raw_gate_leaks(joined_notes, "brief notes")
 
         brief = build_epoch_brief(
             run,
@@ -448,15 +803,26 @@ def run_authoring_loop(
             three_axis_verdict=extra_brief.get("three_axis_verdict"),
             readout_verdict=extra_brief.get("readout_verdict"),
             recommendation=rec,
-            notes=" | ".join(notes_parts),
+            notes=joined_notes,
         )
 
-        action_spec = author_fn(brief)
-        if not isinstance(action_spec, Mapping):
-            raise SourceError(
-                f"author_fn(brief) must return a mapping, got {type(action_spec).__name__}",
-                code="src.invalid",
+        if author_fn is None:
+            action_spec: Mapping[str, Any] = _autopilot_select_action(
+                rec_action=rec.action,
+                rec_reason=rec.reason,
+                brief=brief,
+                matched_procs=matched_procs,
+                guardrails=active_guardrails,
+                tried_non_prior_procs=tried_non_prior_procs,
             )
+        else:
+            action_spec = author_fn(brief)
+            if not isinstance(action_spec, Mapping):
+                raise SourceError(
+                    f"author_fn(brief) must return a mapping, got {type(action_spec).__name__}",
+                    code="src.invalid",
+                )
+
         action = action_spec.get("action")
         if type(action) is not str or action not in _VALID_LOOP_ACTIONS:
             raise SourceError(
@@ -472,7 +838,7 @@ def run_authoring_loop(
 
         try:
             if action == "edit":
-                res = execute_action_fn(action_spec, brief)
+                res = _exec_step(action_spec, brief)
                 if not isinstance(res, Mapping):
                     raise SourceError(
                         "execute_action_fn must return a mapping",
@@ -484,7 +850,7 @@ def run_authoring_loop(
                         "'edit' action requires 'edit_family' in action_spec or execution result",
                         code="src.invalid",
                     )
-                run.record_epoch(
+                ep_rec = run.record_epoch(
                     edit_family=edit_fam,
                     practice_metric=res["practice_metric"],
                     baseline_gate_scores=res["baseline_gate_scores"],
@@ -502,6 +868,12 @@ def run_authoring_loop(
                     require_beat_inference_only=res.get("require_beat_inference_only", True),
                     notes=res.get("notes", ""),
                 )
+                if (
+                    is_autopilot
+                    and not ep_rec.committed
+                    and isinstance(action_spec.get("procedure_id"), str)
+                ):
+                    tried_non_prior_procs.add(str(action_spec["procedure_id"]))
             elif action == "explore_branch":
                 if run.active_branch is None:
                     bname = _check_utf8_str(
@@ -514,7 +886,7 @@ def run_authoring_loop(
                         notes=str(action_spec.get("notes", "")),
                     )
                     if action_spec.get("edit_family") is not None:
-                        res = execute_action_fn(action_spec, brief)
+                        res = _exec_step(action_spec, brief)
                         if not isinstance(res, Mapping):
                             raise SourceError(
                                 "execute_action_fn must return a mapping",
@@ -529,7 +901,7 @@ def run_authoring_loop(
                             notes=res.get("notes", ""),
                         )
                 else:
-                    res = execute_action_fn(action_spec, brief)
+                    res = _exec_step(action_spec, brief)
                     if not isinstance(res, Mapping):
                         raise SourceError(
                             "execute_action_fn must return a mapping",
@@ -549,8 +921,10 @@ def run_authoring_loop(
                         dof_name=res.get("dof_name"),
                         notes=res.get("notes", ""),
                     )
+                    if is_autopilot and isinstance(action_spec.get("procedure_id"), str):
+                        tried_non_prior_procs.add(str(action_spec["procedure_id"]))
             elif action == "promote_branch":
-                res = execute_action_fn(action_spec, brief)
+                res = _exec_step(action_spec, brief)
                 if not isinstance(res, Mapping):
                     raise SourceError(
                         "execute_action_fn must return a mapping",
@@ -572,7 +946,7 @@ def run_authoring_loop(
                     notes=res.get("notes", ""),
                 )
             elif action in ("abort_branch", "rollback_branch"):
-                res = execute_action_fn(action_spec, brief)
+                res = _exec_step(action_spec, brief)
                 notes_val = (
                     str(res.get("notes", action_spec.get("notes", "")))
                     if isinstance(res, Mapping)
@@ -580,7 +954,7 @@ def run_authoring_loop(
                 )
                 run.abort_exploratory_branch(notes=notes_val)
             elif action == "acquire":
-                res = execute_action_fn(action_spec, brief)
+                res = _exec_step(action_spec, brief)
                 if not isinstance(res, Mapping):
                     raise SourceError(
                         "execute_action_fn must return a mapping",
@@ -1024,9 +1398,14 @@ class ArahMCPServer:
                     data={"code": exc.code, "hint": exc.hint, "path": exc.path},
                 )
             except ArahError as exc:
+                rpc_code = (
+                    _JSONRPC_INVALID_PARAMS
+                    if exc.code in _MCP_PARAM_ERROR_CODES
+                    else _JSONRPC_ARAH_ERROR
+                )
                 return _jsonrpc_error(
                     req_id,
-                    _JSONRPC_ARAH_ERROR,
+                    rpc_code,
                     str(exc),
                     data={"code": exc.code, "hint": exc.hint, "path": exc.path},
                 )
@@ -1065,17 +1444,24 @@ class ArahMCPServer:
             )
         return resp
 
-    # ------------------------------------------------------------------ Built-in 12 arah tools
+    # ------------------------------------------------------------------ Built-in 22 arah tools
 
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
         def _tool_ridge_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_lams = args.get("lambdas")
+            if isinstance(raw_lams, list) and len(raw_lams) > _MCP_MAX_LAMBDAS_LEN:
+                raise SourceError(
+                    f"lambdas length ({len(raw_lams)}) exceeds server cap of "
+                    f"{_MCP_MAX_LAMBDAS_LEN}",
+                    code="src.mcp_invalid_params",
+                )
             from arah.fb.solvers import ridge_fit
 
             res = ridge_fit(
                 args["X"],
                 args["Y"],
-                lambdas=args.get("lambdas"),
+                lambdas=raw_lams,
                 auto_loo=args.get("auto_loo", True),
                 fit_intercept=args.get("fit_intercept", False),
             )
@@ -1138,6 +1524,13 @@ class ArahMCPServer:
 
         # 3. arah_exact_rational_ridge_fit
         def _tool_exact_rational_ridge_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_dim = _check_mcp_int_bound(
+                args.get("max_dim", 256),
+                "max_dim",
+                min_value=1,
+                max_value=_MCP_MAX_RATIONAL_DIM,
+            )
+            _check_mcp_2d_dims(args["X"], "X", max_cols=_MCP_MAX_RATIONAL_DIM)
             import torch
 
             from arah.fb.solvers import exact_rational_ridge_fit
@@ -1158,7 +1551,7 @@ class ArahMCPServer:
                 args["X"],
                 args["Y"],
                 lam=args.get("lam", 0.0),
-                max_dim=args.get("max_dim", 256),
+                max_dim=max_dim,
                 target_dtype=dtype_map[dt_name],
             )
             return res.to_json()
@@ -1235,13 +1628,19 @@ class ArahMCPServer:
 
         # 5. arah_check_shift
         def _tool_check_shift(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            n_bins = _check_mcp_int_bound(
+                args.get("n_bins", 10),
+                "n_bins",
+                min_value=1,
+                max_value=_MCP_MAX_SHIFT_BINS,
+            )
             from arah.eval.shift import check_shift
 
             report = check_shift(
                 args["source_covariates"],
                 args["target_covariates"],
                 lipschitz_bounds=args.get("lipschitz_bounds"),
-                n_bins=args.get("n_bins", 10),
+                n_bins=n_bins,
             )
             return {
                 "covariates": {
@@ -1313,7 +1712,10 @@ class ArahMCPServer:
             from arah.run.brief import EpochBrief, build_epoch_brief
 
             max_chars = args.get("max_chars", 8000)
+            notes_val = args.get("notes", "")
             if self._authoring_run is not None and "epoch" not in args:
+                if notes_val and not self._authoring_run.search_closed:
+                    _screen_text_for_raw_gate_leaks(notes_val, "brief notes")
                 brief = build_epoch_brief(
                     self._authoring_run,
                     top_error_regions=args.get("top_error_regions", ()),
@@ -1321,9 +1723,12 @@ class ArahMCPServer:
                     capacity_diagnosis=args.get("capacity_diagnosis"),
                     three_axis_verdict=args.get("three_axis_verdict"),
                     readout_verdict=args.get("readout_verdict"),
-                    notes=args.get("notes", ""),
+                    notes=notes_val,
                 )
             else:
+                search_closed_val = bool(args.get("search_closed", False))
+                if notes_val and not search_closed_val:
+                    _screen_text_for_raw_gate_leaks(notes_val, "brief notes")
                 raw_rankings = args.get("edit_family_rankings", ())
                 parsed_rankings: list[tuple[str, float]] = []
                 for idx, pair in enumerate(raw_rankings):
@@ -1457,21 +1862,26 @@ class ArahMCPServer:
                 args["diagnostic_signature"],
                 min_success_rate=args.get("min_success_rate", 0.5),
                 max_false_repair_rate=args.get("max_false_repair_rate", 0.1),
+                include_guardrails=args.get("include_guardrails", False),
             )
+            guardrails = self._procedure_library.matched_guardrails(args["diagnostic_signature"])
             return {
                 "count": len(matched),
+                "guardrails": [g.to_json() for g in guardrails],
                 "procedures": [p.to_json() for p in matched],
             }
 
         self.register_tool(
             "arah_match_procedures",
-            "Retrieve ranked model-agnostic repair procedures for a diagnostic signature.",
+            "Retrieve ranked model-agnostic repair procedures and active guardrails for a "
+            "diagnostic signature.",
             {
                 "type": "object",
                 "properties": {
                     "diagnostic_signature": {"type": "object"},
                     "min_success_rate": {"type": "number"},
                     "max_false_repair_rate": {"type": "number"},
+                    "include_guardrails": {"type": "boolean"},
                 },
                 "required": ["diagnostic_signature"],
                 "additionalProperties": False,
@@ -1611,4 +2021,660 @@ class ArahMCPServer:
                 "additionalProperties": False,
             },
             _tool_verify_protocol,
+        )
+
+        # 13. arah_rlda_fit
+        def _tool_rlda_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            auto_loo = args.get("auto_loo", True)
+            raw_lams = args.get("lambdas")
+            raw_gammas = args.get("shrink_gamma")
+            if isinstance(raw_lams, list):
+                if len(raw_lams) > _MCP_MAX_RLDA_GRID_AXIS:
+                    raise SourceError(
+                        f"lambdas length ({len(raw_lams)}) exceeds server cap of "
+                        f"{_MCP_MAX_RLDA_GRID_AXIS}",
+                        code="src.mcp_invalid_params",
+                    )
+                n_lam = len(raw_lams)
+            elif raw_lams is None:
+                n_lam = 9 if auto_loo else 1
+            else:
+                n_lam = 1
+            if isinstance(raw_gammas, list):
+                if len(raw_gammas) > _MCP_MAX_RLDA_GRID_AXIS:
+                    raise SourceError(
+                        f"shrink_gamma length ({len(raw_gammas)}) exceeds server cap of "
+                        f"{_MCP_MAX_RLDA_GRID_AXIS}",
+                        code="src.mcp_invalid_params",
+                    )
+                n_gamma = len(raw_gammas)
+            elif raw_gammas is None:
+                n_gamma = 5 if auto_loo else 1
+            else:
+                n_gamma = 1
+            if n_lam * n_gamma > _MCP_MAX_RLDA_GRID_TOTAL:
+                raise SourceError(
+                    f"rlda_fit grid size len(lambdas) * len(shrink_gamma) = "
+                    f"{n_lam} * {n_gamma} = {n_lam * n_gamma} exceeds server cap of "
+                    f"{_MCP_MAX_RLDA_GRID_TOTAL}",
+                    code="src.mcp_invalid_params",
+                )
+            from arah.fb.solvers import rlda_fit
+
+            res = rlda_fit(
+                args["X"],
+                args["y"],
+                lambdas=raw_lams,
+                shrink_gamma=raw_gammas,
+                auto_loo=auto_loo,
+            )
+            return res.to_json()
+
+        self.register_tool(
+            "arah_rlda_fit",
+            "Exact zero-training Regularized Linear Discriminant Analysis with exact LOO "
+            "hyperparameter selection over (shrink_gamma, lam).",
+            {
+                "type": "object",
+                "properties": {
+                    "X": {"type": "array"},
+                    "y": {"type": "array"},
+                    "lambdas": {"type": ["array", "number", "null"]},
+                    "shrink_gamma": {"type": ["array", "number", "null"]},
+                    "auto_loo": {"type": "boolean"},
+                },
+                "required": ["X", "y"],
+                "additionalProperties": False,
+            },
+            _tool_rlda_fit,
+        )
+
+        # 14. arah_multinomial_irls_fit
+        def _tool_multinomial_irls_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_iter = _check_mcp_int_bound(
+                args.get("max_iter", 25),
+                "max_iter",
+                min_value=1,
+                max_value=_MCP_MAX_IRLS_ITER,
+            )
+            from arah.fb.solvers import multinomial_irls_fit
+
+            res = multinomial_irls_fit(
+                args["X"],
+                args["y"],
+                lam=args.get("lam", 1.0),
+                max_iter=max_iter,
+                tol=args.get("tol", 1e-6),
+                fit_intercept=args.get("fit_intercept", True),
+            )
+            return res.to_json()
+
+        self.register_tool(
+            "arah_multinomial_irls_fit",
+            "Exact Bohning zero-autograd single-Cholesky multinomial MM-IRLS classifier.",
+            {
+                "type": "object",
+                "properties": {
+                    "X": {"type": "array"},
+                    "y": {"type": "array"},
+                    "lam": {"type": "number"},
+                    "max_iter": {"type": "integer"},
+                    "tol": {"type": "number"},
+                    "fit_intercept": {"type": "boolean"},
+                },
+                "required": ["X", "y"],
+                "additionalProperties": False,
+            },
+            _tool_multinomial_irls_fit,
+        )
+
+        # 15. arah_solve_residual_block
+        def _tool_solve_residual_block(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            hidden_dim = _check_mcp_int_bound(
+                args.get("hidden_dim", 64),
+                "hidden_dim",
+                min_value=1,
+                max_value=_MCP_MAX_HIDDEN_DIM,
+            )
+            chunk_size = _check_mcp_int_bound(
+                args.get("chunk_size", 2048),
+                "chunk_size",
+                min_value=1,
+                max_value=_MCP_MAX_CHUNK_SIZE,
+            )
+            raw_lams = args.get("lambdas")
+            if isinstance(raw_lams, list) and len(raw_lams) > _MCP_MAX_RLDA_GRID_AXIS:
+                raise SourceError(
+                    f"lambdas length ({len(raw_lams)}) exceeds server cap of "
+                    f"{_MCP_MAX_RLDA_GRID_AXIS}",
+                    code="src.mcp_invalid_params",
+                )
+            from arah.fb.construct import solve_residual_block
+
+            res = solve_residual_block(
+                args["X"],
+                args["residuals"],
+                hidden_dim=hidden_dim,
+                activation=args.get("activation", "relu"),
+                projection_kind=args.get("projection_kind", "orthogonal_random"),
+                lambdas=raw_lams,
+                seed=args.get("seed", 0),
+                chunk_size=chunk_size,
+            )
+            full = res.to_json()
+            out: dict[str, Any] = {
+                "activation": full["activation"],
+                "after_loo_mse": full["after_loo_mse"],
+                "after_mse": full["after_mse"],
+                "alpha": full["alpha"],
+                "alpha_star": full["alpha"],
+                "before_mse": full["before_mse"],
+                "best_lambda": full["best_lambda"],
+                "d_in": full["d_in"],
+                "d_out": full["d_out"],
+                "effective_dof": full["effective_dof"],
+                "hidden_dim": full["hidden_dim"],
+                "loo_r2_gain": full["loo_r2_gain"],
+                "n_samples": full["n_samples"],
+                "projection_kind": full["projection_kind"],
+                "train_r2_gain": full["train_r2_gain"],
+            }
+            if args.get("include_weights", False):
+                out["b_in"] = full["b_in"]
+                out["b_out"] = full["b_out"]
+                out["w_in"] = full["w_in"]
+                out["w_out"] = full["w_out"]
+            return out
+
+        self.register_tool(
+            "arah_solve_residual_block",
+            "Construct a closed-form nonlinear residual correction block with exact LOO damping.",
+            {
+                "type": "object",
+                "properties": {
+                    "X": {"type": "array"},
+                    "residuals": {"type": "array"},
+                    "hidden_dim": {"type": "integer"},
+                    "activation": {
+                        "type": "string",
+                        "enum": ["relu", "gelu", "tanh", "silu", "cos"],
+                    },
+                    "projection_kind": {
+                        "type": "string",
+                        "enum": ["orthogonal_random", "svd_whitened", "gaussian_random"],
+                    },
+                    "lambdas": {"type": ["array", "number", "null"]},
+                    "seed": {"type": "integer"},
+                    "chunk_size": {"type": "integer"},
+                    "include_weights": {"type": "boolean"},
+                },
+                "required": ["X", "residuals"],
+                "additionalProperties": False,
+            },
+            _tool_solve_residual_block,
+        )
+
+        # 16. arah_analyze_failures
+        def _tool_analyze_failures(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            top_k_slices = _check_mcp_int_bound(
+                args.get("top_k_slices", 5),
+                "top_k_slices",
+                min_value=1,
+                max_value=_MCP_MAX_FAILURE_SLICES,
+            )
+            min_slice_size = _check_mcp_int_bound(
+                args.get("min_slice_size", 5),
+                "min_slice_size",
+                min_value=1,
+            )
+            from arah.fb.failure_analysis import analyze_failures
+
+            rep = analyze_failures(
+                args["predictions"],
+                args["targets"],
+                features=args.get("features"),
+                feature_names=args.get("feature_names"),
+                confidences=args.get("confidences"),
+                group_labels=args.get("group_labels"),
+                harness_errors=args.get("harness_errors", ()),
+                top_k_slices=top_k_slices,
+                min_slice_size=min_slice_size,
+                sample_ids=args.get("sample_ids"),
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_analyze_failures",
+            "Run preflight anti-cheating screen, top-down failure taxonomy, and failure-slice "
+            "discovery returning prescribed levers.",
+            {
+                "type": "object",
+                "properties": {
+                    "predictions": {"type": "array"},
+                    "targets": {"type": "array"},
+                    "features": {"type": ["array", "null"]},
+                    "feature_names": {"type": ["array", "null"]},
+                    "confidences": {"type": ["array", "null"]},
+                    "group_labels": {"type": ["array", "null"]},
+                    "harness_errors": {"type": "array"},
+                    "top_k_slices": {"type": "integer"},
+                    "min_slice_size": {"type": "integer"},
+                    "sample_ids": {"type": ["array", "null"]},
+                },
+                "required": ["predictions", "targets"],
+                "additionalProperties": False,
+            },
+            _tool_analyze_failures,
+        )
+
+        # 17. arah_audit_geometric_cleanliness
+        def _tool_audit_geometric_cleanliness(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_2d_dims(args["donor_states"], "donor_states", max_cols=_MCP_MAX_GEOMETRY_DIM)
+            if args.get("recipient_states") is not None:
+                _check_mcp_2d_dims(
+                    args["recipient_states"], "recipient_states", max_cols=_MCP_MAX_GEOMETRY_DIM
+                )
+            from arah.xfer.geometry import audit_geometric_cleanliness
+
+            rep = audit_geometric_cleanliness(
+                args["donor_states"],
+                args.get("recipient_states"),
+                mlp_keys=args.get("mlp_keys"),
+                sink_pr_threshold=args.get("sink_pr_threshold", 2.0),
+                cka_high_threshold=args.get("cka_high_threshold", 0.8),
+                direct_mse_threshold=args.get("direct_mse_threshold", 0.5),
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_audit_geometric_cleanliness",
+            "Audit representation geometry for attention-sink collapse, superposition "
+            "interference, CKA decoupling, and MLP selectivity.",
+            {
+                "type": "object",
+                "properties": {
+                    "donor_states": {"type": "array"},
+                    "recipient_states": {"type": ["array", "null"]},
+                    "mlp_keys": {"type": ["array", "null"]},
+                    "sink_pr_threshold": {"type": "number"},
+                    "cka_high_threshold": {"type": "number"},
+                    "direct_mse_threshold": {"type": "number"},
+                },
+                "required": ["donor_states"],
+                "additionalProperties": False,
+            },
+            _tool_audit_geometric_cleanliness,
+        )
+
+        # 18. arah_summarize_calibration
+        def _tool_summarize_calibration(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            n_bins = _check_mcp_int_bound(
+                args.get("n_bins", 10),
+                "n_bins",
+                min_value=1,
+                max_value=_MCP_MAX_CALIBRATION_BINS,
+            )
+            from arah.eval.panels import summarize_calibration
+
+            res = summarize_calibration(
+                args["panels"],
+                n_bins=n_bins,
+                method=args.get("method", "empirical"),
+                calibration_n=args.get("calibration_n"),
+                conformal_verified=args.get("conformal_verified", False),
+                log_loss_eps=args.get("log_loss_eps", 1e-15),
+            )
+            return res.to_json()
+
+        self.register_tool(
+            "arah_summarize_calibration",
+            "Audit multi-panel calibration (ECE, Brier decomposition, log-loss, AUROC, and "
+            "nuisance-confounding checks).",
+            {
+                "type": "object",
+                "properties": {
+                    "panels": {"type": "object"},
+                    "n_bins": {"type": "integer"},
+                    "method": {"type": "string", "enum": ["empirical", "conformal"]},
+                    "calibration_n": {"type": ["integer", "null"]},
+                    "conformal_verified": {"type": "boolean"},
+                    "log_loss_eps": {"type": "number"},
+                },
+                "required": ["panels"],
+                "additionalProperties": False,
+            },
+            _tool_summarize_calibration,
+        )
+
+        # 19. arah_paired_eb_eprocess
+        def _tool_paired_eb_eprocess(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_deltas = args["deltas"]
+            if not isinstance(raw_deltas, list) or not raw_deltas:
+                raise SourceError(
+                    "deltas must be a non-empty array of finite numbers",
+                    code="src.invalid",
+                )
+            clean_deltas: list[float] = []
+            for idx, item in enumerate(raw_deltas):
+                if isinstance(item, bool) or not isinstance(item, int | float):
+                    raise SourceError(
+                        f"deltas[{idx}] must be a finite real number, got {type(item).__name__}",
+                        code="src.invalid",
+                    )
+                try:
+                    val = float(item)
+                except OverflowError as exc:
+                    raise SourceError(
+                        f"deltas[{idx}] overflows float64",
+                        code="src.invalid",
+                    ) from exc
+                if not math.isfinite(val):
+                    raise SourceError(
+                        f"deltas[{idx}] must be finite (no NaN/Inf)",
+                        code="src.invalid",
+                    )
+                clean_deltas.append(0.0 if val == 0.0 else val)
+
+            from arah.eval.sequential import paired_eb_eprocess
+
+            res = paired_eb_eprocess(
+                clean_deltas,
+                alpha=args.get("alpha", 0.05),
+                mu0=args.get("mu0", 0.0),
+                low=args.get("low", -1.0),
+                high=args.get("high", 1.0),
+                c=args.get("c", 0.75),
+                record_history=args.get("record_history", True),
+            )
+            return res.to_json()
+
+        self.register_tool(
+            "arah_paired_eb_eprocess",
+            "Run an anytime-valid paired Empirical-Bernstein sequential e-process on paired "
+            "score differences.",
+            {
+                "type": "object",
+                "properties": {
+                    "deltas": {"type": "array"},
+                    "alpha": {"type": "number"},
+                    "mu0": {"type": "number"},
+                    "low": {"type": "number"},
+                    "high": {"type": "number"},
+                    "c": {"type": "number"},
+                    "record_history": {"type": "boolean"},
+                },
+                "required": ["deltas"],
+                "additionalProperties": False,
+            },
+            _tool_paired_eb_eprocess,
+        )
+
+        # 20. arah_walsh_hadamard_epistasis
+        def _tool_walsh_hadamard_epistasis(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            edit_names = args["edit_names"]
+            outcomes = args["outcomes"]
+            if len(edit_names) > _MCP_MAX_EPISTASIS_EDITS:
+                raise SourceError(
+                    f"edit_names length ({len(edit_names)}) exceeds server cap of "
+                    f"{_MCP_MAX_EPISTASIS_EDITS}",
+                    code="src.mcp_invalid_params",
+                )
+            max_outcomes = 1 << _MCP_MAX_EPISTASIS_EDITS
+            if len(outcomes) > max_outcomes:
+                raise SourceError(
+                    f"outcomes length ({len(outcomes)}) exceeds server cap of {max_outcomes}",
+                    code="src.mcp_invalid_params",
+                )
+            from arah.fb.epistasis import walsh_hadamard_epistasis
+
+            res = walsh_hadamard_epistasis(outcomes, edit_names)
+            return res.to_json()
+
+        self.register_tool(
+            "arah_walsh_hadamard_epistasis",
+            "Compute exact Walsh-Hadamard Fourier variance decomposition and sign-epistasis "
+            "diagnostics over edit subsets.",
+            {
+                "type": "object",
+                "properties": {
+                    "outcomes": {"type": "array"},
+                    "edit_names": {"type": "array"},
+                },
+                "required": ["outcomes", "edit_names"],
+                "additionalProperties": False,
+            },
+            _tool_walsh_hadamard_epistasis,
+        )
+
+        # 21. arah_stress_test_regimes
+        def _tool_stress_test_regimes(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_2d_dims(
+                args["X"],
+                "X",
+                max_rows=_MCP_MAX_STRESS_SAMPLES,
+                max_cols=_MCP_MAX_STRESS_FEATURES,
+            )
+            import numpy as np
+
+            from arah.eval.controls import stress_test_regimes
+
+            def _reject_bools(obj: Any, name: str) -> None:
+                if type(obj) is bool:
+                    raise SourceError(f"{name} must not contain booleans", code="src.invalid")
+                if isinstance(obj, list | tuple):
+                    for item in obj:
+                        _reject_bools(item, name)
+
+            def _as_real_f64(raw: Any, name: str, expected_ndim: int | tuple[int, ...]) -> Any:
+                _reject_bools(raw, name)
+                try:
+                    arr = np.asarray(raw, dtype=np.float64)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise SourceError(f"{name} must be numeric: {exc}", code="src.invalid") from exc
+                ndims = (expected_ndim,) if isinstance(expected_ndim, int) else expected_ndim
+                if arr.ndim not in ndims or arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+                    raise SourceError(
+                        f"{name} must be a non-empty finite array with ndim in {ndims}",
+                        code="src.invalid",
+                    )
+                return arr
+
+            def _parse_bias(raw_b_val: Any, w_matrix: Any) -> Any:
+                if raw_b_val is None:
+                    return None
+                if isinstance(raw_b_val, int | float) and not isinstance(raw_b_val, bool):
+                    try:
+                        b_scalar = float(raw_b_val)
+                    except OverflowError as exc:
+                        raise SourceError("bias overflows float64", code="src.invalid") from exc
+                    if not math.isfinite(b_scalar):
+                        raise SourceError("bias must be finite", code="src.invalid")
+                    return b_scalar
+                b_arr = _as_real_f64(raw_b_val, "bias", 1)
+                if w_matrix.ndim == 1:
+                    if int(b_arr.shape[0]) != 1:
+                        raise SourceError(
+                            f"bias length ({b_arr.shape[0]}) is incompatible with 1D weights "
+                            "(expected scalar or length 1)",
+                            code="src.invalid",
+                        )
+                    return float(b_arr[0])
+                out_dim = int(w_matrix.shape[1])
+                if int(b_arr.shape[0]) != out_dim:
+                    raise SourceError(
+                        f"bias length ({b_arr.shape[0]}) must match weights output dim ({out_dim})",
+                        code="src.invalid",
+                    )
+                return b_arr
+
+            x_arr = _as_real_f64(args["X"], "X", 2)
+            y_arr = _as_real_f64(args["y"], "y", 1)
+            n_rows, d_feat = int(x_arr.shape[0]), int(x_arr.shape[1])
+            if int(y_arr.shape[0]) != n_rows:
+                raise SourceError(
+                    f"X rows ({n_rows}) must match y length ({y_arr.shape[0]})",
+                    code="src.invalid",
+                )
+
+            raw_w = args.get("weights")
+            raw_b = args.get("bias")
+            if raw_w is None:
+                from arah.fb.solvers import ridge_fit
+
+                fit = ridge_fit(x_arr, y_arr, auto_loo=True, fit_intercept=True)
+                w_arr = np.asarray(fit.weights.detach().cpu().numpy(), dtype=np.float64)
+                if raw_b is not None:
+                    b_val: Any = _parse_bias(raw_b, w_arr)
+                elif fit.intercept is not None:
+                    b_val = np.asarray(fit.intercept.detach().cpu().numpy(), dtype=np.float64)
+                else:
+                    b_val = 0.0
+            else:
+                w_arr = _as_real_f64(raw_w, "weights", (1, 2))
+                if int(w_arr.shape[0]) != d_feat:
+                    raise SourceError(
+                        f"weights first dim ({w_arr.shape[0]}) must match X cols ({d_feat})",
+                        code="src.invalid",
+                    )
+                parsed_b = _parse_bias(raw_b, w_arr)
+                b_val = 0.0 if parsed_b is None else parsed_b
+
+            mode = args.get("mode", "inductive")
+
+            def _inductive(xb: Any) -> Any:
+                xa = np.asarray(xb, dtype=np.float64)
+                return xa @ w_arr + b_val
+
+            if mode == "inductive":
+                pred_fn = _inductive
+                ind_fn = None
+            elif mode == "batch_center":
+
+                def _batch_center(xb: Any) -> Any:
+                    xa = np.asarray(xb, dtype=np.float64)
+                    xc = xa - np.mean(xa, axis=0, keepdims=True)
+                    return xc @ w_arr + b_val
+
+                pred_fn = _batch_center
+                ind_fn = _inductive
+            elif mode == "batch_zscore":
+
+                def _batch_zscore(xb: Any) -> Any:
+                    xa = np.asarray(xb, dtype=np.float64)
+                    if xa.shape[0] < 2:
+                        raise ValueError("batch_zscore requires batch size >= 2")
+                    mu = np.mean(xa, axis=0, keepdims=True)
+                    sd = np.std(xa, axis=0, keepdims=True)
+                    sd = np.where(sd > 1e-12, sd, 1.0)
+                    return ((xa - mu) / sd) @ w_arr + b_val
+
+                pred_fn = _batch_zscore
+                ind_fn = _inductive
+            else:
+                raise SourceError(f"unsupported mode {mode!r}", code="src.invalid")
+
+            rep = stress_test_regimes(
+                pred_fn,
+                x_arr,
+                y_arr,
+                inductive_predict_fn=ind_fn,
+                skew_factor=args.get("skew_factor", 3.0),
+                seed=args.get("seed", 0),
+                atol=args.get("atol", 1e-6),
+                score_drop_tol=args.get("score_drop_tol", 0.05),
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_stress_test_regimes",
+            "Stress-test a linear probe or supplied linear model across inductive ablation, "
+            "prior skew, singleton batch-size-1 fallback, and permutation invariance.",
+            {
+                "type": "object",
+                "properties": {
+                    "X": {"type": "array"},
+                    "y": {"type": "array"},
+                    "weights": {"type": ["array", "null"]},
+                    "bias": {"type": ["number", "array", "null"]},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["inductive", "batch_center", "batch_zscore"],
+                    },
+                    "skew_factor": {"type": "number"},
+                    "seed": {"type": "integer"},
+                    "atol": {"type": "number"},
+                    "score_drop_tol": {"type": "number"},
+                },
+                "required": ["X", "y"],
+                "additionalProperties": False,
+            },
+            _tool_stress_test_regimes,
+        )
+
+        # 22. arah_compile_lqr_circuit
+        def _tool_compile_lqr_circuit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_iter = _check_mcp_int_bound(
+                args.get("max_iter", 100),
+                "max_iter",
+                min_value=1,
+                max_value=_MCP_MAX_LQR_ITER,
+            )
+            _check_mcp_2d_dims(
+                args["A"],
+                "A",
+                max_rows=_MCP_MAX_LQR_STATE_DIM,
+                max_cols=_MCP_MAX_LQR_STATE_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["B"],
+                "B",
+                max_rows=_MCP_MAX_LQR_STATE_DIM,
+                max_cols=_MCP_MAX_LQR_CONTROL_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["Q"],
+                "Q",
+                max_rows=_MCP_MAX_LQR_STATE_DIM,
+                max_cols=_MCP_MAX_LQR_STATE_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["R"],
+                "R",
+                max_rows=_MCP_MAX_LQR_CONTROL_DIM,
+                max_cols=_MCP_MAX_LQR_CONTROL_DIM,
+            )
+            from arah.src_comp.circuits import compile_lqr_circuit
+
+            res = compile_lqr_circuit(
+                args["A"],
+                args["B"],
+                args["Q"],
+                args["R"],
+                x_ref=args.get("x_ref"),
+                u_max=args.get("u_max"),
+                tol=args.get("tol", 1e-10),
+                max_iter=max_iter,
+            )
+            return res.to_json()
+
+        self.register_tool(
+            "arah_compile_lqr_circuit",
+            "Compile an exact zero-training discrete-time LQR feedback circuit via pure-NumPy "
+            "SDA DARE solver returning gain K, spectral radius, contraction factor, and residual.",
+            {
+                "type": "object",
+                "properties": {
+                    "A": {"type": "array"},
+                    "B": {"type": "array"},
+                    "Q": {"type": "array"},
+                    "R": {"type": "array"},
+                    "x_ref": {"type": ["array", "null"]},
+                    "u_max": {"type": ["number", "array", "null"]},
+                    "tol": {"type": "number"},
+                    "max_iter": {"type": "integer"},
+                },
+                "required": ["A", "B", "Q", "R"],
+                "additionalProperties": False,
+            },
+            _tool_compile_lqr_circuit,
         )

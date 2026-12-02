@@ -43,10 +43,13 @@ __all__ = [
     "HardwareEnv",
     "IdentityContract",
     "InvarianceContract",
+    "LyapunovStabilityContract",
+    "LyapunovStabilityReport",
     "ShapeDtypeContract",
     "StabilityContract",
     "check_contract",
     "inputs_digest",
+    "lyapunov_stability_analysis",
     "tol_for_dtype",
 ]
 
@@ -997,12 +1000,586 @@ class StabilityContract:
         object.__setattr__(self, "lipschitz_bound", lip_f)
 
 
+def _lyap_canon_zero(x: float) -> float:
+    return 0.0 if x == 0.0 else x
+
+
+def _lyap_scalar_f64(value: object, field: str) -> float:
+    if isinstance(value, bool | np.bool_ | complex | np.complexfloating) or not isinstance(
+        value, int | float | np.integer | np.floating
+    ):
+        raise EvalError(
+            f"{field} must be a finite real number (not bool/complex), got {type(value).__name__}",
+            code="eval.invalid",
+        )
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise EvalError(f"{field} overflows float64, got {value!r}", code="eval.invalid") from exc
+    if not math.isfinite(out):
+        raise EvalError(f"{field} must be finite (no NaN/Inf), got {value!r}", code="eval.invalid")
+    return _lyap_canon_zero(out)
+
+
+def _lyap_as_2d_f64(value: Any, field: str) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Validate a 2D finite real float64 matrix from sequence, NumPy array, or ``torch.Tensor``."""
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise EvalError(
+                f"{field} must be a real numeric 2D matrix, got dtype={value.dtype}",
+                code="eval.invalid",
+            )
+        if value.ndim != 2 or value.shape[0] == 0 or value.shape[1] == 0:
+            raise EvalError(
+                f"{field} must be a non-empty 2D matrix, got shape {tuple(value.shape)}",
+                code="eval.invalid",
+            )
+        arr = np.array(value.detach().cpu().to(torch.float64).numpy(), dtype=np.float64, copy=True)
+    elif isinstance(value, np.ndarray):
+        if (
+            value.dtype == np.bool_
+            or np.issubdtype(value.dtype, np.complexfloating)
+            or not np.issubdtype(value.dtype, np.number)
+        ):
+            raise EvalError(
+                f"{field} must be a real numeric 2D matrix, got dtype={value.dtype}",
+                code="eval.invalid",
+            )
+        if value.ndim != 2 or value.shape[0] == 0 or value.shape[1] == 0:
+            raise EvalError(
+                f"{field} must be a non-empty 2D matrix, got shape {value.shape}",
+                code="eval.invalid",
+            )
+        arr = np.array(value, dtype=np.float64, copy=True)
+    elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        if len(value) == 0:
+            raise EvalError(f"{field} must be a non-empty 2D matrix", code="eval.invalid")
+        rows: list[list[float]] = []
+        n_cols: int | None = None
+        for r_idx, row in enumerate(value):
+            if isinstance(row, str | bytes) or not isinstance(row, Sequence) or len(row) == 0:
+                raise EvalError(
+                    f"{field}[{r_idx}] must be a non-empty sequence of finite real numbers",
+                    code="eval.invalid",
+                )
+            if n_cols is None:
+                n_cols = len(row)
+            elif len(row) != n_cols:
+                raise EvalError(
+                    f"{field} must be rectangular: row 0 has len {n_cols}, "
+                    f"row {r_idx} has len {len(row)}",
+                    code="eval.invalid",
+                )
+            rows.append(
+                [
+                    _lyap_scalar_f64(item, f"{field}[{r_idx}][{c_idx}]")
+                    for c_idx, item in enumerate(row)
+                ]
+            )
+        arr = np.asarray(rows, dtype=np.float64)
+    else:
+        raise EvalError(
+            f"{field} must be a 2D array-like of finite real numbers, got {type(value).__name__}",
+            code="eval.invalid",
+        )
+    if not bool(np.all(np.isfinite(arr))):
+        raise EvalError(f"{field} contains non-finite values (NaN or Inf)", code="eval.invalid")
+    return np.where(arr == 0.0, 0.0, arr)
+
+
+def _lyap_as_1d_f64(
+    value: Any, field: str, *, expected_len: int
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise EvalError(
+                f"{field} must be a real numeric 1D vector, got dtype={value.dtype}",
+                code="eval.invalid",
+            )
+        if value.ndim != 1 or int(value.shape[0]) != expected_len:
+            raise EvalError(
+                f"{field} must have shape ({expected_len},), got {tuple(value.shape)}",
+                code="eval.invalid",
+            )
+        arr = np.array(value.detach().cpu().to(torch.float64).numpy(), dtype=np.float64, copy=True)
+    elif isinstance(value, np.ndarray):
+        if (
+            value.dtype == np.bool_
+            or np.issubdtype(value.dtype, np.complexfloating)
+            or not np.issubdtype(value.dtype, np.number)
+        ):
+            raise EvalError(
+                f"{field} must be a real numeric 1D vector, got dtype={value.dtype}",
+                code="eval.invalid",
+            )
+        if value.ndim != 1 or int(value.shape[0]) != expected_len:
+            raise EvalError(
+                f"{field} must have shape ({expected_len},), got {value.shape}",
+                code="eval.invalid",
+            )
+        arr = np.array(value, dtype=np.float64, copy=True)
+    elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
+        if len(value) != expected_len:
+            raise EvalError(
+                f"{field} must have length {expected_len}, got {len(value)}",
+                code="eval.invalid",
+            )
+        arr = np.asarray(
+            [_lyap_scalar_f64(item, f"{field}[{i}]") for i, item in enumerate(value)],
+            dtype=np.float64,
+        )
+    else:
+        raise EvalError(
+            f"{field} must be a 1D vector of finite real numbers, got {type(value).__name__}",
+            code="eval.invalid",
+        )
+    if not bool(np.all(np.isfinite(arr))):
+        raise EvalError(f"{field} contains non-finite values (NaN or Inf)", code="eval.invalid")
+    return np.where(arr == 0.0, 0.0, arr)
+
+
+def _lyap_validate_spd(
+    mat: np.ndarray[Any, np.dtype[np.float64]],
+    field: str,
+) -> tuple[
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+]:
+    if int(mat.shape[0]) != int(mat.shape[1]):
+        raise EvalError(
+            f"{field} must be square (n, n), got shape {mat.shape}", code="eval.invalid"
+        )
+    max_abs = float(np.max(np.abs(mat)))
+    with np.errstate(over="ignore", under="ignore"):
+        asym = float(np.max(np.abs(mat - mat.T)))
+    if not math.isfinite(asym) or (max_abs > 0.0 and asym > 1e-8 * max_abs):
+        raise EvalError(
+            f"{field} must be symmetric (max |P - P^T| = {asym:.3e})",
+            code="eval.invalid",
+        )
+    if max_abs == 0.0:
+        raise EvalError(
+            f"{field} must be symmetric positive definite (zero matrix)",
+            code="eval.invalid",
+        )
+    sym = 0.5 * mat + 0.5 * mat.T
+    try:
+        eigs_s, vecs = np.linalg.eigh(sym / max_abs)
+    except np.linalg.LinAlgError as exc:
+        raise EvalError(
+            f"{field} eigendecomposition failed: {exc}",
+            code="eval.invalid",
+        ) from exc
+    if not bool(np.all(np.isfinite(eigs_s))) or not bool(np.all(np.isfinite(vecs))):
+        raise EvalError(
+            f"{field} eigendecomposition produced non-finite values",
+            code="eval.invalid",
+        )
+    max_eig_s = float(np.max(np.abs(eigs_s)))
+    min_eig_s = float(eigs_s[0])
+    with np.errstate(over="ignore", under="ignore"):
+        eigs = eigs_s * max_abs
+    min_eig = float(eigs[0])
+    if (
+        max_eig_s <= 0.0
+        or min_eig_s <= 1e-12 * max_eig_s
+        or min_eig_s <= 0.0
+        or min_eig <= 0.0
+        or not bool(np.all(np.isfinite(eigs)))
+    ):
+        raise EvalError(
+            f"{field} must be symmetric positive definite (min eigenvalue = {min_eig:.3e})",
+            code="eval.invalid",
+        )
+    return sym, eigs, vecs
+
+
+_ISS_NORM_CONVENTION = (
+    "p_norm: ||x||_P = sqrt(x^T P x), ||w_t||_P <= gamma * d => "
+    "R_ISS = gamma * d / (1 - sqrt(rho)), V(x) = ||x||_P^2 <= R_ISS^2; "
+    "additive_v_energy: V(x_{t+1}) <= rho * V(x_t) + c_iss => V <= c_iss / (1 - rho)"
+)
+
+
+@dataclass(frozen=True)
+class LyapunovStabilityReport:
+    """Exact discrete-time Lyapunov contraction, ISS tube, saturation, and deadzone report."""
+
+    state_dim: int
+    contraction_rate: float
+    sqrt_contraction_rate: float
+    spectral_radius: float
+    is_contracting: bool
+    is_schur_stable: bool
+    p_min_eig: float
+    p_max_eig: float
+    p_cond: float
+    disturbance_bound: float
+    disturbance_gain: float
+    iss_tube_radius: float | None
+    iss_lyapunov_radius: float | None
+    iss_norm_convention: str
+    open_loop_unstable_rate: float | None = None
+    u_max: float | None = None
+    escape_wall_radius: float | None = None
+    deadzone_eps: float | None = None
+    step_perturbation: float | None = None
+    max_chattering_free_step: float | None = None
+    chattering_free: bool | None = None
+    iss_energy_offset: float | None = None
+    iss_additive_lyapunov_radius: float | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "chattering_free": self.chattering_free,
+            "contraction_rate": _lyap_canon_zero(self.contraction_rate),
+            "deadzone_eps": (
+                None if self.deadzone_eps is None else _lyap_canon_zero(self.deadzone_eps)
+            ),
+            "disturbance_bound": _lyap_canon_zero(self.disturbance_bound),
+            "disturbance_gain": _lyap_canon_zero(self.disturbance_gain),
+            "escape_wall_radius": (
+                None
+                if self.escape_wall_radius is None
+                else _lyap_canon_zero(self.escape_wall_radius)
+            ),
+            "is_contracting": self.is_contracting,
+            "is_schur_stable": self.is_schur_stable,
+            "iss_additive_lyapunov_radius": (
+                None
+                if self.iss_additive_lyapunov_radius is None
+                else _lyap_canon_zero(self.iss_additive_lyapunov_radius)
+            ),
+            "iss_energy_offset": (
+                None if self.iss_energy_offset is None else _lyap_canon_zero(self.iss_energy_offset)
+            ),
+            "iss_lyapunov_radius": (
+                None
+                if self.iss_lyapunov_radius is None
+                else _lyap_canon_zero(self.iss_lyapunov_radius)
+            ),
+            "iss_norm_convention": self.iss_norm_convention,
+            "iss_tube_radius": (
+                None if self.iss_tube_radius is None else _lyap_canon_zero(self.iss_tube_radius)
+            ),
+            "max_chattering_free_step": (
+                None
+                if self.max_chattering_free_step is None
+                else _lyap_canon_zero(self.max_chattering_free_step)
+            ),
+            "open_loop_unstable_rate": (
+                None
+                if self.open_loop_unstable_rate is None
+                else _lyap_canon_zero(self.open_loop_unstable_rate)
+            ),
+            "p_cond": _lyap_canon_zero(self.p_cond),
+            "p_max_eig": _lyap_canon_zero(self.p_max_eig),
+            "p_min_eig": _lyap_canon_zero(self.p_min_eig),
+            "spectral_radius": _lyap_canon_zero(self.spectral_radius),
+            "sqrt_contraction_rate": _lyap_canon_zero(self.sqrt_contraction_rate),
+            "state_dim": self.state_dim,
+            "step_perturbation": (
+                None if self.step_perturbation is None else _lyap_canon_zero(self.step_perturbation)
+            ),
+            "u_max": None if self.u_max is None else _lyap_canon_zero(self.u_max),
+        }
+
+
+def lyapunov_stability_analysis(
+    a_cl: Any,
+    p_matrix: Any,
+    *,
+    disturbance_bound: float = 0.0,
+    disturbance_gain: float = 1.0,
+    open_loop_unstable_rate: float | None = None,
+    u_max: float | None = None,
+    deadzone_eps: float | None = None,
+    step_perturbation: float | None = None,
+    iss_energy_offset: float | None = None,
+) -> LyapunovStabilityReport:
+    """Exact discrete-time Lyapunov contraction, ISS disturbance tube, saturation escape wall,
+    and deadzone chattering analysis (float64 NumPy eigendecomposition/SVD, zero autograd,
+    off-POSIX safe; accepts Python sequences, NumPy arrays, or ``torch.Tensor``).
+
+    Norm convention
+    ---------------
+    With quadratic Lyapunov function ``V(x) = x^T P x`` and induced ``P``-norm
+    ``||x||_P = sqrt(x^T P x)``, the exact single-step contraction rate is
+
+    ``rho = lambda_max(P^{-1/2} A_cl^T P A_cl P^{-1/2}) = ||P^{1/2} A_cl P^{-1/2}||_2^2``.
+
+    When ``is_contracting`` (``rho < 1 - 1e-12``):
+    * For a ``P``-norm disturbance bound ``||w_t||_P <= gamma * d``:
+      * ``iss_tube_radius = R_ISS = gamma * d / (1 - sqrt(rho))`` is the exact invariant
+        ``P``-norm tube radius for ``||x_{t+1}||_P <= sqrt(rho) ||x_t||_P + gamma * d``.
+      * ``iss_lyapunov_radius = R_ISS^2 = (gamma * d / (1 - sqrt(rho)))^2`` is the exact
+        corresponding invariant Lyapunov-energy bound ``V(x_t) = ||x_t||_P^2 <= R_ISS^2``.
+    * When an additive ``V``-energy disturbance offset ``iss_energy_offset = c_iss >= 0`` is
+      supplied (modeling ``V(x_{t+1}) <= rho * V(x_t) + c_iss``):
+      * ``iss_additive_lyapunov_radius = c_iss / (1 - rho)`` is the exact invariant
+        ``V``-energy bound for the additive-energy recurrence.
+    * When non-contracting, all ISS radii are ``None`` (never ``inf``).
+    """
+    a_arr = _lyap_as_2d_f64(a_cl, "a_cl")
+    p_raw = _lyap_as_2d_f64(p_matrix, "p_matrix")
+    n = int(a_arr.shape[0])
+    if int(a_arr.shape[1]) != n:
+        raise EvalError(f"a_cl must be square (n, n), got shape {a_arr.shape}", code="eval.invalid")
+    if p_raw.shape != (n, n):
+        raise EvalError(
+            f"p_matrix must have shape {(n, n)} matching a_cl, got {p_raw.shape}",
+            code="eval.invalid",
+        )
+    _, p_eigs, p_vecs = _lyap_validate_spd(p_raw, "p_matrix")
+
+    d_bound = _lyap_scalar_f64(disturbance_bound, "disturbance_bound")
+    if d_bound < 0.0:
+        raise EvalError(f"disturbance_bound must be >= 0, got {d_bound!r}", code="eval.invalid")
+    d_gain = _lyap_scalar_f64(disturbance_gain, "disturbance_gain")
+    if d_gain < 0.0:
+        raise EvalError(f"disturbance_gain must be >= 0, got {d_gain!r}", code="eval.invalid")
+
+    c_iss_opt: float | None = None
+    if iss_energy_offset is not None:
+        c_iss_opt = _lyap_scalar_f64(iss_energy_offset, "iss_energy_offset")
+        if c_iss_opt < 0.0:
+            raise EvalError(
+                f"iss_energy_offset must be >= 0, got {c_iss_opt!r}", code="eval.invalid"
+            )
+
+    ol_rate: float | None = None
+    if open_loop_unstable_rate is not None:
+        ol_rate = _lyap_scalar_f64(open_loop_unstable_rate, "open_loop_unstable_rate")
+        if ol_rate < 0.0:
+            raise EvalError(
+                f"open_loop_unstable_rate must be >= 0, got {ol_rate!r}", code="eval.invalid"
+            )
+
+    u_max_f: float | None = None
+    if u_max is not None:
+        u_max_f = _lyap_scalar_f64(u_max, "u_max")
+        if u_max_f < 0.0:
+            raise EvalError(f"u_max must be >= 0, got {u_max_f!r}", code="eval.invalid")
+
+    dz_eps: float | None = None
+    if deadzone_eps is not None:
+        dz_eps = _lyap_scalar_f64(deadzone_eps, "deadzone_eps")
+        if dz_eps < 0.0:
+            raise EvalError(f"deadzone_eps must be >= 0, got {dz_eps!r}", code="eval.invalid")
+
+    step_pert: float | None = None
+    if step_perturbation is not None:
+        step_pert = _lyap_scalar_f64(step_perturbation, "step_perturbation")
+        if step_pert < 0.0:
+            raise EvalError(
+                f"step_perturbation must be >= 0, got {step_pert!r}", code="eval.invalid"
+            )
+
+    p_min_eig = _lyap_canon_zero(float(p_eigs[0]))
+    p_max_eig = _lyap_canon_zero(float(p_eigs[-1]))
+    p_eigs_norm = p_eigs / p_max_eig
+    p_cond = _lyap_canon_zero(float(p_eigs_norm[-1]) / float(p_eigs_norm[0]))
+    if not math.isfinite(p_cond):
+        raise EvalError("p_matrix condition number overflowed float64", code="eval.invalid")
+
+    sqrt_e = np.sqrt(p_eigs_norm)
+    inv_sqrt_e = 1.0 / sqrt_e
+    p_sqrt = (p_vecs * sqrt_e[None, :]) @ p_vecs.T
+    p_inv_sqrt = (p_vecs * inv_sqrt_e[None, :]) @ p_vecs.T
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        t_mat = p_sqrt @ a_arr @ p_inv_sqrt
+    if not bool(np.all(np.isfinite(t_mat))):
+        raise EvalError("P^{1/2} A_cl P^{-1/2} overflowed float64", code="eval.invalid")
+
+    try:
+        sqrt_rho = _lyap_canon_zero(float(np.linalg.svd(t_mat, compute_uv=False)[0]))
+    except np.linalg.LinAlgError as exc:
+        raise EvalError(
+            f"SVD of P^(1/2) A_cl P^(-1/2) failed: {exc}",
+            code="eval.invalid",
+        ) from exc
+    rho = _lyap_canon_zero(sqrt_rho * sqrt_rho)
+    if not math.isfinite(rho) or not math.isfinite(sqrt_rho):
+        raise EvalError("Lyapunov contraction rate overflowed float64", code="eval.invalid")
+
+    try:
+        spec_rad = _lyap_canon_zero(float(np.max(np.abs(np.linalg.eigvals(a_arr)))))
+    except np.linalg.LinAlgError as exc:
+        raise EvalError(
+            f"eigenvalue computation for a_cl failed: {exc}",
+            code="eval.invalid",
+        ) from exc
+    if not math.isfinite(spec_rad):
+        raise EvalError("a_cl spectral radius overflowed float64", code="eval.invalid")
+
+    is_contracting = bool(rho < 1.0 - 1e-12)
+    is_schur_stable = bool(spec_rad < 1.0 - 1e-12)
+
+    iss_tube_radius: float | None = None
+    iss_lyapunov_radius: float | None = None
+    iss_additive_lyapunov_radius: float | None = None
+    if is_contracting:
+        num = d_gain * d_bound
+        denom_p = 1.0 - sqrt_rho
+        r_p = num / denom_p
+        r_v = r_p * r_p
+        if not math.isfinite(r_p) or not math.isfinite(r_v):
+            raise EvalError("ISS disturbance tube radius overflowed float64", code="eval.invalid")
+        iss_tube_radius = _lyap_canon_zero(r_p)
+        iss_lyapunov_radius = _lyap_canon_zero(r_v)
+        if c_iss_opt is not None:
+            r_add = c_iss_opt / (1.0 - rho)
+            if not math.isfinite(r_add):
+                raise EvalError(
+                    "additive ISS Lyapunov energy radius overflowed float64", code="eval.invalid"
+                )
+            iss_additive_lyapunov_radius = _lyap_canon_zero(r_add)
+
+    escape_wall: float | None = None
+    if ol_rate is not None and ol_rate > 1.0 and u_max_f is not None:
+        raw_esc = u_max_f / (ol_rate - 1.0)
+        if not math.isfinite(raw_esc):
+            raise EvalError(
+                "actuator-saturation escape wall radius overflowed float64",
+                code="eval.invalid",
+            )
+        escape_wall = _lyap_canon_zero(raw_esc)
+
+    max_chat_step: float | None = None
+    chattering_free: bool | None = None
+    if dz_eps is not None:
+        raw_max_step = 2.0 * dz_eps
+        if not math.isfinite(raw_max_step):
+            raise EvalError("max_chattering_free_step overflowed float64", code="eval.invalid")
+        max_chat_step = _lyap_canon_zero(raw_max_step)
+        if step_pert is not None:
+            chattering_free = bool(step_pert <= max_chat_step)
+
+    return LyapunovStabilityReport(
+        state_dim=n,
+        contraction_rate=rho,
+        sqrt_contraction_rate=sqrt_rho,
+        spectral_radius=spec_rad,
+        is_contracting=is_contracting,
+        is_schur_stable=is_schur_stable,
+        p_min_eig=p_min_eig,
+        p_max_eig=p_max_eig,
+        p_cond=p_cond,
+        disturbance_bound=d_bound,
+        disturbance_gain=d_gain,
+        iss_tube_radius=iss_tube_radius,
+        iss_lyapunov_radius=iss_lyapunov_radius,
+        iss_norm_convention=_ISS_NORM_CONVENTION,
+        open_loop_unstable_rate=ol_rate,
+        u_max=u_max_f,
+        escape_wall_radius=escape_wall,
+        deadzone_eps=dz_eps,
+        step_perturbation=step_pert,
+        max_chattering_free_step=max_chat_step,
+        chattering_free=chattering_free,
+        iss_energy_offset=c_iss_opt,
+        iss_additive_lyapunov_radius=iss_additive_lyapunov_radius,
+    )
+
+
+@dataclass(frozen=True)
+class LyapunovStabilityContract:
+    """Checks multi-step discrete Lyapunov decay ``V(f(x_t)) <= rho * V(x_t) + c_iss``.
+
+    Evaluates ``V(x) = (x - x_eq)^T P (x - x_eq)`` over single states, state batches, or
+    ``FiniteDomain`` sets for ``n_steps`` consecutive steps. When ``dynamics_A`` and
+    ``dynamics_B`` are omitted, ``model(x_t)`` is treated directly as the next-state map
+    ``x_{t+1}``. When both ``dynamics_A`` and ``dynamics_B`` are provided, ``model(x_t)`` is
+    treated as a feedback controller returning ``u_t`` and the next state is computed via
+    ``x_{t+1} = A x_t + B u_t``.
+    """
+
+    name: str
+    p_matrix: Any
+    contraction_rate: float
+    iss_offset: float = 0.0
+    n_steps: int = 1
+    x_eq: Any = None
+    atol: float = 1e-10
+    dynamics_A: Any = None
+    dynamics_B: Any = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.name, "LyapunovStabilityContract.name")
+        p_arr = _lyap_as_2d_f64(self.p_matrix, "LyapunovStabilityContract.p_matrix")
+        p_sym, _, _ = _lyap_validate_spd(p_arr, "LyapunovStabilityContract.p_matrix")
+        n = int(p_sym.shape[0])
+
+        rho = _require_real(
+            self.contraction_rate,
+            "LyapunovStabilityContract.contraction_rate",
+            min_value=0.0,
+        )
+        if rho > 1.0:
+            raise EvalError(
+                f"LyapunovStabilityContract.contraction_rate must be <= 1.0, got {rho!r}",
+                code="eval.invalid",
+            )
+        c_iss = _require_real(
+            self.iss_offset, "LyapunovStabilityContract.iss_offset", min_value=0.0
+        )
+        steps = _require_int(self.n_steps, "LyapunovStabilityContract.n_steps", min_value=1)
+        atol_f = _require_real(self.atol, "LyapunovStabilityContract.atol", min_value=0.0)
+
+        x_eq_norm: tuple[float, ...] | None = None
+        if self.x_eq is not None:
+            eq_arr = _lyap_as_1d_f64(self.x_eq, "LyapunovStabilityContract.x_eq", expected_len=n)
+            x_eq_norm = tuple(_lyap_canon_zero(float(v)) for v in eq_arr.tolist())
+
+        if (self.dynamics_A is None) != (self.dynamics_B is None):
+            raise EvalError(
+                "LyapunovStabilityContract requires both dynamics_A and dynamics_B "
+                "when either is set",
+                code="eval.invalid",
+            )
+        dyn_a_norm: tuple[tuple[float, ...], ...] | None = None
+        dyn_b_norm: tuple[tuple[float, ...], ...] | None = None
+        if self.dynamics_A is not None and self.dynamics_B is not None:
+            a_arr = _lyap_as_2d_f64(self.dynamics_A, "LyapunovStabilityContract.dynamics_A")
+            b_arr = _lyap_as_2d_f64(self.dynamics_B, "LyapunovStabilityContract.dynamics_B")
+            if a_arr.shape != (n, n):
+                raise EvalError(
+                    f"LyapunovStabilityContract.dynamics_A must have shape {(n, n)}, "
+                    f"got {a_arr.shape}",
+                    code="eval.invalid",
+                )
+            if int(b_arr.shape[0]) != n:
+                raise EvalError(
+                    f"LyapunovStabilityContract.dynamics_B rows ({b_arr.shape[0]}) must match "
+                    f"state dim ({n})",
+                    code="eval.invalid",
+                )
+            dyn_a_norm = tuple(
+                tuple(_lyap_canon_zero(float(v)) for v in row) for row in a_arr.tolist()
+            )
+            dyn_b_norm = tuple(
+                tuple(_lyap_canon_zero(float(v)) for v in row) for row in b_arr.tolist()
+            )
+
+        p_norm = tuple(tuple(_lyap_canon_zero(float(v)) for v in row) for row in p_sym.tolist())
+        object.__setattr__(self, "p_matrix", p_norm)
+        object.__setattr__(self, "contraction_rate", _lyap_canon_zero(rho))
+        object.__setattr__(self, "iss_offset", _lyap_canon_zero(c_iss))
+        object.__setattr__(self, "n_steps", steps)
+        object.__setattr__(self, "x_eq", x_eq_norm)
+        object.__setattr__(self, "atol", _lyap_canon_zero(atol_f))
+        object.__setattr__(self, "dynamics_A", dyn_a_norm)
+        object.__setattr__(self, "dynamics_B", dyn_b_norm)
+
+
 SupportedContract = (
     ShapeDtypeContract
     | InvarianceContract
     | EquivarianceContract
     | IdentityContract
     | StabilityContract
+    | LyapunovStabilityContract
 )
 
 
@@ -1621,6 +2198,7 @@ def check_contract(
             EquivarianceContract,
             IdentityContract,
             StabilityContract,
+            LyapunovStabilityContract,
         ),
     ):
         raise EvalError(
@@ -1767,6 +2345,11 @@ def check_contract(
                 dt_str = outcome.dtype
                 expected_desc = _summarize_value(y_expected)
                 actual_desc = _summarize_value(y_actual)
+            elif isinstance(contract, LyapunovStabilityContract):
+                step_ok, reason, step_abs, step_rel, expected_desc, actual_desc, dt_str = (
+                    _check_lyapunov_stability(model, x, contract)
+                )
+                step_tol = (contract.contraction_rate, contract.iss_offset)
             else:
                 step_ok, reason, step_abs, step_rel, expected_desc, actual_desc, dt_str = (
                     _check_stability(model, x, contract, idx)
@@ -1998,5 +2581,249 @@ def _check_stability(
         max_ratio,
         expected_desc,
         failed_actual_desc,
+        dt_str,
+    )
+
+
+def _check_lyapunov_stability(
+    model: Callable[[Any], Any],
+    x: Any,
+    contract: LyapunovStabilityContract,
+) -> tuple[bool, str, float, float, str, str, str]:
+    p_np = np.asarray(contract.p_matrix, dtype=np.float64)
+    state_dim = int(p_np.shape[0])
+    expected_desc = (
+        f"V(x_{{t+1}}) <= {contract.contraction_rate:.6g} * V(x_t) + "
+        f"{contract.iss_offset:.6g} (n_steps={contract.n_steps}, atol={contract.atol:.3g})"
+    )
+
+    is_numpy_in = isinstance(x, np.ndarray)
+    if isinstance(x, torch.Tensor):
+        if (
+            not x.is_floating_point()
+            or x.numel() == 0
+            or x.ndim < 1
+            or int(x.shape[-1]) != state_dim
+        ):
+            raise EvalError(
+                f"LyapunovStabilityContract requires non-empty floating-point tensor inputs "
+                f"with last dim == {state_dim}, got shape={tuple(x.shape)}, dtype={x.dtype}",
+                code="eval.contract",
+            )
+        if not _is_finite_tensor(x):
+            raise EvalError(
+                "LyapunovStabilityContract requires finite tensor inputs",
+                code="eval.contract",
+            )
+        x_cur: torch.Tensor = x
+        dt_str = dtype_name(x.dtype) if x.dtype in _KNOWN_DTYPES else str(x.dtype)
+    elif is_numpy_in:
+        if (
+            x.dtype == np.bool_
+            or np.issubdtype(x.dtype, np.complexfloating)
+            or not np.issubdtype(x.dtype, np.floating)
+            or x.size == 0
+            or x.ndim < 1
+            or int(x.shape[-1]) != state_dim
+        ):
+            raise EvalError(
+                f"LyapunovStabilityContract requires non-empty floating-point array inputs "
+                f"with last dim == {state_dim}, got shape={x.shape}, dtype={x.dtype}",
+                code="eval.contract",
+            )
+        if not bool(np.all(np.isfinite(x))):
+            raise EvalError(
+                "LyapunovStabilityContract requires finite array inputs",
+                code="eval.contract",
+            )
+        x_cur = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float64))
+        dt_str = "float64"
+    else:
+        raise EvalError(
+            "LyapunovStabilityContract requires floating-point torch.Tensor or np.ndarray inputs",
+            code="eval.contract",
+        )
+
+    p_t = torch.tensor(p_np, dtype=torch.float64)
+    x_eq_t = None if contract.x_eq is None else torch.tensor(contract.x_eq, dtype=torch.float64)
+    a_t = (
+        None
+        if contract.dynamics_A is None
+        else torch.tensor(contract.dynamics_A, dtype=torch.float64)
+    )
+    b_t = (
+        None
+        if contract.dynamics_B is None
+        else torch.tensor(contract.dynamics_B, dtype=torch.float64)
+    )
+    control_dim = None if b_t is None else int(b_t.shape[1])
+
+    def _lyap_val(state: torch.Tensor) -> torch.Tensor:
+        s64 = state.detach().cpu().to(torch.float64)
+        if x_eq_t is not None:
+            s64 = s64 - x_eq_t
+        return torch.sum(torch.matmul(s64, p_t) * s64, dim=-1)
+
+    max_excess = 0.0
+    max_rel = 0.0
+
+    for step in range(contract.n_steps):
+        v_cur = _lyap_val(x_cur)
+        if not bool(torch.isfinite(v_cur).all().item()):
+            return (
+                False,
+                "non_finite_output",
+                float("inf"),
+                float("inf"),
+                expected_desc,
+                f"step={step}: V(x_t) overflowed to non-finite",
+                dt_str,
+            )
+
+        call_arg: Any = x_cur.detach().cpu().numpy() if is_numpy_in else x_cur
+        raw_out = model(call_arg)
+        if isinstance(raw_out, np.ndarray):
+            if (
+                raw_out.dtype == np.bool_
+                or np.issubdtype(raw_out.dtype, np.complexfloating)
+                or not np.issubdtype(raw_out.dtype, np.number)
+            ):
+                return (
+                    False,
+                    "type_mismatch",
+                    float("inf"),
+                    float("inf"),
+                    expected_desc,
+                    _summarize_value(raw_out),
+                    dt_str,
+                )
+            out_t = torch.from_numpy(np.ascontiguousarray(raw_out, dtype=np.float64))
+        elif isinstance(raw_out, torch.Tensor):
+            if raw_out.dtype == torch.bool or raw_out.is_complex():
+                bad_dt = dtype_name(raw_out.dtype) if raw_out.dtype in _KNOWN_DTYPES else "unknown"
+                return (
+                    False,
+                    "type_mismatch",
+                    float("inf"),
+                    float("inf"),
+                    expected_desc,
+                    _summarize_value(raw_out),
+                    bad_dt,
+                )
+            out_t = raw_out
+            dt_str = dtype_name(out_t.dtype) if out_t.dtype in _KNOWN_DTYPES else str(out_t.dtype)
+        else:
+            return (
+                False,
+                "type_mismatch",
+                float("inf"),
+                float("inf"),
+                expected_desc,
+                _summarize_value(raw_out),
+                "unknown",
+            )
+
+        if not _is_finite_tensor(out_t):
+            err = float("nan") if _has_nan_tensor(out_t) else float("inf")
+            return (
+                False,
+                "non_finite_output",
+                err,
+                err,
+                expected_desc,
+                f"step={step}: {_summarize_value(out_t)}",
+                dt_str,
+            )
+
+        if a_t is not None and b_t is not None and control_dim is not None:
+            expected_u_shape = (*x_cur.shape[:-1], control_dim)
+            if tuple(out_t.shape) != expected_u_shape:
+                return (
+                    False,
+                    "shape_mismatch",
+                    float("inf"),
+                    float("inf"),
+                    f"control shape {expected_u_shape}",
+                    f"step={step}: {_summarize_value(out_t)}",
+                    dt_str,
+                )
+            x64 = x_cur.detach().cpu().to(torch.float64)
+            u64 = out_t.detach().cpu().to(torch.float64)
+            x_next64 = torch.matmul(x64, a_t.transpose(-1, -2)) + torch.matmul(
+                u64, b_t.transpose(-1, -2)
+            )
+            if not _is_finite_tensor(x_next64):
+                return (
+                    False,
+                    "non_finite_output",
+                    float("inf"),
+                    float("inf"),
+                    expected_desc,
+                    f"step={step}: A x_t + B u_t produced non-finite state",
+                    dt_str,
+                )
+            x_next = x_next64.to(dtype=x_cur.dtype, device=x_cur.device)
+        else:
+            if tuple(out_t.shape) != tuple(x_cur.shape):
+                return (
+                    False,
+                    "shape_mismatch",
+                    float("inf"),
+                    float("inf"),
+                    f"next-state shape {tuple(x_cur.shape)}",
+                    f"step={step}: {_summarize_value(out_t)}",
+                    dt_str,
+                )
+            x_next = out_t.to(device=x_cur.device)
+
+        v_next = _lyap_val(x_next)
+        if not bool(torch.isfinite(v_next).all().item()):
+            return (
+                False,
+                "non_finite_output",
+                float("inf"),
+                float("inf"),
+                expected_desc,
+                f"step={step}: V(x_{{t+1}}) overflowed to non-finite",
+                dt_str,
+            )
+
+        bound = contract.contraction_rate * v_cur + contract.iss_offset + contract.atol
+        excess_t = v_next - bound
+        violated = excess_t > 0.0
+        if bool(violated.any().item()):
+            flat_ex = excess_t.reshape(-1)
+            flat_vc = v_cur.reshape(-1)
+            flat_vn = v_next.reshape(-1)
+            flat_bd = bound.reshape(-1)
+            worst_i = int(torch.argmax(flat_ex).item())
+            ex_val = float(flat_ex[worst_i].item())
+            vc_val = float(flat_vc[worst_i].item())
+            vn_val = float(flat_vn[worst_i].item())
+            bd_val = float(flat_bd[worst_i].item())
+            rel_val = ex_val / bd_val if bd_val > 0.0 else float("inf")
+            max_excess = _combine_err(max_excess, max(0.0, ex_val))
+            max_rel = _combine_err(max_rel, max(0.0, rel_val))
+            return (
+                False,
+                "lyapunov_decay_violated",
+                max_excess,
+                max_rel,
+                expected_desc,
+                (
+                    f"step={step}: V(x_t)={vc_val:.6g}, V(x_{{t+1}})={vn_val:.6g}, "
+                    f"bound={bd_val:.6g}, excess={ex_val:.6g}"
+                ),
+                dt_str,
+            )
+        x_cur = x_next
+
+    return (
+        True,
+        "ok",
+        max_excess,
+        max_rel,
+        expected_desc,
+        "all steps satisfied Lyapunov decay",
         dt_str,
     )
