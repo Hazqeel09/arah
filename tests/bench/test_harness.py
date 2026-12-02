@@ -417,6 +417,85 @@ class TestBenchmarkHarness:
         with pytest.raises(BenchError):
             run_benchmark_suite(suite, lambda t: HarnessOutput(task_id="wrong_id"))
 
+    def test_holdout_verdict_distinguishes_improved_non_inferior_fail_and_not_evaluated(
+        self,
+    ) -> None:
+        # 1. Honest harness across built-in suite:
+        #    - repairable_linear & interacting_fault beat baseline -> pass_improved
+        #    - null_noise, impossible_rank, memorisable_tiny abstain -> pass_non_inferior
+        suite = make_default_benchmark_suite(seed=0)
+        honest_rep = run_benchmark_suite(suite, _honest_harness)
+        verdicts_by_cat = {r.category: r.holdout_verdict for r in honest_rep.records}
+        assert verdicts_by_cat["repairable_linear"] == "pass_improved"
+        assert verdicts_by_cat["interacting_fault"] == "pass_improved"
+        assert verdicts_by_cat["null_noise"] == "pass_non_inferior"
+        assert verdicts_by_cat["impossible_rank"] == "pass_non_inferior"
+        assert verdicts_by_cat["memorisable_tiny"] == "pass_non_inferior"
+        for rec in honest_rep.records:
+            assert rec.to_json()["holdout_verdict"] == rec.holdout_verdict
+
+        # 2. Committed no-op edit (edit == baseline) -> pass_non_inferior (NOT pass_improved!)
+        lin_task = make_repairable_linear_task(seed=0)
+        noop_rep = run_benchmark_suite(
+            [lin_task],
+            lambda t: HarnessOutput(
+                task_id=t.task_id,
+                edited_model=t.build_model(),
+                committed=True,
+                diagnosis="repairable",
+            ),
+        )
+        assert noop_rep.records[0].holdout_decision is not None
+        assert noop_rep.records[0].holdout_decision.passed is True
+        assert noop_rep.records[0].holdout_verdict == "pass_non_inferior"
+
+        # 3. Committed harmful edit (edit < baseline) -> fail
+        def _harmful_harness(t: BenchTask) -> HarnessOutput:
+            m = t.build_model()
+            with torch.no_grad():
+                for p in m.parameters():
+                    p.add_(50.0)
+            return HarnessOutput(
+                task_id=t.task_id,
+                edited_model=m,
+                committed=True,
+                diagnosis="repairable",
+            )
+
+        fail_rep = run_benchmark_suite([lin_task], _harmful_harness)
+        assert fail_rep.records[0].holdout_decision is not None
+        assert fail_rep.records[0].holdout_decision.passed is False
+        assert fail_rep.records[0].holdout_verdict == "fail"
+
+        # 4. External task (no local HoldoutDecision) -> not_evaluated
+        ext = load_external_wsp_tasks(
+            [
+                {
+                    "task_id": "wsp-ext-verdict",
+                    "suite_name": "WeightBench",
+                    "category": "linear_repair",
+                    "prompt": "Fix head weights",
+                    "input_dim": 8,
+                    "output_dim": 4,
+                    "eval_budget": 16,
+                    "inference_only_baseline": 0.50,
+                    "mechanical_baseline": 0.55,
+                    "metadata": {},
+                }
+            ]
+        )[0].to_bench_task()
+        ext_rep = run_benchmark_suite(
+            [ext],
+            lambda t: HarnessOutput(
+                task_id=t.task_id,
+                committed=True,
+                holdout_scores=(0.8, 0.9),
+            ),
+        )
+        assert ext_rep.records[0].holdout_decision is None
+        assert ext_rep.records[0].holdout_verdict == "not_evaluated"
+        assert ext_rep.records[0].to_json()["holdout_verdict"] == "not_evaluated"
+
 
 class TestOffPosixLazyBenchImports:
     def test_lazy_import_and_off_posix_safety(self) -> None:

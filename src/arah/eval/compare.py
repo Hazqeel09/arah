@@ -13,6 +13,7 @@ import inspect
 import itertools
 import math
 import re
+import statistics
 import types
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,12 +30,16 @@ __all__ = [
     "PROTECTED_METRIC_NAMES",
     "ArmRecord",
     "BenchmarkFreeze",
+    "BradleyTerryResult",
     "CalibrationPostProcessor",
     "ComparisonResult",
+    "PayoffMatrixComparison",
     "PipelineRoles",
     "ProtectedMetricRegistry",
     "SeedRecord",
     "compare_arms",
+    "compare_payoff_matrix",
+    "fit_bradley_terry",
 ]
 
 PROTECTED_METRIC_NAMES: tuple[str, ...] = (
@@ -1163,4 +1168,724 @@ def compare_arms(
         single_factor_attributable=single_attributable,
         credit_factor=credit_factor,
         suggested_ablation_arms=suggested_ablations,
+    )
+
+
+# ----------------------------------------- Section 5: Pairwise Bradley-Terry & Payoff Matrices
+
+
+_ELO_SCALE = 400.0 / math.log(10.0)
+
+
+@dataclass(frozen=True)
+class BradleyTerryResult:
+    """Convex L2-regularized Bradley-Terry MLE ratings with 1/4-smooth NLL, intransitive
+    3-cycle detection, Le Cam / Bretagnolle-Huber matchup power floor, and Elo variance
+    envelopes."""
+
+    players: tuple[str, ...]
+    ranking: tuple[str, ...]
+    ratings: Mapping[str, float]
+    rating_se: Mapping[str, float]
+    elo_ratings: Mapping[str, float]
+    elo_se: Mapping[str, float]
+    elo_ci: Mapping[str, tuple[float, float]]
+    max_elo_variance: float
+    total_matches: float
+    mean_nll: float
+    smoothness_constant: float
+    alpha: float
+    l2: float
+    converged: bool
+    n_iterations: int
+    grad_norm: float
+    intransitive_cycles: tuple[tuple[str, str, str], ...]
+    has_intransitivity: bool
+    max_cycle_margin: float
+    top_gap_logit: float
+    top_pair_games: float
+    min_matchup_power_n: float | None
+    top_pair_powered: bool
+
+    def matchup_power_floor(self, delta_logit: float) -> float:
+        """Exact Le Cam / Bretagnolle-Huber minimum matchup count
+        ``N_min = 8 * ln(1 / (2 * alpha)) / Delta^2`` for BT logit gap ``Delta > 0``."""
+        d = _check_finite_float(delta_logit, "delta_logit")
+        if d <= 0.0:
+            raise ComparisonError(
+                f"delta_logit must be > 0, got {d!r}",
+                code="eval.compare_invalid",
+            )
+        d_sq = d * d
+        if d_sq == 0.0:
+            raise ComparisonError(
+                f"delta_logit={d!r} is too small (delta_logit^2 underflowed to 0.0)",
+                code="eval.compare_invalid",
+            )
+        n_min = (8.0 * math.log(1.0 / (2.0 * self.alpha))) / d_sq
+        if not math.isfinite(n_min):
+            raise ComparisonError(
+                f"matchup_power_floor overflowed float64 for delta_logit={d!r}",
+                code="eval.compare_invalid",
+            )
+        return _canonical_zero(n_min)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha,
+            "converged": self.converged,
+            "elo_ci": {k: [v[0], v[1]] for k, v in self.elo_ci.items()},
+            "elo_ratings": dict(self.elo_ratings),
+            "elo_se": dict(self.elo_se),
+            "grad_norm": self.grad_norm,
+            "has_intransitivity": self.has_intransitivity,
+            "intransitive_cycles": [list(c) for c in self.intransitive_cycles],
+            "l2": self.l2,
+            "max_cycle_margin": self.max_cycle_margin,
+            "max_elo_variance": self.max_elo_variance,
+            "mean_nll": self.mean_nll,
+            "min_matchup_power_n": self.min_matchup_power_n,
+            "n_iterations": self.n_iterations,
+            "players": list(self.players),
+            "ranking": list(self.ranking),
+            "rating_se": dict(self.rating_se),
+            "ratings": dict(self.ratings),
+            "smoothness_constant": self.smoothness_constant,
+            "top_gap_logit": self.top_gap_logit,
+            "top_pair_games": self.top_pair_games,
+            "top_pair_powered": self.top_pair_powered,
+            "total_matches": self.total_matches,
+        }
+
+
+def _parse_pair_wins(
+    pair_wins: (
+        Mapping[tuple[str, str], int | float]
+        | Mapping[str, Mapping[str, int | float]]
+        | Sequence[tuple[str, str] | tuple[str, str, int | float]]
+    ),
+) -> tuple[tuple[str, ...], np.ndarray[Any, np.dtype[np.float64]]]:
+    entries: list[tuple[str, str, float]] = []
+    if isinstance(pair_wins, Mapping):
+        if not pair_wins:
+            raise ComparisonError("pair_wins must be non-empty", code="eval.compare_invalid")
+        for key, val in pair_wins.items():
+            if isinstance(key, tuple) and len(key) == 2:
+                a = _check_nonempty_str(key[0], "pair_wins winner")
+                b = _check_nonempty_str(key[1], "pair_wins loser")
+                w = _check_finite_float(val, f"pair_wins[{key!r}]")
+                if w < 0.0:
+                    raise ComparisonError(
+                        f"pair_wins[{key!r}] must be >= 0, got {w!r}",
+                        code="eval.compare_invalid",
+                    )
+                if a == b and w > 0.0:
+                    raise ComparisonError(
+                        f"self-matchup ({a!r}, {b!r}) cannot have positive wins",
+                        code="eval.compare_invalid",
+                    )
+                if a != b:
+                    entries.append((a, b, w))
+            elif isinstance(key, str) and isinstance(val, Mapping):
+                a = _check_nonempty_str(key, "pair_wins player")
+                for b_raw, w_raw in val.items():
+                    b = _check_nonempty_str(b_raw, f"pair_wins[{a!r}] opponent")
+                    w = _check_finite_float(w_raw, f"pair_wins[{a!r}][{b!r}]")
+                    if w < 0.0:
+                        raise ComparisonError(
+                            f"pair_wins[{a!r}][{b!r}] must be >= 0, got {w!r}",
+                            code="eval.compare_invalid",
+                        )
+                    if a == b and w > 0.0:
+                        raise ComparisonError(
+                            f"self-matchup ({a!r}, {b!r}) cannot have positive wins",
+                            code="eval.compare_invalid",
+                        )
+                    if a != b:
+                        entries.append((a, b, w))
+            else:
+                raise ComparisonError(
+                    "pair_wins mapping must map (winner, loser) -> count or "
+                    "winner -> {loser: count}",
+                    code="eval.compare_invalid",
+                )
+    elif isinstance(pair_wins, Sequence) and not isinstance(pair_wins, str | bytes):
+        if not pair_wins:
+            raise ComparisonError("pair_wins must be non-empty", code="eval.compare_invalid")
+        for idx, item in enumerate(pair_wins):
+            if not isinstance(item, tuple) or len(item) not in (2, 3):
+                raise ComparisonError(
+                    f"pair_wins[{idx}] must be (winner, loser) or (winner, loser, count)",
+                    code="eval.compare_invalid",
+                )
+            a = _check_nonempty_str(item[0], f"pair_wins[{idx}][0]")
+            b = _check_nonempty_str(item[1], f"pair_wins[{idx}][1]")
+            w = 1.0 if len(item) == 2 else _check_finite_float(item[2], f"pair_wins[{idx}][2]")
+            if w < 0.0:
+                raise ComparisonError(
+                    f"pair_wins[{idx}] count must be >= 0, got {w!r}",
+                    code="eval.compare_invalid",
+                )
+            if a == b:
+                raise ComparisonError(
+                    f"self-matchup ({a!r}, {b!r}) is not allowed",
+                    code="eval.compare_invalid",
+                )
+            entries.append((a, b, w))
+    else:
+        raise ComparisonError(
+            f"pair_wins must be a mapping or sequence of pairs, got {type(pair_wins).__name__}",
+            code="eval.compare_invalid",
+        )
+
+    player_set: set[str] = set()
+    for a, b, _w in entries:
+        player_set.add(a)
+        player_set.add(b)
+    players = tuple(sorted(player_set))
+    k = len(players)
+    if k < 2:
+        raise ComparisonError(
+            f"fit_bradley_terry requires at least 2 distinct players, got {k}",
+            code="eval.compare_invalid",
+        )
+    idx_of = {name: i for i, name in enumerate(players)}
+    win_mat = np.zeros((k, k), dtype=np.float64)
+    for a, b, w in entries:
+        win_mat[idx_of[a], idx_of[b]] += w
+    if float(np.sum(win_mat)) <= 0.0:
+        raise ComparisonError(
+            "pair_wins must contain strictly positive total match count",
+            code="eval.compare_invalid",
+        )
+    return players, win_mat
+
+
+def _helmert_basis(k: int) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Return deterministic orthonormal ``k x (k - 1)`` Helmert basis for the sum-zero
+    subspace ``1^perp = {v in R^k : sum(v) == 0}``."""
+    q = np.zeros((k, k - 1), dtype=np.float64)
+    for j in range(k - 1):
+        m = j + 1
+        scale = 1.0 / math.sqrt(float(m * (m + 1)))
+        q[:m, j] = scale
+        q[m, j] = -float(m) * scale
+    return q
+
+
+def fit_bradley_terry(
+    pair_wins: (
+        Mapping[tuple[str, str], int | float]
+        | Mapping[str, Mapping[str, int | float]]
+        | Sequence[tuple[str, str] | tuple[str, str, int | float]]
+    ),
+    *,
+    alpha: float = 0.05,
+    l2: float = 1e-4,
+) -> BradleyTerryResult:
+    """Fit convex L2-regularized Bradley-Terry MLE ratings with 1/4-smooth NLL,
+    intransitive 3-cycle detection, Le Cam matchup power floor
+    ``N_min = 8 * ln(1 / (2 * alpha)) / Delta^2``, and Fisher Elo variance envelopes."""
+    a = _check_finite_float(alpha, "alpha")
+    if not (0.0 < a < 0.5):
+        raise ComparisonError(
+            f"alpha must lie strictly in (0, 0.5), got {a!r}",
+            code="eval.compare_invalid",
+        )
+    reg = _check_finite_float(l2, "l2")
+    if reg <= 0.0:
+        raise ComparisonError(
+            f"l2 regularization must be strictly > 0, got {reg!r}",
+            code="eval.compare_invalid",
+        )
+
+    players, win_mat = _parse_pair_wins(pair_wins)
+    k = len(players)
+    n_mat = win_mat + win_mat.T
+    total_matches = _canonical_zero(float(np.sum(win_mat)))
+    wins_row = np.sum(win_mat, axis=1)
+
+    def _obj_grad_hess(
+        theta: np.ndarray[Any, np.dtype[np.float64]],
+    ) -> tuple[
+        float,
+        np.ndarray[Any, np.dtype[np.float64]],
+        np.ndarray[Any, np.dtype[np.float64]],
+    ]:
+        # diff[i, j] = theta[i] - theta[j]
+        diff = theta[:, None] - theta[None, :]
+        # log(1 + exp(-diff)) = log(1 + exp(theta[j] - theta[i])) overflow-safe
+        neg_diff = -diff
+        abs_nd = np.abs(neg_diff)
+        softplus = np.maximum(neg_diff, 0.0) + np.log1p(np.exp(-abs_nd))
+        nll = float(np.sum(win_mat * softplus))
+        obj = nll + 0.5 * reg * float(np.dot(theta, theta))
+
+        pos = diff >= 0.0
+        p = np.empty_like(diff)
+        p[pos] = 1.0 / (1.0 + np.exp(-diff[pos]))
+        ed = np.exp(diff[~pos])
+        p[~pos] = ed / (1.0 + ed)
+        np.fill_diagonal(p, 0.0)
+
+        grad = np.sum(n_mat * p, axis=1) - wins_row + reg * theta
+        pq = n_mat * p * (1.0 - p)
+        hess = -pq
+        np.fill_diagonal(hess, np.sum(pq, axis=1) + reg)
+        return obj, grad, hess
+
+    q_basis = _helmert_basis(k)
+    theta = np.zeros(k, dtype=np.float64)
+    converged = False
+    n_iter = 0
+    grad_norm = 0.0
+    max_iter = 100
+
+    for it in range(1, max_iter + 1):
+        n_iter = it
+        obj, grad, hess = _obj_grad_hess(theta)
+        grad_norm = float(np.max(np.abs(grad)))
+        if grad_norm <= 1e-11:
+            converged = True
+            break
+        # Solve damped Newton step directly in the sum-zero gauge subspace 1^perp so tiny l2
+        # never triggers nullspace singularity or injects shift-gauge noise.
+        h_sub = q_basis.T @ hess @ q_basis
+        h_sub = 0.5 * (h_sub + h_sub.T)
+        g_sub = q_basis.T @ grad
+        try:
+            delta_sub = np.linalg.solve(h_sub, -g_sub)
+        except np.linalg.LinAlgError:
+            delta_sub = np.linalg.pinv(h_sub) @ (-g_sub)
+        step = q_basis @ delta_sub
+        slope = float(np.dot(grad, step))
+        if not math.isfinite(slope) or slope >= 0.0:
+            raw_step = -grad / (np.diag(hess) + 1e-12)
+            step = q_basis @ (q_basis.T @ raw_step)
+            slope = float(np.dot(grad, step))
+        # Backtracking Armijo line search (guaranteed descent since H_sub is SPD).
+        # Near the optimum where |obj| >> 1, the quadratic decrease can fall below the
+        # float64 ULP floor of obj; also accept a Newton step when obj stays within ULP
+        # tolerance and the gradient norm strictly decreases.
+        obj_ulp_tol = 1e-12 * max(1.0, abs(obj))
+        t_step = 1.0
+        while t_step > 1e-12:
+            cand = theta + t_step * step
+            cand_obj, cand_grad, _ = _obj_grad_hess(cand)
+            if cand_obj <= obj + 1e-4 * t_step * slope or (
+                cand_obj <= obj + obj_ulp_tol and float(np.max(np.abs(cand_grad))) < grad_norm
+            ):
+                theta = cand
+                break
+            t_step *= 0.5
+        else:
+            theta = theta + t_step * step
+
+    # Gauge-center theta (mean 0; already ~0 due to sum(grad)=reg*sum(theta)=0)
+    theta = theta - float(np.mean(theta))
+    obj_final, grad_final, hess_final = _obj_grad_hess(theta)
+    grad_norm = _canonical_zero(float(np.max(np.abs(grad_final))))
+    if grad_norm <= 1e-8:
+        converged = True
+
+    unreg_nll = max(0.0, obj_final - 0.5 * reg * float(np.dot(theta, theta)))
+    mean_nll = _canonical_zero(unreg_nll / total_matches)
+
+    # Fisher covariance projected onto sum-zero gauge subspace 1^perp:
+    # H_perp = Q^T H Q, Sigma_perp = Q H_perp^{-1} Q^T (removes 1/(k*l2) gauge-mode inflation).
+    # Because H = L_graph + reg * I with L_graph >= 0, every eigenvalue of H_perp is >= reg > 0,
+    # and a graph with c connected components has exactly c - 1 exact null modes (eigenvalue reg).
+    # Exact SPD eigendecomposition preserves true 1/reg variance on disconnected modes without
+    # pinv's rcond cliff collapse or float64 rounding floor when reg << ||L_graph||.
+    seen = [False] * k
+    n_components = 0
+    for start in range(k):
+        if seen[start]:
+            continue
+        n_components += 1
+        stack = [start]
+        seen[start] = True
+        while stack:
+            u = stack.pop()
+            for v in range(k):
+                if not seen[v] and u != v and hess_final[u, v] < 0.0:
+                    seen[v] = True
+                    stack.append(v)
+
+    h_perp = q_basis.T @ hess_final @ q_basis
+    h_perp = 0.5 * (h_perp + h_perp.T)
+    try:
+        evals, evecs = np.linalg.eigh(h_perp)
+    except np.linalg.LinAlgError as exc:
+        raise ComparisonError(
+            "Bradley-Terry Fisher Hessian eigendecomposition failed",
+            code="eval.compare_invalid",
+        ) from exc
+    evals_clean = np.maximum(evals, reg)
+    if n_components > 1:
+        evals_clean[: n_components - 1] = reg
+    with np.errstate(over="ignore", invalid="ignore"):
+        cov_perp = (evecs / evals_clean) @ evecs.T
+        cov = q_basis @ cov_perp @ q_basis.T
+    if not bool(np.all(np.isfinite(cov))):
+        raise ComparisonError(
+            "Bradley-Terry Fisher covariance overflowed float64",
+            code="eval.compare_invalid",
+        )
+    variances = np.maximum(0.0, np.diag(cov))
+    z_crit = statistics.NormalDist().inv_cdf(1.0 - a / 2.0)
+
+    ratings_map: dict[str, float] = {}
+    rating_se_map: dict[str, float] = {}
+    elo_map: dict[str, float] = {}
+    elo_se_map: dict[str, float] = {}
+    elo_ci_map: dict[str, tuple[float, float]] = {}
+    elo_vars: list[float] = []
+    for i, name in enumerate(players):
+        r_i = _canonical_zero(float(theta[i]))
+        se_i = _canonical_zero(math.sqrt(float(variances[i])))
+        elo_i = _canonical_zero(1500.0 + _ELO_SCALE * r_i)
+        elo_se_i = _canonical_zero(_ELO_SCALE * se_i)
+        half_w = z_crit * elo_se_i
+        elo_var_i = elo_se_i * elo_se_i
+        if not all(math.isfinite(v) for v in (r_i, se_i, elo_i, elo_se_i, half_w, elo_var_i)):
+            raise ComparisonError(
+                f"Bradley-Terry Fisher variance overflowed float64 for player {name!r}",
+                code="eval.compare_invalid",
+            )
+        ratings_map[name] = r_i
+        rating_se_map[name] = se_i
+        elo_map[name] = elo_i
+        elo_se_map[name] = elo_se_i
+        elo_ci_map[name] = (_canonical_zero(elo_i - half_w), _canonical_zero(elo_i + half_w))
+        elo_vars.append(elo_var_i)
+
+    max_elo_var = _canonical_zero(max(elo_vars))
+    ranking = tuple(sorted(players, key=lambda name: (-ratings_map[name], name)))
+
+    # Intransitive 3-cycle impossibility detector: canonical (a, b, c) with a < b, a < c,
+    # a > b > c > a empirically (p_hat > 0.5 on every directed edge).
+    cycles: list[tuple[str, str, str]] = []
+    max_cycle_margin = 0.0
+    for i in range(k):
+        for j in range(i + 1, k):
+            if n_mat[i, j] <= 0.0:
+                continue
+            p_ij = win_mat[i, j] / n_mat[i, j]
+            if p_ij <= 0.5:
+                continue
+            for m in range(i + 1, k):
+                if m == j or n_mat[j, m] <= 0.0 or n_mat[m, i] <= 0.0:
+                    continue
+                p_jm = win_mat[j, m] / n_mat[j, m]
+                if p_jm <= 0.5:
+                    continue
+                p_mi = win_mat[m, i] / n_mat[m, i]
+                if p_mi > 0.5:
+                    cycles.append((players[i], players[j], players[m]))
+                    margin = min(p_ij - 0.5, p_jm - 0.5, p_mi - 0.5)
+                    if margin > max_cycle_margin:
+                        max_cycle_margin = margin
+
+    # Minimum matchup power floor N_min = 8 * ln(1 / (2 * alpha)) / Delta^2 for top-2 gap
+    top1, top2 = ranking[0], ranking[1]
+    idx1, idx2 = players.index(top1), players.index(top2)
+    top_gap = _canonical_zero(max(0.0, ratings_map[top1] - ratings_map[top2]))
+    top_games = _canonical_zero(float(n_mat[idx1, idx2]))
+    if top_gap > 1e-12:
+        n_min_val = (8.0 * math.log(1.0 / (2.0 * a))) / (top_gap * top_gap)
+        min_power_n: float | None = _canonical_zero(n_min_val) if math.isfinite(n_min_val) else None
+        top_powered = min_power_n is not None and top_games >= min_power_n
+    else:
+        min_power_n = None
+        top_powered = False
+
+    return BradleyTerryResult(
+        players=players,
+        ranking=ranking,
+        ratings=MappingProxyType(ratings_map),
+        rating_se=MappingProxyType(rating_se_map),
+        elo_ratings=MappingProxyType(elo_map),
+        elo_se=MappingProxyType(elo_se_map),
+        elo_ci=MappingProxyType(elo_ci_map),
+        max_elo_variance=max_elo_var,
+        total_matches=total_matches,
+        mean_nll=mean_nll,
+        smoothness_constant=0.25,
+        alpha=a,
+        l2=reg,
+        converged=converged,
+        n_iterations=n_iter,
+        grad_norm=grad_norm,
+        intransitive_cycles=tuple(cycles),
+        has_intransitivity=bool(cycles),
+        max_cycle_margin=_canonical_zero(max_cycle_margin),
+        top_gap_logit=top_gap,
+        top_pair_games=top_games,
+        min_matchup_power_n=min_power_n,
+        top_pair_powered=top_powered,
+    )
+
+
+@dataclass(frozen=True)
+class PayoffMatrixComparison:
+    """Rectangular candidate x opponent/game/seed payoff comparison with mean, maximin
+    worst-case, minimax-regret row, single-opponent regression flags, and Pareto frontier
+    coverage."""
+
+    candidates: tuple[str, ...]
+    opponent_names: tuple[str, ...]
+    baseline_candidate: str
+    candidate_means: Mapping[str, float]
+    candidate_worst_case: Mapping[str, float]
+    candidate_worst_opponent: Mapping[str, str]
+    candidate_max_regret: Mapping[str, float]
+    best_mean_candidate: str
+    maximin_candidate: str
+    minimax_regret_candidate: str
+    minimax_regret_value: float
+    single_opponent_regressions: Mapping[str, tuple[str, ...]]
+    has_single_opponent_regression: Mapping[str, bool]
+    pareto_frontier: tuple[str, ...]
+    dominated_candidates: tuple[str, ...]
+    dominated_by: Mapping[str, tuple[str, ...]]
+    nondominated_coverage: float
+    column_best_coverage: Mapping[str, float]
+    best_mean_is_nondominated: bool
+    higher_is_better: bool = True
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "baseline_candidate": self.baseline_candidate,
+            "best_mean_candidate": self.best_mean_candidate,
+            "best_mean_is_nondominated": self.best_mean_is_nondominated,
+            "candidate_max_regret": dict(self.candidate_max_regret),
+            "candidate_means": dict(self.candidate_means),
+            "candidate_worst_case": dict(self.candidate_worst_case),
+            "candidate_worst_opponent": dict(self.candidate_worst_opponent),
+            "candidates": list(self.candidates),
+            "column_best_coverage": dict(self.column_best_coverage),
+            "dominated_by": {k: list(v) for k, v in self.dominated_by.items()},
+            "dominated_candidates": list(self.dominated_candidates),
+            "has_single_opponent_regression": dict(self.has_single_opponent_regression),
+            "higher_is_better": self.higher_is_better,
+            "maximin_candidate": self.maximin_candidate,
+            "minimax_regret_candidate": self.minimax_regret_candidate,
+            "minimax_regret_value": self.minimax_regret_value,
+            "nondominated_coverage": self.nondominated_coverage,
+            "opponent_names": list(self.opponent_names),
+            "pareto_frontier": list(self.pareto_frontier),
+            "single_opponent_regressions": {
+                k: list(v) for k, v in self.single_opponent_regressions.items()
+            },
+        }
+
+
+def compare_payoff_matrix(
+    payoffs_by_candidate: Mapping[str, Sequence[float] | np.ndarray[Any, Any]],
+    *,
+    opponent_names: Sequence[str] | None = None,
+    baseline_candidate: str | None = None,
+    higher_is_better: bool = True,
+) -> PayoffMatrixComparison:
+    """Compare candidates over a rectangular ``candidate x opponent/game/seed`` payoff matrix
+    (higher or lower is better per ``higher_is_better``), reporting mean, worst-case / maximin
+    row, minimax-regret row, single-opponent regressions vs baseline, and Pareto non-dominated
+    coverage."""
+    if not isinstance(higher_is_better, bool):
+        raise ComparisonError(
+            f"higher_is_better must be a bool, got {type(higher_is_better).__name__}",
+            code="eval.compare_invalid",
+        )
+    if not isinstance(payoffs_by_candidate, Mapping) or len(payoffs_by_candidate) < 2:
+        raise ComparisonError(
+            "payoffs_by_candidate must be a mapping with at least 2 candidates",
+            code="eval.compare_invalid",
+        )
+
+    candidates: list[str] = []
+    rows: dict[str, list[float]] = {}
+    m_cols: int | None = None
+    for raw_c, raw_vals in payoffs_by_candidate.items():
+        c = _check_nonempty_str(raw_c, "candidate name")
+        if isinstance(raw_vals, str | bytes) or not isinstance(raw_vals, Sequence | np.ndarray):
+            raise ComparisonError(
+                f"payoffs_by_candidate[{c!r}] must be a 1-D numeric sequence, "
+                f"got {type(raw_vals).__name__}",
+                code="eval.compare_invalid",
+            )
+        if isinstance(raw_vals, np.ndarray) and raw_vals.ndim != 1:
+            raise ComparisonError(
+                f"payoffs_by_candidate[{c!r}] must be 1-D, got shape {raw_vals.shape}",
+                code="eval.compare_invalid",
+            )
+        vals = [_check_finite_float(v, f"payoffs[{c!r}][{j}]") for j, v in enumerate(raw_vals)]
+        if not vals:
+            raise ComparisonError(
+                f"payoffs_by_candidate[{c!r}] must be non-empty",
+                code="eval.compare_invalid",
+            )
+        if m_cols is None:
+            m_cols = len(vals)
+        elif len(vals) != m_cols:
+            raise ComparisonError(
+                f"payoffs_by_candidate[{c!r}] length ({len(vals)}) must equal {m_cols}",
+                code="eval.compare_invalid",
+            )
+        candidates.append(c)
+        rows[c] = vals
+
+    assert m_cols is not None
+    if opponent_names is None:
+        opp_tuple = tuple(f"opp_{j}" for j in range(m_cols))
+    else:
+        if isinstance(opponent_names, str | bytes) or not isinstance(opponent_names, Sequence):
+            raise ComparisonError(
+                "opponent_names must be a sequence of strings, "
+                f"got {type(opponent_names).__name__}",
+                code="eval.compare_invalid",
+            )
+        if len(opponent_names) != m_cols:
+            raise ComparisonError(
+                f"opponent_names length ({len(opponent_names)}) must equal column count ({m_cols})",
+                code="eval.compare_invalid",
+            )
+        opp_list = [
+            _check_nonempty_str(o, f"opponent_names[{j}]") for j, o in enumerate(opponent_names)
+        ]
+        if len(set(opp_list)) != m_cols:
+            raise ComparisonError(
+                "opponent_names must contain unique names",
+                code="eval.compare_invalid",
+            )
+        opp_tuple = tuple(opp_list)
+
+    if baseline_candidate is None:
+        base_c = candidates[0]
+    else:
+        base_c = _check_nonempty_str(baseline_candidate, "baseline_candidate")
+        if base_c not in rows:
+            raise ComparisonError(
+                f"baseline_candidate {base_c!r} is not in payoffs_by_candidate",
+                code="eval.compare_invalid",
+            )
+
+    cand_tuple = tuple(candidates)
+    if higher_is_better:
+        col_best = [max(rows[c][j] for c in cand_tuple) for j in range(m_cols)]
+    else:
+        col_best = [min(rows[c][j] for c in cand_tuple) for j in range(m_cols)]
+
+    means: dict[str, float] = {}
+    worst_case: dict[str, float] = {}
+    worst_opp: dict[str, str] = {}
+    max_regret: dict[str, float] = {}
+    col_cov: dict[str, float] = {}
+    regs: dict[str, tuple[str, ...]] = {}
+    has_reg: dict[str, bool] = {}
+
+    base_row = rows[base_c]
+    for c in cand_tuple:
+        r = rows[c]
+        means[c] = _exact_mean(r)
+        if higher_is_better:
+            worst_idx = min(range(m_cols), key=lambda j: r[j])
+            regrets_c: list[float] = []
+            for j in range(m_cols):
+                diff_j = col_best[j] - r[j]
+                if not math.isfinite(diff_j):
+                    raise ComparisonError(
+                        f"regret overflowed float64 for candidate {c!r} "
+                        f"at opponent {opp_tuple[j]!r}",
+                        code="eval.compare_invalid",
+                    )
+                regrets_c.append(_canonical_zero(max(0.0, diff_j)))
+            n_best = sum(1 for j in range(m_cols) if r[j] >= col_best[j])
+            reg_opps = tuple(opp_tuple[j] for j in range(m_cols) if r[j] < base_row[j])
+        else:
+            worst_idx = max(range(m_cols), key=lambda j: r[j])
+            regrets_c = []
+            for j in range(m_cols):
+                diff_j = r[j] - col_best[j]
+                if not math.isfinite(diff_j):
+                    raise ComparisonError(
+                        f"regret overflowed float64 for candidate {c!r} "
+                        f"at opponent {opp_tuple[j]!r}",
+                        code="eval.compare_invalid",
+                    )
+                regrets_c.append(_canonical_zero(max(0.0, diff_j)))
+            n_best = sum(1 for j in range(m_cols) if r[j] <= col_best[j])
+            reg_opps = tuple(opp_tuple[j] for j in range(m_cols) if r[j] > base_row[j])
+
+        worst_case[c] = r[worst_idx]
+        worst_opp[c] = opp_tuple[worst_idx]
+        max_regret[c] = max(regrets_c)
+        col_cov[c] = _canonical_zero(n_best / m_cols)
+        regs[c] = reg_opps
+        has_reg[c] = bool(reg_opps)
+
+    if higher_is_better:
+        best_mean_c = max(cand_tuple, key=lambda c: (means[c], -candidates.index(c)))
+        maximin_c = max(cand_tuple, key=lambda c: (worst_case[c], means[c], -candidates.index(c)))
+        minimax_c = min(cand_tuple, key=lambda c: (max_regret[c], -means[c], candidates.index(c)))
+    else:
+        best_mean_c = min(cand_tuple, key=lambda c: (means[c], candidates.index(c)))
+        maximin_c = min(cand_tuple, key=lambda c: (worst_case[c], means[c], candidates.index(c)))
+        minimax_c = min(cand_tuple, key=lambda c: (max_regret[c], means[c], candidates.index(c)))
+    minimax_val = max_regret[minimax_c]
+
+    # Pareto dominance: a dominates b iff a is at least as good on every column and strictly
+    # better on at least one column.
+    dom_by: dict[str, tuple[str, ...]] = {}
+    frontier: list[str] = []
+    dominated: list[str] = []
+    for c in cand_tuple:
+        rc = rows[c]
+        if higher_is_better:
+            dominators = [
+                other
+                for other in cand_tuple
+                if other != c
+                and all(rows[other][j] >= rc[j] for j in range(m_cols))
+                and any(rows[other][j] > rc[j] for j in range(m_cols))
+            ]
+        else:
+            dominators = [
+                other
+                for other in cand_tuple
+                if other != c
+                and all(rows[other][j] <= rc[j] for j in range(m_cols))
+                and any(rows[other][j] < rc[j] for j in range(m_cols))
+            ]
+        if dominators:
+            dominated.append(c)
+            dom_by[c] = tuple(dominators)
+        else:
+            frontier.append(c)
+            dom_by[c] = ()
+
+    frontier_tuple = tuple(frontier)
+    nondom_cov = _canonical_zero(len(frontier_tuple) / len(cand_tuple))
+
+    return PayoffMatrixComparison(
+        candidates=cand_tuple,
+        opponent_names=opp_tuple,
+        baseline_candidate=base_c,
+        candidate_means=MappingProxyType(means),
+        candidate_worst_case=MappingProxyType(worst_case),
+        candidate_worst_opponent=MappingProxyType(worst_opp),
+        candidate_max_regret=MappingProxyType(max_regret),
+        best_mean_candidate=best_mean_c,
+        maximin_candidate=maximin_c,
+        minimax_regret_candidate=minimax_c,
+        minimax_regret_value=minimax_val,
+        single_opponent_regressions=MappingProxyType(regs),
+        has_single_opponent_regression=MappingProxyType(has_reg),
+        pareto_frontier=frontier_tuple,
+        dominated_candidates=tuple(dominated),
+        dominated_by=MappingProxyType(dom_by),
+        nondominated_coverage=nondom_cov,
+        column_best_coverage=MappingProxyType(col_cov),
+        best_mean_is_nondominated=(best_mean_c in frontier_tuple),
+        higher_is_better=higher_is_better,
     )

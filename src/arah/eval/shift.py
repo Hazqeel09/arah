@@ -1287,15 +1287,37 @@ def goodhart_chi2_bound(
     )
 
 
-def consensus_echo_chamber_floor(rho: float, sigma: float) -> float:
-    """Irreducible equicorrelated multi-proxy variance floor ``rho * sigma^2``."""
+def consensus_echo_chamber_floor(
+    rho: float,
+    sigma: float,
+    n_models: int | None = None,
+) -> float:
+    """Equicorrelated ensemble/multi-proxy variance floor.
+
+    When ``n_models`` is ``None`` (the ``M -> infinity`` limit), returns the irreducible
+    consensus echo-chamber variance floor ``rho * sigma^2``. When ``n_models`` (``M >= 1``)
+    is provided, returns the exact finite-``M`` equicorrelated average variance
+    ``sigma^2 * (rho + (1 - rho) / M)``.
+    """
     r = _check_finite_float(rho, "rho")
     s = _check_finite_float(sigma, "sigma")
     if not (0.0 <= r <= 1.0):
         raise ShiftError(f"rho must lie in [0, 1], got {r!r}", code="eval.shift_invalid")
     if s < 0.0:
         raise ShiftError(f"sigma must be >= 0, got {s!r}", code="eval.shift_invalid")
-    return float(r * s * s)
+    if n_models is None:
+        factor = r
+    else:
+        m = _check_pos_int(n_models, "n_models")
+        m_f = _int_to_finite_float(m, "n_models")
+        factor = r + (1.0 - r) / m_f
+    out = 0.0 if (s == 0.0 or factor == 0.0) else float((s * factor) * s)
+    if not math.isfinite(out):
+        raise ShiftError(
+            f"consensus_echo_chamber_floor overflowed float64 for rho={r!r}, sigma={s!r}",
+            code="eval.shift_invalid",
+        )
+    return out
 
 
 @dataclass(frozen=True)

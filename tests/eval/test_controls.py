@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -15,8 +16,12 @@ from arah._canonical import canonical_dumps
 from arah.errors import EvalError
 from arah.eval.controls import (
     ControlComparisonResult,
+    DecisionLinkageReport,
+    RegimeStressReport,
+    check_decision_linkage,
     evaluate_edit_against_controls,
     matched_random_overlay,
+    stress_test_regimes,
     whole_model_controls,
 )
 from arah.region import Region
@@ -389,3 +394,218 @@ def test_controls_off_posix_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+class TestRegimeStressTestsAndDecisionLinkage:
+    def test_stress_test_regimes_clean_inductive_pipeline_passes(self) -> None:
+        rng = np.random.default_rng(7)
+        x = rng.normal(0.0, 1.0, size=(60, 4))
+        w = np.array([1.5, -1.0, 0.5, 0.25])
+        y = (x @ w > 0.0).astype(float)
+
+        def clean_predict(arr: np.ndarray) -> np.ndarray:
+            return 1.0 / (1.0 + np.exp(-(arr @ w)))
+
+        rep = stress_test_regimes(clean_predict, x, y, skew_factor=3.0, seed=42)
+        assert isinstance(rep, RegimeStressReport)
+        assert rep.baseline_score == pytest.approx(1.0)
+        assert rep.order_invariant is True
+        assert rep.order_max_diff == pytest.approx(0.0, abs=1e-12)
+        assert rep.singleton_supported is True
+        assert rep.singleton_consistent is True
+        assert rep.singleton_max_diff == pytest.approx(0.0, abs=1e-12)
+        assert rep.skew_pred_drift == pytest.approx(0.0, abs=1e-12)
+        assert rep.transductive_over_reliance is False
+        assert rep.is_brittle is False
+        assert rep.brittle_flags == ()
+        assert canonical_dumps(rep.to_json())
+
+    def test_stress_test_regimes_flags_transductive_skew_singleton_and_order_brittleness(
+        self,
+    ) -> None:
+        rng = np.random.default_rng(11)
+        x = rng.normal(0.0, 1.0, size=(40, 3))
+        y = (x[:, 0] > 0.0).astype(float)
+
+        # 1. Batch-mean normalizing transductive post-processor fails singleton & prior skew
+        def batch_norm_postproc(arr: np.ndarray) -> np.ndarray:
+            s = arr[:, 0]
+            centered = s - float(np.mean(s))
+            return 1.0 / (1.0 + np.exp(-2.0 * centered))
+
+        def pure_inductive(arr: np.ndarray) -> np.ndarray:
+            return 1.0 / (1.0 + np.exp(-2.0 * arr[:, 0]))
+
+        rep_bn = stress_test_regimes(
+            batch_norm_postproc,
+            x,
+            y,
+            inductive_predict_fn=pure_inductive,
+            skew_factor=4.0,
+            seed=1,
+        )
+        assert rep_bn.order_invariant is True
+        assert rep_bn.singleton_supported is True
+        assert rep_bn.singleton_consistent is False
+        assert rep_bn.skew_pred_drift > 0.05
+        assert rep_bn.transductive_over_reliance is True
+        assert rep_bn.is_brittle is True
+        assert "batch_dependent_predictions" in rep_bn.brittle_flags
+        assert "prior_skew_pred_drift" in rep_bn.brittle_flags
+        assert "transductive_over_reliance" in rep_bn.brittle_flags
+
+        # 2. Order-dependent & singleton-crashing pipeline
+        def order_and_batch_crashing(arr: np.ndarray) -> np.ndarray:
+            if arr.shape[0] < 2:
+                raise ValueError("cannot score singleton batch")
+            # Cumulative sum makes predictions depend on row ordering!
+            return np.cumsum(arr[:, 0]) / np.arange(1, arr.shape[0] + 1)
+
+        rep_bad = stress_test_regimes(order_and_batch_crashing, x, y, seed=2)
+        assert rep_bad.order_invariant is False
+        assert rep_bad.singleton_supported is False
+        assert rep_bad.singleton_error is not None
+        assert rep_bad.is_brittle is True
+        assert "order_dependent" in rep_bad.brittle_flags
+        assert "singleton_crash" in rep_bad.brittle_flags
+        assert canonical_dumps(rep_bad.to_json())
+
+        # Validation rejects bad skew_factor / length mismatch
+        with pytest.raises(EvalError):
+            stress_test_regimes(pure_inductive, x, y, skew_factor=1.0)
+        with pytest.raises(EvalError):
+            stress_test_regimes(pure_inductive, x, y[:-1])
+
+    def test_check_decision_linkage_catches_cosmetic_nll_and_audits_non_inferiority(self) -> None:
+        # 1. Zero behavioral change with better NLL -> cosmetic_only!
+        p_acts = [0, 1, 1, 0, 1]
+        c_acts = [0, 1, 1, 0, 1]
+        rep_cos = check_decision_linkage(
+            p_acts,
+            c_acts,
+            parent_loss=0.45,
+            candidate_loss=0.32,
+            parent_scores=[1.0, 1.0, 0.0, 1.0, 1.0],
+            candidate_scores=[1.0, 1.0, 0.0, 1.0, 1.0],
+        )
+        assert isinstance(rep_cos, DecisionLinkageReport)
+        assert rep_cos.n_divergent == 0
+        assert rep_cos.action_divergence_rate == 0.0
+        assert rep_cos.zero_behavioral_change is True
+        assert rep_cos.cosmetic_loss_improvement is True
+        assert rep_cos.fortified_non_inferior is True
+        assert rep_cos.status == "cosmetic_only"
+        assert rep_cos.divergent_score_delta is None
+        assert canonical_dumps(rep_cos.to_json())
+
+        # 2. Genuine action divergence with improved score & loss -> fortified_improved
+        rep_imp = check_decision_linkage(
+            [0, 1, 0, 0, 1],
+            [0, 1, 1, 0, 1],
+            parent_loss=0.45,
+            candidate_loss=0.30,
+            parent_scores=[1.0, 1.0, 0.0, 1.0, 1.0],
+            candidate_scores=[1.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        assert rep_imp.n_divergent == 1
+        assert rep_imp.action_divergence_rate == pytest.approx(0.2)
+        assert rep_imp.zero_behavioral_change is False
+        assert rep_imp.cosmetic_loss_improvement is False
+        assert rep_imp.fortified_non_inferior is True
+        assert rep_imp.status == "fortified_improved"
+        assert rep_imp.divergent_score_delta == pytest.approx(1.0)
+
+        # 3. Better NLL but regressed task score -> regressed (fortified_non_inferior=False)
+        rep_reg = check_decision_linkage(
+            [0, 1, 1, 0],
+            [0, 0, 1, 0],
+            parent_loss=0.50,
+            candidate_loss=0.40,
+            parent_scores=[1.0, 1.0, 1.0, 1.0],
+            candidate_scores=[1.0, 0.0, 1.0, 1.0],
+        )
+        assert rep_reg.fortified_non_inferior is False
+        assert rep_reg.status == "regressed"
+        assert rep_reg.divergent_score_delta == pytest.approx(-1.0)
+
+        # Validation
+        with pytest.raises(EvalError):
+            check_decision_linkage([], [])
+        with pytest.raises(EvalError):
+            check_decision_linkage([0, 1], [0])
+        with pytest.raises(EvalError):
+            check_decision_linkage([0, 1], [0, 1], parent_loss=0.5)
+
+    def test_stress_test_regimes_consistent_metric_mode_huge_skew_and_shape_guard(self) -> None:
+        # M4a: binary logits where baseline has negative & positive logits (threshold 0.0),
+        # while extreme class-1 skew resamples only positive logits in (0, 0.4] -> mode MUST
+        # stay fixed at threshold 0.0 (NOT silently flip to 0.5 and hallucinate score drop!).
+        x = np.array([[-2.0], [-1.5], [0.2], [0.3], [0.25], [0.35]])
+        y = np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+
+        def logit_model(arr: np.ndarray) -> np.ndarray:
+            return arr[:, 0]
+
+        rep = stress_test_regimes(logit_model, x, y, skew_factor=1e308, seed=7)
+        assert rep.baseline_score == pytest.approx(1.0)
+        assert rep.skewed_score == pytest.approx(1.0)
+        assert rep.skew_score_drop == pytest.approx(0.0)
+        assert rep.is_brittle is False
+        json.dumps(rep.to_json(), allow_nan=False)
+
+        # M4b: shape mismatch on permuted or skewed calls raises EvalError cleanly
+        calls = {"n": 0}
+
+        def shape_flip_on_perm(arr: np.ndarray) -> np.ndarray:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return np.zeros((arr.shape[0], 2))
+            return arr[:, 0]
+
+        with pytest.raises(EvalError) as exc_perm_shape:
+            stress_test_regimes(shape_flip_on_perm, x, y, seed=0)
+        assert exc_perm_shape.value.code == "eval.control_invalid"
+
+        calls2 = {"n": 0}
+
+        def shape_flip_on_skew(arr: np.ndarray) -> np.ndarray:
+            calls2["n"] += 1
+            # 1=base, 2=perm, 3..8=singletons, 9=skew
+            if calls2["n"] == 2 + x.shape[0] + 1:
+                return np.zeros((arr.shape[0], 2))
+            return arr[:, 0]
+
+        with pytest.raises(EvalError) as exc_skew_shape:
+            stress_test_regimes(shape_flip_on_skew, x, y, seed=0)
+        assert exc_skew_shape.value.code == "eval.control_invalid"
+
+    def test_check_decision_linkage_nan_actions_overflow_and_unscored_honesty(self) -> None:
+        # M5a: NaN actions rejected cleanly (never treated as fake 100% divergence)
+        with pytest.raises(EvalError) as exc_nan1:
+            check_decision_linkage([float("nan"), 1.0], [float("nan"), 1.0])
+        assert exc_nan1.value.code == "eval.control_invalid"
+        with pytest.raises(EvalError) as exc_nan2:
+            check_decision_linkage([0.0, 1.0], [0.0, float("nan")])
+        assert exc_nan2.value.code == "eval.control_invalid"
+
+        # M5b: Overflowing loss/score deltas raise EvalError (never leak inf into to_json)
+        with pytest.raises(EvalError):
+            check_decision_linkage([0, 1], [1, 1], parent_loss=-1e308, candidate_loss=1e308)
+        with pytest.raises(EvalError):
+            check_decision_linkage(
+                [0, 1],
+                [1, 1],
+                parent_scores=[-1e308, 0.0],
+                candidate_scores=[1e308, 0.0],
+            )
+
+        # M5c: When neither losses nor scores are supplied, fortified_non_inferior is None!
+        rep_same = check_decision_linkage([0, 1, 1], [0, 1, 1])
+        assert rep_same.fortified_non_inferior is None
+        assert rep_same.status == "no_change"
+        json.dumps(rep_same.to_json(), allow_nan=False)
+
+        rep_diff = check_decision_linkage([0, 1, 1], [1, 1, 0])
+        assert rep_diff.fortified_non_inferior is None
+        assert rep_diff.status == "actions_changed_unscored"
+        json.dumps(rep_diff.to_json(), allow_nan=False)

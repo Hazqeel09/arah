@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import sys
@@ -13,12 +14,16 @@ from arah.errors import ComparisonError
 from arah.eval.compare import (
     ArmRecord,
     BenchmarkFreeze,
+    BradleyTerryResult,
     CalibrationPostProcessor,
     ComparisonResult,
+    PayoffMatrixComparison,
     PipelineRoles,
     ProtectedMetricRegistry,
     SeedRecord,
     compare_arms,
+    compare_payoff_matrix,
+    fit_bradley_terry,
 )
 from arah.meter import item_digest
 
@@ -529,3 +534,247 @@ def test_compare_off_posix_import() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+class TestBradleyTerryAndPayoffMatrix:
+    def test_fit_bradley_terry_transitive_ratings_power_and_elo_envelope(self) -> None:
+        # Clear transitive hierarchy: A > B > C with plenty of games
+        wins = {
+            ("A", "B"): 75,
+            ("B", "A"): 25,
+            ("B", "C"): 75,
+            ("C", "B"): 25,
+            ("A", "C"): 90,
+            ("C", "A"): 10,
+        }
+        res = fit_bradley_terry(wins, alpha=0.05, l2=1e-4)
+        assert isinstance(res, BradleyTerryResult)
+        assert res.converged is True
+        assert res.ranking == ("A", "B", "C")
+        assert res.ratings["A"] > res.ratings["B"] > res.ratings["C"]
+        assert sum(res.ratings.values()) == pytest.approx(0.0, abs=1e-10)
+        assert res.elo_ratings["A"] > 1500.0 > res.elo_ratings["C"]
+        assert res.smoothness_constant == 0.25
+        assert res.has_intransitivity is False
+        assert res.intransitive_cycles == ()
+        assert res.max_cycle_margin == 0.0
+        assert res.max_elo_variance > 0.0
+        for p in res.players:
+            lo, hi = res.elo_ci[p]
+            assert lo < res.elo_ratings[p] < hi
+
+        # Exact matchup power floor N_min = 8 * ln(1 / (2 * alpha)) / Delta^2
+        delta_top = res.ratings["A"] - res.ratings["B"]
+        expected_n_min = 8.0 * math.log(1.0 / (2.0 * 0.05)) / (delta_top * delta_top)
+        assert res.min_matchup_power_n == pytest.approx(expected_n_min)
+        assert res.matchup_power_floor(delta_top) == pytest.approx(expected_n_min)
+        assert res.top_pair_games == pytest.approx(100.0)
+        assert res.top_pair_powered is True
+        assert canonical_dumps(res.to_json())
+
+    def test_fit_bradley_terry_detects_intransitive_3_cycle_rock_paper_scissors(self) -> None:
+        rps = {
+            "rock": {"scissors": 40, "paper": 10},
+            "scissors": {"paper": 40, "rock": 10},
+            "paper": {"rock": 40, "scissors": 10},
+        }
+        res = fit_bradley_terry(rps, alpha=0.05, l2=1e-4)
+        assert res.has_intransitivity is True
+        assert len(res.intransitive_cycles) == 1
+        assert res.intransitive_cycles[0] == ("paper", "rock", "scissors")
+        assert res.max_cycle_margin == pytest.approx(0.3)
+        # Symmetric cycle produces tied ratings -> min_matchup_power_n is None (unpowered)
+        assert res.top_gap_logit == pytest.approx(0.0, abs=1e-9)
+        assert res.min_matchup_power_n is None
+        assert res.top_pair_powered is False
+        assert canonical_dumps(res.to_json())
+
+        # Validation rejects bad inputs
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({})
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({("A", "B"): 10}, alpha=0.5)
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({("A", "A"): 5, ("A", "B"): 5})
+        with pytest.raises(ComparisonError):
+            fit_bradley_terry({("A", "B"): -1})
+
+    def test_compare_payoff_matrix_minimax_regret_regressions_and_pareto_frontier(self) -> None:
+        payoffs = {
+            "baseline": [0.60, 0.60, 0.60],
+            "specialist": [0.95, 0.90, 0.25],  # highest mean (0.70), regresses badly on opp_2!
+            "robust": [0.75, 0.75, 0.70],  # maximin (0.70) & minimax-regret (0.20), 0 regressions!
+            "dominated": [0.55, 0.55, 0.55],  # strictly dominated by baseline and robust
+        }
+        res = compare_payoff_matrix(
+            payoffs,
+            opponent_names=["greedy", "mcts", "adversarial"],
+            baseline_candidate="baseline",
+        )
+        assert isinstance(res, PayoffMatrixComparison)
+        assert res.best_mean_candidate == "robust"
+        assert res.maximin_candidate == "robust"
+        assert res.minimax_regret_candidate == "robust"
+        assert res.minimax_regret_value == pytest.approx(0.20)
+        assert res.candidate_worst_opponent["specialist"] == "adversarial"
+        assert res.candidate_worst_case["specialist"] == pytest.approx(0.25)
+        assert res.single_opponent_regressions["specialist"] == ("adversarial",)
+        assert res.has_single_opponent_regression["specialist"] is True
+        assert res.single_opponent_regressions["robust"] == ()
+        assert res.has_single_opponent_regression["robust"] is False
+        assert set(res.pareto_frontier) == {"specialist", "robust"}
+        assert set(res.dominated_candidates) == {"baseline", "dominated"}
+        assert "robust" in res.dominated_by["dominated"]
+        assert res.nondominated_coverage == pytest.approx(0.5)
+        assert res.best_mean_is_nondominated is True
+        assert canonical_dumps(res.to_json())
+
+        # Mean vs worst-case / minimax-regret separation: specialist wins mean, robust wins maximin
+        sep = compare_payoff_matrix(
+            {
+                "baseline": [0.60, 0.60, 0.60],
+                "specialist": [0.99, 0.96, 0.30],  # mean 0.75, worst 0.30, max regret 0.40
+                "robust": [0.75, 0.75, 0.70],  # mean 0.733, worst 0.70, max regret 0.24
+            },
+            opponent_names=["greedy", "mcts", "adversarial"],
+            baseline_candidate="baseline",
+        )
+        assert sep.best_mean_candidate == "specialist"
+        assert sep.maximin_candidate == "robust"
+        assert sep.minimax_regret_candidate == "robust"
+        assert sep.single_opponent_regressions["specialist"] == ("adversarial",)
+
+        # Validation
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"only_one": [1.0, 2.0]})
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"a": [1.0, 2.0], "b": [1.0]})
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"a": [1.0, 2.0], "b": [1.0, 2.0]}, opponent_names=["x"])
+
+    def test_fit_bradley_terry_gauge_projection_tiny_l2_and_power_floor_guards(self) -> None:
+        # H4: sum-zero subspace projection eliminates 1/(k*l2) gauge inflation
+        big = fit_bradley_terry({("A", "B"): 600_000, ("B", "A"): 400_000}, l2=1e-4)
+        assert big.converged is True
+        assert big.elo_se["A"] == pytest.approx(0.1773, rel=1e-2)
+        assert big.elo_se["B"] == pytest.approx(0.1773, rel=1e-2)
+        json.dumps(big.to_json(), allow_nan=False)
+
+        # Tiny l2=1e-20 succeeds cleanly without LinAlgError and matches exact Fisher SE
+        tiny_l2 = fit_bradley_terry({("A", "B"): 600_000, ("B", "A"): 400_000}, l2=1e-20)
+        assert tiny_l2.converged is True
+        assert tiny_l2.elo_se["A"] == pytest.approx(0.1773, rel=1e-2)
+        json.dumps(tiny_l2.to_json(), allow_nan=False)
+
+        # Disconnected components with tiny l2=1e-20 preserve true 1/sqrt(l2) SE (finite JSON)
+        disc = fit_bradley_terry(
+            {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
+            l2=1e-20,
+        )
+        assert all(math.isfinite(v) for v in disc.elo_se.values())
+        json.dumps(disc.to_json(), allow_nan=False)
+
+        # H4-R2: 5-model graph (M1..M5, l2=1e-4) converges in < 15 iterations with grad_norm <= 1e-8
+        # (no Armijo ULP stall even on large match counts where |obj| >> 1)
+        for scale in (1, 100):
+            bt5 = fit_bradley_terry(
+                {
+                    ("M1", "M2"): 70 * scale,
+                    ("M2", "M1"): 30 * scale,
+                    ("M1", "M3"): 85 * scale,
+                    ("M3", "M1"): 15 * scale,
+                    ("M2", "M3"): 65 * scale,
+                    ("M3", "M2"): 35 * scale,
+                    ("M2", "M4"): 80 * scale,
+                    ("M4", "M2"): 20 * scale,
+                    ("M3", "M4"): 60 * scale,
+                    ("M4", "M3"): 40 * scale,
+                    ("M3", "M5"): 90 * scale,
+                    ("M5", "M3"): 10 * scale,
+                    ("M4", "M5"): 75 * scale,
+                    ("M5", "M4"): 25 * scale,
+                },
+                l2=1e-4,
+            )
+            assert bt5.converged is True
+            assert bt5.n_iterations < 15
+            assert bt5.grad_norm <= 1e-8
+            assert bt5.ranking == ("M1", "M2", "M3", "M4", "M5")
+            json.dumps(bt5.to_json(), allow_nan=False)
+
+        # M4-R2: Disconnected graph SPD eigh inversion preserves exact 1/sqrt(l2) scaling
+        # across l2 <= 1e-15 (no 5,000,000x pinv cliff collapse) and raises cleanly on overflow
+        expected_coeff = (400.0 / math.log(10.0)) * 0.5
+        for l2_val in (1e-4, 1e-12, 1e-16, 1e-20):
+            d_k = fit_bradley_terry(
+                {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
+                l2=l2_val,
+            )
+            assert math.sqrt(l2_val) * d_k.elo_se["A"] == pytest.approx(expected_coeff, rel=1e-3)
+            json.dumps(d_k.to_json(), allow_nan=False)
+
+        # 3-component disconnected graph preserves 1/l2 variance on both null modes
+        d3 = fit_bradley_terry(
+            {
+                ("A", "B"): 60,
+                ("B", "A"): 40,
+                ("C", "D"): 70,
+                ("D", "C"): 30,
+                ("E", "F"): 55,
+                ("F", "E"): 45,
+            },
+            l2=1e-18,
+        )
+        assert all(v > 1e10 and math.isfinite(v) for v in d3.elo_se.values())
+        json.dumps(d3.to_json(), allow_nan=False)
+
+        # Overflowing 1/l2 raises ComparisonError cleanly with zero warnings
+        with pytest.raises(ComparisonError) as exc_bt_ovf:
+            fit_bradley_terry(
+                {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
+                l2=1e-310,
+            )
+        assert exc_bt_ovf.value.code == "eval.compare_invalid"
+
+        # L2: matchup_power_floor rejects underflowing d*d == 0 and overflowing N_min
+        with pytest.raises(ComparisonError) as exc_uf:
+            big.matchup_power_floor(1e-200)
+        assert exc_uf.value.code == "eval.compare_invalid"
+        with pytest.raises(ComparisonError) as exc_of:
+            big.matchup_power_floor(1e-155)
+        assert exc_of.value.code == "eval.compare_invalid"
+
+    def test_compare_payoff_matrix_lower_is_better_and_nonfinite_regret_guard(self) -> None:
+        # L2: lower-is-better loss matrix
+        losses = {
+            "baseline": [0.40, 0.40, 0.40],
+            "specialist": [0.05, 0.10, 0.85],  # mean 0.333, worst 0.85, regresses on opp_2
+            "robust": [0.25, 0.25, 0.30],  # mean 0.267, worst 0.30, max regret 0.20, 0 regressions
+            "dominated": [0.50, 0.50, 0.50],
+        }
+        res = compare_payoff_matrix(
+            losses,
+            opponent_names=["g0", "g1", "hard"],
+            baseline_candidate="baseline",
+            higher_is_better=False,
+        )
+        assert res.higher_is_better is False
+        assert res.best_mean_candidate == "robust"
+        assert res.maximin_candidate == "robust"
+        assert res.minimax_regret_candidate == "robust"
+        assert res.minimax_regret_value == pytest.approx(0.20)
+        assert res.candidate_worst_case["specialist"] == pytest.approx(0.85)
+        assert res.candidate_worst_opponent["specialist"] == "hard"
+        assert res.single_opponent_regressions["specialist"] == ("hard",)
+        assert res.single_opponent_regressions["robust"] == ()
+        assert set(res.pareto_frontier) == {"specialist", "robust"}
+        assert "dominated" in res.dominated_candidates
+        assert "robust" in res.dominated_by["dominated"]
+        json.dumps(res.to_json(), allow_nan=False)
+
+        # Non-finite regret (1e308 - (-1e308) -> inf) raises ComparisonError
+        with pytest.raises(ComparisonError) as exc_reg:
+            compare_payoff_matrix({"a": [1e308, 0.0], "b": [-1e308, 0.0]})
+        assert exc_reg.value.code == "eval.compare_invalid"
+        with pytest.raises(ComparisonError):
+            compare_payoff_matrix({"a": [1.0], "b": [2.0]}, higher_is_better="no")  # type: ignore[arg-type]
