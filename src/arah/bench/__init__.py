@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from arah.bench.harness import (
         BenchmarkSuiteReport,
         HarnessOutput,
+        HoldoutVerdict,
         TaskRunRecord,
         run_benchmark_suite,
     )
@@ -56,6 +57,7 @@ __all__ = [
     "GateCriterion",
     "GateOutcome",
     "HarnessOutput",
+    "HoldoutVerdict",
     "PreRegisteredScorecard",
     "ScorecardReport",
     "SplitName",
@@ -101,6 +103,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # harness
     "BenchmarkSuiteReport": ("arah.bench.harness", "BenchmarkSuiteReport"),
     "HarnessOutput": ("arah.bench.harness", "HarnessOutput"),
+    "HoldoutVerdict": ("arah.bench.harness", "HoldoutVerdict"),
     "TaskRunRecord": ("arah.bench.harness", "TaskRunRecord"),
     "run_benchmark_suite": ("arah.bench.harness", "run_benchmark_suite"),
 }

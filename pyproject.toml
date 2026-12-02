@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "arah"
-version = "0.1.0"
+version = "1.1.0"
 description = "A layer on PyTorch for models whose weights are written, not trained."
 readme = "README.md"
 license = "MIT"

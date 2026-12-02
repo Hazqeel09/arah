@@ -1720,7 +1720,7 @@ def optimal_correlated_fusion(
             w_star = _req_finite_output((u0 - rho * geom) / denom, "weight_b")
             one_minus_rho_sq = (1.0 - rho) * (1.0 + rho)
             v_star = _req_finite_output(
-                max(0.0, scale * (u0 * ur * one_minus_rho_sq) / denom),
+                max(0.0, scale * ((u0 * ur * one_minus_rho_sq) / denom)),
                 "min_variance",
             )
             degenerate = False

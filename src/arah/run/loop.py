@@ -1817,12 +1817,14 @@ class AuthoringRun:
         run_fn: Callable[[], object],
         *,
         model: nn.Module,
+        fast_hash: bool = False,
     ) -> TrainingFreeVerdict:
         """Run ``run_fn`` under :func:`arah.training_free.certify_training_free` and enforce
         ``limits.pathway`` honesty."""
+        fast_hash_flag = _bool_value(fast_hash, "fast_hash")
         from arah.training_free import certify_training_free
 
-        verdict = certify_training_free(run_fn, model=model)
+        verdict = certify_training_free(run_fn, model=model, fast_hash=fast_hash_flag)
         if self._limits.pathway == "no-training-observed" and verdict.verdict in (
             "trained",
             "fitted-at-inference",

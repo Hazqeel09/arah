@@ -12,6 +12,7 @@ Off-POSIX safe: pure Python stdlib + :mod:`arah.errors`.
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ __all__ = [
 BriefAction = Literal["edit", "explore_branch", "acquire", "stop"]
 
 _TRUNCATED_SUFFIX = "\n...(truncated)"
+_MAX_DIAGNOSTIC_SUMMARY_CHARS = 1000
+_DIAG_TRUNCATED_SUFFIX = "...(truncated)"
 _FORBIDDEN_RAW_GATE_KEYS = frozenset(
     {
         "baseline_gate_scores",
@@ -130,36 +133,128 @@ def _freeze_record_mapping(raw: object, name: str) -> Mapping[str, Any]:
     return MappingProxyType(cleaned)
 
 
+def _strip_unsafe_unicode(text: str) -> str:
+    """Strip Unicode bidi/formatting (``Cf``), control (``Cc``), surrogate/private-use, and
+    collapse line/paragraph separators into spaces."""
+    chars: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            # Drop bidi overrides/isolates/zero-width formatting completely
+            continue
+        if cat in ("Cc", "Zl", "Zp"):
+            if ch in ("\r", "\n", "\t", "\v", "\f", "\x85", "\u2028", "\u2029"):
+                chars.append(" ")
+            # Drop NUL, ESC, BEL, and other non-whitespace control characters
+            continue
+        if cat in ("Cs", "Co"):
+            continue
+        chars.append(ch)
+    return " ".join("".join(chars).split())
+
+
 def _reject_raw_gate_keys(value: Any, path: str) -> None:
     if isinstance(value, Mapping):
         for key, sub in value.items():
-            if isinstance(key, str) and key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
-                raise RunnerError(
-                    f"raw gate key {key!r} at {path} is forbidden in EpochBrief while "
-                    "search is open",
-                    code="run.leak",
-                    hint=(
-                        "expose only coarse gate decision, bucket, and threshold "
-                        "until close_search()"
-                    ),
-                )
+            if isinstance(key, str):
+                raw_k = key.strip().lower()
+                clean_k = _strip_unsafe_unicode(unicodedata.normalize("NFKC", key)).strip().lower()
+                norm_k = re.sub(r"[\s\-./_]+", "_", clean_k)
+                if (
+                    raw_k in _FORBIDDEN_RAW_GATE_KEYS
+                    or clean_k in _FORBIDDEN_RAW_GATE_KEYS
+                    or norm_k in _FORBIDDEN_RAW_GATE_KEYS
+                ):
+                    raise RunnerError(
+                        f"raw gate key {key!r} at {path} is forbidden in EpochBrief while "
+                        "search is open",
+                        code="run.leak",
+                        hint=(
+                            "expose only coarse gate decision, bucket, and threshold "
+                            "until close_search()"
+                        ),
+                    )
             _reject_raw_gate_keys(sub, f"{path}[{key!r}]")
     elif isinstance(value, Sequence) and not isinstance(value, str | bytes):
         for i, item in enumerate(value):
             _reject_raw_gate_keys(item, f"{path}[{i}]")
 
 
+def _reject_raw_gate_tokens_in_text(text: str, name: str) -> None:
+    raw_lower = text.lower()
+    raw_norm = re.sub(r"[\s\-./_]+", "_", raw_lower)
+    clean_lower = _strip_unsafe_unicode(unicodedata.normalize("NFKC", text)).lower()
+    clean_norm = re.sub(r"[\s\-./_]+", "_", clean_lower)
+    for key in _FORBIDDEN_RAW_GATE_KEYS:
+        if key in raw_lower or key in raw_norm or key in clean_lower or key in clean_norm:
+            raise RunnerError(
+                f"raw gate token {key!r} in {name} is forbidden in EpochBrief while search is open",
+                code="run.leak",
+                hint=(
+                    "expose only coarse gate decision, bucket, and threshold until close_search()"
+                ),
+            )
+
+
+def _reject_raw_gate_payload(
+    value: Any,
+    path: str,
+    *,
+    seen: frozenset[int] = frozenset(),
+) -> None:
+    """Recursively reject forbidden raw gate keys or tokens across mappings, sequences, strings,
+    and objects providing ``to_json()``."""
+    if value is None:
+        return
+    if isinstance(value, str):
+        _reject_raw_gate_tokens_in_text(value, path)
+        return
+    if isinstance(value, Mapping):
+        if id(value) in seen:
+            return
+        inner = seen | {id(value)}
+        for key, sub in value.items():
+            if isinstance(key, str):
+                if key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
+                    raise RunnerError(
+                        f"raw gate key {key!r} at {path} is forbidden in EpochBrief while "
+                        "search is open",
+                        code="run.leak",
+                        hint=(
+                            "expose only coarse gate decision, bucket, and threshold "
+                            "until close_search()"
+                        ),
+                    )
+                _reject_raw_gate_tokens_in_text(key, f"{path} key")
+            _reject_raw_gate_payload(sub, f"{path}[{key!r}]", seen=inner)
+        return
+    if isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
+        if id(value) in seen:
+            return
+        inner = seen | {id(value)}
+        for i, item in enumerate(value):
+            _reject_raw_gate_payload(item, f"{path}[{i}]", seen=inner)
+        return
+    if hasattr(value, "to_json") and callable(value.to_json):
+        if id(value) in seen:
+            return
+        _reject_raw_gate_payload(value.to_json(), path, seen=seen | {id(value)})
+
+
 def _coerce_diagnostic_verdict(
     value: object,
     name: str,
     *,
-    kind: Literal["three_axis", "readout"],
+    kind: Literal["three_axis", "readout", "failure", "arch_bottleneck"],
     search_closed: bool,
 ) -> str | None:
-    """Normalize a 3-axis noise or readout diagnostic verdict to a UTF-8, leak-free string
-    without eagerly importing ``arah.cap.noise_scaling`` or ``arah.xfer.dark_fold``."""
+    """Normalize a 3-axis noise, readout, failure-analysis, or architecture-bottleneck summary to
+    a UTF-8, leak-free string without eagerly importing ``arah.cap``, ``arah.xfer``, ``arah.fb``,
+    or ``arah.arch``."""
     if value is None:
         return None
+    if not search_closed:
+        _reject_raw_gate_payload(value, name)
     if isinstance(value, str):
         text = value
     elif (
@@ -185,6 +280,95 @@ def _coerce_diagnostic_verdict(
         if not verdict_str.strip() or not action.strip():
             raise _invalid(f"{name} must provide non-empty verdict and recommended_action")
         text = f"{verdict_str.strip()} -> {action.strip()}"
+    elif kind == "failure" and (
+        isinstance(value, Mapping)
+        or (hasattr(value, "primary_mode") and hasattr(value, "prescribed_levers"))
+    ):
+        if isinstance(value, Mapping):
+            raw_mode = value.get("primary_mode", "unknown")
+            err = value.get("overall_error_rate")
+            levers = value.get("prescribed_levers")
+        else:
+            val_any = value
+            raw_mode = val_any.primary_mode
+            err = getattr(val_any, "overall_error_rate", None)
+            levers = val_any.prescribed_levers
+        mode_val = raw_mode.value if hasattr(raw_mode, "value") else raw_mode
+        if not isinstance(mode_val, str) or not mode_val.strip():
+            raise _invalid(f"{name} must provide a non-empty str primary_mode")
+        parts = [f"primary_mode={mode_val.strip()}"]
+        if err is not None:
+            err_f = _finite_float(err, f"{name}.overall_error_rate")
+            parts.append(f"error_rate={err_f:.4g}")
+        if levers is not None:
+            if isinstance(levers, str | bytes | bytearray) or not isinstance(levers, Sequence):
+                raise _invalid(
+                    f"{name}.prescribed_levers must be a sequence of non-empty str, "
+                    f"got {type(levers).__name__}"
+                )
+            if levers:
+                lev_strs: list[str] = []
+                for idx, item in enumerate(levers):
+                    if not isinstance(item, str) or not item.strip():
+                        raise _invalid(f"{name}.prescribed_levers[{idx}] must be a non-empty str")
+                    if idx < 4:
+                        lev_strs.append(item.strip())
+                parts.append("levers=" + ",".join(lev_strs))
+        text = ", ".join(parts)
+    elif kind == "arch_bottleneck" and (
+        isinstance(value, Mapping)
+        or (hasattr(value, "brief_summary") and hasattr(value, "primary_bottleneck"))
+    ):
+        if isinstance(value, Mapping):
+            muts = value.get("prescribed_mutations")
+            mut_strs: list[str] = []
+            if muts is not None:
+                if isinstance(muts, str | bytes | bytearray) or not isinstance(muts, Sequence):
+                    raise _invalid(
+                        f"{name}.prescribed_mutations must be a sequence of non-empty str, "
+                        f"got {type(muts).__name__}"
+                    )
+                for idx, item in enumerate(muts):
+                    if not isinstance(item, str) or not item.strip():
+                        raise _invalid(
+                            f"{name}.prescribed_mutations[{idx}] must be a non-empty str"
+                        )
+                    if idx < 4:
+                        mut_strs.append(item.strip())
+            raw_sum = value.get("brief_summary")
+            if isinstance(raw_sum, str) and raw_sum.strip():
+                text = raw_sum.strip()
+            else:
+                primary = value.get("primary_bottleneck")
+                if not isinstance(primary, str) or not primary.strip():
+                    raise _invalid(
+                        f"{name} mapping must provide non-empty str 'brief_summary' or "
+                        "'primary_bottleneck'"
+                    )
+                parts = [f"primary={primary.strip()}"]
+                if mut_strs:
+                    parts.append("prescribed=" + ",".join(mut_strs))
+                text = "; ".join(parts)
+        else:
+            val_any = value
+            muts_attr = getattr(val_any, "prescribed_mutations", None)
+            if muts_attr is not None:
+                if isinstance(muts_attr, str | bytes | bytearray) or not isinstance(
+                    muts_attr, Sequence
+                ):
+                    raise _invalid(
+                        f"{name}.prescribed_mutations must be a sequence of non-empty str, "
+                        f"got {type(muts_attr).__name__}"
+                    )
+                for idx, item in enumerate(muts_attr):
+                    if not isinstance(item, str) or not item.strip():
+                        raise _invalid(
+                            f"{name}.prescribed_mutations[{idx}] must be a non-empty str"
+                        )
+            raw_sum = val_any.brief_summary
+            if not isinstance(raw_sum, str) or not raw_sum.strip():
+                raise _invalid(f"{name} must provide a non-empty str brief_summary")
+            text = raw_sum.strip()
     else:
         raise _invalid(f"{name} must be a str, compatible diagnosis object, or None")
 
@@ -195,18 +379,10 @@ def _coerce_diagnostic_verdict(
     if not text.strip():
         raise _invalid(f"{name} must be a non-empty str or None")
     if not search_closed:
-        lowered = text.lower()
-        for key in _FORBIDDEN_RAW_GATE_KEYS:
-            if key in lowered:
-                raise RunnerError(
-                    f"raw gate token {key!r} in {name} is forbidden in EpochBrief while "
-                    "search is open",
-                    code="run.leak",
-                    hint=(
-                        "expose only coarse gate decision, bucket, and threshold "
-                        "until close_search()"
-                    ),
-                )
+        _reject_raw_gate_tokens_in_text(text, name)
+    if len(text) > _MAX_DIAGNOSTIC_SUMMARY_CHARS:
+        cutoff = _MAX_DIAGNOSTIC_SUMMARY_CHARS - len(_DIAG_TRUNCATED_SUFFIX)
+        text = text[:cutoff].rstrip() + _DIAG_TRUNCATED_SUFFIX
     return text
 
 
@@ -216,26 +392,6 @@ def _thaw_value(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_thaw_value(v) for v in value]
     return value
-
-
-def _strip_unsafe_unicode(text: str) -> str:
-    """Strip Unicode bidi/formatting (``Cf``), control (``Cc``), surrogate/private-use, and
-    collapse line/paragraph separators into spaces."""
-    chars: list[str] = []
-    for ch in text:
-        cat = unicodedata.category(ch)
-        if cat == "Cf":
-            # Drop bidi overrides/isolates/zero-width formatting completely
-            continue
-        if cat in ("Cc", "Zl", "Zp"):
-            if ch in ("\r", "\n", "\t", "\v", "\f", "\x85", "\u2028", "\u2029"):
-                chars.append(" ")
-            # Drop NUL, ESC, BEL, and other non-whitespace control characters
-            continue
-        if cat in ("Cs", "Co"):
-            continue
-        chars.append(ch)
-    return " ".join("".join(chars).split())
 
 
 def _sanitize_md_inline(text: object) -> str:
@@ -313,6 +469,8 @@ class EpochBrief:
     notes: str = ""
     three_axis_verdict: str | None = None
     readout_verdict: str | None = None
+    failure_summary: str | None = None
+    architecture_bottleneck_summary: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "epoch", _int_value(self.epoch, "epoch", min_value=0))
@@ -431,6 +589,26 @@ class EpochBrief:
                 search_closed=self.search_closed,
             ),
         )
+        object.__setattr__(
+            self,
+            "failure_summary",
+            _coerce_diagnostic_verdict(
+                self.failure_summary,
+                "failure_summary",
+                kind="failure",
+                search_closed=self.search_closed,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "architecture_bottleneck_summary",
+            _coerce_diagnostic_verdict(
+                self.architecture_bottleneck_summary,
+                "architecture_bottleneck_summary",
+                kind="arch_bottleneck",
+                search_closed=self.search_closed,
+            ),
+        )
 
     def to_json(self) -> dict[str, Any]:
         """Canonical-JSON-ready representation."""
@@ -455,6 +633,10 @@ class EpochBrief:
             out["three_axis_verdict"] = self.three_axis_verdict
         if self.readout_verdict is not None:
             out["readout_verdict"] = self.readout_verdict
+        if self.failure_summary is not None:
+            out["failure_summary"] = self.failure_summary
+        if self.architecture_bottleneck_summary is not None:
+            out["architecture_bottleneck_summary"] = self.architecture_bottleneck_summary
         return out
 
     def to_markdown(self, max_chars: int = 8000) -> str:
@@ -500,6 +682,13 @@ class EpochBrief:
             lines.append(f"- Three-axis bottleneck: {_sanitize_md_inline(self.three_axis_verdict)}")
         if self.readout_verdict is not None:
             lines.append(f"- Readout diagnosis: {_sanitize_md_inline(self.readout_verdict)}")
+        if self.failure_summary is not None:
+            lines.append(f"- Failure summary: {_sanitize_md_inline(self.failure_summary)}")
+        if self.architecture_bottleneck_summary is not None:
+            lines.append(
+                "- Architecture bottlenecks: "
+                f"{_sanitize_md_inline(self.architecture_bottleneck_summary)}"
+            )
 
         if self.edit_family_rankings:
             lines.append("")
@@ -546,6 +735,10 @@ class EpochBrief:
         rendered = "\n".join(lines)
         return _fit_max_chars(rendered, limit)
 
+    def render_prompt(self, max_chars: int = 8000) -> str:
+        """Render a deterministic, bounded Markdown prompt suitable for LLM authors."""
+        return self.to_markdown(max_chars=max_chars)
+
 
 def build_epoch_brief(
     run: AuthoringRun,
@@ -555,6 +748,8 @@ def build_epoch_brief(
     capacity_diagnosis: str | None = None,
     three_axis_verdict: Any | None = None,
     readout_verdict: Any | None = None,
+    failure_summary: Any | None = None,
+    architecture_bottleneck_summary: Any | None = None,
     recommendation: ActionRecommendation | None = None,
     notes: str = "",
 ) -> EpochBrief:
@@ -635,4 +830,6 @@ def build_epoch_brief(
         notes=notes,
         three_axis_verdict=three_axis_verdict,
         readout_verdict=readout_verdict,
+        failure_summary=failure_summary,
+        architecture_bottleneck_summary=architecture_bottleneck_summary,
     )

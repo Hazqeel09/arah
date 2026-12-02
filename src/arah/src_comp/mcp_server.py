@@ -11,7 +11,7 @@ Provides:
   with optional training-free certification enforcement when ``model`` is supplied on
   ``"no-training-observed"`` runs.
 * :class:`ArahMCPServer` — zero-dependency, sandboxed JSON-RPC 2.0 / MCP tool server exposing
-  twenty-two real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
+  twenty-four real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
   UTF-8 and finite-number checks, bounded request/response payloads, zero ``eval``/``exec`` or
   shell execution, and structured JSON-RPC error mapping.
 
@@ -20,10 +20,8 @@ Off-POSIX safe: zero eager ``torch``, ``arah.store``, or ``fcntl`` imports at mo
 
 from __future__ import annotations
 
-import inspect
 import json
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -77,6 +75,31 @@ _MCP_MAX_GEOMETRY_DIM = 1024
 _MCP_MAX_STRESS_SAMPLES = 4096
 _MCP_MAX_STRESS_FEATURES = 512
 _MCP_MAX_CHUNK_SIZE = 65536
+_MCP_MAX_ARCH_NODES = 128
+_MCP_MAX_ARCH_MODALITIES = 32
+_MCP_MAX_ARCH_ROWS = 4096
+_MCP_MAX_ARCH_DIM = 512
+_MCP_MAX_ARCH_ACT_LAYERS = 32
+_MCP_MAX_ARCH_SSM_EIGS = 512
+_MCP_MAX_ARCH_PROPOSALS = 10
+_MCP_MAX_ARCH_BYTES_PER_PARAM = 16
+_MCP_MAX_ARCH_FINDINGS = 32
+_MCP_MAX_ARCH_IMPORTANCES = 128
+_MCP_MAX_ARCH_SPEC_DIM = 16384
+_MCP_MAX_ARCH_MAX_STEPS = 64
+_MCP_MAX_ARCH_REPORT_COLLECTION = 128
+_MCP_ARCH_CONFIG_INT_CAPS: dict[str, int] = {
+    "hidden_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "d_ff": _MCP_MAX_ARCH_SPEC_DIM,
+    "n_heads": _MCP_MAX_ARCH_SPEC_DIM,
+    "latent_dim_dc": _MCP_MAX_ARCH_SPEC_DIM,
+    "kv_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "state_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "memory_slots": _MCP_MAX_ARCH_SPEC_DIM,
+    "memory_dim": _MCP_MAX_ARCH_SPEC_DIM,
+    "max_steps": _MCP_MAX_ARCH_MAX_STEPS,
+    "n_iters": _MCP_MAX_ARCH_MAX_STEPS,
+}
 
 _MCP_PARAM_ERROR_CODES = frozenset(
     {
@@ -223,6 +246,27 @@ def _check_mcp_int_bound(
     return value
 
 
+def _to_finite_mcp_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise SourceError(
+            f"{name} must be a finite real number (not bool), got {type(value).__name__}",
+            code="src.mcp_invalid_params",
+        )
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SourceError(
+            f"{name} cannot be converted to finite float64: {exc}",
+            code="src.mcp_invalid_params",
+        ) from exc
+    if not math.isfinite(out):
+        raise SourceError(
+            f"{name} must be finite (no NaN/Inf), got {value!r}",
+            code="src.mcp_invalid_params",
+        )
+    return 0.0 if out == 0.0 else out
+
+
 def _check_mcp_2d_dims(
     raw: Any,
     name: str,
@@ -248,19 +292,9 @@ def _check_mcp_2d_dims(
 
 def _screen_text_for_raw_gate_leaks(text: str, name: str) -> None:
     """Screen text for forbidden raw gate / holdout tokens while search is open."""
-    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+    from arah.run.brief import _reject_raw_gate_tokens_in_text
 
-    lowered = text.lower()
-    normalized = re.sub(r"[\s\-]+", "_", lowered)
-    for token in _FORBIDDEN_RAW_GATE_KEYS:
-        if token in lowered or token in normalized:
-            raise RunnerError(
-                f"raw gate token {token!r} in {name} is forbidden while search is open",
-                code="run.leak",
-                hint=(
-                    "expose only coarse gate decision, bucket, and threshold until close_search()"
-                ),
-            )
+    _reject_raw_gate_tokens_in_text(text, name)
 
 
 def _screen_for_raw_gate_leaks(
@@ -270,42 +304,9 @@ def _screen_for_raw_gate_leaks(
     seen: frozenset[int] = frozenset(),
 ) -> None:
     """Recursively screen mappings, sequences, strings, and report objects for raw gate leaks."""
-    from arah.run.brief import _FORBIDDEN_RAW_GATE_KEYS
+    from arah.run.brief import _reject_raw_gate_payload
 
-    if obj is None:
-        return
-    if isinstance(obj, str):
-        _screen_text_for_raw_gate_leaks(obj, path)
-        return
-    if isinstance(obj, Mapping):
-        if id(obj) in seen:
-            return
-        inner = seen | {id(obj)}
-        for key, val in obj.items():
-            if isinstance(key, str):
-                if key.strip().lower() in _FORBIDDEN_RAW_GATE_KEYS:
-                    raise RunnerError(
-                        f"raw gate key {key!r} at {path} is forbidden while search is open",
-                        code="run.leak",
-                        hint=(
-                            "expose only coarse gate decision, bucket, and threshold "
-                            "until close_search()"
-                        ),
-                    )
-                _screen_text_for_raw_gate_leaks(key, f"{path} key")
-            _screen_for_raw_gate_leaks(val, f"{path}[{key!r}]", seen=inner)
-        return
-    if isinstance(obj, Sequence) and not isinstance(obj, bytes | bytearray):
-        if id(obj) in seen:
-            return
-        inner = seen | {id(obj)}
-        for idx, item in enumerate(obj):
-            _screen_for_raw_gate_leaks(item, f"{path}[{idx}]", seen=inner)
-        return
-    if hasattr(obj, "to_json") and callable(obj.to_json):
-        if id(obj) in seen:
-            return
-        _screen_for_raw_gate_leaks(obj.to_json(), path, seen=seen | {id(obj)})
+    _reject_raw_gate_payload(obj, path, seen=seen)
 
 
 def _strict_json_dumps(obj: Any) -> str:
@@ -342,36 +343,6 @@ def _format_procedure_recommendations(
         ]
         chunks.append("Active guardrails (AVOID): " + "; ".join(g_parts))
     return " | ".join(chunks), matched, guardrails
-
-
-def _format_failure_summary(report: Any) -> str:
-    if report is None:
-        return ""
-    if isinstance(report, str):
-        text = _check_utf8_str(report, "failure_report")
-        return f"Failure summary: {text}"
-    if isinstance(report, Mapping):
-        mode = report.get("primary_mode", "unknown")
-        err = report.get("overall_error_rate")
-        levers = report.get("prescribed_levers", ())
-    elif hasattr(report, "primary_mode") and hasattr(report, "prescribed_levers"):
-        raw_mode = report.primary_mode
-        mode = raw_mode.value if hasattr(raw_mode, "value") else str(raw_mode)
-        err = getattr(report, "overall_error_rate", None)
-        levers = report.prescribed_levers
-    else:
-        raise SourceError(
-            "failure_report must be a FailureAnalysisReport, mapping, str, or None",
-            code="src.invalid",
-        )
-    mode_s = _check_utf8_str(str(mode), "failure_report.primary_mode")
-    parts = [f"primary_mode={mode_s}"]
-    if isinstance(err, int | float) and not isinstance(err, bool) and math.isfinite(float(err)):
-        parts.append(f"error_rate={float(err):.4g}")
-    if isinstance(levers, Sequence) and not isinstance(levers, str | bytes) and levers:
-        lev_strs = [_check_utf8_str(str(x), "failure_report.prescribed_levers") for x in levers[:4]]
-        parts.append("levers=" + ",".join(lev_strs))
-    return "Failure summary: " + ", ".join(parts)
 
 
 def _autopilot_select_action(
@@ -599,13 +570,16 @@ def run_authoring_loop(
     fast_hash: bool = False,
     failure_report: Any = None,
     failure_fn: Callable[[AuthoringRun], Any] | None = None,
+    arch_bottleneck_report: Any = None,
+    arch_bottleneck_fn: Callable[[AuthoringRun], Any] | None = None,
 ) -> RunSummary:
     """Turnkey outer-epoch driver over :class:`~arah.run.loop.AuthoringRun`.
 
     Supports two operating modes:
     * **Copilot mode** (``author_fn`` provided): enriches :class:`~arah.run.brief.EpochBrief`
       with matched positive procedures, active negative guardrails, and optional failure-analysis
-      summaries, then delegates action selection to ``author_fn(brief)``.
+      and architecture-bottleneck summaries, then delegates action selection to
+      ``author_fn(brief)``.
     * **Autonomous Autopilot mode** (``author_fn=None``): automatically selects the next action
       using ``procedure_library`` (defaulting to :meth:`ProcedureLibrary.default_library`),
       filtering out any edit family blocked by active negative guardrails and ranking remaining
@@ -614,14 +588,9 @@ def run_authoring_loop(
 
     Training-free enforcement:
     When ``run.limits.pathway == "no-training-observed"`` and ``model is not None``, every
-    ``execute_action_fn(action_spec, brief)`` call runs inside training-free certification so
+    ``execute_action_fn(action_spec, brief)`` call runs inside
+    :meth:`~arah.run.loop.AuthoringRun.certify_step_training_free` (forwarding ``fast_hash``) so
     hidden autograd/optimizer updates raise ``RunnerError(code="run.pathway_violation")``.
-    When ``fast_hash=True`` is requested and ``run.certify_step_training_free`` does not yet
-    accept a ``fast_hash`` keyword argument, the loop falls back to invoking
-    :func:`arah.training_free.certify_training_free` directly with ``fast_hash=True``: this
-    enforces the identical ``run.pathway_violation`` gate on every step, while bypassing
-    ``AuthoringRun``'s internal training-free verdict ledger until ``certify_step_training_free``
-    exposes ``fast_hash``.
     """
     from arah.run.brief import build_epoch_brief
     from arah.run.loop import AuthoringRun as _AuthoringRun
@@ -674,6 +643,8 @@ def run_authoring_loop(
         raise SourceError("brief_kwargs_fn must be callable or None", code="src.invalid")
     if failure_fn is not None and not callable(failure_fn):
         raise SourceError("failure_fn must be callable or None", code="src.invalid")
+    if arch_bottleneck_fn is not None and not callable(arch_bottleneck_fn):
+        raise SourceError("arch_bottleneck_fn must be callable or None", code="src.invalid")
     if model is not None:
         from torch import nn as _nn
 
@@ -695,12 +666,6 @@ def run_authoring_loop(
         else (ProcedureLibrary.default_library() if is_autopilot else None)
     )
 
-    certify_has_fast_hash = (
-        "fast_hash" in inspect.signature(run.certify_step_training_free).parameters
-        if model is not None
-        else False
-    )
-
     def _exec_step(spec: Mapping[str, Any], cur_brief: EpochBrief) -> Any:
         if run.limits.pathway == "no-training-observed" and model is not None:
             result_box: list[Any] = []
@@ -708,31 +673,11 @@ def run_authoring_loop(
             def _wrapped() -> None:
                 result_box.append(execute_action_fn(spec, cur_brief))
 
-            if certify_has_fast_hash:
-                run.certify_step_training_free(
-                    _wrapped,
-                    model=model,
-                    fast_hash=fast_hash_flag,  # type: ignore[call-arg]
-                )
-            elif not fast_hash_flag:
-                run.certify_step_training_free(_wrapped, model=model)
-            else:
-                # Direct-certification fallback when AuthoringRun.certify_step_training_free does
-                # not accept fast_hash: enforces identical run.pathway_violation checks via
-                # certify_training_free(..., fast_hash=True) without mutating run's verdict ledger.
-                from arah.training_free import certify_training_free
-
-                verdict = certify_training_free(_wrapped, model=model, fast_hash=True)
-                if verdict.verdict in ("trained", "fitted-at-inference"):
-                    raise RunnerError(
-                        f"gradient/optimizer activity detected ({verdict.verdict}) during a "
-                        "'no-training-observed' authoring run",
-                        code="run.pathway_violation",
-                        hint=(
-                            "switch RunLimits.pathway to 'write-then-polish' or remove "
-                            "gradient updates"
-                        ),
-                    )
+            run.certify_step_training_free(
+                _wrapped,
+                model=model,
+                fast_hash=fast_hash_flag,
+            )
             return result_box[0]
         return execute_action_fn(spec, cur_brief)
 
@@ -764,13 +709,27 @@ def run_authoring_loop(
             notes_parts.append(extra_note)
 
         cur_failure = failure_fn(run) if failure_fn is not None else failure_report
-        if cur_failure is not None and not run.search_closed:
-            _screen_for_raw_gate_leaks(cur_failure, "failure_report")
-        fail_note = _format_failure_summary(cur_failure)
-        if fail_note:
+        if cur_failure is not None:
             if not run.search_closed:
-                _screen_text_for_raw_gate_leaks(fail_note, "failure summary")
-            notes_parts.append(fail_note)
+                _screen_for_raw_gate_leaks(cur_failure, "failure_report")
+            extra_brief["failure_summary"] = cur_failure
+        elif extra_brief.get("failure_summary") is not None and not run.search_closed:
+            _screen_for_raw_gate_leaks(extra_brief["failure_summary"], "failure_summary")
+
+        cur_arch_bn = (
+            arch_bottleneck_fn(run) if arch_bottleneck_fn is not None else arch_bottleneck_report
+        )
+        if cur_arch_bn is not None:
+            if not run.search_closed:
+                _screen_for_raw_gate_leaks(cur_arch_bn, "arch_bottleneck_report")
+            extra_brief["architecture_bottleneck_summary"] = cur_arch_bn
+        elif (
+            extra_brief.get("architecture_bottleneck_summary") is not None and not run.search_closed
+        ):
+            _screen_for_raw_gate_leaks(
+                extra_brief["architecture_bottleneck_summary"],
+                "architecture_bottleneck_summary",
+            )
 
         matched_procs: tuple[RepairProcedure, ...] = ()
         active_guardrails: tuple[RepairProcedure, ...] = ()
@@ -802,6 +761,8 @@ def run_authoring_loop(
             capacity_diagnosis=extra_brief.get("capacity_diagnosis"),
             three_axis_verdict=extra_brief.get("three_axis_verdict"),
             readout_verdict=extra_brief.get("readout_verdict"),
+            failure_summary=extra_brief.get("failure_summary"),
+            architecture_bottleneck_summary=extra_brief.get("architecture_bottleneck_summary"),
             recommendation=rec,
             notes=joined_notes,
         )
@@ -1337,10 +1298,12 @@ class ArahMCPServer:
             return _jsonrpc_error(req_id, _JSONRPC_INVALID_PARAMS, "params must be a JSON object")
 
         if method == "initialize":
+            from arah import __version__ as arah_version
+
             result: dict[str, Any] = {
                 "capabilities": {"tools": {}},
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "serverInfo": {"name": "arah-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "arah-mcp", "version": arah_version},
             }
             return self._bounded_success(req_id, result)
 
@@ -1444,7 +1407,7 @@ class ArahMCPServer:
             )
         return resp
 
-    # ------------------------------------------------------------------ Built-in 22 arah tools
+    # ------------------------------------------------------------------ Built-in 24 arah tools
 
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
@@ -1723,6 +1686,8 @@ class ArahMCPServer:
                     capacity_diagnosis=args.get("capacity_diagnosis"),
                     three_axis_verdict=args.get("three_axis_verdict"),
                     readout_verdict=args.get("readout_verdict"),
+                    failure_summary=args.get("failure_summary"),
+                    architecture_bottleneck_summary=args.get("architecture_bottleneck_summary"),
                     notes=notes_val,
                 )
             else:
@@ -1771,6 +1736,8 @@ class ArahMCPServer:
                     capacity_diagnosis=args.get("capacity_diagnosis"),
                     three_axis_verdict=args.get("three_axis_verdict"),
                     readout_verdict=args.get("readout_verdict"),
+                    failure_summary=args.get("failure_summary"),
+                    architecture_bottleneck_summary=args.get("architecture_bottleneck_summary"),
                     next_action=args.get("next_action", "edit"),
                     next_action_reason=args.get("next_action_reason", ""),
                     edit_family_rankings=tuple(parsed_rankings),
@@ -1803,6 +1770,8 @@ class ArahMCPServer:
                     "capacity_diagnosis": {"type": ["string", "null"]},
                     "three_axis_verdict": {"type": ["string", "null"]},
                     "readout_verdict": {"type": ["string", "null"]},
+                    "failure_summary": {"type": ["string", "object", "null"]},
+                    "architecture_bottleneck_summary": {"type": ["string", "object", "null"]},
                     "next_action": {
                         "type": "string",
                         "enum": ["edit", "explore_branch", "acquire", "stop"],
@@ -2677,4 +2646,512 @@ class ArahMCPServer:
                 "additionalProperties": False,
             },
             _tool_compile_lqr_circuit,
+        )
+
+        # Shared helpers for architecture-copilot MCP tools (23 & 24)
+        def _parse_arch_spec_mcp(raw_spec: Any) -> Any:
+            if not isinstance(raw_spec, Mapping):
+                raise SourceError(
+                    "spec must be a JSON object representing an ArchSpec",
+                    code="src.mcp_invalid_params",
+                )
+            raw_mods = raw_spec.get("modalities")
+            if isinstance(raw_mods, list):
+                if len(raw_mods) > _MCP_MAX_ARCH_MODALITIES:
+                    raise SourceError(
+                        f"spec.modalities length ({len(raw_mods)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARCH_MODALITIES}",
+                        code="src.mcp_invalid_params",
+                    )
+                for idx, mod in enumerate(raw_mods):
+                    if isinstance(mod, Mapping) and "input_dim" in mod:
+                        _check_mcp_int_bound(
+                            mod["input_dim"],
+                            f"spec.modalities[{idx}].input_dim",
+                            min_value=1,
+                            max_value=_MCP_MAX_ARCH_SPEC_DIM,
+                        )
+            raw_nodes = raw_spec.get("nodes")
+            if isinstance(raw_nodes, list):
+                if len(raw_nodes) > _MCP_MAX_ARCH_NODES:
+                    raise SourceError(
+                        f"spec.nodes length ({len(raw_nodes)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARCH_NODES}",
+                        code="src.mcp_invalid_params",
+                    )
+                for idx, node in enumerate(raw_nodes):
+                    if not isinstance(node, Mapping):
+                        continue
+                    if "in_dim" in node:
+                        _check_mcp_int_bound(
+                            node["in_dim"],
+                            f"spec.nodes[{idx}].in_dim",
+                            min_value=1,
+                            max_value=_MCP_MAX_ARCH_SPEC_DIM,
+                        )
+                    if "out_dim" in node:
+                        _check_mcp_int_bound(
+                            node["out_dim"],
+                            f"spec.nodes[{idx}].out_dim",
+                            min_value=1,
+                            max_value=_MCP_MAX_ARCH_SPEC_DIM,
+                        )
+                    cfg = node.get("config")
+                    if isinstance(cfg, Mapping):
+                        if len(cfg) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                            raise SourceError(
+                                f"spec.nodes[{idx}].config key count ({len(cfg)}) exceeds server "
+                                f"cap of {_MCP_MAX_ARCH_REPORT_COLLECTION}",
+                                code="src.mcp_invalid_params",
+                            )
+                        for field_name, max_cap in _MCP_ARCH_CONFIG_INT_CAPS.items():
+                            if field_name in cfg:
+                                _check_mcp_int_bound(
+                                    cfg[field_name],
+                                    f"spec.nodes[{idx}].config.{field_name}",
+                                    min_value=1,
+                                    max_value=max_cap,
+                                )
+            from arah.arch.spec import ArchSpec
+
+            return ArchSpec.from_json(raw_spec)
+
+        def _parse_ssm_eigenvalues_mcp(raw_eigs: Any) -> list[complex] | None:
+            if raw_eigs is None:
+                return None
+            if not isinstance(raw_eigs, list) or not raw_eigs:
+                raise SourceError(
+                    "ssm_eigenvalues must be a non-empty array of real numbers or [re, im] pairs",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_eigs) > _MCP_MAX_ARCH_SSM_EIGS:
+                raise SourceError(
+                    f"ssm_eigenvalues length ({len(raw_eigs)}) exceeds server cap of "
+                    f"{_MCP_MAX_ARCH_SSM_EIGS}",
+                    code="src.mcp_invalid_params",
+                )
+            parsed: list[complex] = []
+            for idx, item in enumerate(raw_eigs):
+                if isinstance(item, list):
+                    if len(item) != 2:
+                        raise SourceError(
+                            f"ssm_eigenvalues[{idx}] pair must have length 2 ([re, im])",
+                            code="src.mcp_invalid_params",
+                        )
+                    re_f = _to_finite_mcp_float(item[0], f"ssm_eigenvalues[{idx}][0]")
+                    im_f = _to_finite_mcp_float(item[1], f"ssm_eigenvalues[{idx}][1]")
+                    parsed.append(complex(re_f, im_f))
+                else:
+                    val_f = _to_finite_mcp_float(item, f"ssm_eigenvalues[{idx}]")
+                    parsed.append(complex(val_f, 0.0))
+            return parsed
+
+        def _diagnose_arch_from_args(args: Mapping[str, Any]) -> tuple[Any, Any, Any, int]:
+            spec_obj = _parse_arch_spec_mcp(args["spec"])
+            bpp = _check_mcp_int_bound(
+                args.get("bytes_per_param", 4),
+                "bytes_per_param",
+                min_value=1,
+                max_value=_MCP_MAX_ARCH_BYTES_PER_PARAM,
+            )
+            seed_val = _check_mcp_int_bound(
+                args.get("seed", 0),
+                "seed",
+                min_value=0,
+                max_value=(1 << 31) - 1,
+            )
+            raw_acts = args.get("activations")
+            if raw_acts is not None:
+                if isinstance(raw_acts, Mapping):
+                    if len(raw_acts) > _MCP_MAX_ARCH_ACT_LAYERS:
+                        raise SourceError(
+                            f"activations layer count ({len(raw_acts)}) exceeds server cap of "
+                            f"{_MCP_MAX_ARCH_ACT_LAYERS}",
+                            code="src.mcp_invalid_params",
+                        )
+                    for lname, mat in raw_acts.items():
+                        _check_mcp_2d_dims(
+                            mat,
+                            f"activations[{lname!r}]",
+                            max_rows=_MCP_MAX_ARCH_ROWS,
+                            max_cols=_MCP_MAX_ARCH_DIM,
+                        )
+                else:
+                    _check_mcp_2d_dims(
+                        raw_acts,
+                        "activations",
+                        max_rows=_MCP_MAX_ARCH_ROWS,
+                        max_cols=_MCP_MAX_ARCH_DIM,
+                    )
+
+            raw_feats = args.get("features")
+            if raw_feats is not None:
+                _check_mcp_2d_dims(
+                    raw_feats,
+                    "features",
+                    max_rows=_MCP_MAX_ARCH_ROWS,
+                    max_cols=_MCP_MAX_ARCH_DIM,
+                )
+            raw_resids = args.get("residuals")
+            if raw_resids is not None:
+                _check_mcp_2d_dims(
+                    raw_resids,
+                    "residuals",
+                    max_rows=_MCP_MAX_ARCH_ROWS,
+                    max_cols=_MCP_MAX_ARCH_DIM,
+                )
+            raw_imps = args.get("layer_importances")
+            if raw_imps is not None and len(raw_imps) > _MCP_MAX_ARCH_IMPORTANCES:
+                raise SourceError(
+                    f"layer_importances length ({len(raw_imps)}) exceeds server cap of "
+                    f"{_MCP_MAX_ARCH_IMPORTANCES}",
+                    code="src.mcp_invalid_params",
+                )
+
+            target_obj = None
+            raw_preset = args.get("target_preset")
+            if raw_preset is not None:
+                from arah.tgt.profile import get_target_preset
+
+                target_obj = get_target_preset(raw_preset)
+
+            ssm_rep = None
+            parsed_eigs = _parse_ssm_eigenvalues_mcp(args.get("ssm_eigenvalues"))
+            if parsed_eigs is not None:
+                from arah.arch.diagnostics import ssm_stability_diagnostic
+
+                ssm_rep = ssm_stability_diagnostic(
+                    parsed_eigs,
+                    dt=args.get("ssm_dt", 0.1),
+                    discretization=args.get("ssm_discretization", "euler"),
+                )
+
+            from arah.arch.diagnostics import diagnose_architecture_bottlenecks
+
+            rep = diagnose_architecture_bottlenecks(
+                spec_obj,
+                activations=raw_acts,
+                features=raw_feats,
+                residuals=raw_resids,
+                layer_importances=raw_imps,
+                target=target_obj,
+                ssm_report=ssm_rep,
+                bytes_per_param=bpp,
+                seed=seed_val,
+            )
+            return spec_obj, rep, target_obj, bpp
+
+        def _parse_bottleneck_report_mcp(raw_rep: Any) -> Any:
+            from types import MappingProxyType
+
+            from arah.arch.diagnostics import ArchitectureBottleneckReport, BottleneckFinding
+
+            valid_kinds = {
+                "capacity_rank_starved",
+                "representation_anisotropy",
+                "redundant_depth",
+                "recurrence_instability",
+                "readout_limited",
+                "attention_efficiency",
+                "hardware_budget_exceeded",
+            }
+            req_keys = {
+                "spec_name",
+                "spec_digest",
+                "bottlenecks",
+                "primary_bottleneck",
+                "prescribed_mutations",
+                "recommended_width_multiplier",
+                "metrics",
+                "brief_summary",
+            }
+            if not isinstance(raw_rep, Mapping):
+                raise SourceError(
+                    "bottleneck_report must be a JSON object",
+                    code="src.mcp_invalid_params",
+                )
+            if set(raw_rep) != req_keys:
+                raise SourceError(
+                    f"bottleneck_report keys must be {sorted(req_keys)}, got {sorted(raw_rep)}",
+                    code="src.mcp_invalid_params",
+                )
+            raw_bns = raw_rep["bottlenecks"]
+            if not isinstance(raw_bns, list):
+                raise SourceError(
+                    "bottleneck_report.bottlenecks must be a list",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_bns) > _MCP_MAX_ARCH_FINDINGS:
+                raise SourceError(
+                    f"bottleneck_report.bottlenecks length ({len(raw_bns)}) exceeds server cap "
+                    f"of {_MCP_MAX_ARCH_FINDINGS}",
+                    code="src.mcp_invalid_params",
+                )
+
+            def _parse_metric_map(raw_m: Any, path: str) -> Mapping[str, float]:
+                if not isinstance(raw_m, Mapping):
+                    raise SourceError(f"{path} must be a mapping", code="src.mcp_invalid_params")
+                if len(raw_m) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                    raise SourceError(
+                        f"{path} length ({len(raw_m)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARCH_REPORT_COLLECTION}",
+                        code="src.mcp_invalid_params",
+                    )
+                out_m: dict[str, float] = {}
+                for mk, mv in raw_m.items():
+                    mk_s = _check_utf8_str(mk, f"{path} key")
+                    out_m[mk_s] = _to_finite_mcp_float(mv, f"{path}[{mk_s!r}]")
+                return MappingProxyType(out_m)
+
+            finding_req = {
+                "kind",
+                "severity",
+                "evidence",
+                "affected_nodes",
+                "prescribed_action",
+                "metrics",
+            }
+            findings: list[BottleneckFinding] = []
+            for idx, item in enumerate(raw_bns):
+                if not isinstance(item, Mapping) or set(item) != finding_req:
+                    raise SourceError(
+                        f"bottleneck_report.bottlenecks[{idx}] must be an object with keys "
+                        f"{sorted(finding_req)}",
+                        code="src.mcp_invalid_params",
+                    )
+                kind = item["kind"]
+                if type(kind) is not str or kind not in valid_kinds:
+                    raise SourceError(
+                        f"bottleneck_report.bottlenecks[{idx}].kind invalid: {kind!r}",
+                        code="src.mcp_invalid_params",
+                    )
+                sev_f = _to_finite_mcp_float(
+                    item["severity"], f"bottleneck_report.bottlenecks[{idx}].severity"
+                )
+                if not (0.0 <= sev_f <= 1.0):
+                    raise SourceError(
+                        f"bottleneck_report.bottlenecks[{idx}].severity must be in [0, 1]",
+                        code="src.mcp_invalid_params",
+                    )
+                ev = _check_utf8_str(
+                    item["evidence"], f"bottleneck_report.bottlenecks[{idx}].evidence"
+                )
+                aff = item["affected_nodes"]
+                if not isinstance(aff, list):
+                    raise SourceError(
+                        f"bottleneck_report.bottlenecks[{idx}].affected_nodes must be a list",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(aff) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                    raise SourceError(
+                        f"bottleneck_report.bottlenecks[{idx}].affected_nodes length ({len(aff)}) "
+                        f"exceeds server cap of {_MCP_MAX_ARCH_REPORT_COLLECTION}",
+                        code="src.mcp_invalid_params",
+                    )
+                aff_t = tuple(
+                    _check_utf8_str(n, f"bottleneck_report.bottlenecks[{idx}].affected_nodes[{j}]")
+                    for j, n in enumerate(aff)
+                )
+                act = _check_utf8_str(
+                    item["prescribed_action"],
+                    f"bottleneck_report.bottlenecks[{idx}].prescribed_action",
+                )
+                f_metrics = _parse_metric_map(
+                    item["metrics"], f"bottleneck_report.bottlenecks[{idx}].metrics"
+                )
+                findings.append(
+                    BottleneckFinding(
+                        kind=kind,  # type: ignore[arg-type]
+                        severity=sev_f,
+                        evidence=ev,
+                        affected_nodes=aff_t,
+                        prescribed_action=act,
+                        metrics=f_metrics,
+                    )
+                )
+
+            spec_name = _check_utf8_str(raw_rep["spec_name"], "bottleneck_report.spec_name")
+            spec_digest = _check_utf8_str(raw_rep["spec_digest"], "bottleneck_report.spec_digest")
+            valid_primary = valid_kinds | {"none"}
+            primary_bn = raw_rep["primary_bottleneck"]
+            if type(primary_bn) is not str or primary_bn not in valid_primary:
+                raise SourceError(
+                    f"bottleneck_report.primary_bottleneck invalid: {primary_bn!r}; "
+                    f"expected one of {sorted(valid_primary)}",
+                    code="src.mcp_invalid_params",
+                )
+            raw_muts = raw_rep["prescribed_mutations"]
+            if not isinstance(raw_muts, list):
+                raise SourceError(
+                    "bottleneck_report.prescribed_mutations must be a list",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_muts) > _MCP_MAX_ARCH_REPORT_COLLECTION:
+                raise SourceError(
+                    f"bottleneck_report.prescribed_mutations length ({len(raw_muts)}) exceeds "
+                    f"server cap of {_MCP_MAX_ARCH_REPORT_COLLECTION}",
+                    code="src.mcp_invalid_params",
+                )
+            muts_t = tuple(
+                _check_utf8_str(m, f"bottleneck_report.prescribed_mutations[{i}]")
+                for i, m in enumerate(raw_muts)
+            )
+            raw_wm = raw_rep["recommended_width_multiplier"]
+            if raw_wm is None:
+                wm_val: float | None = None
+            else:
+                wm_f = _to_finite_mcp_float(
+                    raw_wm, "bottleneck_report.recommended_width_multiplier"
+                )
+                if wm_f <= 0.0:
+                    raise SourceError(
+                        "bottleneck_report.recommended_width_multiplier must be finite > 0",
+                        code="src.mcp_invalid_params",
+                    )
+                wm_val = wm_f
+            top_metrics = _parse_metric_map(raw_rep["metrics"], "bottleneck_report.metrics")
+            brief_sum = _check_utf8_str(raw_rep["brief_summary"], "bottleneck_report.brief_summary")
+            return ArchitectureBottleneckReport(
+                spec_name=spec_name,
+                spec_digest=spec_digest,
+                bottlenecks=tuple(findings),
+                primary_bottleneck=primary_bn,
+                prescribed_mutations=muts_t,
+                recommended_width_multiplier=wm_val,
+                metrics=top_metrics,
+                brief_summary=brief_sum,
+            )
+
+        # 23. arah_diagnose_architecture
+        def _tool_diagnose_architecture(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _spec_obj, report, _target_obj, _bpp = _diagnose_arch_from_args(args)
+            out: dict[str, Any] = report.to_json()
+            return out
+
+        self.register_tool(
+            "arah_diagnose_architecture",
+            "Quantitatively diagnose structural, spectral, residual-capacity, SSM-stability, and "
+            "hardware VRAM bottlenecks on an ArchSpec DAG.",
+            {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": "object"},
+                    "activations": {"type": ["array", "object", "null"]},
+                    "features": {"type": ["array", "null"]},
+                    "residuals": {"type": ["array", "null"]},
+                    "layer_importances": {"type": ["array", "null"]},
+                    "target_preset": {"type": ["string", "null"]},
+                    "ssm_eigenvalues": {"type": ["array", "null"]},
+                    "ssm_dt": {"type": "number"},
+                    "ssm_discretization": {
+                        "type": "string",
+                        "enum": ["euler", "zoh", "bilinear"],
+                    },
+                    "bytes_per_param": {"type": "integer"},
+                    "seed": {"type": "integer"},
+                },
+                "required": ["spec"],
+                "additionalProperties": False,
+            },
+            _tool_diagnose_architecture,
+        )
+
+        # 24. arah_propose_architecture_mutations
+        def _tool_propose_architecture_mutations(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            max_props = _check_mcp_int_bound(
+                args.get("max_proposals", 5),
+                "max_proposals",
+                min_value=1,
+                max_value=_MCP_MAX_ARCH_PROPOSALS,
+            )
+            _check_mcp_int_bound(
+                args.get("seed", 0),
+                "seed",
+                min_value=0,
+                max_value=(1 << 31) - 1,
+            )
+            raw_rep = args.get("bottleneck_report")
+            if raw_rep is not None:
+                conflicting = [
+                    k
+                    for k in (
+                        "activations",
+                        "features",
+                        "residuals",
+                        "layer_importances",
+                        "ssm_eigenvalues",
+                    )
+                    if args.get(k) is not None
+                ]
+                for k in ("ssm_dt", "ssm_discretization"):
+                    if k in args:
+                        conflicting.append(k)
+                if conflicting:
+                    raise SourceError(
+                        "arah_propose_architecture_mutations cannot combine 'bottleneck_report' "
+                        f"with raw diagnostic parameter(s): {conflicting}",
+                        code="src.mcp_invalid_params",
+                    )
+                spec_obj = _parse_arch_spec_mcp(args["spec"])
+                bpp = _check_mcp_int_bound(
+                    args.get("bytes_per_param", 4),
+                    "bytes_per_param",
+                    min_value=1,
+                    max_value=_MCP_MAX_ARCH_BYTES_PER_PARAM,
+                )
+                target_obj = None
+                raw_preset = args.get("target_preset")
+                if raw_preset is not None:
+                    from arah.tgt.profile import get_target_preset
+
+                    target_obj = get_target_preset(raw_preset)
+                report_obj = _parse_bottleneck_report_mcp(raw_rep)
+            else:
+                spec_obj, report_obj, target_obj, bpp = _diagnose_arch_from_args(args)
+
+            from arah.arch.ops import propose_architecture_mutations
+
+            proposals = propose_architecture_mutations(
+                spec_obj,
+                report_obj,
+                target=target_obj,
+                max_proposals=max_props,
+                bytes_per_param=bpp,
+            )
+            return {
+                "n_proposals": len(proposals),
+                "primary_bottleneck": report_obj.primary_bottleneck,
+                "proposals": [p.to_json() for p in proposals],
+                "spec_digest": spec_obj.digest,
+                "spec_name": spec_obj.name,
+            }
+
+        self.register_tool(
+            "arah_propose_architecture_mutations",
+            "Synthesize ranked, runnable candidate ArchSpec mutations and closed-form constructor "
+            "recipes from a supplied or auto-diagnosed ArchitectureBottleneckReport.",
+            {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": "object"},
+                    "bottleneck_report": {"type": ["object", "null"]},
+                    "activations": {"type": ["array", "object", "null"]},
+                    "features": {"type": ["array", "null"]},
+                    "residuals": {"type": ["array", "null"]},
+                    "layer_importances": {"type": ["array", "null"]},
+                    "target_preset": {"type": ["string", "null"]},
+                    "ssm_eigenvalues": {"type": ["array", "null"]},
+                    "ssm_dt": {"type": "number"},
+                    "ssm_discretization": {
+                        "type": "string",
+                        "enum": ["euler", "zoh", "bilinear"],
+                    },
+                    "max_proposals": {"type": "integer"},
+                    "bytes_per_param": {"type": "integer"},
+                    "seed": {"type": "integer"},
+                },
+                "required": ["spec"],
+                "additionalProperties": False,
+            },
+            _tool_propose_architecture_mutations,
         )
