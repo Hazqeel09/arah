@@ -666,13 +666,75 @@ class TestBradleyTerryAndPayoffMatrix:
         assert tiny_l2.elo_se["A"] == pytest.approx(0.1773, rel=1e-2)
         json.dumps(tiny_l2.to_json(), allow_nan=False)
 
-        # Disconnected components with tiny l2=1e-20 use pinv fallback cleanly (finite JSON)
+        # Disconnected components with tiny l2=1e-20 preserve true 1/sqrt(l2) SE (finite JSON)
         disc = fit_bradley_terry(
             {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
             l2=1e-20,
         )
         assert all(math.isfinite(v) for v in disc.elo_se.values())
         json.dumps(disc.to_json(), allow_nan=False)
+
+        # H4-R2: 5-model graph (M1..M5, l2=1e-4) converges in < 15 iterations with grad_norm <= 1e-8
+        # (no Armijo ULP stall even on large match counts where |obj| >> 1)
+        for scale in (1, 100):
+            bt5 = fit_bradley_terry(
+                {
+                    ("M1", "M2"): 70 * scale,
+                    ("M2", "M1"): 30 * scale,
+                    ("M1", "M3"): 85 * scale,
+                    ("M3", "M1"): 15 * scale,
+                    ("M2", "M3"): 65 * scale,
+                    ("M3", "M2"): 35 * scale,
+                    ("M2", "M4"): 80 * scale,
+                    ("M4", "M2"): 20 * scale,
+                    ("M3", "M4"): 60 * scale,
+                    ("M4", "M3"): 40 * scale,
+                    ("M3", "M5"): 90 * scale,
+                    ("M5", "M3"): 10 * scale,
+                    ("M4", "M5"): 75 * scale,
+                    ("M5", "M4"): 25 * scale,
+                },
+                l2=1e-4,
+            )
+            assert bt5.converged is True
+            assert bt5.n_iterations < 15
+            assert bt5.grad_norm <= 1e-8
+            assert bt5.ranking == ("M1", "M2", "M3", "M4", "M5")
+            json.dumps(bt5.to_json(), allow_nan=False)
+
+        # M4-R2: Disconnected graph SPD eigh inversion preserves exact 1/sqrt(l2) scaling
+        # across l2 <= 1e-15 (no 5,000,000x pinv cliff collapse) and raises cleanly on overflow
+        expected_coeff = (400.0 / math.log(10.0)) * 0.5
+        for l2_val in (1e-4, 1e-12, 1e-16, 1e-20):
+            d_k = fit_bradley_terry(
+                {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
+                l2=l2_val,
+            )
+            assert math.sqrt(l2_val) * d_k.elo_se["A"] == pytest.approx(expected_coeff, rel=1e-3)
+            json.dumps(d_k.to_json(), allow_nan=False)
+
+        # 3-component disconnected graph preserves 1/l2 variance on both null modes
+        d3 = fit_bradley_terry(
+            {
+                ("A", "B"): 60,
+                ("B", "A"): 40,
+                ("C", "D"): 70,
+                ("D", "C"): 30,
+                ("E", "F"): 55,
+                ("F", "E"): 45,
+            },
+            l2=1e-18,
+        )
+        assert all(v > 1e10 and math.isfinite(v) for v in d3.elo_se.values())
+        json.dumps(d3.to_json(), allow_nan=False)
+
+        # Overflowing 1/l2 raises ComparisonError cleanly with zero warnings
+        with pytest.raises(ComparisonError) as exc_bt_ovf:
+            fit_bradley_terry(
+                {("A", "B"): 60, ("B", "A"): 40, ("C", "D"): 70, ("D", "C"): 30},
+                l2=1e-310,
+            )
+        assert exc_bt_ovf.value.code == "eval.compare_invalid"
 
         # L2: matchup_power_floor rejects underflowing d*d == 0 and overflowing N_min
         with pytest.raises(ComparisonError) as exc_uf:

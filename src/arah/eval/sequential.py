@@ -174,14 +174,18 @@ def _psi_catoni_scaled(lv: float, x: float, sqrt_v: float) -> float:
     if lv == 0.0 or x == 0.0:
         return 0.0
     z = x / sqrt_v
-    if math.isfinite(z):
+    if math.isfinite(z) and abs(z) >= sys.float_info.min:
         y = lv * z
-        if math.isfinite(y):
+        if math.isfinite(y) and y != 0.0:
             return _psi_catoni(y)
-    # Overflow in x / sqrt_v or lv * z: log(|y|) = log(lv) + log(|x|) - log(sqrt_v)
+    # Overflow or underflow in x / sqrt_v or lv * z:
+    # log(|y|) = log(lv) + log(|x|) - log(sqrt_v)
     log_abs_y = math.log(lv) + math.log(abs(x)) - math.log(sqrt_v)
-    mag = 2.0 * log_abs_y - math.log(2.0)
-    return math.copysign(mag, x) + 0.0
+    if log_abs_y < -745.0:
+        return 0.0
+    if log_abs_y <= 230.0:
+        return _psi_catoni(math.copysign(math.exp(log_abs_y), x))
+    return math.copysign(2.0 * log_abs_y - math.log(2.0), x) + 0.0
 
 
 # --------------------------------------------------------------------------- Section 1: e-Processes
@@ -206,10 +210,10 @@ class EProcessState:
         return {
             "alpha": self.alpha,
             "bound_touch_warning": self.bound_touch_warning,
-            "e_value": self.e_value,
+            "e_value": self.e_value if math.isfinite(self.e_value) else None,
             "horizon": self.horizon,
             "log_e_value": self.log_e_value,
-            "max_e_value": self.max_e_value,
+            "max_e_value": self.max_e_value if math.isfinite(self.max_e_value) else None,
             "max_log_e_value": self.max_log_e_value,
             "method": self.method,
             "n_obs": self.n_obs,
@@ -240,11 +244,11 @@ class EProcessResult:
         out: dict[str, Any] = {
             "alpha": self.alpha,
             "bound_touch_warning": self.bound_touch_warning,
-            "e_value": self.e_value,
-            "history": list(self.history),
+            "e_value": self.e_value if math.isfinite(self.e_value) else None,
+            "history": [v if math.isfinite(v) else None for v in self.history],
             "horizon": self.horizon,
             "log_e_value": self.log_e_value,
-            "max_e_value": self.max_e_value,
+            "max_e_value": self.max_e_value if math.isfinite(self.max_e_value) else None,
             "max_log_e_value": self.max_log_e_value,
             "method": self.method,
             "n_obs": self.n_obs,
@@ -631,7 +635,10 @@ def self_normalized_eprocess(
                 history.append(e_val)
 
             # Update predictable running mean AFTER computing step t factor
-            mean_x += (x - mean_x) / (t + 1)
+            # Overflow-free convex combination avoids (x - mean_x) -> ±inf / NaN on ±1e308 swings
+            mean_x = mean_x * (t / (t + 1)) + x / (t + 1)
+            if not math.isfinite(mean_x):
+                mean_x = math.copysign(sys.float_info.max, x)
 
         rejected = (
             max_e_val >= threshold if math.isfinite(threshold) else max_log_e >= log_threshold

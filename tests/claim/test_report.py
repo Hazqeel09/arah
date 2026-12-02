@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from arah._canonical import canonical_dumps, canonical_loads
+from arah._canonical import canonical_digest, canonical_dumps, canonical_loads
 from arah.claim.artifact import bind_artifact_claim
 from arah.claim.certify import FamilyCertItem, certify_claim_family
 from arah.claim.registry import CapabilityRegistry, CapabilityState, PromotionRecord
@@ -836,6 +836,75 @@ def test_ledger_record_exposure_receipt_verification_and_sealing(tmp_path: Path)
     loaded9 = LedgerRecord.from_json(raw9)
     assert loaded9.exposure_verified is False
 
+    # LOW 1: HoldoutDecision carries _panel_name, validates string exposure_panel, and
+    # LedgerRecord.from_verified_claim requires matching config_digest or artifact_digest
+    assert decision._panel_name == "ho_panel"
+    # Unbound from_verified_claim (no config_digest, decision.artifact_digest is None) -> False!
+    rec_unbound_dec = LedgerRecord.from_verified_claim(
+        "ho_unbound_dec",
+        _verified_checked_claim(),
+        artifact_digest=ART_DIG,
+        values={"score": 0.91},
+        exposure_label="held-out",
+        exposure_receipt=decision,
+    )
+    assert rec_unbound_dec.exposure_verified is False
+
+    # Bound via matching config_digest -> True!
+    rec_cfg_bound = LedgerRecord.from_verified_claim(
+        "ho_cfg_bound",
+        _verified_checked_claim(),
+        artifact_digest=ART_DIG,
+        config_digest=CFG_1,
+        values={"score": 0.91},
+        exposure_label="held-out",
+        exposure_receipt=decision,
+        exposure_panel="ho_panel",
+    )
+    assert rec_cfg_bound.exposure_verified is True
+
+    # Mismatched string exposure_panel against HoldoutDecision._panel_name -> False!
+    rec_wrong_panel = LedgerRecord.from_verified_claim(
+        "ho_wrong_panel",
+        _verified_checked_claim(),
+        artifact_digest=ART_DIG,
+        config_digest=CFG_1,
+        values={"score": 0.91},
+        exposure_label="held-out",
+        exposure_receipt=decision,
+        exposure_panel="other_panel",
+    )
+    assert rec_wrong_panel.exposure_verified is False
+
+    # Bound via matching artifact_digest on HoldoutDecision (even without config_digest) -> True!
+    art_ok_path = tmp_path / "art_ok.jsonl"
+    ao_seed = ExposureLedger()
+    ao_seed.register(ho_ref, ho_items)
+    ao_anchor = ao_seed.save(art_ok_path)
+    ao_guard = HoldoutGuard(
+        holdout_ref=ho_ref,
+        item_ids=ho_items,
+        threshold=0.80,
+        ledger=ExposureLedger.load(art_ok_path, digest=ao_anchor),
+        donor_exposure=DonorExposure(
+            exposed="claimed-none",
+            training_cutoff="2025-12-31",
+            evidence="post-cutoff benchmark release",
+        ),
+        earliest_item_date="2026-03-01",
+    )
+    dec_art_bound = ao_guard.evaluate(0.91, config_digest=CFG_1, artifact_digest=ART_DIG)
+    rec_art_bound = LedgerRecord.from_verified_claim(
+        "ho_art_bound",
+        _verified_checked_claim(),
+        artifact_digest=ART_DIG,
+        values={"score": 0.91},
+        exposure_label="held-out",
+        exposure_receipt=dec_art_bound,
+        exposure_panel="ho_panel",
+    )
+    assert rec_art_bound.exposure_verified is True
+
     raw8 = dict(raw9)
     del raw8["exposure_verified"]
     loaded8 = LedgerRecord.from_json(raw8)
@@ -1061,12 +1130,32 @@ def test_report_guard_unlinked_number_exemptions_and_strict_enforcement() -> Non
     # Without {{literal:...}}, strict semver, doc refs, integer IDs & safe inline code work
     rendered_def = guard_default.render(
         "In v1.0, v0.1.0, Section 2.1, Table 3.2, Fig. 4.1 (Model-2, Arm 6, Stage 1, Wave 3, "
-        "Task 4), using `lr=1e-4`, ``eps=0.01``, `--alpha=0.05`, `src/arah/claim/report.py`, "
-        "score is {{record:r1.score}} (delta {{record:r1.delta}})."
+        "Task 4), using `lr=1e-4`, ``eps=0.01``, `--alpha=0.05`, `learning_rate=1e-4`, "
+        "`src/arah/claim/report.py`, score is {{record:r1.score}} (delta {{record:r1.delta}})."
     )
     assert "0.925" in rendered_def.text
     assert rendered_def.literal_escapes == ()
-    json.dumps(rendered_def.to_json(), allow_nan=False)
+    # M2-R2: exact v1 JSON keys & v1 report_digest preserved when zero literal escapes used
+    def_json = rendered_def.to_json()
+    assert "literal_escapes" not in def_json
+    assert set(def_json) == {
+        "text",
+        "rendered_bindings",
+        "cited_record_ids",
+        "report_digest",
+        "wsp12",
+    }
+    expected_v1_digest = canonical_digest(
+        {
+            "text": rendered_def.text,
+            "declared_claims": [],
+            "rendered_bindings": def_json["rendered_bindings"],
+            "cited_record_ids": list(rendered_def.cited_record_ids),
+            "wsp12": None,
+        }
+    )
+    assert rendered_def.report_digest == expected_v1_digest
+    json.dumps(def_json, allow_nan=False)
 
     # Opt-in allow_literal_escapes=True permits audited hyperparameter tokens and records them!
     guard = ReportGuard([rec], allow_literal_escapes=True)
@@ -1106,6 +1195,19 @@ def test_report_guard_unlinked_number_exemptions_and_strict_enforcement() -> Non
         "{{literal:foo=12.5x}} score: {{record:r1.score}}",
         "{{literal:v0.994}} score: {{record:r1.score}}",
         "{{literal:multi word prose}} score: {{record:r1.score}}",
+        # H3-R2: underscore compound & newly added metric words rejected inside {{literal:...}}
+        "{{literal:pass_rate=99.4}} score: {{record:r1.score}}",
+        "{{literal:win_rate=99.4}} score: {{record:r1.score}}",
+        "{{literal:eval_pass_rate=99.4}} score: {{record:r1.score}}",
+        "{{literal:exact_match=99.4}} score: {{record:r1.score}}",
+        "{{literal:bleu=42.5}} score: {{record:r1.score}}",
+        "{{literal:rouge=55.1}} score: {{record:r1.score}}",
+        "{{literal:rouge1=55.1}} score: {{record:r1.score}}",
+        "{{literal:mrr=0.88}} score: {{record:r1.score}}",
+        "{{literal:ndcg=0.91}} score: {{record:r1.score}}",
+        "{{literal:top1=99.4}} score: {{record:r1.score}}",
+        "{{literal:top5=99.8}} score: {{record:r1.score}}",
+        "{{literal:pts=99.4}} score: {{record:r1.score}}",
     ):
         with pytest.raises(ClaimError) as exc_bl:
             guard.render(bad_lit)
@@ -1113,7 +1215,8 @@ def test_report_guard_unlinked_number_exemptions_and_strict_enforcement() -> Non
             f"Failed to reject literal: {bad_lit!r}"
         )
 
-    # H2-2, H2-3, H2-4: Inline code smuggling, decimal Model/Task/v0.994, & v99.4%/v1.0% caught!
+    # H2-2, H2-3, H2-4, H3-R2, M3-R2: Inline code smuggling, compound metric words,
+    # identifier-prefixed decimals, letter-dot-decimals, & unit/metric suffixes caught!
     for leaky in (
         "Model-2 achieved 94.2% on probes.",
         "Arm 6: 0.95 without binding.",
@@ -1139,6 +1242,33 @@ def test_report_guard_unlinked_number_exemptions_and_strict_enforcement() -> Non
         "Reported `accuracy=0.994` without binding.",
         "Reported `auroc=0.998` without binding.",
         "Reported `v0.994` without binding.",
+        # H3-R2: underscore compound metric names in inline code
+        "Reported `pass_rate=99.4` without binding.",
+        "Reported `win_rate=99.4` without binding.",
+        "Reported `eval_pass_rate=99.4` without binding.",
+        "Reported `exact_match=99.4` without binding.",
+        "Reported `bleu=42.5` without binding.",
+        "Reported `rouge=55.1` without binding.",
+        "Reported `mrr=0.88` without binding.",
+        "Reported `ndcg=0.91` without binding.",
+        "Reported `top1=99.4` without binding.",
+        "Reported `top5=99.8` without binding.",
+        "Reported `pts=99.4` without binding.",
+        # M3-R2: identifier-prefixed decimals, letter-dot-decimals, unit/metric suffixes
+        "Observed f1_0.994 on test.",
+        "Observed `top1_99.4` on test.",
+        "Observed top1_99.4 on test.",
+        "Observed r2_0.985 on test.",
+        "Observed acc1_0.994 on test.",
+        "Observed v0.994a on test.",
+        "Observed acc.994 on test.",
+        "Observed a.994 on test.",
+        "Observed `a.994` on test.",
+        "Observed 0.994auc on test.",
+        "Observed 0.994f1 on test.",
+        "Observed 99.4pts on test.",
+        "Observed 95pts on test.",
+        "Observed 95auc on test.",
     ):
         with pytest.raises(ClaimError) as exc_leak:
             guard.render(leaky)

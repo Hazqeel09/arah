@@ -1214,6 +1214,20 @@ def _is_sealed_holdout_receipt(obj: object) -> bool:
     )
 
 
+def _clone_exposure_ledger(ledger: ExposureLedger) -> ExposureLedger:
+    """Return an isolated clone of ``ledger`` preserving provenance, anchors, and sync bases."""
+    with ledger._lock:
+        cloned = ExposureLedger.from_json(ledger.to_json(), canonicalize=ledger.canonicalizer)
+        cloned._provenance = ledger._provenance
+        cloned._anchor = ledger._anchor
+        cloned._anchor_events = ledger._anchor_events
+        cloned._latest = ledger._latest
+        cloned._latest_events = ledger._latest_events
+        cloned._bases = dict(ledger._bases)
+        cloned._store_bases = dict(ledger._store_bases)
+        return cloned
+
+
 @dataclass(frozen=True)
 class HoldoutDecision:
     """Public decision-only holdout verdict. Never exposes the raw continuous score."""
@@ -1229,6 +1243,7 @@ class HoldoutDecision:
     receipt_digest: str
     artifact_digest: str | None = None
     _verified_token: object | None = field(default=None, init=False, repr=False, compare=False)
+    _panel_name: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -1879,6 +1894,7 @@ class HoldoutGuard:
                 receipt_digest=receipt_digest,
                 artifact_digest=artifact_digest,
             )
+            object.__setattr__(decision, "_panel_name", self._holdout_ref.name)
             receipt = HoldoutReceipt(
                 query_index=query_index,
                 decision=decision,
@@ -2268,10 +2284,12 @@ class HoldoutGuard:
                         return decision
 
                     # New file target that does not exist on disk yet: preserve provenance and
-                    # persist atomically under _holdout_flock before mutating in-memory history.
+                    # prepare on a cloned ledger so a failed save(p) leaves self._ledger,
+                    # _history, and _queries_used completely untouched.
                     pending_total = max(pending, self._pending_count_from(self._reservations))
+                    working_ledger = _clone_exposure_ledger(self._ledger)
                     decision, receipt, next_q = self._prepare_decision_on_ledger(
-                        ledger=self._ledger,
+                        ledger=working_ledger,
                         score=s,
                         cfg=cfg,
                         audit=audit,
@@ -2280,9 +2298,10 @@ class HoldoutGuard:
                         pending_reservations=pending_total,
                     )
                     try:
-                        self._ledger.save(p)
+                        working_ledger.save(p)
                     except RoleError as exc:
                         raise HoldoutError(str(exc), code="eval.holdout_invalid_ledger") from exc
+                    self._ledger = working_ledger
                     self._history.append(receipt)
                     self._queries_used = next_q
                     return decision

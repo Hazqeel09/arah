@@ -57,7 +57,7 @@ _IDENT_UNIT_LOOKAHEAD = (
     r"(?![.\-]\d"
     r"|\s*%"
     r"|\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|"
-    r"db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)(?![A-Za-z0-9_])"
+    r"db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7|pts)(?![A-Za-z0-9_])"
     r"|/\d|[eE][+\-\u2212]?\d)"
 )
 _METRIC_WORDS = frozenset(
@@ -67,12 +67,14 @@ _METRIC_WORDS = frozenset(
         "auc",
         "auprc",
         "auroc",
+        "bleu",
         "brier",
         "delta",
         "ece",
         "elo",
         "err",
         "error",
+        "exact_match",
         "f1",
         "gain",
         "improvement",
@@ -80,27 +82,33 @@ _METRIC_WORDS = frozenset(
         "lift",
         "loss",
         "mae",
+        "mrr",
         "mse",
+        "ndcg",
         "nll",
         "pass_rate",
         "perplexity",
         "ppl",
         "precision",
+        "pts",
         "r2",
         "recall",
         "regression",
         "regret",
         "rmse",
+        "rouge",
         "score",
         "scores",
         "speedup",
         "throughput",
+        "top1",
+        "top5",
         "win_rate",
     }
 )
 _UNIT_SUFFIX_IN_TOKEN_RE = re.compile(
     r"\d+(?:\.\d*)?\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|"
-    r"[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)(?![A-Za-z0-9_])",
+    r"[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7|pts)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _STRICT_SEMVER_RE = re.compile(
@@ -111,7 +119,7 @@ _PURE_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 _LITERAL_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")
 _LITERAL_BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 _SAFE_CODE_KEY_RE = re.compile(r"^(?:--?[A-Za-z_]|[A-Za-z_])[A-Za-z0-9_./:-]*$")
-_DECIMAL_IN_TOKEN_RE = re.compile(r"\d+\.\d+")
+_DECIMAL_IN_TOKEN_RE = re.compile(r"(?:\d+\.\d+|\.\d+)")
 
 _BENIGN_IDENTIFIER_RE = re.compile(
     r"(?:"
@@ -134,28 +142,36 @@ _BENIGN_IDENTIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Bare hand-typed metric numbers (floats including leading/trailing dot, percentages,
-# multipliers, scientific notation, fractions, metric-unit numbers, letter-prefixed percentages/
-# units/decimals like v99.4%, v1.0%, v0.994, or explicit numeric comparisons/assignments)
+# Bare hand-typed metric numbers (floats including leading/trailing dot or alpha/metric
+# suffix like 0.994auc/0.994f1/99.4pts, percentages, multipliers, scientific notation,
+# fractions, metric-unit numbers, letter/identifier-prefixed decimals & letter-dot-decimals
+# like v0.994/v0.994a/f1_0.994/r2_0.985/top1_99.4/acc.994/a.994, or comparisons/assignments)
 _UNLINKED_NUMBER_RE = re.compile(
     r"(?:"
-    # floats (standard, leading-dot .942, trailing-dot 95., optional exponent)
-    r"(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+\.\d*|\.\d+)(?:[eE][+\-\u2212]?\d+)?(?![A-Za-z0-9_])"
+    # floats (standard, leading-dot .942, optional exponent, optional alpha/metric suffix
+    # such as 0.994auc, 0.994f1, 99.4pts; trailing-dot 95. requires non-word boundary)
+    r"(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+\.\d+|\.\d+)(?:[eE][+\-\u2212]?\d+)?[A-Za-z0-9_]*"
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+\.(?:[eE][+\-\u2212]?\d+)?(?![A-Za-z0-9_])"
     # percentages: 94.2%, 95%, .5%, 95.%, 95 %, 95\u2009%
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)\s*%"
     # letter-prefixed percentages: v99.4%, v1.0%, acc95%
     r"|\b[A-Za-z_][A-Za-z0-9_-]*?(?:\d+(?:\.\d*)?|\.\d+)\s*%"
     # numeric values with common units/multipliers: 0.42s, 3.2GiB, 0.05dB, 12.3pp, 5.2x,
-    # 3.5GHz, 42.5TFLOPS, 15μs/µs
+    # 3.5GHz, 42.5TFLOPS, 15μs/µs, 99pts
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
-    r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)"
+    r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7|pts)"
     r"(?![A-Za-z0-9_])"
-    # letter-prefixed numbers with metric/unit suffixes: v1.5x, t4.2ms, m16gb
+    # integers directly glued to alpha metric suffixes: 95auc, 95f1, 95acc, 1500elo
+    r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+"
+    r"(?:elo|auc|auroc|auprc|acc|accuracy|f1|ppl|nll|ece|mae|mse|rmse|brier|bleu|rouge|mrr|ndcg)"
+    r"(?![A-Za-z0-9_])"
+    # letter-prefixed numbers with metric/unit suffixes: v1.5x, t4.2ms, m16gb, s99pts
     r"|\b[A-Za-z_][A-Za-z0-9_-]*?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?"
-    r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7)"
+    r"\s*(?:s|sec|ms|us|[\u03bc\u00b5]s|ns|gb|gib|mb|mib|kb|kib|tb|[kmgtpe]?flops|db|pp|pct|percent|bps|[kmgt]?hz|x|\u00d7|pts)"
     r"(?![A-Za-z0-9_])"
-    # letter-prefixed decimals not exempted as strict semver: v0.994, acc0.994, p0.05
-    r"|\b[A-Za-z_]+\d+\.\d+(?![A-Za-z0-9_])"
+    # identifier-prefixed decimals & letter-dot-decimals not exempted as strict semver:
+    # v0.994, v0.994a, acc0.994, f1_0.994, r2_0.985, top1_99.4, acc1_0.994, acc.994, a.994
+    r"|\b[A-Za-z_][A-Za-z0-9_]*\.\d+[A-Za-z0-9_]*"
     # scientific notation on integers: 1e-4, 2e-5 (with ASCII or Unicode minus)
     r"|(?<![A-Za-z0-9_.])[+\-\u2212]?\d+[eE][+\-\u2212]?\d+(?![A-Za-z0-9_])"
     # fractions: 9/10, 95/100
@@ -168,12 +184,17 @@ _UNLINKED_NUMBER_RE = re.compile(
 
 
 def _has_metric_word_segment(token: str) -> bool:
-    parts = [p for p in re.split(r"[._/:-]+", token.strip().lstrip("-").lower()) if p]
-    if any(p in _METRIC_WORDS for p in parts):
+    cleaned = token.strip().lstrip("-").lower()
+    # Check compound underscore segments BEFORE splitting on "_"
+    coarse = [p for p in re.split(r"[./:-]+", cleaned) if p]
+    parts = [p for p in re.split(r"[._/:-]+", cleaned) if p]
+    adjacent_pairs = [f"{parts[i]}_{parts[i + 1]}" for i in range(len(parts) - 1)]
+    candidates = (*coarse, *parts, *adjacent_pairs)
+    if any(c in _METRIC_WORDS for c in candidates):
         return True
-    # Catch glued metric stem + digits like "auroc99" or "acc95"
-    for p in parts:
-        m = re.fullmatch(r"([a-z_]+)\d+", p)
+    # Catch glued metric stem + digits like "auroc99", "acc95", "pass_rate99", "rouge1"
+    for c in candidates:
+        m = re.fullmatch(r"([a-z_]+)\d+", c)
         if m is not None and m.group(1) in _METRIC_WORDS:
             return True
     return False
@@ -378,10 +399,23 @@ def _verify_exposure_receipt(
             and exposure_receipt.artifact_digest != expected_artifact_digest
         ):
             return False
+        cfg_bound = (
+            expected_config_digest is not None
+            and exposure_receipt.config_digest == expected_config_digest
+        )
+        art_bound = (
+            expected_artifact_digest is not None
+            and exposure_receipt.artifact_digest is not None
+            and exposure_receipt.artifact_digest == expected_artifact_digest
+        )
+        if not (cfg_bound or art_bound):
+            return False
         if (
             isinstance(exposure_panel, DatasetRef)
             and exposure_receipt.holdout_digest != exposure_panel.items_digest
         ):
+            return False
+        if isinstance(exposure_panel, str) and exposure_receipt._panel_name != exposure_panel:
             return False
         rcpt_norm = _normalize_exposure_label(exposure_receipt.exposure_label)
         if rcpt_norm in _HELD_OUT_LABELS:
@@ -916,7 +950,7 @@ class RenderedReport:
     literal_escapes: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "text": self.text,
             "rendered_bindings": canonical_loads(
                 canonical_dumps(_thaw_json_value(self.rendered_bindings))
@@ -924,8 +958,10 @@ class RenderedReport:
             "cited_record_ids": list(self.cited_record_ids),
             "report_digest": self.report_digest,
             "wsp12": None if self.wsp12 is None else self.wsp12.to_json(),
-            "literal_escapes": list(self.literal_escapes),
         }
+        if self.literal_escapes:
+            out["literal_escapes"] = list(self.literal_escapes)
+        return out
 
 
 def _format_bound_value(value: Any) -> str:
@@ -1279,16 +1315,16 @@ class ReportGuard:
                     code="claim.report_wsp12",
                 )
 
-        report_digest = canonical_digest(
-            {
-                "text": rendered_text,
-                "declared_claims": rendered_claims,
-                "rendered_bindings": bindings,
-                "cited_record_ids": cited_order,
-                "literal_escapes": literal_escapes,
-                "wsp12": None if audit is None else audit.to_json(),
-            }
-        )
+        digest_payload: dict[str, Any] = {
+            "text": rendered_text,
+            "declared_claims": rendered_claims,
+            "rendered_bindings": bindings,
+            "cited_record_ids": cited_order,
+            "wsp12": None if audit is None else audit.to_json(),
+        }
+        if literal_escapes:
+            digest_payload["literal_escapes"] = literal_escapes
+        report_digest = canonical_digest(digest_payload)
         return RenderedReport(
             text=rendered_text,
             rendered_bindings=_freeze_json_value(bindings),

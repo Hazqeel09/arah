@@ -1443,5 +1443,81 @@ class TestBoundTouchWarningAndSelfNormalizedEProcess:
             r_ext = self_normalized_eprocess(stream, alpha=0.05, variance_bound=vb)
             assert math.isfinite(r_ext.log_e_value)
             assert math.isfinite(r_ext.max_log_e_value)
-            if math.isfinite(r_ext.e_value) and math.isfinite(r_ext.max_e_value):
-                json.dumps(r_ext.to_json(), allow_nan=False)
+            json.dumps(r_ext.to_json(), allow_nan=False)
+
+    def test_round2_catoni_sign_welford_overflow_and_to_json_sanitization(self) -> None:
+        from arah.eval.sequential import _psi_catoni, _psi_catoni_scaled
+
+        # H1-R2: _psi_catoni_scaled must NOT invert sign when x/sqrt_v overflows with |lam*x| << 1
+        r_pos = self_normalized_eprocess([2e-322, 1e300], variance_bound=1e-20, alpha=0.05)
+        assert r_pos.e_value == pytest.approx(1.010, abs=0.005)
+        assert r_pos.rejected is False
+        json.dumps(r_pos.to_json(), allow_nan=False)
+
+        r_neg = self_normalized_eprocess([2e-322, -1e300], variance_bound=1e-20, alpha=0.05)
+        assert 0.985 < r_neg.e_value < 1.0
+        assert r_neg.rejected is False
+        json.dumps(r_neg.to_json(), allow_nan=False)
+
+        # All three log_abs_y regimes of _psi_catoni_scaled (underflow, moderate, large)
+        assert _psi_catoni_scaled(1e-320, 1e-200, 1e200) == 0.0
+        assert _psi_catoni_scaled(1e-312, 1e300, 1e-10) == pytest.approx(
+            _psi_catoni(0.01), rel=1e-9
+        )
+        assert _psi_catoni_scaled(1e-312, -1e300, 1e-10) == pytest.approx(
+            _psi_catoni(-0.01), rel=1e-9
+        )
+        big_pos = _psi_catoni_scaled(0.5, 1e300, 1e-100)
+        big_neg = _psi_catoni_scaled(0.5, -1e300, 1e-100)
+        assert big_pos > 1000.0
+        assert big_neg == pytest.approx(-big_pos, rel=1e-12)
+
+        # H2-R2: Convex running mean update never overflows (x - mean_x) to ±inf / NaN
+        r_swing = self_normalized_eprocess([1e308, -1e308, 1e308, 1.0], variance_bound=1.0)
+        assert math.isfinite(r_swing.log_e_value)
+        assert math.isfinite(r_swing.max_log_e_value)
+        json.dumps(r_swing.to_json(), allow_nan=False)
+
+        r_max = self_normalized_eprocess([sys.float_info.max] * 50, variance_bound=1.0)
+        assert math.isfinite(r_max.log_e_value)
+        assert math.isfinite(r_max.max_log_e_value)
+        json.dumps(r_max.to_json(), allow_nan=False)
+
+        # M1-R2: EProcessResult.to_json() & EProcessState.to_json() sanitize inf -> None
+        # while preserving exact finite log_e_value / max_log_e_value and finite e_values
+        r_cat_inf = self_normalized_eprocess([1e200] * 3, variance_bound=1.0)
+        assert math.isinf(r_cat_inf.e_value)
+        assert math.isfinite(r_cat_inf.log_e_value)
+        cat_j = r_cat_inf.to_json()
+        assert cat_j["e_value"] is None
+        assert cat_j["max_e_value"] is None
+        assert cat_j["log_e_value"] == r_cat_inf.log_e_value
+        assert cat_j["max_log_e_value"] == r_cat_inf.max_log_e_value
+        json.dumps(cat_j, allow_nan=False)
+
+        r_grapa_inf = grapa_eprocess([1.0] * 1500)
+        assert math.isinf(r_grapa_inf.e_value)
+        assert math.isfinite(r_grapa_inf.log_e_value)
+        grapa_j = r_grapa_inf.to_json()
+        assert grapa_j["e_value"] is None
+        assert grapa_j["max_e_value"] is None
+        assert any(v is None for v in grapa_j["history"])
+        assert grapa_j["log_e_value"] == r_grapa_inf.log_e_value
+        json.dumps(grapa_j, allow_nan=False)
+
+        proc = EProcess(method="grapa", record_history=False)
+        proc.update_many([1.0] * 1500)
+        st = proc.state
+        assert math.isinf(st.e_value)
+        st_j = st.to_json()
+        assert st_j["e_value"] is None
+        assert st_j["max_e_value"] is None
+        assert st_j["log_e_value"] == st.log_e_value
+        json.dumps(st_j, allow_nan=False)
+
+        # Finite values remain exact floats in to_json()
+        r_fin = grapa_eprocess([0.2, 0.3, 0.4])
+        fin_j = r_fin.to_json()
+        assert fin_j["e_value"] == r_fin.e_value
+        assert fin_j["max_e_value"] == r_fin.max_e_value
+        assert fin_j["history"] == list(r_fin.history)

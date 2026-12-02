@@ -691,10 +691,10 @@ def summarize_panel(
         claimability_reason = "reused_tainted"
     elif effective_k > 1:
         claimability_reason = "selection_tainted"
-    elif not role_allows_gen:
-        claimability_reason = "non_evaluation_role"
     elif exposure_label == "untracked":
         claimability_reason = "untracked_exposure"
+    elif not role_allows_gen:
+        claimability_reason = "non_evaluation_role"
     elif exposure_label == "session-unverified":
         claimability_reason = "session_unverified_exposure"
     elif n < req_n:
@@ -1567,10 +1567,14 @@ def _binary_nll_grad_hess(
 ) -> tuple[float, float, float]:
     with np.errstate(over="ignore", invalid="ignore"):
         u = beta * z
-        # Overflow-safe softplus: log(1 + exp(u)) = max(u, 0) + log1p(exp(-|u|))
+        # Overflow-safe binary NLL avoiding (+inf) - (+inf) and 0 * (+inf) NaNs on extreme logits
         abs_u = np.abs(u)
-        softplus = np.maximum(u, 0.0) + np.log1p(np.exp(-abs_u))
-        nll = float(np.mean(softplus - y * u))
+        lin_term = np.where(
+            u >= 0.0,
+            np.where(y == 1.0, 0.0, (1.0 - y) * u),
+            np.where(y == 0.0, 0.0, -y * u),
+        )
+        nll = float(np.mean(lin_term + np.log1p(np.exp(-abs_u))))
         # Overflow-safe sigmoid
         pos = u >= 0.0
         p = np.empty_like(u)
@@ -1876,7 +1880,8 @@ def fit_temperature_oof(
             train_idx = all_idx[train_mask]
             t_k = _fit_temperature_1d(z[train_idx], y_arr[train_idx], multiclass=True)
             fold_temps.append(t_k)
-            p_oof_mc[val_idx] = _softmax_arr(z_centered[val_idx] / t_k)
+            with np.errstate(over="ignore"):
+                p_oof_mc[val_idx] = _softmax_arr(z_centered[val_idx] / t_k)
             val_nll, _, _ = _multiclass_nll_grad_hess(z[val_idx], y_arr[val_idx], 1.0 / t_k)
             oof_nll_terms_mc.append(val_nll * float(val_idx.size))
         full_temp = _fit_temperature_1d(z, y_arr, multiclass=True)
@@ -1908,7 +1913,8 @@ def fit_temperature_oof(
         ece_before = _exact_ece(raw_conf, raw_acc, bins)
         ece_after_oof = _exact_ece(oof_conf, oof_acc, bins)
 
-        scaled_full = z_centered / full_temp
+        with np.errstate(over="ignore"):
+            scaled_full = z_centered / full_temp
         rank_ok = (
             full_temp > 0.0
             and all(t > 0.0 for t in fold_temps)
@@ -1927,7 +1933,8 @@ def fit_temperature_oof(
             train_idx = all_idx[train_mask]
             t_k = _fit_temperature_1d(z[train_idx], y_arr[train_idx], multiclass=False)
             fold_temps.append(t_k)
-            p_val = _sigmoid_arr(z[val_idx] / t_k)
+            with np.errstate(over="ignore"):
+                p_val = _sigmoid_arr(z[val_idx] / t_k)
             p_oof_bin[val_idx] = p_val
             val_nll, _, _ = _binary_nll_grad_hess(z[val_idx], y_arr[val_idx], 1.0 / t_k)
             oof_nll_terms.append(val_nll * float(val_idx.size))
@@ -1947,7 +1954,8 @@ def fit_temperature_oof(
         ece_before, brier_before, _, _, _ = _binned_calibration_stats(raw_list, y_list, bins)
         ece_after_oof, brier_after_oof, _, _, _ = _binned_calibration_stats(oof_list, y_list, bins)
 
-        scaled_full = z / full_temp
+        with np.errstate(over="ignore"):
+            scaled_full = z / full_temp
         rank_ok = (
             full_temp > 0.0
             and all(t > 0.0 for t in fold_temps)

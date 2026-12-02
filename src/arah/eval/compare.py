@@ -1463,12 +1463,18 @@ def fit_bradley_terry(
             raw_step = -grad / (np.diag(hess) + 1e-12)
             step = q_basis @ (q_basis.T @ raw_step)
             slope = float(np.dot(grad, step))
-        # Backtracking Armijo line search (guaranteed descent since H_sub is SPD)
+        # Backtracking Armijo line search (guaranteed descent since H_sub is SPD).
+        # Near the optimum where |obj| >> 1, the quadratic decrease can fall below the
+        # float64 ULP floor of obj; also accept a Newton step when obj stays within ULP
+        # tolerance and the gradient norm strictly decreases.
+        obj_ulp_tol = 1e-12 * max(1.0, abs(obj))
         t_step = 1.0
         while t_step > 1e-12:
             cand = theta + t_step * step
-            cand_obj, _, _ = _obj_grad_hess(cand)
-            if cand_obj <= obj + 1e-4 * t_step * slope:
+            cand_obj, cand_grad, _ = _obj_grad_hess(cand)
+            if cand_obj <= obj + 1e-4 * t_step * slope or (
+                cand_obj <= obj + obj_ulp_tol and float(np.max(np.abs(cand_grad))) < grad_norm
+            ):
                 theta = cand
                 break
             t_step *= 0.5
@@ -1487,19 +1493,45 @@ def fit_bradley_terry(
 
     # Fisher covariance projected onto sum-zero gauge subspace 1^perp:
     # H_perp = Q^T H Q, Sigma_perp = Q H_perp^{-1} Q^T (removes 1/(k*l2) gauge-mode inflation).
+    # Because H = L_graph + reg * I with L_graph >= 0, every eigenvalue of H_perp is >= reg > 0,
+    # and a graph with c connected components has exactly c - 1 exact null modes (eigenvalue reg).
+    # Exact SPD eigendecomposition preserves true 1/reg variance on disconnected modes without
+    # pinv's rcond cliff collapse or float64 rounding floor when reg << ||L_graph||.
+    seen = [False] * k
+    n_components = 0
+    for start in range(k):
+        if seen[start]:
+            continue
+        n_components += 1
+        stack = [start]
+        seen[start] = True
+        while stack:
+            u = stack.pop()
+            for v in range(k):
+                if not seen[v] and u != v and hess_final[u, v] < 0.0:
+                    seen[v] = True
+                    stack.append(v)
+
     h_perp = q_basis.T @ hess_final @ q_basis
     h_perp = 0.5 * (h_perp + h_perp.T)
     try:
-        cond = float(np.linalg.cond(h_perp))
-        if math.isfinite(cond) and cond < 1e12:
-            cov_perp = np.linalg.inv(h_perp)
-        else:
-            cov_perp = np.linalg.pinv(h_perp)
-    except np.linalg.LinAlgError:
-        cov_perp = np.linalg.pinv(h_perp)
-    if not bool(np.all(np.isfinite(cov_perp))):
-        cov_perp = np.linalg.pinv(h_perp)
-    cov = q_basis @ cov_perp @ q_basis.T
+        evals, evecs = np.linalg.eigh(h_perp)
+    except np.linalg.LinAlgError as exc:
+        raise ComparisonError(
+            "Bradley-Terry Fisher Hessian eigendecomposition failed",
+            code="eval.compare_invalid",
+        ) from exc
+    evals_clean = np.maximum(evals, reg)
+    if n_components > 1:
+        evals_clean[: n_components - 1] = reg
+    with np.errstate(over="ignore", invalid="ignore"):
+        cov_perp = (evecs / evals_clean) @ evecs.T
+        cov = q_basis @ cov_perp @ q_basis.T
+    if not bool(np.all(np.isfinite(cov))):
+        raise ComparisonError(
+            "Bradley-Terry Fisher covariance overflowed float64",
+            code="eval.compare_invalid",
+        )
     variances = np.maximum(0.0, np.diag(cov))
     z_crit = statistics.NormalDist().inv_cdf(1.0 - a / 2.0)
 

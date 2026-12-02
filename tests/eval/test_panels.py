@@ -1070,6 +1070,8 @@ class TestCalibrationDecompositionOOFAndBlending:
         assert s_empty.exposure_allows_generalization is False
         assert s_empty.can_claim_generalization is False
         assert s_empty.exposure_label == "untracked"
+        # LOW 2: unregistered IDs on empty loaded ledger report "untracked_exposure"
+        assert s_empty.claimability_reason == "untracked_exposure"
 
         unrel_path = tmp_path / "unrel.jsonl"
         unrel_led = ExposureLedger()
@@ -1085,6 +1087,8 @@ class TestCalibrationDecompositionOOFAndBlending:
         )
         assert s_unrel.exposure_allows_generalization is False
         assert s_unrel.can_claim_generalization is False
+        assert s_unrel.exposure_label == "untracked"
+        assert s_unrel.claimability_reason == "untracked_exposure"
 
         # H3: PanelSummary sealing stripped on direct construction, replace, copy, deepcopy, pickle
         eval_ref = DatasetRef.of("reg_eval", "evaluation", digests)
@@ -1129,3 +1133,37 @@ class TestCalibrationDecompositionOOFAndBlending:
         json.dumps(b_big.to_json(), allow_nan=False)
         with pytest.raises(EvalError):
             blend_cv_and_public(0.5, 10, 0.6, 10, sigma=1e200, priv_n=10)
+
+        # M5-R2: Extreme binary logits avoid (+inf)-(+inf) NaN and division overflow warnings
+        cal_ext = fit_temperature_oof(
+            [1e-4, 1e-4, 1e306, 1e306],
+            [1, 1, 1, 1],
+            groups=["g0", "g0", "g1", "g1"],
+            n_splits=2,
+        )
+        assert cal_ext.temperature > 0.0
+        assert math.isfinite(cal_ext.nll_before)
+        assert math.isfinite(cal_ext.nll_after_oof)
+        assert cal_ext.rank_invariant is True
+        json.dumps(cal_ext.to_json(), allow_nan=False)
+
+        cal_ext_neg = fit_temperature_oof(
+            [-1e-4, -1e-4, -1e306, -1e306],
+            [0, 0, 0, 0],
+            groups=["g0", "g0", "g1", "g1"],
+            n_splits=2,
+        )
+        assert math.isfinite(cal_ext_neg.nll_before)
+        assert math.isfinite(cal_ext_neg.nll_after_oof)
+        json.dumps(cal_ext_neg.to_json(), allow_nan=False)
+
+        # Extreme wrongly-labeled validation logits overflow OOF NLL cleanly into EvalError
+        # (g0 trains beta=1e3 -> t_k=1e-3; g1 has z=1e306 with y=0 -> u=+inf -> nll_after_oof=inf)
+        with pytest.raises(EvalError) as exc_nll_ovf:
+            fit_temperature_oof(
+                [1e-4, 1e-4, 1e306, 1e306],
+                [1, 1, 0, 0],
+                groups=["g0", "g0", "g1", "g1"],
+                n_splits=2,
+            )
+        assert exc_nll_ovf.value.code == "eval.calibration_invalid"

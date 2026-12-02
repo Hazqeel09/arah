@@ -1716,3 +1716,52 @@ def test_ladder_gate_adversarial_numerical_and_step_hardening() -> None:
     assert g_below.max_updates == 0
     g_exact = LadderGate(score_range=1.0, step_size=0.05, n_public=100, sigma=0.1)
     assert g_exact.max_updates == 20
+
+
+def test_holdout_guard_round2_panel_name_and_atomic_new_path_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    items = _make_items(10)
+    ids = [it.digest for it in items]
+    ref = DatasetRef.of("atomic_holdout", "holdout", ids)
+    new_path = tmp_path / "new_atomic_ledger.jsonl"
+    assert not new_path.exists()
+
+    led = ExposureLedger()
+    guard = HoldoutGuard(
+        ref,
+        ids,
+        threshold=0.5,
+        ledger=led,
+        ledger_target=new_path,
+        max_queries=1,
+    )
+    events_before = led.to_json()["events"]
+
+    # LOW 3: Simulate save(p) failing on non-from_file new-path evaluate() -> zero state mutation!
+    def _boom_save(self: ExposureLedger, *args: object, **kwargs: object) -> str:
+        raise RoleError("simulated disk full during save", code="role.io")
+
+    monkeypatch.setattr(ExposureLedger, "save", _boom_save)
+    with pytest.raises(HoldoutError) as exc_save:
+        guard.evaluate(0.9, config_digest="cfg-boom")
+    assert exc_save.value.code == "eval.holdout_invalid_ledger"
+
+    assert not new_path.exists()
+    assert guard.queries_used == 0
+    assert guard.remaining_queries == 1
+    assert guard.history == ()
+    assert guard._ledger.queries == ()
+    assert guard._ledger.labels(ref) == ()
+    assert led.to_json()["events"] == events_before
+
+    # After save recovers, retry succeeds cleanly and carries _panel_name (LOW 1)
+    monkeypatch.undo()
+    dec = guard.evaluate(0.9, config_digest="cfg-ok")
+    assert dec.passed is True
+    assert dec._panel_name == "atomic_holdout"
+    assert new_path.exists()
+    assert guard.queries_used == 1
+    assert guard.remaining_queries == 0
+    assert len(guard.history) == 1
+    assert pickle.loads(pickle.dumps(dec))._panel_name is None
