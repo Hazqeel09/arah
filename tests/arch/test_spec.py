@@ -129,6 +129,10 @@ class TestArchSpecAndBlocks:
             cfg = {"n_heads": 3, "latent_dim_dc": 4, "bias": bias}
         elif op_kind == "retrieval_memory":
             cfg = {"n_heads": 3, "memory_dim": 8, "memory_slots": 6, "bias": bias}
+        elif op_kind == "ssm":
+            cfg = {"state_dim": 8, "dt": 0.1, "discretization": "zoh", "bias": bias}
+        elif op_kind == "trmp":
+            cfg = {"hidden_dim": 16, "max_steps": 4, "halt_eps": 1e-2, "bias": bias}
         elif op_kind == "pocs_circuit":
             cfg = {"n_iters": 4, "box_low": -0.5, "box_high": 0.5, "norm_radius": 1.0}
         elif op_kind == "concat":
@@ -510,6 +514,99 @@ class TestArchSpecAndBlocks:
         with pytest.raises(ArchError) as exc_add:
             mod_add({"a": torch.randn(2, 4), "b": torch.randn(2, 3, 4)})
         assert exc_add.value.code == "arch.invalid"
+
+    @pytest.mark.parametrize("discretization", ["zoh", "bilinear"])
+    @pytest.mark.parametrize("bias", [True, False])
+    def test_ssm_block_exact_discretization_stability_and_shapes(
+        self,
+        discretization: str,
+        bias: bool,
+    ) -> None:
+        spec = ArchSpec(
+            name=f"ssm_{discretization}_{bias}",
+            modalities=(ModalitySpec("seq", 8, "sequence"),),
+            nodes=(
+                BlockSpec(
+                    node_id="ssm0",
+                    op_kind="ssm",
+                    inputs=("seq",),
+                    in_dim=8,
+                    out_dim=6,
+                    config={
+                        "state_dim": 10,
+                        "dt": 0.25,
+                        "discretization": discretization,
+                        "bias": bias,
+                    },
+                ),
+            ),
+            output_node="ssm0",
+        )
+        rebuilt = ArchSpec.from_json(json.loads(json.dumps(spec.to_json(), allow_nan=False)))
+        assert rebuilt == spec
+        assert rebuilt.digest == spec.digest
+
+        mod = build_module(spec, seed=17, dtype=torch.float64)
+        assert sum(p.numel() for p in mod.parameters()) == spec.total_params()
+        ssm_blk = mod.blocks["ssm0"]
+        a_cont = ssm_blk.continuous_a()
+        a_bar, b_scale = ssm_blk.discrete_params()
+        # Strictly negative real continuous eigenvalues and Schur-stable discrete multipliers
+        assert bool((a_cont < 0.0).all().item())
+        assert bool((a_bar.abs() < 1.0).all().item())
+        assert bool((b_scale > 0.0).all().item())
+
+        # Verify exact analytical ZOH / Bilinear formulas
+        dt = 0.25
+        if discretization == "zoh":
+            expected_a = torch.exp(dt * a_cont)
+            expected_b = torch.expm1(dt * a_cont) / a_cont
+        else:
+            expected_a = (1.0 + 0.5 * dt * a_cont) / (1.0 - 0.5 * dt * a_cont)
+            expected_b = dt / (1.0 - 0.5 * dt * a_cont)
+        assert torch.allclose(a_bar, expected_a, atol=1e-12, rtol=1e-12)
+        assert torch.allclose(b_scale, expected_b, atol=1e-12, rtol=1e-12)
+
+        # (B, d) matches (B, 1, d) identically, and (B, T, d) & (B, G, T, d) work cleanly
+        gen = torch.Generator().manual_seed(29)
+        x2 = torch.randn((3, 8), generator=gen, dtype=torch.float64)
+        y2 = mod(x2)
+        y3_one = mod(x2.unsqueeze(1))
+        assert y2.shape == (3, 6)
+        assert y3_one.shape == (3, 1, 6)
+        assert torch.allclose(y2, y3_one.squeeze(1), atol=1e-12, rtol=1e-12)
+
+        x3 = torch.randn((3, 7, 8), generator=gen, dtype=torch.float64)
+        y3 = mod(x3)
+        assert y3.shape == (3, 7, 6)
+        # Direct block call supports (..., T, d)
+        x4 = torch.randn((2, 3, 5, 8), generator=gen, dtype=torch.float64)
+        y4 = ssm_blk(x4)
+        assert y4.shape == (2, 3, 5, 6)
+
+    def test_ssm_and_trmp_spec_validation_errors(self) -> None:
+        with pytest.raises(ArchError):
+            BlockSpec("s", "ssm", ("x",), 4, 4, config={"state_dim": 0})
+        with pytest.raises(ArchError):
+            BlockSpec("s", "ssm", ("x",), 4, 4, config={"dt": 0.0})
+        with pytest.raises(ArchError):
+            BlockSpec("s", "ssm", ("x",), 4, 4, config={"dt": float("nan")})
+        with pytest.raises(ArchError):
+            BlockSpec("s", "ssm", ("x",), 4, 4, config={"discretization": "euler"})
+        with pytest.raises(ArchError):
+            BlockSpec("s", "ssm", ("x", "y"), 4, 4)
+
+        with pytest.raises(ArchError) as exc_trmp_dim:
+            BlockSpec("t", "trmp", ("x",), 4, 6)
+        assert exc_trmp_dim.value.code == "arch.dim_mismatch"
+        with pytest.raises(ArchError):
+            BlockSpec("t", "trmp", ("x",), 4, 4, config={"max_steps": 0})
+        with pytest.raises(ArchError):
+            BlockSpec("t", "trmp", ("x",), 4, 4, config={"halt_eps": 0.0})
+        with pytest.raises(ArchError):
+            BlockSpec("t", "trmp", ("x",), 4, 4, config={"halt_eps": 1.0})
+        with pytest.raises(ArchError):
+            BlockSpec("t", "trmp", ("x", "y"), 4, 4)
 
 
 class TestLazyOffPosixExports:
