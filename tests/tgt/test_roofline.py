@@ -19,6 +19,7 @@ from arah.tgt import (
     roofline_analysis,
     successive_halving_budget,
 )
+from arah.tgt.roofline import SpeculativeDecodingPlan, speculative_decoding_plan
 
 
 class TestAmdahlTheorem3:
@@ -332,3 +333,131 @@ class TestSuccessiveHalvingTheorem5:
         with pytest.raises(TargetError) as exc:
             successive_halving_budget(1, 2.0, 1024, eta=2)
         assert exc.value.code == "tgt.overflow"
+
+
+class TestSpeculativeDecodingPlan:
+    def test_exact_crossover_tie_and_edge_alphas(self) -> None:
+        # Exact crossover c == alpha (0.5 == 0.5): does NOT beat autoregressive -> optimal_gamma = 0
+        p_tie0 = speculative_decoding_plan(0.5, 5.0, 10.0, max_gamma=8)
+        assert isinstance(p_tie0, SpeculativeDecodingPlan)
+        assert p_tie0.implied_tv_distance == pytest.approx(0.5, rel=1e-15)
+        assert p_tie0.latency_ratio_c == pytest.approx(0.5, rel=1e-15)
+        assert p_tie0.beats_autoregressive_at_gamma1 is False
+        assert p_tie0.optimal_gamma == 0
+        assert p_tie0.optimal_speedup == 1.0
+        assert p_tie0.optimal_expected_tokens == 1.0
+        assert p_tie0.speedup_curve[0] == 1.0
+        assert p_tie0.speedup_curve[1] == pytest.approx(1.0, rel=1e-15)
+        assert p_tie0.speedup_curve[2] < 1.0
+        assert p_tie0.stopping_rule_saturated is False
+
+        # Exact tie between S(1)=1.25 and S(2)=1.25 at alpha=0.5, c=0.2 -> stops at smaller gamma=1
+        p_tie12 = speculative_decoding_plan(0.5, 2.0, 10.0, max_gamma=8)
+        assert p_tie12.beats_autoregressive_at_gamma1 is True
+        assert p_tie12.speedup_curve[1] == pytest.approx(1.25, rel=1e-15)
+        assert p_tie12.speedup_curve[2] == pytest.approx(1.25, rel=1e-15)
+        assert p_tie12.optimal_gamma == 1
+        assert p_tie12.optimal_speedup == pytest.approx(1.25, rel=1e-15)
+
+        # alpha == 0.0 (and -0.0 canonicalization): never beats autoregressive
+        p_zero = speculative_decoding_plan(-0.0, 1.0, 100.0, max_gamma=6)
+        assert math.copysign(1.0, p_zero.acceptance_alpha) == 1.0
+        assert p_zero.implied_tv_distance == 1.0
+        assert p_zero.beats_autoregressive_at_gamma1 is False
+        assert p_zero.optimal_gamma == 0
+        assert p_zero.optimal_speedup == 1.0
+        assert all(tok == 1.0 for tok in p_zero.expected_tokens_curve)
+
+        # alpha == 1.0 limit: E[tokens](gamma) = gamma + 1
+        p_one_fast = speculative_decoding_plan(1.0, 1.0, 10.0, max_gamma=10)
+        assert p_one_fast.implied_tv_distance == 0.0
+        assert p_one_fast.beats_autoregressive_at_gamma1 is True
+        assert p_one_fast.optimal_gamma == 10
+        assert p_one_fast.stopping_rule_saturated is True
+        assert p_one_fast.optimal_expected_tokens == 11.0
+        assert p_one_fast.optimal_speedup == pytest.approx(11.0 / 2.0, rel=1e-15)
+        assert p_one_fast.expected_tokens_curve == tuple(float(g + 1) for g in range(11))
+
+        # alpha == 1.0 with c >= 1.0 -> optimal_gamma == 0
+        p_one_slow = speculative_decoding_plan(1.0, 10.0, 10.0, max_gamma=5)
+        assert p_one_slow.beats_autoregressive_at_gamma1 is False
+        assert p_one_slow.optimal_gamma == 0
+        assert p_one_slow.optimal_speedup == 1.0
+
+        # Canonical JSON round-trip & digest
+        assert SpeculativeDecodingPlan.from_json(p_one_fast.to_json()) == p_one_fast
+        assert canonical_digest(p_one_fast.to_json()) == p_one_fast.canonical_digest()
+
+    def test_speculative_decoding_exact_stopping_rule_and_unimodality_fuzz(self) -> None:
+        rng = random.Random(20261202)
+        for _ in range(1500):
+            alpha = rng.choice([0.0, 1.0]) if rng.random() < 0.1 else rng.uniform(0.01, 0.999)
+            t_target = 10.0 ** rng.uniform(-2.0, 3.0)
+            c_scale = 10.0 ** rng.uniform(-3.0, 0.5)
+            t_draft = t_target * c_scale
+            max_g = rng.randint(1, 24)
+
+            plan = speculative_decoding_plan(alpha, t_draft, t_target, max_gamma=max_g)
+            assert len(plan.speedup_curve) == max_g + 1
+            assert len(plan.expected_tokens_curve) == max_g + 1
+            assert plan.speedup_curve[0] == 1.0
+            assert plan.expected_tokens_curve[0] == 1.0
+            assert plan.optimal_speedup == plan.speedup_curve[plan.optimal_gamma]
+            assert plan.optimal_expected_tokens == plan.expected_tokens_curve[plan.optimal_gamma]
+            assert plan.optimal_speedup == max(plan.speedup_curve)
+
+            a_f = Fraction(alpha)
+            c_f = Fraction(t_draft) / Fraction(t_target)
+            assert plan.beats_autoregressive_at_gamma1 == (c_f < a_f)
+            if c_f >= a_f:
+                assert plan.optimal_gamma == 0
+                assert plan.optimal_speedup == 1.0
+            else:
+                assert plan.optimal_gamma >= 1
+
+            # Verify exact rational unimodality and marginal-gain stopping rule
+            for g in range(max_g):
+                if a_f == 1:
+                    pos_gain = c_f < 1
+                else:
+                    ap = a_f ** (g + 1)
+                    pos_gain = c_f * (1 - ap) < (1 - a_f) * ap * (g * c_f + 1)
+                if g < plan.optimal_gamma:
+                    assert pos_gain is True
+                    assert plan.speedup_curve[g + 1] >= plan.speedup_curve[g]
+                else:
+                    assert pos_gain is False
+                    assert plan.speedup_curve[g + 1] <= plan.speedup_curve[g]
+
+    @pytest.mark.parametrize(
+        ("alpha", "draft", "target", "max_gamma"),
+        [
+            (-0.01, 1.0, 10.0, 8),
+            (1.01, 1.0, 10.0, 8),
+            (float("nan"), 1.0, 10.0, 8),
+            (float("inf"), 1.0, 10.0, 8),
+            (True, 1.0, 10.0, 8),
+            (False, 1.0, 10.0, 8),
+            (1 + 0j, 1.0, 10.0, 8),
+            (0.8, 0.0, 10.0, 8),
+            (0.8, -1.0, 10.0, 8),
+            (0.8, float("nan"), 10.0, 8),
+            (0.8, True, 10.0, 8),
+            (0.8, 1.0, 0.0, 8),
+            (0.8, 1.0, -5.0, 8),
+            (0.8, 1.0, float("inf"), 8),
+            (0.8, 1.0, False, 8),
+            (0.8, 1.0, 10.0, 0),
+            (0.8, 1.0, 10.0, -3),
+            (0.8, 1.0, 10.0, True),
+            (0.8, 1.0, 10.0, 2.5),
+            (0.8, 1.0, 10.0, 10_000),
+            (0.8, 1e-300, 1e300, 8),  # c underflows float64
+            (0.8, 1e300, 1e-300, 8),  # c overflows float64
+        ],
+    )
+    def test_speculative_decoding_rejects_invalid_inputs(
+        self, alpha: object, draft: object, target: object, max_gamma: object
+    ) -> None:
+        with pytest.raises(TargetError):
+            speculative_decoding_plan(alpha, draft, target, max_gamma=max_gamma)  # type: ignore[arg-type]

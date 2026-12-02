@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import math
 import numbers
+import re
 import statistics
+import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -27,8 +29,10 @@ __all__ = [
     "BottleneckKind",
     "ModelProfileReport",
     "ModuleProfile",
+    "PreflightBudgetReport",
     "TargetProfile",
     "get_target_preset",
+    "preflight_budget",
     "profile_model_on_target",
 ]
 
@@ -83,7 +87,7 @@ _MODULE_PROFILE_KEYS = frozenset(
     }
 )
 
-_MODEL_REPORT_KEYS = frozenset(
+_MODEL_REPORT_REQUIRED_KEYS = frozenset(
     {
         "target_name",
         "dtype",
@@ -103,6 +107,52 @@ _MODEL_REPORT_KEYS = frozenset(
         "streaming_recommendation",
         "bottleneck",
     }
+)
+
+_MODEL_REPORT_OPTIONAL_KEYS = frozenset(
+    {
+        "measured_device",
+        "device_matches_target",
+        "device_mismatch_warning",
+        "measured_peak_vram_bytes",
+        "measured_reserved_vram_bytes",
+        "usable_device_vram_bytes",
+    }
+)
+
+_MODEL_REPORT_KEYS = _MODEL_REPORT_REQUIRED_KEYS | _MODEL_REPORT_OPTIONAL_KEYS
+
+_PREFLIGHT_REPORT_KEYS = frozenset(
+    {
+        "total_steps",
+        "warmup_steps",
+        "probe_steps",
+        "time_budget_s",
+        "vram_budget_bytes",
+        "step_times_s",
+        "median_step_s",
+        "p95_step_s",
+        "projected_total_s",
+        "projected_p95_total_s",
+        "measured_peak_vram_bytes",
+        "measured_reserved_vram_bytes",
+        "usable_device_vram_bytes",
+        "rss_delta_bytes",
+        "fits_time_budget",
+        "fits_vram_budget",
+        "fits_budget",
+        "recommended_max_steps",
+        "oom_detected",
+        "oom_message",
+        "warnings",
+    }
+)
+
+_GPU_FAMILY_PREFIXES = frozenset({"rtx", "gtx", "rx", "arc", "quadro", "titan", "tesla"})
+_GPU_FUSED_SKU_RE = re.compile(
+    r"^(?:(?:rtx|gtx|rx|mi|gh|gb)\d{3,4}(?:ti|super|s|x|ada|m|e)?|"
+    r"(?:a|h|b|l|v|p)\d{2,4}(?:s|x|ada|m|e)?|"
+    r"[tlp]4)$"
 )
 
 
@@ -448,6 +498,12 @@ class ModelProfileReport:
     streaming_recommended: bool
     streaming_recommendation: str | None
     bottleneck: BottleneckKind
+    measured_device: str = "unknown"
+    device_matches_target: bool = True
+    device_mismatch_warning: str | None = None
+    measured_peak_vram_bytes: int | None = None
+    measured_reserved_vram_bytes: int | None = None
+    usable_device_vram_bytes: int | None = None
 
     def __post_init__(self) -> None:
         tname = _req_nonempty_str(self.target_name, "ModelProfileReport.target_name")
@@ -495,6 +551,44 @@ class ModelProfileReport:
             )
         )
         bn = _req_bottleneck(self.bottleneck, "ModelProfileReport.bottleneck")
+        meas_dev = _req_nonempty_str(self.measured_device, "ModelProfileReport.measured_device")
+        dev_match = _req_bool(
+            self.device_matches_target, "ModelProfileReport.device_matches_target"
+        )
+        dev_warn = (
+            None
+            if self.device_mismatch_warning is None
+            else _req_nonempty_str(
+                self.device_mismatch_warning, "ModelProfileReport.device_mismatch_warning"
+            )
+        )
+        peak_vram = (
+            None
+            if self.measured_peak_vram_bytes is None
+            else _req_int(
+                self.measured_peak_vram_bytes,
+                "ModelProfileReport.measured_peak_vram_bytes",
+                min_value=0,
+            )
+        )
+        res_vram = (
+            None
+            if self.measured_reserved_vram_bytes is None
+            else _req_int(
+                self.measured_reserved_vram_bytes,
+                "ModelProfileReport.measured_reserved_vram_bytes",
+                min_value=0,
+            )
+        )
+        usable_vram = (
+            None
+            if self.usable_device_vram_bytes is None
+            else _req_int(
+                self.usable_device_vram_bytes,
+                "ModelProfileReport.usable_device_vram_bytes",
+                min_value=0,
+            )
+        )
 
         object.__setattr__(self, "target_name", tname)
         object.__setattr__(self, "dtype", dt)
@@ -512,6 +606,12 @@ class ModelProfileReport:
         object.__setattr__(self, "streaming_recommended", stream_rec_flag)
         object.__setattr__(self, "streaming_recommendation", stream_rec_msg)
         object.__setattr__(self, "bottleneck", bn)
+        object.__setattr__(self, "measured_device", meas_dev)
+        object.__setattr__(self, "device_matches_target", dev_match)
+        object.__setattr__(self, "device_mismatch_warning", dev_warn)
+        object.__setattr__(self, "measured_peak_vram_bytes", peak_vram)
+        object.__setattr__(self, "measured_reserved_vram_bytes", res_vram)
+        object.__setattr__(self, "usable_device_vram_bytes", usable_vram)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -532,13 +632,25 @@ class ModelProfileReport:
             "streaming_recommended": self.streaming_recommended,
             "streaming_recommendation": self.streaming_recommendation,
             "bottleneck": self.bottleneck,
+            "measured_device": self.measured_device,
+            "device_matches_target": self.device_matches_target,
+            "device_mismatch_warning": self.device_mismatch_warning,
+            "measured_peak_vram_bytes": self.measured_peak_vram_bytes,
+            "measured_reserved_vram_bytes": self.measured_reserved_vram_bytes,
+            "usable_device_vram_bytes": self.usable_device_vram_bytes,
         }
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> ModelProfileReport:
-        if not isinstance(data, Mapping) or set(data) != _MODEL_REPORT_KEYS:
+        if not isinstance(data, Mapping):
             raise TargetError(
-                f"ModelProfileReport JSON must have exact keys {sorted(_MODEL_REPORT_KEYS)}",
+                f"ModelProfileReport JSON must be a mapping with keys {sorted(_MODEL_REPORT_KEYS)}",
+                code=_INVALID,
+            )
+        keys = set(data)
+        if not (_MODEL_REPORT_REQUIRED_KEYS <= keys <= _MODEL_REPORT_KEYS):
+            raise TargetError(
+                f"ModelProfileReport JSON must have keys in {sorted(_MODEL_REPORT_KEYS)}",
                 code=_INVALID,
             )
         raw_mods = data["modules"]
@@ -562,10 +674,214 @@ class ModelProfileReport:
             streaming_recommended=data["streaming_recommended"],
             streaming_recommendation=data["streaming_recommendation"],
             bottleneck=data["bottleneck"],
+            measured_device=data.get("measured_device", "unknown"),
+            device_matches_target=data.get("device_matches_target", True),
+            device_mismatch_warning=data.get("device_mismatch_warning", None),
+            measured_peak_vram_bytes=data.get("measured_peak_vram_bytes", None),
+            measured_reserved_vram_bytes=data.get("measured_reserved_vram_bytes", None),
+            usable_device_vram_bytes=data.get("usable_device_vram_bytes", None),
         )
 
     def canonical_digest(self) -> str:
         """Return SHA-256 hex digest of the canonical JSON of this report."""
+        return canonical_digest(self.to_json())
+
+
+@dataclass(frozen=True)
+class PreflightBudgetReport:
+    """Empirical micro-step preflight wall-time, VRAM, and RSS budget forecast."""
+
+    total_steps: int
+    warmup_steps: int
+    probe_steps: int
+    time_budget_s: float
+    vram_budget_bytes: int | None
+    step_times_s: tuple[float, ...]
+    median_step_s: float
+    p95_step_s: float
+    projected_total_s: float
+    projected_p95_total_s: float
+    measured_peak_vram_bytes: int | None
+    measured_reserved_vram_bytes: int | None
+    usable_device_vram_bytes: int | None
+    rss_delta_bytes: int | None
+    fits_time_budget: bool
+    fits_vram_budget: bool
+    fits_budget: bool
+    recommended_max_steps: int
+    oom_detected: bool
+    oom_message: str | None
+    warnings: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        t_steps = _req_int(self.total_steps, "PreflightBudgetReport.total_steps", min_value=1)
+        w_steps = _req_int(self.warmup_steps, "PreflightBudgetReport.warmup_steps", min_value=0)
+        p_steps = _req_int(self.probe_steps, "PreflightBudgetReport.probe_steps", min_value=1)
+        t_bud = _req_pos_float(self.time_budget_s, "PreflightBudgetReport.time_budget_s")
+        v_bud = (
+            None
+            if self.vram_budget_bytes is None
+            else _req_int(
+                self.vram_budget_bytes, "PreflightBudgetReport.vram_budget_bytes", min_value=1
+            )
+        )
+        if not isinstance(self.step_times_s, tuple):
+            raise TargetError(
+                "PreflightBudgetReport.step_times_s must be a tuple of floats",
+                code=_INVALID,
+            )
+        times = tuple(
+            _req_nonneg_float(dt, f"PreflightBudgetReport.step_times_s[{i}]")
+            for i, dt in enumerate(self.step_times_s)
+        )
+        med = _req_nonneg_float(self.median_step_s, "PreflightBudgetReport.median_step_s")
+        p95 = _req_nonneg_float(self.p95_step_s, "PreflightBudgetReport.p95_step_s")
+        proj = _req_nonneg_float(self.projected_total_s, "PreflightBudgetReport.projected_total_s")
+        proj_p95 = _req_nonneg_float(
+            self.projected_p95_total_s, "PreflightBudgetReport.projected_p95_total_s"
+        )
+        peak_v = (
+            None
+            if self.measured_peak_vram_bytes is None
+            else _req_int(
+                self.measured_peak_vram_bytes,
+                "PreflightBudgetReport.measured_peak_vram_bytes",
+                min_value=0,
+            )
+        )
+        res_v = (
+            None
+            if self.measured_reserved_vram_bytes is None
+            else _req_int(
+                self.measured_reserved_vram_bytes,
+                "PreflightBudgetReport.measured_reserved_vram_bytes",
+                min_value=0,
+            )
+        )
+        usable_v = (
+            None
+            if self.usable_device_vram_bytes is None
+            else _req_int(
+                self.usable_device_vram_bytes,
+                "PreflightBudgetReport.usable_device_vram_bytes",
+                min_value=0,
+            )
+        )
+        rss_d = (
+            None
+            if self.rss_delta_bytes is None
+            else _req_int(
+                self.rss_delta_bytes, "PreflightBudgetReport.rss_delta_bytes", min_value=0
+            )
+        )
+        f_time = _req_bool(self.fits_time_budget, "PreflightBudgetReport.fits_time_budget")
+        f_vram = _req_bool(self.fits_vram_budget, "PreflightBudgetReport.fits_vram_budget")
+        f_all = _req_bool(self.fits_budget, "PreflightBudgetReport.fits_budget")
+        rec_max = _req_int(
+            self.recommended_max_steps, "PreflightBudgetReport.recommended_max_steps", min_value=0
+        )
+        oom = _req_bool(self.oom_detected, "PreflightBudgetReport.oom_detected")
+        oom_msg = (
+            None
+            if self.oom_message is None
+            else _req_nonempty_str(self.oom_message, "PreflightBudgetReport.oom_message")
+        )
+        if not isinstance(self.warnings, tuple):
+            raise TargetError(
+                "PreflightBudgetReport.warnings must be a tuple of non-empty strings",
+                code=_INVALID,
+            )
+        warns = tuple(
+            _req_nonempty_str(w, f"PreflightBudgetReport.warnings[{i}]")
+            for i, w in enumerate(self.warnings)
+        )
+
+        object.__setattr__(self, "total_steps", t_steps)
+        object.__setattr__(self, "warmup_steps", w_steps)
+        object.__setattr__(self, "probe_steps", p_steps)
+        object.__setattr__(self, "time_budget_s", t_bud)
+        object.__setattr__(self, "vram_budget_bytes", v_bud)
+        object.__setattr__(self, "step_times_s", times)
+        object.__setattr__(self, "median_step_s", med)
+        object.__setattr__(self, "p95_step_s", p95)
+        object.__setattr__(self, "projected_total_s", proj)
+        object.__setattr__(self, "projected_p95_total_s", proj_p95)
+        object.__setattr__(self, "measured_peak_vram_bytes", peak_v)
+        object.__setattr__(self, "measured_reserved_vram_bytes", res_v)
+        object.__setattr__(self, "usable_device_vram_bytes", usable_v)
+        object.__setattr__(self, "rss_delta_bytes", rss_d)
+        object.__setattr__(self, "fits_time_budget", f_time)
+        object.__setattr__(self, "fits_vram_budget", f_vram)
+        object.__setattr__(self, "fits_budget", f_all)
+        object.__setattr__(self, "recommended_max_steps", rec_max)
+        object.__setattr__(self, "oom_detected", oom)
+        object.__setattr__(self, "oom_message", oom_msg)
+        object.__setattr__(self, "warnings", warns)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "total_steps": self.total_steps,
+            "warmup_steps": self.warmup_steps,
+            "probe_steps": self.probe_steps,
+            "time_budget_s": self.time_budget_s,
+            "vram_budget_bytes": self.vram_budget_bytes,
+            "step_times_s": list(self.step_times_s),
+            "median_step_s": self.median_step_s,
+            "p95_step_s": self.p95_step_s,
+            "projected_total_s": self.projected_total_s,
+            "projected_p95_total_s": self.projected_p95_total_s,
+            "measured_peak_vram_bytes": self.measured_peak_vram_bytes,
+            "measured_reserved_vram_bytes": self.measured_reserved_vram_bytes,
+            "usable_device_vram_bytes": self.usable_device_vram_bytes,
+            "rss_delta_bytes": self.rss_delta_bytes,
+            "fits_time_budget": self.fits_time_budget,
+            "fits_vram_budget": self.fits_vram_budget,
+            "fits_budget": self.fits_budget,
+            "recommended_max_steps": self.recommended_max_steps,
+            "oom_detected": self.oom_detected,
+            "oom_message": self.oom_message,
+            "warnings": list(self.warnings),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> PreflightBudgetReport:
+        if not isinstance(data, Mapping) or set(data) != _PREFLIGHT_REPORT_KEYS:
+            raise TargetError(
+                f"PreflightBudgetReport JSON must have exact keys {sorted(_PREFLIGHT_REPORT_KEYS)}",
+                code=_INVALID,
+            )
+        raw_times = data["step_times_s"]
+        raw_warns = data["warnings"]
+        if not isinstance(raw_times, list):
+            raise TargetError("PreflightBudgetReport.step_times_s must be a list", code=_INVALID)
+        if not isinstance(raw_warns, list):
+            raise TargetError("PreflightBudgetReport.warnings must be a list", code=_INVALID)
+        return cls(
+            total_steps=data["total_steps"],
+            warmup_steps=data["warmup_steps"],
+            probe_steps=data["probe_steps"],
+            time_budget_s=data["time_budget_s"],
+            vram_budget_bytes=data["vram_budget_bytes"],
+            step_times_s=tuple(raw_times),
+            median_step_s=data["median_step_s"],
+            p95_step_s=data["p95_step_s"],
+            projected_total_s=data["projected_total_s"],
+            projected_p95_total_s=data["projected_p95_total_s"],
+            measured_peak_vram_bytes=data["measured_peak_vram_bytes"],
+            measured_reserved_vram_bytes=data["measured_reserved_vram_bytes"],
+            usable_device_vram_bytes=data["usable_device_vram_bytes"],
+            rss_delta_bytes=data["rss_delta_bytes"],
+            fits_time_budget=data["fits_time_budget"],
+            fits_vram_budget=data["fits_vram_budget"],
+            fits_budget=data["fits_budget"],
+            recommended_max_steps=data["recommended_max_steps"],
+            oom_detected=data["oom_detected"],
+            oom_message=data["oom_message"],
+            warnings=tuple(raw_warns),
+        )
+
+    def canonical_digest(self) -> str:
+        """Return SHA-256 hex digest of the canonical JSON of this preflight report."""
         return canonical_digest(self.to_json())
 
 
@@ -773,6 +1089,198 @@ def _collect_profiled_modules(model: nn.Module, torch_mod: Any) -> list[tuple[st
     return selected
 
 
+def _detect_execution_device(
+    model: nn.Module,
+    call_args: tuple[Any, ...],
+    call_kwargs: Mapping[str, Any],
+    torch_mod: Any,
+) -> tuple[Any, str]:
+    """Detect the actual PyTorch execution device for ``model`` and ``sample_inputs``."""
+    dev: Any = None
+    for p in model.parameters():
+        dev = p.device
+        break
+    if dev is None:
+        for b in model.buffers():
+            dev = b.device
+            break
+    if dev is None:
+        inp_t = _first_tensor(call_args, torch_mod)
+        if inp_t is None:
+            inp_t = _first_tensor(call_kwargs, torch_mod)
+        if inp_t is not None:
+            dev = inp_t.device
+    if dev is None:
+        dev = torch_mod.device("cpu")
+    if dev.type == "cuda" and dev.index is None:
+        idx = int(torch_mod.cuda.current_device()) if torch_mod.cuda.is_available() else 0
+        dev = torch_mod.device(f"cuda:{idx}")
+    return dev, str(dev)
+
+
+def _extract_target_gpu_skus(target_tokens: Sequence[str]) -> tuple[str, ...]:
+    skus: list[str] = []
+    i = 0
+    n = len(target_tokens)
+    while i < n:
+        tok = target_tokens[i]
+        if (
+            tok in _GPU_FAMILY_PREFIXES
+            and i + 1 < n
+            and re.fullmatch(r"\d{3,4}[a-z]*", target_tokens[i + 1])
+        ):
+            skus.append(tok + target_tokens[i + 1])
+            i += 2
+            continue
+        if _GPU_FUSED_SKU_RE.fullmatch(tok):
+            skus.append(tok)
+        i += 1
+    return tuple(skus)
+
+
+def _check_device_target_match(
+    device: Any,
+    measured_device: str,
+    target: TargetProfile,
+    torch_mod: Any,
+) -> tuple[bool, str | None]:
+    """Check whether ``measured_device`` matches the hardware described by ``target``."""
+    target_tokens = re.findall(r"[a-z0-9]+", target.name.lower())
+    target_token_set = set(target_tokens)
+    target_is_cpu = ("cpu" in target_token_set) or (target.vram_bytes == 0)
+    target_is_mps = ("mps" in target_token_set) or ("apple" in target_token_set)
+
+    if device.type == "cpu":
+        if target_is_cpu:
+            return True, None
+        return (
+            False,
+            f"Device mismatch: model executed on {measured_device!r}, which does not match "
+            f"target profile {target.name!r}; measured_wall_ms reflects CPU latency, "
+            f"not {target.name!r}.",
+        )
+
+    if device.type == "cuda":
+        gpu_name = measured_device
+        if torch_mod.cuda.is_available():
+            try:
+                gpu_name = str(torch_mod.cuda.get_device_name(device))
+            except Exception:
+                gpu_name = measured_device
+        if target_is_cpu or target_is_mps:
+            return (
+                False,
+                f"Device mismatch: model executed on {measured_device!r} ({gpu_name}), which does "
+                f"not match target profile {target.name!r}; measured_wall_ms reflects CUDA "
+                f"latency, not {target.name!r}.",
+            )
+        expected_skus = _extract_target_gpu_skus(target_tokens)
+        if expected_skus:
+            gpu_compact = re.sub(r"[^a-z0-9]+", "", gpu_name.lower())
+            if any(sku not in gpu_compact for sku in expected_skus):
+                return (
+                    False,
+                    f"Device mismatch: model executed on {measured_device!r} ({gpu_name}), "
+                    f"which does not match target profile {target.name!r}; measured_wall_ms "
+                    f"reflects {gpu_name} latency, not {target.name!r}.",
+                )
+        return True, None
+
+    if device.type == "mps":
+        if target_is_mps:
+            return True, None
+        return (
+            False,
+            f"Device mismatch: model executed on {measured_device!r}, which does not match "
+            f"target profile {target.name!r}; measured_wall_ms reflects MPS latency, "
+            f"not {target.name!r}.",
+        )
+
+    if device.type in target_token_set:
+        return True, None
+    return (
+        False,
+        f"Device mismatch: model executed on {measured_device!r}, which does not match "
+        f"target profile {target.name!r}.",
+    )
+
+
+def _capture_cuda_vram(
+    torch_mod: Any,
+    device: Any,
+) -> tuple[int, int, int]:
+    """Read peak allocated, peak reserved, and usable device VRAM bytes on CUDA."""
+    peak_alloc = max(0, int(torch_mod.cuda.max_memory_allocated(device)))
+    peak_res = max(0, int(torch_mod.cuda.max_memory_reserved(device)))
+    free_b, total_b = torch_mod.cuda.mem_get_info(device)
+    cur_res = max(0, int(torch_mod.cuda.memory_reserved(device)))
+    usable = max(0, min(int(total_b), int(free_b) + cur_res))
+    return peak_alloc, peak_res, usable
+
+
+def _current_rss_bytes() -> int | None:
+    """Return current process RSS in bytes (off-POSIX safe, no ``fcntl``)."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    try:
+        import resource
+
+        rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if rss >= 0:
+            return rss if sys.platform == "darwin" else rss * 1024
+    except Exception:
+        pass
+    return None
+
+
+def _is_oom_exception(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        for oom_cls in (
+            getattr(torch_mod, "OutOfMemoryError", None),
+            getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None),
+        ):
+            if oom_cls is not None and isinstance(exc, oom_cls):
+                return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(
+            pat in msg
+            for pat in (
+                "out of memory",
+                "cublas_status_alloc_failed",
+                "can't allocate memory",
+                "cannot allocate memory",
+            )
+        )
+    return False
+
+
+def _percentile(values: Sequence[float], q: float) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return ordered[0] + 0.0
+    pos = q * (n - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return ordered[lo] + 0.0
+    frac = pos - lo
+    return (ordered[lo] + frac * (ordered[hi] - ordered[lo])) + 0.0
+
+
 def profile_model_on_target(
     model: nn.Module,
     sample_inputs: Any,
@@ -780,6 +1288,7 @@ def profile_model_on_target(
     target: TargetProfile,
     dtype: str | None = None,
     measure_wall_ms: bool = True,
+    measure_vram: bool = True,
     n_warmup: int = 1,
     n_runs: int = 3,
 ) -> ModelProfileReport:
@@ -787,6 +1296,8 @@ def profile_model_on_target(
 
     Forward and pre-forward hooks are registered for a single attribution pass and removed
     unconditionally in a ``finally`` block even if ``model`` raises during forward execution.
+    Records the actual execution device (``measured_device``), explicitly flags target-vs-device
+    mismatches, and captures real CUDA peak/reserved/usable VRAM when executing on CUDA.
     """
     import torch
 
@@ -801,6 +1312,7 @@ def profile_model_on_target(
             code=_INVALID,
         )
     wall_flag = _req_bool(measure_wall_ms, "measure_wall_ms")
+    vram_flag = _req_bool(measure_vram, "measure_vram")
     warmup = _req_int(n_warmup, "n_warmup", min_value=0)
     runs = _req_int(n_runs, "n_runs", min_value=1)
 
@@ -833,6 +1345,12 @@ def profile_model_on_target(
             code=_INVALID,
         )
 
+    actual_device, measured_device = _detect_execution_device(model, call_args, call_kwargs, torch)
+    is_cuda = actual_device.type == "cuda" and bool(torch.cuda.is_available())
+    device_matches_target, device_mismatch_warning = _check_device_target_match(
+        actual_device, measured_device, target, torch
+    )
+
     # Deduplicated model-wide weight + buffer footprint
     all_state_tensors = [*list(model.parameters()), *list(model.buffers())]
     weight_bytes = _unique_tensor_bytes(all_state_tensors)
@@ -846,6 +1364,8 @@ def profile_model_on_target(
 
     def _make_pre_hook(mod_id: int) -> Any:
         def _pre_hook(_mod: Any, _inp: Any) -> None:
+            if wall_flag and is_cuda:
+                torch.cuda.synchronize(actual_device)
             t_start.setdefault(mod_id, []).append(time.perf_counter())
 
         return _pre_hook
@@ -857,6 +1377,8 @@ def profile_model_on_target(
             kwargs: dict[str, Any],
             out: Any,
         ) -> None:
+            if wall_flag and is_cuda:
+                torch.cuda.synchronize(actual_device)
             stack = t_start.get(mod_id)
             t0 = stack.pop() if stack else None
             dt_ms = 0.0 if t0 is None else max(0.0, (time.perf_counter() - t0) * 1000.0)
@@ -886,10 +1408,20 @@ def profile_model_on_target(
 
         return _post_hook
 
+    measured_peak_vram_bytes: int | None = None
+    measured_reserved_vram_bytes: int | None = None
+    usable_device_vram_bytes: int | None = None
+
     with torch.no_grad():
         if wall_flag:
             for _ in range(warmup):
                 model(*call_args, **call_kwargs)
+            if is_cuda:
+                torch.cuda.synchronize(actual_device)
+
+        if vram_flag and is_cuda and not wall_flag:
+            torch.cuda.synchronize(actual_device)
+            torch.cuda.reset_peak_memory_stats(actual_device)
 
         try:
             for mod_name, mod in profiled_modules:
@@ -903,14 +1435,35 @@ def profile_model_on_target(
             for handle in handles:
                 handle.remove()
 
+        if vram_flag and is_cuda and not wall_flag:
+            torch.cuda.synchronize(actual_device)
+            (
+                measured_peak_vram_bytes,
+                measured_reserved_vram_bytes,
+                usable_device_vram_bytes,
+            ) = _capture_cuda_vram(torch, actual_device)
+
         measured_wall_ms: float | None = None
         if wall_flag:
+            if vram_flag and is_cuda:
+                torch.cuda.synchronize(actual_device)
+                torch.cuda.reset_peak_memory_stats(actual_device)
             timings: list[float] = []
             for _ in range(runs):
+                if is_cuda:
+                    torch.cuda.synchronize(actual_device)
                 t0 = time.perf_counter()
                 model(*call_args, **call_kwargs)
+                if is_cuda:
+                    torch.cuda.synchronize(actual_device)
                 timings.append((time.perf_counter() - t0) * 1000.0)
             measured_wall_ms = float(statistics.median(timings)) + 0.0
+            if vram_flag and is_cuda:
+                (
+                    measured_peak_vram_bytes,
+                    measured_reserved_vram_bytes,
+                    usable_device_vram_bytes,
+                ) = _capture_cuda_vram(torch, actual_device)
 
     module_profiles: list[ModuleProfile] = []
     total_activation_bytes = 0
@@ -1009,4 +1562,209 @@ def profile_model_on_target(
         streaming_recommended=streaming_recommended,
         streaming_recommendation=streaming_recommendation,
         bottleneck=overall_bn,
+        measured_device=measured_device,
+        device_matches_target=device_matches_target,
+        device_mismatch_warning=device_mismatch_warning,
+        measured_peak_vram_bytes=measured_peak_vram_bytes,
+        measured_reserved_vram_bytes=measured_reserved_vram_bytes,
+        usable_device_vram_bytes=usable_device_vram_bytes,
+    )
+
+
+def preflight_budget(
+    step_fn: Callable[[], Any],
+    *,
+    total_steps: int,
+    time_budget_s: float,
+    vram_budget_bytes: int | None = None,
+    warmup_steps: int = 1,
+    probe_steps: int = 2,
+) -> PreflightBudgetReport:
+    """Execute ``warmup_steps + probe_steps`` micro-steps to forecast sweep wall-time and VRAM.
+
+    Measures median and p95 step wall-time, host RSS delta, and (when CUDA is active) real
+    peak/reserved/usable CUDA VRAM, projecting total sweep wall-time and catching OOM or
+    severe host slowdown before launching multi-hour runs.
+    """
+    if not callable(step_fn):
+        raise TargetError(
+            f"step_fn must be callable, got {type(step_fn).__name__}",
+            code=_INVALID,
+        )
+    t_steps = _req_int(total_steps, "total_steps", min_value=1)
+    t_budget = _req_pos_float(time_budget_s, "time_budget_s")
+    v_budget = (
+        None
+        if vram_budget_bytes is None
+        else _req_int(vram_budget_bytes, "vram_budget_bytes", min_value=1)
+    )
+    w_steps = _req_int(warmup_steps, "warmup_steps", min_value=0)
+    p_steps = _req_int(probe_steps, "probe_steps", min_value=1)
+
+    def _cuda_state() -> tuple[Any, Any] | None:
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            return None
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is None or not cuda_mod.is_available() or not cuda_mod.is_initialized():
+            return None
+        return torch_mod, cuda_mod.current_device()
+
+    rss_before = _current_rss_bytes()
+    peak_rss = rss_before
+
+    oom_detected = False
+    oom_message: str | None = None
+    step_times: list[float] = []
+    warnings_list: list[str] = []
+
+    for _ in range(w_steps):
+        try:
+            step_fn()
+        except Exception as exc:
+            if _is_oom_exception(exc):
+                oom_detected = True
+                oom_message = str(exc).strip() or type(exc).__name__
+                break
+            raise
+        cur_rss = _current_rss_bytes()
+        if cur_rss is not None:
+            peak_rss = cur_rss if peak_rss is None else max(peak_rss, cur_rss)
+
+    cuda_info = _cuda_state()
+    if cuda_info is not None and not oom_detected:
+        torch_mod, cuda_dev = cuda_info
+        torch_mod.cuda.synchronize(cuda_dev)
+        torch_mod.cuda.reset_peak_memory_stats(cuda_dev)
+
+    if not oom_detected:
+        for _ in range(p_steps):
+            if cuda_info is not None:
+                cuda_info[0].cuda.synchronize(cuda_info[1])
+            t0 = time.perf_counter()
+            try:
+                step_fn()
+            except Exception as exc:
+                if _is_oom_exception(exc):
+                    oom_detected = True
+                    oom_message = str(exc).strip() or type(exc).__name__
+                    break
+                raise
+            if cuda_info is None:
+                cuda_info = _cuda_state()
+            if cuda_info is not None:
+                cuda_info[0].cuda.synchronize(cuda_info[1])
+            dt = max(0.0, time.perf_counter() - t0) + 0.0
+            step_times.append(dt)
+            cur_rss = _current_rss_bytes()
+            if cur_rss is not None:
+                peak_rss = cur_rss if peak_rss is None else max(peak_rss, cur_rss)
+
+    if cuda_info is None:
+        cuda_info = _cuda_state()
+
+    measured_peak_vram: int | None = None
+    measured_reserved_vram: int | None = None
+    usable_vram: int | None = None
+    if cuda_info is not None:
+        torch_mod, cuda_dev = cuda_info
+        torch_mod.cuda.synchronize(cuda_dev)
+        measured_peak_vram, measured_reserved_vram, usable_vram = _capture_cuda_vram(
+            torch_mod, cuda_dev
+        )
+
+    rss_delta: int | None = None
+    if rss_before is not None and peak_rss is not None:
+        rss_delta = max(0, peak_rss - rss_before)
+
+    if step_times:
+        median_step_s = float(statistics.median(step_times)) + 0.0
+        p95_step_s = _percentile(step_times, 0.95)
+    else:
+        median_step_s = 0.0
+        p95_step_s = 0.0
+
+    projected_total_s = (median_step_s * float(t_steps)) + 0.0
+    projected_p95_total_s = (p95_step_s * float(t_steps)) + 0.0
+    if not (math.isfinite(projected_total_s) and math.isfinite(projected_p95_total_s)):
+        raise TargetError(
+            "projected sweep duration overflows float64",
+            code=_OVERFLOW,
+        )
+
+    if oom_detected:
+        fits_time_budget = False
+        fits_vram_budget = False
+        recommended_max_steps = 0
+        warnings_list.append(
+            f"OOM detected during preflight probe ({oom_message}); abort sweep and reduce "
+            "batch size, sequence length, or model footprint."
+        )
+    else:
+        fits_time_budget = projected_total_s <= t_budget
+        if v_budget is not None and measured_peak_vram is not None:
+            fits_vram_budget = measured_peak_vram <= v_budget
+        elif usable_vram is not None and measured_peak_vram is not None:
+            fits_vram_budget = measured_peak_vram <= usable_vram
+        else:
+            fits_vram_budget = True
+
+        if not fits_vram_budget:
+            recommended_max_steps = 0
+            limit_b = v_budget if v_budget is not None else usable_vram
+            warnings_list.append(
+                f"Measured peak CUDA VRAM ({measured_peak_vram} B) exceeds budget "
+                f"({limit_b} B); reduce memory footprint before launching sweep."
+            )
+        elif median_step_s <= 0.0:
+            recommended_max_steps = t_steps
+        else:
+            ratio = t_budget / median_step_s
+            if not math.isfinite(ratio) or ratio >= float(t_steps):
+                recommended_max_steps = t_steps
+            else:
+                recommended_max_steps = max(0, math.floor(ratio))
+
+        if not fits_time_budget:
+            warnings_list.append(
+                f"Projected wall-time ({projected_total_s:.3g}s for {t_steps} steps at "
+                f"{median_step_s:.4g}s/step) exceeds time_budget_s ({t_budget:.3g}s); "
+                f"recommended_max_steps={recommended_max_steps}."
+            )
+        elif projected_p95_total_s > t_budget:
+            warnings_list.append(
+                f"p95 projected wall-time ({projected_p95_total_s:.3g}s) exceeds "
+                f"time_budget_s ({t_budget:.3g}s); monitor for host slowdown."
+            )
+
+        if len(step_times) >= 2 and median_step_s > 0.0 and p95_step_s > 2.0 * median_step_s:
+            warnings_list.append(
+                f"High step-time tail jitter detected (p95={p95_step_s:.4g}s > "
+                f"2x median={median_step_s:.4g}s); possible host slowdown or throttling."
+            )
+
+    fits_budget = fits_time_budget and fits_vram_budget and (not oom_detected)
+
+    return PreflightBudgetReport(
+        total_steps=t_steps,
+        warmup_steps=w_steps,
+        probe_steps=p_steps,
+        time_budget_s=t_budget,
+        vram_budget_bytes=v_budget,
+        step_times_s=tuple(step_times),
+        median_step_s=median_step_s,
+        p95_step_s=p95_step_s,
+        projected_total_s=projected_total_s,
+        projected_p95_total_s=projected_p95_total_s,
+        measured_peak_vram_bytes=measured_peak_vram,
+        measured_reserved_vram_bytes=measured_reserved_vram,
+        usable_device_vram_bytes=usable_vram,
+        rss_delta_bytes=rss_delta,
+        fits_time_budget=fits_time_budget,
+        fits_vram_budget=fits_vram_budget,
+        fits_budget=fits_budget,
+        recommended_max_steps=recommended_max_steps,
+        oom_detected=oom_detected,
+        oom_message=oom_message,
+        warnings=tuple(warnings_list),
     )

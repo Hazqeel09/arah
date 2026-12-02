@@ -20,6 +20,7 @@ from arah.tgt import (
     get_target_preset,
     profile_model_on_target,
 )
+from arah.tgt.profile import PreflightBudgetReport, preflight_budget
 
 
 class _TinyNet(nn.Module):
@@ -625,3 +626,264 @@ class TestProfileModelOnTarget:
                 bottleneck="memory_bound",
             )
         assert exc5.value.code == "tgt.invalid"
+
+
+class TestDeviceHonestyCudaVramAndPreflight:
+    def test_cpu_model_on_gpu_target_flags_device_mismatch_honestly(self) -> None:
+        model = _TinyNet().eval()
+        x = torch.randn(4, 16)
+
+        rep_gpu = profile_model_on_target(
+            model, x, target=get_target_preset("rtx_3090_24gb"), measure_wall_ms=True, n_runs=2
+        )
+        assert rep_gpu.measured_device == "cpu"
+        assert rep_gpu.device_matches_target is False
+        assert rep_gpu.device_mismatch_warning is not None
+        assert "cpu" in rep_gpu.device_mismatch_warning.lower()
+        assert "rtx_3090_24gb" in rep_gpu.device_mismatch_warning
+        assert rep_gpu.measured_peak_vram_bytes is None
+        assert rep_gpu.measured_reserved_vram_bytes is None
+        assert rep_gpu.usable_device_vram_bytes is None
+
+        rep_cpu = profile_model_on_target(
+            model, x, target=get_target_preset("edge_cpu_4gb"), measure_wall_ms=True, n_runs=2
+        )
+        assert rep_cpu.measured_device == "cpu"
+        assert rep_cpu.device_matches_target is True
+        assert rep_cpu.device_mismatch_warning is None
+
+        # Round-trip full JSON and legacy 17-key JSON backwards compatibility
+        full_json = rep_gpu.to_json()
+        assert ModelProfileReport.from_json(full_json) == rep_gpu
+        legacy_json = {
+            k: v
+            for k, v in full_json.items()
+            if k
+            not in {
+                "measured_device",
+                "device_matches_target",
+                "device_mismatch_warning",
+                "measured_peak_vram_bytes",
+                "measured_reserved_vram_bytes",
+                "usable_device_vram_bytes",
+            }
+        }
+        legacy_restored = ModelProfileReport.from_json(legacy_json)
+        assert legacy_restored.target_name == rep_gpu.target_name
+        assert legacy_restored.total_vram_bytes == rep_gpu.total_vram_bytes
+        assert legacy_restored.measured_device == "unknown"
+
+        with pytest.raises(TargetError):
+            profile_model_on_target(
+                model,
+                x,
+                target=get_target_preset("edge_cpu_4gb"),
+                measure_vram=1,  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA device")
+    def test_cuda_real_vram_and_device_match_on_gpu(self) -> None:
+        model = _TinyNet().eval().to("cuda:0")
+        x = torch.randn(32, 16, device="cuda:0")
+        gpu_name = torch.cuda.get_device_name(0)
+
+        rep_vram = profile_model_on_target(
+            model,
+            x,
+            target=get_target_preset("rtx_3090_24gb"),
+            measure_wall_ms=True,
+            measure_vram=True,
+            n_warmup=1,
+            n_runs=2,
+        )
+        assert rep_vram.measured_device == "cuda:0"
+        assert rep_vram.measured_peak_vram_bytes is not None
+        assert rep_vram.measured_peak_vram_bytes >= rep_vram.weight_bytes
+        assert rep_vram.measured_reserved_vram_bytes is not None
+        assert rep_vram.measured_reserved_vram_bytes >= rep_vram.measured_peak_vram_bytes
+        assert rep_vram.usable_device_vram_bytes is not None
+        assert rep_vram.usable_device_vram_bytes > 0
+        # Static estimate remains distinct from allocator peak measurement
+        assert rep_vram.total_vram_bytes == rep_vram.weight_bytes + rep_vram.activation_bytes
+        if "3090" in gpu_name:
+            assert rep_vram.device_matches_target is True
+            assert rep_vram.device_mismatch_warning is None
+
+        # measure_vram=False leaves CUDA VRAM telemetry as None
+        rep_no_vram = profile_model_on_target(
+            model,
+            x,
+            target=get_target_preset("rtx_3090_24gb"),
+            measure_wall_ms=False,
+            measure_vram=False,
+        )
+        assert rep_no_vram.measured_device == "cuda:0"
+        assert rep_no_vram.measured_peak_vram_bytes is None
+        assert rep_no_vram.measured_reserved_vram_bytes is None
+        assert rep_no_vram.usable_device_vram_bytes is None
+
+        # CUDA model profiled against CPU target or mismatched GPU target flags mismatch
+        rep_wrong_cpu = profile_model_on_target(
+            model, x, target=get_target_preset("edge_cpu_4gb"), measure_wall_ms=False
+        )
+        assert rep_wrong_cpu.device_matches_target is False
+        assert rep_wrong_cpu.device_mismatch_warning is not None
+        assert rep_wrong_cpu.measured_peak_vram_bytes is not None
+
+        if "h100" not in gpu_name.lower():
+            rep_wrong_gpu = profile_model_on_target(
+                model, x, target=get_target_preset("datacenter_h100_80gb"), measure_wall_ms=False
+            )
+            assert rep_wrong_gpu.device_matches_target is False
+            assert rep_wrong_gpu.device_mismatch_warning is not None
+            assert "datacenter_h100_80gb" in rep_wrong_gpu.device_mismatch_warning
+
+    def test_preflight_budget_fits_exceeds_jitter_and_oom(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Deterministic synthetic clock: 3 probe steps with durations [0.10, 0.20, 0.30]
+        calls = 0
+
+        def _step() -> None:
+            nonlocal calls
+            calls += 1
+
+        clock_vals = iter([10.0, 10.10, 20.0, 20.20, 30.0, 30.30])
+        monkeypatch.setattr("arah.tgt.profile.time.perf_counter", lambda: next(clock_vals))
+
+        rep_fit = preflight_budget(
+            _step,
+            total_steps=10,
+            time_budget_s=5.0,
+            warmup_steps=2,
+            probe_steps=3,
+        )
+        assert isinstance(rep_fit, PreflightBudgetReport)
+        assert calls == 5
+        assert len(rep_fit.step_times_s) == 3
+        assert rep_fit.median_step_s == pytest.approx(0.20, rel=1e-12)
+        assert rep_fit.p95_step_s == pytest.approx(0.29, rel=1e-12)
+        assert rep_fit.projected_total_s == pytest.approx(2.0, rel=1e-12)
+        assert rep_fit.projected_p95_total_s == pytest.approx(2.9, rel=1e-12)
+        assert rep_fit.fits_time_budget is True
+        assert rep_fit.fits_vram_budget is True
+        assert rep_fit.fits_budget is True
+        assert rep_fit.recommended_max_steps == 10
+        assert rep_fit.oom_detected is False
+        assert rep_fit.oom_message is None
+        assert PreflightBudgetReport.from_json(rep_fit.to_json()) == rep_fit
+        assert canonical_digest(rep_fit.to_json()) == rep_fit.canonical_digest()
+
+        # Exceeds time budget + severe tail jitter (> 2x median)
+        clock_slow = iter([0.0, 0.5, 1.0, 1.5, 2.0, 4.0])
+        monkeypatch.setattr("arah.tgt.profile.time.perf_counter", lambda: next(clock_slow))
+        rep_slow = preflight_budget(
+            _step,
+            total_steps=100,
+            time_budget_s=12.5,
+            warmup_steps=0,
+            probe_steps=3,
+        )
+        assert rep_slow.median_step_s == pytest.approx(0.5, rel=1e-12)
+        assert rep_slow.projected_total_s == pytest.approx(50.0, rel=1e-12)
+        assert rep_slow.fits_time_budget is False
+        assert rep_slow.fits_budget is False
+        assert rep_slow.recommended_max_steps == 25
+        assert any("exceeds time_budget_s" in w for w in rep_slow.warnings)
+        assert any("jitter" in w.lower() for w in rep_slow.warnings)
+
+        monkeypatch.undo()
+
+        # Catches MemoryError and CUDA OOM RuntimeError cleanly
+        def _oom_mem() -> None:
+            raise MemoryError("host RAM exhausted")
+
+        rep_oom1 = preflight_budget(_oom_mem, total_steps=50, time_budget_s=10.0)
+        assert rep_oom1.oom_detected is True
+        assert rep_oom1.oom_message is not None
+        assert "host RAM" in rep_oom1.oom_message
+        assert rep_oom1.fits_budget is False
+        assert rep_oom1.fits_vram_budget is False
+        assert rep_oom1.fits_time_budget is False
+        assert rep_oom1.recommended_max_steps == 0
+
+        def _oom_cuda() -> None:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 12.00 GiB")
+
+        rep_oom2 = preflight_budget(_oom_cuda, total_steps=50, time_budget_s=10.0, warmup_steps=0)
+        assert rep_oom2.oom_detected is True
+        assert rep_oom2.fits_budget is False
+        assert rep_oom2.recommended_max_steps == 0
+
+        # Non-OOM bugs still propagate
+        def _buggy_step() -> None:
+            raise ValueError("unexpected bug in user step")
+
+        with pytest.raises(ValueError, match="unexpected bug"):
+            preflight_budget(_buggy_step, total_steps=10, time_budget_s=5.0)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA device")
+    def test_preflight_budget_cuda_vram_limit(self) -> None:
+        buf = torch.empty((1024, 1024), dtype=torch.float32, device="cuda:0")
+
+        def _cuda_step() -> None:
+            _ = buf * 2.0 + 1.0
+
+        rep_tight = preflight_budget(
+            _cuda_step,
+            total_steps=5,
+            time_budget_s=60.0,
+            vram_budget_bytes=1024,  # tiny budget -> guaranteed exceed
+            warmup_steps=1,
+            probe_steps=2,
+        )
+        assert rep_tight.measured_peak_vram_bytes is not None
+        assert rep_tight.measured_peak_vram_bytes >= 4 * 1024 * 1024
+        assert rep_tight.usable_device_vram_bytes is not None
+        assert rep_tight.fits_vram_budget is False
+        assert rep_tight.fits_budget is False
+        assert rep_tight.recommended_max_steps == 0
+
+        rep_ok = preflight_budget(
+            _cuda_step,
+            total_steps=5,
+            time_budget_s=60.0,
+            vram_budget_bytes=rep_tight.measured_peak_vram_bytes * 2,
+            warmup_steps=1,
+            probe_steps=2,
+        )
+        assert rep_ok.fits_vram_budget is True
+        assert rep_ok.fits_budget is True
+
+    def test_preflight_budget_validation_and_off_posix_no_torch_import(self) -> None:
+        with pytest.raises(TargetError):
+            preflight_budget("not_callable", total_steps=10, time_budget_s=1.0)  # type: ignore[arg-type]
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=0, time_budget_s=1.0)
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=True, time_budget_s=1.0)
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=10, time_budget_s=0.0)
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=10, time_budget_s=float("nan"))
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=10, time_budget_s=1.0, vram_budget_bytes=0)
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=10, time_budget_s=1.0, warmup_steps=-1)
+        with pytest.raises(TargetError):
+            preflight_budget(lambda: None, total_steps=10, time_budget_s=1.0, probe_steps=0)
+
+        code = (
+            "import sys\n"
+            "sys.modules['fcntl'] = None\n"
+            "from arah.tgt.profile import preflight_budget\n"
+            "rep = preflight_budget(lambda: 1 + 1, total_steps=10, time_budget_s=10.0)\n"
+            "assert rep.fits_budget is True\n"
+            "assert rep.measured_peak_vram_bytes is None\n"
+            "assert 'arah.store' not in sys.modules\n"
+            "assert sys.modules['fcntl'] is None\n"
+            "import torch\n"
+            "assert not torch.cuda.is_initialized()\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
