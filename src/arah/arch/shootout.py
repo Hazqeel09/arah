@@ -373,16 +373,20 @@ def _sanitize_eprocess_json(res: EProcessResult) -> dict[str, Any]:
     raw = res.to_json()
     saturated = False
 
-    def _clamp(x: float) -> float:
+    def _clamp(x: Any) -> float:
         nonlocal saturated
-        if math.isfinite(x):
-            return _canonical_zero(x)
+        if x is None:
+            saturated = True
+            return sys.float_info.max
+        xf = float(x)
+        if math.isfinite(xf):
+            return _canonical_zero(xf)
         saturated = True
-        return sys.float_info.max if x > 0 else -sys.float_info.max
+        return sys.float_info.max if xf > 0 else -sys.float_info.max
 
-    raw["e_value"] = _clamp(float(raw["e_value"]))
-    raw["max_e_value"] = _clamp(float(raw["max_e_value"]))
-    raw["history"] = [_clamp(float(v)) for v in raw["history"]]
+    raw["e_value"] = _clamp(raw["e_value"])
+    raw["max_e_value"] = _clamp(raw["max_e_value"])
+    raw["history"] = [_clamp(v) for v in raw["history"]]
     raw["e_value_saturated"] = saturated
     return raw
 

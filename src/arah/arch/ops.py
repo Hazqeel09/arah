@@ -1,7 +1,8 @@
-"""Typed structural architecture operations and certified per-input shortcut routing (ARCH.2, 3).
+"""Typed structural architecture operations, TRMP recurrence, carving, speculative decoding,
+certified per-input shortcut routing, and active architecture mutation synthesis (ARCH.2-4).
 
-Every structural mutation returns an immutable :class:`~arah.arch.spec.ArchSpec` or certified
-weight-factorization result:
+Every structural mutation returns an immutable :class:`~arah.arch.spec.ArchSpec`, certified
+weight-factorization result, or physically pruned PyTorch module:
 
 * :func:`kq_svd_compress`: exact truncated SVD of ``W_Q^T W_K`` with power-of-2 scaling;
 * :func:`mha_to_mla`: DeepSeek-style shared KV latent factorization with exact KV-cache
@@ -12,55 +13,95 @@ weight-factorization result:
   :func:`attach_retrieval_memory_track`, :func:`matched_random_arch_op`;
 * :class:`CertifiedShortcutRouter` & :func:`evaluate_certified_shortcut`: per-input certified
   fast-path routing backed by :func:`arah.claim.two_layer.certify_topk_margin` and honest
-  :class:`arah.donor.merge.ParameterAccounting` (including all fallback runtime parameters).
+  :class:`arah.donor.merge.ParameterAccounting` (including all fallback runtime parameters);
+* :class:`TRMPBlock` & :class:`TRMPTrace`: permutation-equivariant shared-weight recursive
+  factor-graph message-passing block with Graves (2016) Adaptive Computation Time halting;
+* :func:`carve_sublayers`: compute-normalized gradient-free sublayer gate carving returning a
+  physically pruned smaller/faster module and carved :class:`~arah.arch.spec.ArchSpec`;
+* :class:`LosslessSpeculativeDecoder`: exact Leviathan/Chen lossless speculative decoding paired
+  with :func:`arah.tgt.roofline.speculative_decoding_plan`;
+* :func:`propose_architecture_mutations`: general active architecture synthesis mapping diagnosed
+  bottlenecks to concrete, runnable candidate :class:`~arah.arch.spec.ArchSpec` graphs.
 
 Off-POSIX safe: zero eager ``torch``, ``arah.store``, or ``fcntl`` imports at module load time.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 import time
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from arah.arch.diagnostics import _to_real_ndarray
+from arah.arch.diagnostics import (
+    ArchitectureBottleneckReport,
+    _to_real_ndarray,
+)
 from arah.arch.spec import (
     ArchSpec,
     BlockSpec,
+    DAGModule,
     _canonical_zero,
+    _freeze_json_value,
     _pow2_scale,
     _req_bool,
     _req_finite_float,
     _req_int,
     _req_nonempty_str,
     _req_nonneg_float,
+    _req_open_unit_float,
+    _thaw_json_value,
+    build_module,
 )
-from arah.errors import ArchError, ClaimError
+from arah.errors import ArchError, ClaimError, TargetError
+from arah.tgt.profile import TargetProfile
 
 if TYPE_CHECKING:
     from arah.donor.merge import ParameterAccounting
+    from arah.tgt.roofline import SpeculativeDecodingPlan
 
 __all__ = [
+    "ArchitectureProposal",
+    "CarvingResult",
     "CertifiedShortcutRouter",
     "GLUMorphResult",
     "KQCompressResult",
+    "LosslessSpeculativeDecoder",
     "MLAConversionResult",
+    "ProposalMutationKind",
     "ShortcutDecision",
     "ShortcutRoutingReport",
+    "SpeculativeDecodeResult",
+    "SublayerImportance",
+    "TRMPBlock",
+    "TRMPTrace",
     "add_ridge_skip",
     "attach_exact_branch",
     "attach_retrieval_memory_track",
+    "carve_sublayers",
     "evaluate_certified_shortcut",
     "ffn_to_glu",
     "insert_pocs_circuit",
     "kq_svd_compress",
     "matched_random_arch_op",
     "mha_to_mla",
+    "propose_architecture_mutations",
+]
+
+ProposalMutationKind = Literal[
+    "widen_bottleneck",
+    "insert_solved_residual",
+    "carve_and_reinvest",
+    "upgrade_attention_mla_glu",
+    "replace_with_ssm",
+    "insert_trmp_recurrence",
+    "swap_readout_solver",
 ]
 
 _ACTIVATION_SET = frozenset({"silu", "gelu", "relu"})
@@ -1280,3 +1321,2172 @@ def evaluate_certified_shortcut(
         delta_output_bound=router.delta_output_bound,
         k=router.k,
     )
+
+
+# --------------------------------------------------------------------------- 6. TRMP Block
+
+
+@dataclass(frozen=True)
+class TRMPTrace:
+    """Adaptive Computation Time (ACT) execution trace for :class:`TRMPBlock`."""
+
+    steps_executed: int
+    mean_steps: float
+    halting_probs: tuple[float, ...]
+    halted_early: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "steps_executed": self.steps_executed,
+            "mean_steps": self.mean_steps,
+            "halting_probs": list(self.halting_probs),
+            "halted_early": self.halted_early,
+        }
+
+
+class TRMPBlock:
+    """Permutation-equivariant Tiny Recursive Message Passing block with Graves (2016) ACT halting.
+
+    Instantiating :class:`TRMPBlock` lazily creates a genuine ``torch.nn.Module`` instance that
+    also satisfies ``isinstance(block, TRMPBlock)`` without eagerly importing ``torch`` at module
+    load time.
+
+    Processes node states of shape ``(B, N, D)`` (or ``(B, D)`` treated as a single node) with an
+    optional symmetric adjacency / factor incidence matrix ``adj`` of shape ``(N, N)`` or
+    ``(B, N, N)`` (``None`` performs mean-field all-to-all aggregation). Provably equivariant
+    under node permutations ``P``: ``block(P X, P A P^T) == P block(X, A)``.
+    """
+
+    d_model: int
+    hidden_dim: int
+    max_steps: int
+    halt_eps: float
+    bias: bool
+    msg_proj: Any
+    self_proj: Any
+    out_proj: Any
+    halt_proj: Any
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> TRMPBlock:
+        if cls is TRMPBlock:
+            impl_cls = _get_torch_trmp_block_class()
+            return object.__new__(impl_cls)  # type: ignore[no-any-return]
+        return object.__new__(cls)
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: int | None = None,
+        max_steps: int = 4,
+        *,
+        halt_eps: float = 1e-2,
+        bias: bool = True,
+        seed: int = 0,
+        dtype: Any = None,
+        _generator: Any = None,
+    ) -> None:  # pragma: no cover - overridden by _TorchTRMPBlock
+        raise NotImplementedError
+
+    def forward_with_trace(
+        self,
+        x: Any,
+        adj: Any | None = None,
+    ) -> tuple[Any, TRMPTrace]:  # pragma: no cover - overridden by _TorchTRMPBlock
+        raise NotImplementedError
+
+    def forward(
+        self,
+        x: Any,
+        adj: Any | None = None,
+    ) -> Any:  # pragma: no cover - overridden by _TorchTRMPBlock
+        raise NotImplementedError
+
+    def __call__(
+        self,
+        x: Any,
+        adj: Any | None = None,
+    ) -> Any:  # pragma: no cover - overridden by torch.nn.Module.__call__
+        return self.forward(x, adj=adj)
+
+
+_TRMP_BLOCK_CLASS_CACHE: type[Any] | None = None
+
+
+def _get_torch_trmp_block_class() -> type[Any]:
+    global _TRMP_BLOCK_CLASS_CACHE
+    if _TRMP_BLOCK_CLASS_CACHE is not None:
+        return _TRMP_BLOCK_CLASS_CACHE
+
+    import torch
+
+    from arah.arch.spec import _init_linear
+
+    nn = torch.nn
+
+    class _TorchTRMPBlock(torch.nn.Module, TRMPBlock):
+        def __init__(
+            self,
+            d_model: int,
+            hidden_dim: int | None = None,
+            max_steps: int = 4,
+            *,
+            halt_eps: float = 1e-2,
+            bias: bool = True,
+            seed: int = 0,
+            dtype: Any = None,
+            _generator: Any = None,
+        ) -> None:
+            super().__init__()
+            d = _req_int(d_model, "d_model", min_value=1)
+            h = d if hidden_dim is None else _req_int(hidden_dim, "hidden_dim", min_value=1)
+            steps = _req_int(max_steps, "max_steps", min_value=1)
+            eps = _req_open_unit_float(halt_eps, "halt_eps")
+            use_bias = _req_bool(bias, "bias")
+            seed_int = _req_int(seed, "seed", min_value=0)
+
+            resolved_dtype = torch.float32 if dtype is None else dtype
+            if (
+                not isinstance(resolved_dtype, torch.dtype)
+                or not resolved_dtype.is_floating_point
+                or resolved_dtype.is_complex
+            ):
+                raise ArchError(
+                    f"dtype must be a real floating-point torch.dtype, got {resolved_dtype!r}",
+                    code="arch.invalid",
+                )
+
+            self.d_model = d
+            self.hidden_dim = h
+            self.max_steps = steps
+            self.halt_eps = eps
+            self.bias = use_bias
+
+            gen = torch.Generator().manual_seed(seed_int) if _generator is None else _generator
+            with torch.random.fork_rng(devices=[]):
+                self.msg_proj = nn.Linear(d, h, bias=use_bias, dtype=resolved_dtype)
+                self.self_proj = nn.Linear(d, h, bias=use_bias, dtype=resolved_dtype)
+                self.out_proj = nn.Linear(h, d, bias=use_bias, dtype=resolved_dtype)
+                self.halt_proj = nn.Linear(d, 1, bias=use_bias, dtype=resolved_dtype)
+                _init_linear(self.msg_proj, gen=gen, torch_mod=torch)
+                _init_linear(self.self_proj, gen=gen, torch_mod=torch)
+                _init_linear(self.out_proj, gen=gen, torch_mod=torch)
+                _init_linear(self.halt_proj, gen=gen, torch_mod=torch)
+                if self.halt_proj.bias is not None:
+                    with torch.no_grad():
+                        self.halt_proj.bias.fill_(-0.5)
+
+        def _prepare_adj(
+            self,
+            adj: Any,
+            *,
+            bsz: int,
+            n_nodes: int,
+            device: Any,
+            dtype: Any,
+        ) -> Any:
+            work_dtype = torch.float64 if device.type != "mps" else dtype
+            if isinstance(adj, torch.Tensor):
+                if adj.dtype == torch.bool or adj.is_complex():
+                    raise ArchError(
+                        f"adj must be real numeric (not bool/complex), got {adj.dtype}",
+                        code="arch.invalid",
+                    )
+                adj_t = adj.to(device=device, dtype=work_dtype)
+            elif isinstance(adj, np.ndarray):
+                if adj.dtype == np.bool_ or np.iscomplexobj(adj) or adj.dtype.kind not in "iuf":
+                    raise ArchError(
+                        f"adj must be real numeric (not bool/complex), got dtype {adj.dtype}",
+                        code="arch.invalid",
+                    )
+                adj_t = torch.as_tensor(adj, device=device, dtype=work_dtype)
+            else:
+                arr = _to_real_ndarray(adj, "adj", allowed_ndims=(2, 3))
+                adj_t = torch.as_tensor(arr, device=device, dtype=work_dtype)
+
+            if not bool(torch.isfinite(adj_t).all().item()):
+                raise ArchError("adj must contain only finite values", code="arch.invalid")
+
+            if adj_t.ndim == 2:
+                if tuple(adj_t.shape) != (n_nodes, n_nodes):
+                    raise ArchError(
+                        f"adj shape {tuple(adj_t.shape)} must match ({n_nodes}, {n_nodes})",
+                        code="arch.dim_mismatch",
+                    )
+            elif adj_t.ndim == 3:
+                if tuple(adj_t.shape) != (bsz, n_nodes, n_nodes):
+                    raise ArchError(
+                        f"adj shape {tuple(adj_t.shape)} must match ({bsz}, {n_nodes}, {n_nodes})",
+                        code="arch.dim_mismatch",
+                    )
+            else:
+                raise ArchError(
+                    f"adj must be 2-D (N, N) or 3-D (B, N, N), got shape {tuple(adj_t.shape)}",
+                    code="arch.dim_mismatch",
+                )
+
+            # Scale-invariant row-L1 normalization: divide each non-zero row by row_max first
+            # so tiny (1e-20) and extreme (2e38 fp32 / 1e308 fp64) weights never distort or overflow
+            row_max = adj_t.abs().amax(dim=-1, keepdim=True)
+            nonzero = row_max > 0.0
+            safe_max = torch.where(nonzero, row_max, torch.ones_like(row_max))
+            scaled = adj_t / safe_max
+            row_sum = scaled.abs().sum(dim=-1, keepdim=True)
+            safe_sum = torch.where(nonzero, row_sum, torch.ones_like(row_sum))
+            normed = torch.where(nonzero, scaled / safe_sum, torch.zeros_like(adj_t))
+            return normed.to(dtype=dtype)
+
+        def forward_with_trace(
+            self,
+            x: Any,
+            adj: Any | None = None,
+        ) -> tuple[Any, TRMPTrace]:
+            if not isinstance(x, torch.Tensor):
+                raise ArchError(
+                    f"TRMPBlock input must be a torch.Tensor, got {type(x).__name__}",
+                    code="arch.invalid",
+                )
+            if not x.is_floating_point() or x.is_complex():
+                raise ArchError(
+                    f"TRMPBlock input must be real floating-point, got {x.dtype}",
+                    code="arch.invalid",
+                )
+            if x.ndim not in (2, 3):
+                raise ArchError(
+                    f"TRMPBlock expects 2-D (B, D) or 3-D (B, N, D) tensor, "
+                    f"got shape {tuple(x.shape)}",
+                    code="arch.dim_mismatch",
+                )
+            if int(x.shape[0]) < 1 or (x.ndim == 3 and int(x.shape[1]) < 1):
+                raise ArchError(
+                    f"TRMPBlock input must have non-empty batch/node dims, got {tuple(x.shape)}",
+                    code="arch.invalid",
+                )
+            if int(x.shape[-1]) != self.d_model:
+                raise ArchError(
+                    f"TRMPBlock expected last dim {self.d_model}, got {int(x.shape[-1])}",
+                    code="arch.dim_mismatch",
+                )
+            if not bool(torch.isfinite(x).all().item()):
+                raise ArchError(
+                    "TRMPBlock input must contain only finite values",
+                    code="arch.nonfinite",
+                )
+
+            squeeze_node = x.ndim == 2
+            state = x.unsqueeze(1) if squeeze_node else x
+            bsz, n_nodes, _ = state.shape
+            adj_norm = (
+                None
+                if adj is None
+                else self._prepare_adj(
+                    adj, bsz=bsz, n_nodes=n_nodes, device=state.device, dtype=state.dtype
+                )
+            )
+
+            cum_prob = torch.zeros((bsz, n_nodes, 1), device=state.device, dtype=state.dtype)
+            still_running = torch.ones((bsz, n_nodes, 1), device=state.device, dtype=torch.bool)
+            output = torch.zeros_like(state)
+            n_updates = torch.zeros((bsz, n_nodes, 1), device=state.device, dtype=torch.float64)
+            zeros_w = torch.zeros_like(cum_prob)
+            ones_c = torch.ones_like(cum_prob)
+            threshold = 1.0 - self.halt_eps
+
+            halting_probs_list: list[float] = []
+            steps_executed = 0
+            halted_early = False
+
+            for step in range(self.max_steps):
+                steps_executed = step + 1
+                msg = torch.tanh(self.msg_proj(state))
+                if adj_norm is None:
+                    agg = msg.mean(dim=-2, keepdim=True).expand_as(msg)
+                else:
+                    agg = torch.matmul(adj_norm, msg)
+                hidden = torch.tanh(self.self_proj(state) + agg)
+                new_state = state + self.out_proj(hidden)
+                state = torch.where(still_running, new_state, state)
+
+                p_halt = torch.sigmoid(self.halt_proj(state))
+                if step == self.max_steps - 1:
+                    newly_halted = still_running
+                else:
+                    newly_halted = still_running & ((cum_prob + p_halt) >= threshold)
+
+                rem = torch.clamp(1.0 - cum_prob, min=0.0)
+                weight = torch.where(
+                    newly_halted,
+                    rem,
+                    torch.where(still_running, p_halt, zeros_w),
+                )
+                output = output + weight * state
+                cum_prob = torch.where(
+                    newly_halted,
+                    ones_c,
+                    torch.where(still_running, cum_prob + p_halt, cum_prob),
+                )
+                n_updates = n_updates + still_running.to(torch.float64)
+                halting_probs_list.append(
+                    _canonical_zero(float(p_halt.detach().to(torch.float64).mean().item()))
+                )
+                still_running = still_running & (~newly_halted)
+                if not bool(still_running.any().item()):
+                    if steps_executed < self.max_steps:
+                        halted_early = True
+                    break
+
+            mean_steps = _canonical_zero(float(n_updates.mean().item()))
+            out_tensor = output.squeeze(1) if squeeze_node else output
+            trace = TRMPTrace(
+                steps_executed=steps_executed,
+                mean_steps=mean_steps,
+                halting_probs=tuple(halting_probs_list),
+                halted_early=halted_early,
+            )
+            return out_tensor, trace
+
+        def forward(self, x: Any, adj: Any | None = None) -> Any:
+            out, _ = self.forward_with_trace(x, adj=adj)
+            return out
+
+    _TRMP_BLOCK_CLASS_CACHE = _TorchTRMPBlock
+    return _TRMP_BLOCK_CLASS_CACHE
+
+
+# --------------------------------------------------------------------------- 7. Sublayer Carving
+
+
+@dataclass(frozen=True)
+class SublayerImportance:
+    """Compute-normalized bypass importance profile for a single candidate sublayer."""
+
+    node_id: str
+    op_kind: str
+    param_count: int
+    flops: int
+    individual_drift: float
+    importance_per_flop: float
+    carved: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "op_kind": self.op_kind,
+            "param_count": self.param_count,
+            "flops": self.flops,
+            "individual_drift": self.individual_drift,
+            "importance_per_flop": self.importance_per_flop,
+            "carved": self.carved,
+        }
+
+
+@dataclass(frozen=True)
+class CarvingResult:
+    """Compute-normalized sublayer carving result with physically pruned module and spec."""
+
+    pruned_model: Any
+    carved_spec: ArchSpec | None
+    params_before: int
+    params_after: int
+    flops_before: int
+    flops_after: int
+    flops_reduction_fraction: float
+    measured_output_drift: float
+    carved_nodes: tuple[str, ...]
+    sublayer_importances: tuple[SublayerImportance, ...]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "carved_spec": None if self.carved_spec is None else self.carved_spec.to_json(),
+            "params_before": self.params_before,
+            "params_after": self.params_after,
+            "flops_before": self.flops_before,
+            "flops_after": self.flops_after,
+            "flops_reduction_fraction": self.flops_reduction_fraction,
+            "measured_output_drift": self.measured_output_drift,
+            "carved_nodes": list(self.carved_nodes),
+            "sublayer_importances": [s.to_json() for s in self.sublayer_importances],
+        }
+
+
+def _count_unique_params(module: Any) -> int:
+    seen: set[tuple[int, int, str]] = set()
+    total = 0
+    for p in module.parameters():
+        key = (int(p.data_ptr()), int(p.numel()), str(p.device))
+        if key not in seen:
+            seen.add(key)
+            total += int(p.numel())
+    return total
+
+
+def _vec_l2_pow2(vec: np.ndarray[Any, np.dtype[np.float64]]) -> tuple[float, int]:
+    """Return ``(mantissa, exp)`` such that ``||vec||_2 == mantissa * 2**exp`` without overflow."""
+    max_abs = float(np.max(np.abs(vec))) if vec.size > 0 else 0.0
+    if max_abs == 0.0:
+        return 0.0, 0
+    e_s, scale = _pow2_exp(max_abs)
+    scaled = vec / scale
+    try:
+        sum_sq = math.fsum(float(v * v) for v in scaled.tolist())
+    except OverflowError as exc:
+        raise ArchError("output drift L2 norm overflowed float64", code="arch.overflow") from exc
+    norm_s = math.sqrt(sum_sq)
+    m, e_m = math.frexp(norm_s)
+    return m, e_s + e_m
+
+
+def _normalized_l2_drift(y_ref: Any, y_pert: Any, torch_mod: Any) -> float:
+    """Scale-invariant normalized L2 output drift ``||y_pert - y_ref||_2 / ||y_ref||_2``."""
+    if not isinstance(y_ref, torch_mod.Tensor) or not isinstance(y_pert, torch_mod.Tensor):
+        raise ArchError(
+            "model must return a torch.Tensor on calibration_inputs",
+            code="arch.invalid",
+        )
+    if tuple(y_ref.shape) != tuple(y_pert.shape):
+        raise ArchError(
+            f"bypassed output shape {tuple(y_pert.shape)} != baseline shape {tuple(y_ref.shape)}",
+            code="arch.dim_mismatch",
+        )
+    ref_np = y_ref.detach().cpu().to(torch_mod.float64).numpy().reshape(-1)
+    pert_np = y_pert.detach().cpu().to(torch_mod.float64).numpy().reshape(-1)
+    if not (bool(np.isfinite(ref_np).all()) and bool(np.isfinite(pert_np).all())):
+        raise ArchError("model produced non-finite calibration outputs", code="arch.invalid")
+
+    if ref_np.size == 0:
+        return 0.0
+
+    # Compute (diff_m, diff_e) and (ref_m, ref_e) independently via power-of-2 exponent tracking
+    with np.errstate(over="ignore"):
+        diff = pert_np - ref_np
+    if bool(np.isfinite(diff).all()):
+        diff_m, diff_e = _vec_l2_pow2(diff)
+    else:
+        half_diff = (pert_np * 0.5) - (ref_np * 0.5)
+        diff_m, diff_e = _vec_l2_pow2(half_diff)
+        diff_e += 1
+
+    if diff_m == 0.0:
+        return 0.0
+
+    ref_m, ref_e = _vec_l2_pow2(ref_np)
+    if ref_m == 0.0:
+        return _safe_ldexp(diff_m, diff_e, "output drift")
+
+    rm, re = math.frexp(diff_m / ref_m)
+    total_exp = re + diff_e - ref_e
+    if total_exp > 1024:
+        raise ArchError("output drift overflowed float64", code="arch.overflow")
+    drift = _safe_ldexp(rm, total_exp, "output drift")
+    if drift == 0.0:
+        # Never return 0.0 when diff is strictly non-zero
+        return math.nextafter(0.0, 1.0)
+    return drift
+
+
+def _estimate_leaf_flops(mod: Any, inputs: tuple[Any, ...], output: Any, torch_mod: Any) -> int:
+    nn = torch_mod.nn
+    if isinstance(mod, nn.Linear) and inputs and isinstance(inputs[0], torch_mod.Tensor):
+        x = inputs[0]
+        in_f = int(mod.in_features)
+        out_f = int(mod.out_features)
+        tokens = int(x.numel()) // max(1, in_f)
+        return 2 * tokens * in_f * out_f
+    if isinstance(mod, nn.Conv1d | nn.Conv2d | nn.Conv3d) and isinstance(output, torch_mod.Tensor):
+        k_prod = math.prod(int(k) for k in mod.kernel_size)
+        in_per_g = int(mod.in_channels) // max(1, int(mod.groups))
+        return 2 * int(output.numel()) * in_per_g * k_prod
+    if isinstance(mod, nn.LayerNorm) and isinstance(output, torch_mod.Tensor):
+        return 5 * int(output.numel())
+    # Custom parameter-bearing leaf (e.g., RMSNorm or custom Parameter layer)
+    direct_params = sum(int(p.numel()) for p in mod.parameters(recurse=False))
+    if direct_params > 0 and isinstance(output, torch_mod.Tensor):
+        lead = int(output.numel()) // max(1, int(output.shape[-1]))
+        return max(1, 2 * lead * direct_params)
+    return 0
+
+
+def _measure_model_and_sublayer_flops(
+    model: Any,
+    calibration_inputs: Any,
+    sublayer_modules: Mapping[str, Any],
+    torch_mod: Any,
+) -> tuple[Any, int, dict[str, int]]:
+    """Run one ``torch.no_grad()`` pass measuring baseline output, total, and sublayer FLOPs."""
+    total_flops = 0
+    per_sublayer_flops: dict[str, int] = {k: 0 for k in sublayer_modules}
+
+    # Map each leaf module id -> list of owning candidate sublayer names
+    leaf_owners: dict[int, list[str]] = {}
+    for sname, smod in sublayer_modules.items():
+        for sub in smod.modules():
+            if len(list(sub.children())) == 0 or any(True for _ in sub.parameters(recurse=False)):
+                leaf_owners.setdefault(id(sub), []).append(sname)
+
+    hooks: list[Any] = []
+    hooked_ids: set[int] = set()
+
+    def _register_leaf(mod: Any) -> None:
+        mid = id(mod)
+        if mid in hooked_ids:
+            return
+        is_leaf = len(list(mod.children())) == 0
+        has_direct_p = any(True for _ in mod.parameters(recurse=False))
+        if not (is_leaf or has_direct_p):
+            return
+        hooked_ids.add(mid)
+
+        def _hook(m: Any, inp: tuple[Any, ...], out: Any) -> None:
+            nonlocal total_flops
+            fl = _estimate_leaf_flops(m, inp, out, torch_mod)
+            if fl > 0:
+                total_flops += fl
+                for owner in leaf_owners.get(id(m), ()):
+                    per_sublayer_flops[owner] += fl
+
+        hooks.append(mod.register_forward_hook(_hook))
+
+    for mod in model.modules():
+        _register_leaf(mod)
+
+    try:
+        with torch_mod.no_grad():
+            y_ref = _call_model(model, calibration_inputs)
+    finally:
+        for h in hooks:
+            h.remove()
+
+    # Guarantee every parametric sublayer has positive compute cost proxy
+    for sname, smod in sublayer_modules.items():
+        if per_sublayer_flops[sname] == 0:
+            pc = _count_unique_params(smod)
+            if pc > 0:
+                per_sublayer_flops[sname] = 2 * pc
+                total_flops += 2 * pc
+
+    return y_ref, total_flops, per_sublayer_flops
+
+
+def _find_dag_bypass_candidates(
+    spec: ArchSpec,
+    allowed_names: set[str] | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """Return bypassable DAG entries as ``(node_id, op_kind, bypass_src, paired_add_id)``.
+
+    Handles BOTH:
+    * Pattern 1: explicit ``add`` residual branch ``add(src, sub(src))`` (carves both ``sub`` and
+      ``add``, rewiring consumers of ``add`` directly to ``src``).
+    * Pattern 2: direct single-input shape-preserving block ``sub(src)`` with ``in_dim == out_dim``
+      (carves ``sub`` and rewires consumers of ``sub`` to ``src``).
+    """
+    node_map = spec.node_map()
+    consumers: dict[str, list[BlockSpec]] = {n.node_id: [] for n in spec.nodes}
+    for n in spec.nodes:
+        for src in n.inputs:
+            if src in consumers:
+                consumers[src].append(n)
+
+    candidates: list[tuple[str, str, str, str | None]] = []
+    for nid in spec.topological_order:
+        if allowed_names is not None and nid not in allowed_names:
+            continue
+        node = node_map[nid]
+        if node.op_kind in ("add", "concat", "pocs_circuit"):
+            continue
+        if len(node.inputs) != 1 or node.in_dim != node.out_dim:
+            continue
+        if node.param_count() == 0:
+            continue
+        src = node.inputs[0]
+        cons = consumers[nid]
+        paired_add: str | None = None
+        if (
+            nid != spec.output_node
+            and len(cons) == 1
+            and cons[0].op_kind == "add"
+            and len(cons[0].inputs) == 2
+            and set(cons[0].inputs) == {src, nid}
+        ):
+            paired_add = cons[0].node_id
+        candidates.append((nid, node.op_kind, src, paired_add))
+    return candidates
+
+
+def _resolve_remap(name: str, remap: Mapping[str, str]) -> str:
+    cur = name
+    visited: set[str] = set()
+    while cur in remap and cur not in visited:
+        visited.add(cur)
+        cur = remap[cur]
+    return cur
+
+
+def _build_carved_spec(
+    spec: ArchSpec,
+    carved_entries: Sequence[tuple[str, str, str, str | None]],
+) -> ArchSpec | None:
+    """Remove carved entries from ``spec`` cleanly, returning ``None`` if DAG would become empty."""
+    if not carved_entries:
+        return spec
+    removed: set[str] = set()
+    remap: dict[str, str] = {}
+    for nid, _op, src, paired_add in carved_entries:
+        removed.add(nid)
+        if paired_add is not None:
+            removed.add(paired_add)
+            remap[paired_add] = src
+        else:
+            remap[nid] = src
+
+    remaining_nodes: list[BlockSpec] = []
+    remaining_ids: set[str] = set()
+    for node in spec.nodes:
+        if node.node_id in removed:
+            continue
+        new_inputs = tuple(_resolve_remap(inp, remap) for inp in node.inputs)
+        if new_inputs != node.inputs:
+            remaining_nodes.append(
+                BlockSpec(
+                    node_id=node.node_id,
+                    op_kind=node.op_kind,
+                    inputs=new_inputs,
+                    in_dim=node.in_dim,
+                    out_dim=node.out_dim,
+                    config=node.config,
+                )
+            )
+        else:
+            remaining_nodes.append(node)
+        remaining_ids.add(node.node_id)
+
+    if not remaining_nodes:
+        return None
+    new_output = _resolve_remap(spec.output_node, remap)
+    if new_output not in remaining_ids:
+        return None
+    return ArchSpec(
+        name=f"{spec.name}_carved",
+        modalities=spec.modalities,
+        nodes=tuple(remaining_nodes),
+        output_node=new_output,
+    )
+
+
+def _dag_forward_with_bypasses(
+    model: Any,
+    calibration_inputs: Any,
+    carved_entries: Sequence[tuple[str, str, str, str | None]],
+    torch_mod: Any,
+) -> Any:
+    """Execute a ``DAGModule`` under ``torch.no_grad()`` bypassing ``carved_entries`` exactly."""
+    spec: ArchSpec = model.spec
+    node_map = spec.node_map()
+    mod_names = tuple(m.name for m in spec.modalities)
+    if isinstance(calibration_inputs, Mapping):
+        values: dict[str, Any] = dict(calibration_inputs)
+    elif isinstance(calibration_inputs, torch_mod.Tensor) and len(mod_names) == 1:
+        values = {mod_names[0]: calibration_inputs}
+    else:
+        raise ArchError(
+            "calibration_inputs must be a torch.Tensor (single-modality) or modality dict",
+            code="arch.invalid",
+        )
+
+    skip_nodes: set[str] = set()
+    bypass_to: dict[str, str] = {}
+    for nid, _op, src, paired_add in carved_entries:
+        skip_nodes.add(nid)
+        if paired_add is not None:
+            skip_nodes.add(paired_add)
+            bypass_to[paired_add] = src
+        else:
+            bypass_to[nid] = src
+
+    with torch_mod.no_grad():
+        for nid in spec.topological_order:
+            if nid in bypass_to:
+                values[nid] = values[bypass_to[nid]]
+                continue
+            if nid in skip_nodes:
+                continue
+            node = node_map[nid]
+            blk = model.blocks[nid]
+            in_tensors = [values[src] for src in node.inputs]
+            values[nid] = blk(*in_tensors)
+
+    return values[spec.output_node]
+
+
+def _copy_dag_weights(src_dag: Any, dst_dag: Any) -> None:
+    """Copy exact weights and buffers from ``src_dag`` to ``dst_dag`` for all surviving nodes."""
+    for nid in dst_dag.spec.topological_order:
+        src_blk = src_dag.blocks[nid]
+        dst_blk = dst_dag.blocks[nid]
+        if (
+            hasattr(src_blk, "memory_bank")
+            and hasattr(dst_blk, "set_memory_bank")
+            and tuple(src_blk.memory_bank.shape) != tuple(dst_blk.memory_bank.shape)
+        ):
+            dst_blk.set_memory_bank(src_blk.memory_bank.detach().clone())
+        dst_blk.load_state_dict(src_blk.state_dict())
+
+
+def _infer_module_dtype(module: Any, torch_mod: Any) -> Any:
+    for p in module.parameters():
+        if p.is_floating_point():
+            return p.dtype
+    for b in module.buffers():
+        if b.is_floating_point():
+            return b.dtype
+    return torch_mod.float32
+
+
+def _infer_module_device(module: Any, torch_mod: Any) -> Any:
+    for p in module.parameters():
+        return p.device
+    for b in module.buffers():
+        return b.device
+    return torch_mod.device("cpu")
+
+
+def _discover_non_dag_candidates(
+    model: Any,
+    sublayer_names: Sequence[str] | None,
+    torch_mod: Any,
+) -> list[tuple[str, Any]]:
+    nn = torch_mod.nn
+    if sublayer_names is not None:
+        out: list[tuple[str, Any]] = []
+        for name in sublayer_names:
+            try:
+                sub = model.get_submodule(name)
+            except AttributeError as exc:
+                raise ArchError(
+                    f"sublayer {name!r} not found in model",
+                    code="arch.missing_node",
+                ) from exc
+            out.append((name, sub))
+        return out
+
+    if isinstance(model, nn.Sequential):
+        return list(model.named_children())
+
+    # Look for a Sequential or ModuleList child container (common residual-block pattern)
+    container_cands: list[tuple[str, Any]] = []
+    for cname, child in model.named_children():
+        if isinstance(child, nn.Sequential | nn.ModuleList):
+            for idx_name, item in child.named_children():
+                container_cands.append((f"{cname}.{idx_name}", item))
+    if container_cands:
+        return container_cands
+
+    return list(model.named_children())
+
+
+def _physically_prune_non_dag(
+    model: Any,
+    carved_names: Sequence[str],
+    torch_mod: Any,
+) -> Any:
+    nn = torch_mod.nn
+    pruned = copy.deepcopy(model)
+    carved_set = set(carved_names)
+    if not carved_set:
+        return pruned
+
+    # Group carved paths by parent path so Sequential / ModuleList containers are physically shrunk
+    by_parent: dict[str, set[str]] = {}
+    for full_name in carved_names:
+        if "." in full_name:
+            p_path, attr = full_name.rsplit(".", 1)
+        else:
+            p_path, attr = "", full_name
+        by_parent.setdefault(p_path, set()).add(attr)
+
+    # Prune deepest containers first so nested edits apply before any ancestor container rebuilds
+    ordered_parents = sorted(
+        by_parent.items(),
+        key=lambda kv: (kv[0] == "", -kv[0].count("."), kv[0]),
+    )
+    for p_path, attrs in ordered_parents:
+        parent = pruned if p_path == "" else pruned.get_submodule(p_path)
+        if isinstance(parent, nn.Sequential):
+            kept_seq = nn.Sequential(
+                OrderedDict((k, ch) for k, ch in parent.named_children() if k not in attrs)
+            )
+            if p_path == "":
+                pruned = kept_seq
+                continue
+            gp_path, p_attr = p_path.rsplit(".", 1) if "." in p_path else ("", p_path)
+            gp = pruned if gp_path == "" else pruned.get_submodule(gp_path)
+            setattr(gp, p_attr, kept_seq)
+        elif isinstance(parent, nn.ModuleList):
+            kept_list = nn.ModuleList(
+                [ch for idx_k, ch in parent.named_children() if idx_k not in attrs]
+            )
+            if p_path == "":
+                pruned = kept_list
+                continue
+            gp_path, p_attr = p_path.rsplit(".", 1) if "." in p_path else ("", p_path)
+            gp = pruned if gp_path == "" else pruned.get_submodule(gp_path)
+            setattr(gp, p_attr, kept_list)
+        else:
+            for attr in attrs:
+                setattr(parent, attr, nn.Identity())
+
+    return pruned
+
+
+def carve_sublayers(
+    model: Any,
+    calibration_inputs: Any,
+    *,
+    spec: ArchSpec | None = None,
+    target_flops_reduction: float | None = None,
+    max_carve_count: int | None = None,
+    max_output_drift: float | None = None,
+    sublayer_names: Sequence[str] | None = None,
+) -> CarvingResult:
+    """Compute-normalized gradient-free sublayer carving with true joint drift verification.
+
+    Runs strictly under ``torch.no_grad()`` (zero backpropagation), scoring every candidate
+    residual/bypassable sublayer by ``importance_per_flop = drift / max(flops, 1e-12)``.
+    Greedily carves lowest-score sublayers while re-evaluating true joint multi-sublayer drift
+    against ``max_output_drift`` and returns a genuinely pruned smaller/faster ``nn.Module``
+    (and carved :class:`~arah.arch.spec.ArchSpec` when available).
+    """
+    import torch
+
+    if not isinstance(model, torch.nn.Module):
+        raise ArchError(
+            f"model must be a torch.nn.Module, got {type(model).__name__}",
+            code="arch.invalid",
+        )
+    if spec is not None and not isinstance(spec, ArchSpec):
+        raise ArchError(
+            f"spec must be an ArchSpec or None, got {type(spec).__name__}",
+            code="arch.invalid",
+        )
+    target_red: float | None = None
+    if target_flops_reduction is not None:
+        target_red = _req_nonneg_float(target_flops_reduction, "target_flops_reduction")
+        if target_red > 1.0:
+            raise ArchError(
+                f"target_flops_reduction must be in [0, 1], got {target_red!r}",
+                code="arch.invalid",
+            )
+    max_carve: int | None = (
+        None
+        if max_carve_count is None
+        else _req_int(max_carve_count, "max_carve_count", min_value=0)
+    )
+    max_drift: float | None = (
+        None
+        if max_output_drift is None
+        else _req_nonneg_float(max_output_drift, "max_output_drift")
+    )
+    if target_red is None and max_carve is None and max_drift is None:
+        max_drift = 0.05
+
+    req_names: tuple[str, ...] | None = None
+    if sublayer_names is not None:
+        if isinstance(sublayer_names, str | bytes) or not isinstance(sublayer_names, Sequence):
+            raise ArchError("sublayer_names must be a sequence of str", code="arch.invalid")
+        if len(sublayer_names) == 0:
+            raise ArchError("sublayer_names must not be empty", code="arch.invalid")
+        seen_sublayers: set[str] = set()
+        parsed_sublayers: list[str] = []
+        for i, s in enumerate(sublayer_names):
+            name_s = _req_nonempty_str(s, f"sublayer_names[{i}]")
+            if name_s in seen_sublayers:
+                raise ArchError(
+                    f"duplicate sublayer name {name_s!r} in sublayer_names",
+                    code="arch.invalid",
+                )
+            seen_sublayers.add(name_s)
+            parsed_sublayers.append(name_s)
+        req_names = tuple(parsed_sublayers)
+
+    is_dag = isinstance(model, DAGModule)
+    effective_spec: ArchSpec | None = None
+    dag_blocks: Mapping[str, Any] = {}
+    if isinstance(model, DAGModule):
+        dag_spec: ArchSpec = model.spec
+        if spec is not None and spec.digest != dag_spec.digest:
+            raise ArchError(
+                "supplied spec digest does not match DAGModule.spec.digest",
+                code="arch.invalid",
+            )
+        effective_spec = dag_spec
+        dag_blocks = model.blocks
+    elif spec is not None:
+        effective_spec = None  # non-DAG PyTorch module has no DAG block map
+
+    params_before = _count_unique_params(model)
+
+    if is_dag:
+        assert effective_spec is not None
+        node_map = effective_spec.node_map()
+        allowed_set: set[str] | None = None
+        if req_names is not None:
+            for rname in req_names:
+                if rname not in node_map:
+                    raise ArchError(
+                        f"sublayer {rname!r} not found in ArchSpec {effective_spec.name!r}",
+                        code="arch.missing_node",
+                    )
+            allowed_set = set(req_names)
+
+        dag_cands = _find_dag_bypass_candidates(effective_spec, allowed_names=allowed_set)
+        sub_mods = {nid: dag_blocks[nid] for nid, _, _, _ in dag_cands}
+        y_ref, flops_before, per_flops = _measure_model_and_sublayer_flops(
+            model, calibration_inputs, sub_mods, torch
+        )
+
+        # Score each candidate individually under torch.no_grad()
+        scored_dag: list[tuple[tuple[str, str, str, str | None], int, int, float, float]] = []
+        for entry in dag_cands:
+            nid, _op, _src, _add = entry
+            y_pert = _dag_forward_with_bypasses(model, calibration_inputs, (entry,), torch)
+            drift_i = _normalized_l2_drift(y_ref, y_pert, torch)
+            fl_i = per_flops[nid]
+            p_i = node_map[nid].param_count()
+            cost_i = float(fl_i) if fl_i > 0 else float(p_i)
+            ipf_i = _canonical_zero(drift_i / max(cost_i, 1e-12))
+            scored_dag.append((entry, p_i, fl_i, drift_i, ipf_i))
+
+        scored_dag.sort(key=lambda t: (t[4], t[3], t[0][0]))
+
+        carved_entries: list[tuple[str, str, str, str | None]] = []
+        est_carved_flops = 0
+        for entry, _p_i, fl_i, _drift_i, _ipf_i in scored_dag:
+            if max_carve is not None and len(carved_entries) >= max_carve:
+                break
+            if target_red is not None and (
+                target_red == 0.0
+                or (
+                    flops_before > 0
+                    and (float(est_carved_flops) / float(flops_before)) >= target_red
+                )
+            ):
+                break
+            trial = [*carved_entries, entry]
+            if _build_carved_spec(effective_spec, trial) is None:
+                continue
+            y_joint = _dag_forward_with_bypasses(model, calibration_inputs, trial, torch)
+            joint_drift = _normalized_l2_drift(y_ref, y_joint, torch)
+            if max_drift is not None and joint_drift > max_drift:
+                continue
+            carved_entries = trial
+            est_carved_flops += fl_i
+
+        carved_set = {e[0] for e in carved_entries}
+        carved_spec = _build_carved_spec(effective_spec, carved_entries)
+        assert carved_spec is not None
+
+        orig_dtype = _infer_module_dtype(model, torch)
+        orig_device = _infer_module_device(model, torch)
+        pruned_model = build_module(carved_spec, seed=0, dtype=orig_dtype)
+        if orig_device != torch.device("cpu"):
+            pruned_model = pruned_model.to(device=orig_device)
+        _copy_dag_weights(model, pruned_model)
+        pruned_model.train(model.training)
+
+        y_pruned, flops_after, _ = _measure_model_and_sublayer_flops(
+            pruned_model, calibration_inputs, {}, torch
+        )
+        measured_drift = _normalized_l2_drift(y_ref, y_pruned, torch)
+        params_after = _count_unique_params(pruned_model)
+        red_frac = (
+            0.0
+            if flops_before == 0
+            else _canonical_zero(max(0.0, float(flops_before - flops_after) / float(flops_before)))
+        )
+
+        importances = tuple(
+            SublayerImportance(
+                node_id=entry[0],
+                op_kind=entry[1],
+                param_count=p_i,
+                flops=fl_i,
+                individual_drift=drift_i,
+                importance_per_flop=ipf_i,
+                carved=(entry[0] in carved_set),
+            )
+            for entry, p_i, fl_i, drift_i, ipf_i in scored_dag
+        )
+        return CarvingResult(
+            pruned_model=pruned_model,
+            carved_spec=carved_spec,
+            params_before=params_before,
+            params_after=params_after,
+            flops_before=flops_before,
+            flops_after=flops_after,
+            flops_reduction_fraction=red_frac,
+            measured_output_drift=measured_drift,
+            carved_nodes=tuple(e[0] for e in carved_entries),
+            sublayer_importances=importances,
+        )
+
+    # Non-DAG PyTorch nn.Module path (nn.Sequential / residual blocks / ModuleList)
+    raw_cands = _discover_non_dag_candidates(model, req_names, torch)
+    shape_match: dict[str, bool] = {}
+    shape_hooks: list[Any] = []
+    for cname, cmod in raw_cands:
+
+        def _make_shape_hook(name_key: str) -> Callable[[Any, tuple[Any, ...], Any], None]:
+            def _h(_m: Any, inp: tuple[Any, ...], out: Any) -> None:
+                if (
+                    len(inp) == 1
+                    and isinstance(inp[0], torch.Tensor)
+                    and isinstance(out, torch.Tensor)
+                    and tuple(inp[0].shape) == tuple(out.shape)
+                ):
+                    shape_match[name_key] = True
+                else:
+                    shape_match[name_key] = False
+
+            return _h
+
+        shape_hooks.append(cmod.register_forward_hook(_make_shape_hook(cname)))
+
+    cand_map = {cname: cmod for cname, cmod in raw_cands}
+    try:
+        y_ref, flops_before, per_flops = _measure_model_and_sublayer_flops(
+            model, calibration_inputs, cand_map, torch
+        )
+    finally:
+        for sh in shape_hooks:
+            sh.remove()
+
+    bypassable = [
+        (cname, cmod)
+        for cname, cmod in raw_cands
+        if shape_match.get(cname, False) and _count_unique_params(cmod) > 0
+    ]
+
+    def _eval_non_dag_carve(names_to_carve: Sequence[str]) -> Any:
+        trial_model = _physically_prune_non_dag(model, names_to_carve, torch)
+        with torch.no_grad():
+            return _call_model(trial_model, calibration_inputs)
+
+    scored_mod: list[tuple[str, str, int, int, float, float]] = []
+    for cname, cmod in bypassable:
+        y_pert = _eval_non_dag_carve((cname,))
+        drift_i = _normalized_l2_drift(y_ref, y_pert, torch)
+        fl_i = per_flops[cname]
+        p_i = _count_unique_params(cmod)
+        cost_i = float(fl_i) if fl_i > 0 else float(p_i)
+        ipf_i = _canonical_zero(drift_i / max(cost_i, 1e-12))
+        scored_mod.append((cname, type(cmod).__name__, p_i, fl_i, drift_i, ipf_i))
+
+    scored_mod.sort(key=lambda t: (t[5], t[4], t[0]))
+
+    carved_names: list[str] = []
+    est_carved_flops = 0
+    for cname, _opk, _p_i, fl_i, _drift_i, _ipf_i in scored_mod:
+        if max_carve is not None and len(carved_names) >= max_carve:
+            break
+        if target_red is not None and (
+            target_red == 0.0
+            or (flops_before > 0 and (float(est_carved_flops) / float(flops_before)) >= target_red)
+        ):
+            break
+        trial_names = [*carved_names, cname]
+        y_joint = _eval_non_dag_carve(trial_names)
+        joint_drift = _normalized_l2_drift(y_ref, y_joint, torch)
+        if max_drift is not None and joint_drift > max_drift:
+            continue
+        carved_names = trial_names
+        est_carved_flops += fl_i
+
+    carved_name_set = set(carved_names)
+    pruned_model = _physically_prune_non_dag(model, carved_names, torch)
+    y_pruned, flops_after, _ = _measure_model_and_sublayer_flops(
+        pruned_model, calibration_inputs, {}, torch
+    )
+    measured_drift = _normalized_l2_drift(y_ref, y_pruned, torch)
+    params_after = _count_unique_params(pruned_model)
+    red_frac = (
+        0.0
+        if flops_before == 0
+        else _canonical_zero(max(0.0, float(flops_before - flops_after) / float(flops_before)))
+    )
+
+    importances = tuple(
+        SublayerImportance(
+            node_id=cname,
+            op_kind=opk,
+            param_count=p_i,
+            flops=fl_i,
+            individual_drift=drift_i,
+            importance_per_flop=ipf_i,
+            carved=(cname in carved_name_set),
+        )
+        for cname, opk, p_i, fl_i, drift_i, ipf_i in scored_mod
+    )
+    return CarvingResult(
+        pruned_model=pruned_model,
+        carved_spec=None,
+        params_before=params_before,
+        params_after=params_after,
+        flops_before=flops_before,
+        flops_after=flops_after,
+        flops_reduction_fraction=red_frac,
+        measured_output_drift=measured_drift,
+        carved_nodes=tuple(carved_names),
+        sublayer_importances=importances,
+    )
+
+
+# --------------------------------------------------------------------------- 8. Speculative Decode
+
+
+_PROB_TOL = 1e-6
+
+
+def _validate_prob_dist(
+    raw: Any,
+    name: str,
+    *,
+    expected_vocab: int | None = None,
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    arr = _to_real_ndarray(raw, name, allowed_ndims=(1,))
+    if bool(np.any(arr < 0.0)):
+        raise ArchError(
+            f"{name} must have nonnegative probabilities",
+            code="arch.invalid_distribution",
+        )
+    if expected_vocab is not None and int(arr.shape[0]) != expected_vocab:
+        raise ArchError(
+            f"{name} vocab size {int(arr.shape[0])} != expected {expected_vocab}",
+            code="arch.dim_mismatch",
+        )
+    try:
+        total = math.fsum(arr.tolist())
+    except OverflowError as exc:
+        raise ArchError(
+            f"{name} sum overflowed float64",
+            code="arch.invalid_distribution",
+        ) from exc
+    if not math.isfinite(total) or abs(total - 1.0) > _PROB_TOL:
+        raise ArchError(
+            f"{name} sums to {total!r}, expected 1.0 within {_PROB_TOL}",
+            code="arch.invalid_distribution",
+        )
+    return arr / total
+
+
+def _sample_categorical(
+    probs: np.ndarray[Any, np.dtype[np.float64]],
+    rng: np.random.Generator,
+) -> int:
+    u = float(rng.random())
+    cdf = 0.0
+    last_pos = int(probs.shape[0]) - 1
+    for idx, p in enumerate(probs.tolist()):
+        if p > 0.0:
+            last_pos = idx
+        cdf += p
+        if u < cdf:
+            return idx
+    return last_pos
+
+
+@dataclass(frozen=True)
+class SpeculativeDecodeResult:
+    """Exact lossless speculative decoding trace and distribution-preservation certificate."""
+
+    tokens: tuple[int, ...]
+    n_steps: int
+    total_draft_tokens: int
+    total_accepted_draft_tokens: int
+    empirical_acceptance_rate: float
+    mean_tokens_per_step: float
+    theoretical_tv_distance: float
+    gamma_used: int
+    distribution_exact: bool = True
+    plan: SpeculativeDecodingPlan | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "tokens": list(self.tokens),
+            "n_steps": self.n_steps,
+            "total_draft_tokens": self.total_draft_tokens,
+            "total_accepted_draft_tokens": self.total_accepted_draft_tokens,
+            "empirical_acceptance_rate": self.empirical_acceptance_rate,
+            "mean_tokens_per_step": self.mean_tokens_per_step,
+            "theoretical_tv_distance": self.theoretical_tv_distance,
+            "gamma_used": self.gamma_used,
+            "distribution_exact": self.distribution_exact,
+            "plan": None if self.plan is None else self.plan.to_json(),
+        }
+
+
+class LosslessSpeculativeDecoder:
+    """Exact lossless speculative decoder (Leviathan et al. 2023 / Chen et al. 2023).
+
+    Drafts ``gamma`` tokens from ``draft_probs_fn`` (or auto-selects optimal ``gamma`` via
+    :func:`arah.tgt.roofline.speculative_decoding_plan`), verifies them in one target batch,
+    accepts each draft token ``x_i`` with probability ``min(1, p(x_i) / q(x_i))``, and upon first
+    rejection resamples from the exact normalized residual distribution
+    ``max(0, p - q) / sum(max(0, p - q))`` (or samples a bonus token from ``p`` when all draft
+    tokens are accepted). Provably samples from the exact target distribution ``p``.
+    """
+
+    def __init__(
+        self,
+        draft_probs_fn: Callable[[tuple[int, ...]], Any],
+        target_probs_fn: Callable[[tuple[int, ...]], Any],
+        *,
+        gamma: int | None = None,
+        draft_latency_ms: float | None = None,
+        target_latency_ms: float | None = None,
+        estimated_alpha: float | None = None,
+        max_gamma: int = 16,
+        seed: int = 0,
+    ) -> None:
+        if not callable(draft_probs_fn):
+            raise ArchError("draft_probs_fn must be callable", code="arch.invalid")
+        if not callable(target_probs_fn):
+            raise ArchError("target_probs_fn must be callable", code="arch.invalid")
+        seed_int = _req_int(seed, "seed", min_value=0)
+        max_gamma_int = _req_int(max_gamma, "max_gamma", min_value=0)
+
+        plan_args = (draft_latency_ms, target_latency_ms, estimated_alpha)
+        any_plan = any(a is not None for a in plan_args)
+        all_plan = all(a is not None for a in plan_args)
+        if any_plan and not all_plan:
+            raise ArchError(
+                "pass all three of draft_latency_ms, target_latency_ms, and estimated_alpha "
+                "together, or none of them",
+                code="arch.invalid",
+            )
+
+        plan_obj: SpeculativeDecodingPlan | None = None
+        if all_plan:
+            assert draft_latency_ms is not None
+            assert target_latency_ms is not None
+            assert estimated_alpha is not None
+            from arah.tgt.roofline import speculative_decoding_plan
+
+            try:
+                plan_obj = speculative_decoding_plan(
+                    estimated_alpha,
+                    draft_latency_ms,
+                    target_latency_ms,
+                    max_gamma=max_gamma_int,
+                )
+            except TargetError as exc:
+                raise ArchError(str(exc), code="arch.invalid") from exc
+
+        if gamma is None:
+            gamma_used = 4 if plan_obj is None else plan_obj.optimal_gamma
+        else:
+            gamma_used = _req_int(gamma, "gamma", min_value=0)
+
+        self.draft_probs_fn = draft_probs_fn
+        self.target_probs_fn = target_probs_fn
+        self.gamma_used = gamma_used
+        self.seed = seed_int
+        self.plan = plan_obj
+
+    def decode(
+        self,
+        prompt: Sequence[int] = (),
+        *,
+        max_new_tokens: int,
+        eos_token_id: int | None = None,
+        seed: int | None = None,
+    ) -> SpeculativeDecodeResult:
+        """Generate up to ``max_new_tokens`` tokens sampling from the exact target distribution."""
+        if isinstance(prompt, str | bytes) or not isinstance(prompt, Sequence):
+            raise ArchError("prompt must be a sequence of token ints", code="arch.invalid")
+        prefix_list = [_req_int(tok, f"prompt[{i}]", min_value=0) for i, tok in enumerate(prompt)]
+        n_new = _req_int(max_new_tokens, "max_new_tokens", min_value=1)
+        eos_id = (
+            None if eos_token_id is None else _req_int(eos_token_id, "eos_token_id", min_value=0)
+        )
+        run_seed = self.seed if seed is None else _req_int(seed, "seed", min_value=0)
+        rng = np.random.default_rng(run_seed)
+
+        generated: list[int] = []
+        n_steps = 0
+        total_draft = 0
+        total_accepted = 0
+        tv_terms: list[float] = []
+        vocab_size: int | None = None
+
+        while len(generated) < n_new:
+            n_steps += 1
+            remaining = n_new - len(generated)
+            step_gamma = min(self.gamma_used, remaining)
+
+            if step_gamma == 0:
+                p0 = _validate_prob_dist(
+                    self.target_probs_fn(tuple(prefix_list)),
+                    "target_probs",
+                    expected_vocab=vocab_size,
+                )
+                vocab_size = int(p0.shape[0])
+                tok = _sample_categorical(p0, rng)
+                generated.append(tok)
+                prefix_list.append(tok)
+                if eos_id is not None and tok == eos_id:
+                    break
+                continue
+
+            # 1. Draft step_gamma tokens sequentially from q
+            draft_tokens: list[int] = []
+            draft_dists: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+            draft_prefixes: list[tuple[int, ...]] = []
+            work_prefix = list(prefix_list)
+            for _ in range(step_gamma):
+                pref_t = tuple(work_prefix)
+                q_i = _validate_prob_dist(
+                    self.draft_probs_fn(pref_t),
+                    "draft_probs",
+                    expected_vocab=vocab_size,
+                )
+                vocab_size = int(q_i.shape[0])
+                x_i = _sample_categorical(q_i, rng)
+                draft_prefixes.append(pref_t)
+                draft_dists.append(q_i)
+                draft_tokens.append(x_i)
+                work_prefix.append(x_i)
+            bonus_prefix = tuple(work_prefix)
+            total_draft += step_gamma
+
+            # 2. Verify all step_gamma + 1 positions in one target batch
+            need_bonus = remaining > step_gamma
+            verify_prefixes = [*draft_prefixes, bonus_prefix] if need_bonus else draft_prefixes
+            target_dists = [
+                _validate_prob_dist(
+                    self.target_probs_fn(pref_t),
+                    "target_probs",
+                    expected_vocab=vocab_size,
+                )
+                for pref_t in verify_prefixes
+            ]
+
+            for q_i, p_i in zip(draft_dists, target_dists[:step_gamma], strict=True):
+                tv_i = 0.5 * math.fsum(
+                    abs(a - b) for a, b in zip(p_i.tolist(), q_i.tolist(), strict=True)
+                )
+                tv_terms.append(tv_i)
+
+            # 3. Exact accept/reject and normalized residual resampling
+            rejected = False
+            hit_eos = False
+            for i in range(step_gamma):
+                x_i = draft_tokens[i]
+                q_i = draft_dists[i]
+                p_i = target_dists[i]
+                q_x = float(q_i[x_i])
+                p_x = float(p_i[x_i])
+
+                accept_prob = 1.0 if p_x >= q_x else (p_x / q_x if q_x > 0.0 else 0.0)
+                if accept_prob >= 1.0 or float(rng.random()) < accept_prob:
+                    total_accepted += 1
+                    generated.append(x_i)
+                    prefix_list.append(x_i)
+                    if eos_id is not None and x_i == eos_id:
+                        hit_eos = True
+                        break
+                    if len(generated) >= n_new:
+                        break
+                else:
+                    resid = np.maximum(0.0, p_i - q_i)
+                    resid_sum = math.fsum(resid.tolist())
+                    resid_probs = (resid / resid_sum) if resid_sum > 0.0 else p_i
+                    x_corr = _sample_categorical(resid_probs, rng)
+                    generated.append(x_corr)
+                    prefix_list.append(x_corr)
+                    rejected = True
+                    if eos_id is not None and x_corr == eos_id:
+                        hit_eos = True
+                    break
+
+            if hit_eos or len(generated) >= n_new:
+                break
+
+            # 4. Bonus token when all step_gamma draft tokens were accepted
+            if not rejected and need_bonus:
+                p_bonus = target_dists[step_gamma]
+                x_bonus = _sample_categorical(p_bonus, rng)
+                generated.append(x_bonus)
+                prefix_list.append(x_bonus)
+                if eos_id is not None and x_bonus == eos_id:
+                    break
+
+        emp_acc = (
+            0.0 if total_draft == 0 else _canonical_zero(float(total_accepted) / float(total_draft))
+        )
+        mean_tps = 0.0 if n_steps == 0 else _canonical_zero(float(len(generated)) / float(n_steps))
+        mean_tv = (
+            0.0 if not tv_terms else _canonical_zero(math.fsum(tv_terms) / float(len(tv_terms)))
+        )
+
+        return SpeculativeDecodeResult(
+            tokens=tuple(generated),
+            n_steps=n_steps,
+            total_draft_tokens=total_draft,
+            total_accepted_draft_tokens=total_accepted,
+            empirical_acceptance_rate=emp_acc,
+            mean_tokens_per_step=mean_tps,
+            theoretical_tv_distance=mean_tv,
+            gamma_used=self.gamma_used,
+            distribution_exact=True,
+            plan=self.plan,
+        )
+
+
+# --------------------------------------------------------------------------- 9. Active Synthesis
+
+
+@dataclass(frozen=True)
+class ArchitectureProposal:
+    """Concrete, runnable candidate architecture mutation synthesized from bottleneck diagnosis."""
+
+    proposal_id: str
+    mutation_kind: ProposalMutationKind
+    candidate_spec: ArchSpec
+    rationale: str
+    constructor_recipe: Mapping[str, Any]
+    params_before: int
+    params_after: int
+    delta_params: int
+    preserves_budget: bool
+    priority_score: float
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "proposal_id": self.proposal_id,
+            "mutation_kind": self.mutation_kind,
+            "candidate_spec": self.candidate_spec.to_json(),
+            "rationale": self.rationale,
+            "constructor_recipe": _thaw_json_value(self.constructor_recipe),
+            "params_before": self.params_before,
+            "params_after": self.params_after,
+            "delta_params": self.delta_params,
+            "preserves_budget": self.preserves_budget,
+            "priority_score": self.priority_score,
+        }
+
+
+def _check_budget_preserved(
+    params_before: int,
+    params_after: int,
+    target: TargetProfile | None,
+    *,
+    bytes_per_param: int = 4,
+) -> bool:
+    if target is not None and target.vram_bytes > 0:
+        return (params_after * bytes_per_param) <= target.vram_bytes
+    return params_after <= params_before
+
+
+def _synth_widen_bottleneck(
+    spec: ArchSpec,
+    report: ArchitectureBottleneckReport,
+) -> tuple[ArchSpec, dict[str, Any], str]:
+    mult = report.recommended_width_multiplier or 1.5
+    mult = max(1.15, float(mult))
+    new_nodes: list[BlockSpec] = []
+    widened_ids: list[str] = []
+
+    for node in spec.nodes:
+        cfg = dict(node.config)
+        if node.op_kind in ("mlp", "glu", "ridge_skip", "exact_branch", "trmp"):
+            old_h = int(cfg["hidden_dim"])
+            new_h = max(old_h + 1, round(old_h * mult))
+            cfg["hidden_dim"] = new_h
+            new_nodes.append(
+                BlockSpec(
+                    node_id=node.node_id,
+                    op_kind=node.op_kind,
+                    inputs=node.inputs,
+                    in_dim=node.in_dim,
+                    out_dim=node.out_dim,
+                    config=cfg,
+                )
+            )
+            widened_ids.append(node.node_id)
+        elif node.op_kind == "ssm":
+            old_s = int(cfg["state_dim"])
+            cfg["state_dim"] = max(old_s + 1, round(old_s * mult))
+            new_nodes.append(
+                BlockSpec(
+                    node_id=node.node_id,
+                    op_kind="ssm",
+                    inputs=node.inputs,
+                    in_dim=node.in_dim,
+                    out_dim=node.out_dim,
+                    config=cfg,
+                )
+            )
+            widened_ids.append(node.node_id)
+        else:
+            new_nodes.append(node)
+
+    if widened_ids:
+        cand = ArchSpec(
+            name=f"{spec.name}_widened",
+            modalities=spec.modalities,
+            nodes=tuple(new_nodes),
+            output_node=spec.output_node,
+        )
+    else:
+        # Pure linear / non-hidden DAG: upgrade first linear or add widened ridge_skip
+        lin_nodes = [n for n in spec.nodes if n.op_kind == "linear"]
+        if lin_nodes:
+            target_n = lin_nodes[0]
+            base_d = max(target_n.in_dim, target_n.out_dim)
+            h_new = max(target_n.in_dim + 1, round(base_d * mult))
+            upgraded = [
+                BlockSpec(
+                    node_id=n.node_id,
+                    op_kind="mlp",
+                    inputs=n.inputs,
+                    in_dim=n.in_dim,
+                    out_dim=n.out_dim,
+                    config={
+                        "hidden_dim": h_new,
+                        "activation": "silu",
+                        "bias": bool(n.config["bias"]),
+                    },
+                )
+                if n.node_id == target_n.node_id
+                else n
+                for n in spec.nodes
+            ]
+            widened_ids.append(target_n.node_id)
+            cand = ArchSpec(
+                name=f"{spec.name}_widened",
+                modalities=spec.modalities,
+                nodes=tuple(upgraded),
+                output_node=spec.output_node,
+            )
+        else:
+            anchor = spec.output_node
+            d_anchor = spec.node_map()[anchor].out_dim
+            rid = _unique_node_id(spec, "widen_ridge")
+            widened_ids.append(rid)
+            cand = add_ridge_skip(
+                spec,
+                anchor,
+                new_node_id=rid,
+                hidden_dim=max(d_anchor + 1, round(d_anchor * mult)),
+            )
+
+    recipe = {
+        "initializer": "spectral_initialize_student",
+        "solver": "stream_ridge_fit",
+        "width_multiplier": _canonical_zero(mult),
+        "widened_nodes": widened_ids,
+    }
+    rationale = (
+        f"Widen bottleneck hidden capacity by {mult:.2f}x across {widened_ids} to relieve "
+        f"diagnosed capacity/rank starvation."
+    )
+    return cand, recipe, rationale
+
+
+def _synth_insert_solved_residual(
+    spec: ArchSpec,
+    report: ArchitectureBottleneckReport,
+) -> tuple[ArchSpec, dict[str, Any], str]:
+    node_map = spec.node_map()
+    # Prefer an affected node present in spec, else penultimate node (before readout head)
+    anchor: str | None = None
+    for f in report.bottlenecks:
+        if f.kind in ("capacity_rank_starved", "representation_anisotropy"):
+            for nid in f.affected_nodes:
+                if nid in node_map:
+                    anchor = nid
+                    break
+        if anchor is not None:
+            break
+    if anchor is None:
+        out_node = node_map[spec.output_node]
+        prev_nodes = [inp for inp in out_node.inputs if inp in node_map]
+        anchor = prev_nodes[0] if prev_nodes else spec.output_node
+
+    d = node_map[anchor].out_dim
+    mult = report.recommended_width_multiplier or 1.5
+    h_res = max(d, round(d * max(1.0, float(mult))))
+    res_id = _unique_node_id(spec, "solved_res")
+    add_id = _unique_node_id(spec, "solved_res_add")
+    if add_id == res_id:
+        add_id = f"{res_id}_add"
+
+    res_blk = BlockSpec(
+        node_id=res_id,
+        op_kind="mlp",
+        inputs=(anchor,),
+        in_dim=d,
+        out_dim=d,
+        config={"hidden_dim": h_res, "activation": "silu", "bias": True},
+    )
+    add_blk = BlockSpec(
+        node_id=add_id,
+        op_kind="add",
+        inputs=(anchor, res_id),
+        in_dim=d,
+        out_dim=d,
+    )
+
+    new_nodes: list[BlockSpec] = []
+    for node in spec.nodes:
+        if node.node_id == anchor:
+            new_nodes.append(node)
+            new_nodes.append(res_blk)
+            new_nodes.append(add_blk)
+        else:
+            rewired = tuple(add_id if inp == anchor else inp for inp in node.inputs)
+            if rewired != node.inputs:
+                new_nodes.append(
+                    BlockSpec(
+                        node_id=node.node_id,
+                        op_kind=node.op_kind,
+                        inputs=rewired,
+                        in_dim=node.in_dim,
+                        out_dim=node.out_dim,
+                        config=node.config,
+                    )
+                )
+            else:
+                new_nodes.append(node)
+
+    new_output = add_id if spec.output_node == anchor else spec.output_node
+    cand = ArchSpec(
+        name=f"{spec.name}_solved_res",
+        modalities=spec.modalities,
+        nodes=tuple(new_nodes),
+        output_node=new_output,
+    )
+    recipe = {
+        "solver": "solve_residual_block",
+        "anchor_node": anchor,
+        "residual_node": res_id,
+        "add_node": add_id,
+        "hidden_dim": h_res,
+        "activation": "silu",
+    }
+    rationale = (
+        f"Insert closed-form nonlinear residual block {res_id!r} with additive skip {add_id!r} "
+        f"after {anchor!r} to fit predictable residual structure via solve_residual_block."
+    )
+    return cand, recipe, rationale
+
+
+def _synth_carve_and_reinvest(
+    spec: ArchSpec,
+    report: ArchitectureBottleneckReport,
+    target: TargetProfile | None,
+    *,
+    bytes_per_param: int = 4,
+) -> tuple[ArchSpec, dict[str, Any], str]:
+    hw_exceeded = any(f.kind == "hardware_budget_exceeded" for f in report.bottlenecks)
+    bypass_cands = _find_dag_bypass_candidates(spec)
+    bypass_by_id = {e[0]: e for e in bypass_cands}
+
+    # Prefer carving specifically flagged redundant nodes
+    flagged_redundant: list[str] = []
+    for f in report.bottlenecks:
+        if f.kind == "redundant_depth":
+            for nid in f.affected_nodes:
+                if nid in bypass_by_id and nid not in flagged_redundant:
+                    flagged_redundant.append(nid)
+
+    carve_list: list[tuple[str, str, str, str | None]] = []
+    if flagged_redundant:
+        for nid in flagged_redundant:
+            trial = [*carve_list, bypass_by_id[nid]]
+            if _build_carved_spec(spec, trial) is not None:
+                carve_list = trial
+    elif bypass_cands:
+        # Pick largest bypassable residual block(s) to carve
+        node_map = spec.node_map()
+        ordered = sorted(
+            bypass_cands,
+            key=lambda e: (-node_map[e[0]].param_count(), e[0]),
+        )
+        for entry in ordered:
+            trial = [*carve_list, entry]
+            built = _build_carved_spec(spec, trial)
+            if built is None:
+                continue
+            carve_list = trial
+            if not hw_exceeded or (
+                target is not None and built.total_params() * bytes_per_param <= target.vram_bytes
+            ):
+                break
+
+    carved_spec = _build_carved_spec(spec, carve_list) if carve_list else None
+    carved_ids = [e[0] for e in carve_list]
+
+    if carved_spec is not None and (
+        carved_spec.nodes != spec.nodes or carved_spec.output_node != spec.output_node
+    ):
+        if not hw_exceeded:
+            # Reinvest freed parameter budget into widening a surviving bottleneck block or glu
+            freed = spec.total_params() - carved_spec.total_params()
+            reinvested_node: str | None = None
+            updated_nodes = list(carved_spec.nodes)
+            for idx, node in enumerate(updated_nodes):
+                if node.op_kind in ("mlp", "glu") and freed > 0:
+                    bias = bool(node.config["bias"])
+                    old_h = int(node.config["hidden_dim"])
+                    per_h = (
+                        (node.in_dim + node.out_dim + (1 if bias else 0))
+                        if node.op_kind == "mlp"
+                        else (2 * node.in_dim + node.out_dim + (2 if bias else 0))
+                    )
+                    add_h = freed // max(1, per_h)
+                    if add_h >= 1:
+                        cfg = dict(node.config)
+                        cfg["hidden_dim"] = old_h + add_h
+                        updated_nodes[idx] = BlockSpec(
+                            node_id=node.node_id,
+                            op_kind=node.op_kind,
+                            inputs=node.inputs,
+                            in_dim=node.in_dim,
+                            out_dim=node.out_dim,
+                            config=cfg,
+                        )
+                        reinvested_node = node.node_id
+                        break
+            cand = ArchSpec(
+                name=f"{spec.name}_carve_reinvest",
+                modalities=carved_spec.modalities,
+                nodes=tuple(updated_nodes),
+                output_node=carved_spec.output_node,
+            )
+            recipe: dict[str, Any] = {
+                "operation": "carve_sublayers",
+                "carved_nodes": carved_ids,
+                "reinvested_node": reinvested_node,
+                "quantization": "water_filling_bit_allocation",
+            }
+            rationale = (
+                f"Carve redundant sublayer(s) {carved_ids} via carve_sublayers and reinvest "
+                f"freed budget within original parameter ceiling."
+            )
+            return cand, recipe, rationale
+
+        recipe = {
+            "operation": "carve_sublayers",
+            "carved_nodes": carved_ids,
+            "quantization": "water_filling_bit_allocation",
+        }
+        rationale = (
+            f"Carve sublayer(s) {carved_ids} via carve_sublayers and pair with "
+            f"water_filling_bit_allocation to meet hardware VRAM budget."
+        )
+        return carved_spec, recipe, rationale
+
+    # Fallback when no bypassable sublayer exists: shrink largest hidden_dim / compress mha->mla
+    shrunk_nodes: list[BlockSpec] = []
+    shrunk_ids: list[str] = []
+    for node in spec.nodes:
+        if node.op_kind in ("mlp", "glu", "ridge_skip", "exact_branch", "trmp"):
+            old_h = int(node.config["hidden_dim"])
+            new_h = max(1, old_h // 2)
+            if new_h < old_h:
+                cfg = dict(node.config)
+                cfg["hidden_dim"] = new_h
+                shrunk_nodes.append(
+                    BlockSpec(
+                        node_id=node.node_id,
+                        op_kind=node.op_kind,
+                        inputs=node.inputs,
+                        in_dim=node.in_dim,
+                        out_dim=node.out_dim,
+                        config=cfg,
+                    )
+                )
+                shrunk_ids.append(node.node_id)
+                continue
+        elif node.op_kind == "mha":
+            shrunk_nodes.append(
+                BlockSpec(
+                    node_id=node.node_id,
+                    op_kind="mla",
+                    inputs=node.inputs,
+                    in_dim=node.in_dim,
+                    out_dim=node.out_dim,
+                    config={
+                        "n_heads": int(node.config["n_heads"]),
+                        "latent_dim_dc": max(1, node.in_dim // 4),
+                        "kv_dim": int(node.config["kv_dim"]),
+                        "bias": bool(node.config["bias"]),
+                    },
+                )
+            )
+            shrunk_ids.append(node.node_id)
+            continue
+        shrunk_nodes.append(node)
+
+    cand = ArchSpec(
+        name=f"{spec.name}_budget_carved",
+        modalities=spec.modalities,
+        nodes=tuple(shrunk_nodes),
+        output_node=spec.output_node,
+    )
+    recipe = {
+        "operation": "carve_sublayers",
+        "shrunk_nodes": shrunk_ids,
+        "quantization": "water_filling_bit_allocation",
+    }
+    rationale = (
+        f"Compress bottleneck widths/attention on {shrunk_ids or [spec.output_node]} and apply "
+        f"water_filling_bit_allocation to satisfy hardware budget."
+    )
+    return cand, recipe, rationale
+
+
+def _synth_replace_with_ssm(
+    spec: ArchSpec,
+    report: ArchitectureBottleneckReport,
+) -> tuple[ArchSpec, dict[str, Any], str]:
+    recipe: dict[str, Any]
+    existing_ssm = [n for n in spec.nodes if n.op_kind == "ssm"]
+    if existing_ssm:
+        # Upgrade existing SSM nodes to ZOH with larger state_dim / safe dt
+        updated: list[BlockSpec] = []
+        upgraded_ids: list[str] = []
+        for node in spec.nodes:
+            if node.op_kind == "ssm":
+                cfg = dict(node.config)
+                cfg["discretization"] = "zoh"
+                cfg["dt"] = min(float(cfg["dt"]), 0.05)
+                cfg["state_dim"] = max(int(cfg["state_dim"]), max(8, node.in_dim))
+                updated.append(
+                    BlockSpec(
+                        node_id=node.node_id,
+                        op_kind="ssm",
+                        inputs=node.inputs,
+                        in_dim=node.in_dim,
+                        out_dim=node.out_dim,
+                        config=cfg,
+                    )
+                )
+                upgraded_ids.append(node.node_id)
+            else:
+                updated.append(node)
+        cand = ArchSpec(
+            name=f"{spec.name}_zoh_ssm",
+            modalities=spec.modalities,
+            nodes=tuple(updated),
+            output_node=spec.output_node,
+        )
+        recipe = {
+            "operation": "replace_with_ssm",
+            "discretization": "zoh",
+            "stability_check": "ssm_stability_diagnostic",
+            "upgraded_nodes": upgraded_ids,
+        }
+        rationale = (
+            f"Switch SSM node(s) {upgraded_ids} to unconditionally Schur-stable ZOH discretization "
+            f"with extended decay horizon."
+        )
+        return cand, recipe, rationale
+
+    # Replace first single-input attention or shape-preserving FFN block with ZOH SSM
+    replaceable = [
+        n for n in spec.nodes if len(n.inputs) == 1 and n.op_kind in ("mha", "mla", "mlp", "glu")
+    ]
+    if replaceable:
+        pick = replaceable[0]
+        s_dim = max(8, min(pick.in_dim, pick.out_dim))
+        updated = [
+            BlockSpec(
+                node_id=n.node_id,
+                op_kind="ssm",
+                inputs=n.inputs,
+                in_dim=n.in_dim,
+                out_dim=n.out_dim,
+                config={
+                    "state_dim": s_dim,
+                    "dt": 0.1,
+                    "discretization": "zoh",
+                    "bias": bool(n.config.get("bias", True)),
+                },
+            )
+            if n.node_id == pick.node_id
+            else n
+            for n in spec.nodes
+        ]
+        cand = ArchSpec(
+            name=f"{spec.name}_ssm",
+            modalities=spec.modalities,
+            nodes=tuple(updated),
+            output_node=spec.output_node,
+        )
+        recipe = {
+            "operation": "replace_with_ssm",
+            "replaced_node": pick.node_id,
+            "state_dim": s_dim,
+            "dt": 0.1,
+            "discretization": "zoh",
+            "stability_check": "ssm_stability_diagnostic",
+        }
+        rationale = (
+            f"Replace {pick.node_id!r} ({pick.op_kind}) with Hurwitz/ZOH-stable diagonal SSM "
+            f"(state_dim={s_dim}, dt=0.1)."
+        )
+        return cand, recipe, rationale
+
+    # Otherwise insert a ZOH-stable SSM block before or at the output node
+    anchor = spec.output_node
+    d = spec.node_map()[anchor].out_dim
+    ssm_id = _unique_node_id(spec, "zoh_ssm")
+    s_dim = max(8, d)
+    blk = BlockSpec(
+        node_id=ssm_id,
+        op_kind="ssm",
+        inputs=(anchor,),
+        in_dim=d,
+        out_dim=d,
+        config={"state_dim": s_dim, "dt": 0.1, "discretization": "zoh", "bias": True},
+    )
+    cand = _insert_after_node(spec, anchor, blk, name_suffix="ssm")
+    recipe = {
+        "operation": "replace_with_ssm",
+        "inserted_node": ssm_id,
+        "state_dim": s_dim,
+        "dt": 0.1,
+        "discretization": "zoh",
+        "stability_check": "ssm_stability_diagnostic",
+    }
+    rationale = (
+        f"Insert ZOH-stable diagonal SSM block {ssm_id!r} (state_dim={s_dim}, dt=0.1) "
+        f"after {anchor!r}."
+    )
+    return cand, recipe, rationale
+
+
+def _synth_insert_trmp_recurrence(
+    spec: ArchSpec,
+    report: ArchitectureBottleneckReport,
+) -> tuple[ArchSpec, dict[str, Any], str]:
+    # Replace shape-preserving MLP/GLU with a parameter-tied TRMP block at matched/smaller budget
+    same_dim_ffn = [
+        n
+        for n in spec.nodes
+        if len(n.inputs) == 1 and n.in_dim == n.out_dim and n.op_kind in ("mlp", "glu")
+    ]
+    if same_dim_ffn:
+        pick = same_dim_ffn[0]
+        d = pick.in_dim
+        bias = bool(pick.config["bias"])
+        orig_p = pick.param_count()
+        # Size TRMP hidden_dim so total params <= orig_p whenever possible
+        per_h = 3 * d + (2 if bias else 0)
+        const_p = d + ((d + 1) if bias else 0)
+        h_trmp = max(1, (orig_p - const_p) // max(1, per_h))
+        updated = [
+            BlockSpec(
+                node_id=n.node_id,
+                op_kind="trmp",
+                inputs=n.inputs,
+                in_dim=d,
+                out_dim=d,
+                config={
+                    "hidden_dim": h_trmp,
+                    "max_steps": 4,
+                    "halt_eps": 1e-2,
+                    "bias": bias,
+                },
+            )
+            if n.node_id == pick.node_id
+            else n
+            for n in spec.nodes
+        ]
+        cand = ArchSpec(
+            name=f"{spec.name}_trmp",
+            modalities=spec.modalities,
+            nodes=tuple(updated),
+            output_node=spec.output_node,
+        )
+        recipe = {
+            "operation": "insert_trmp_recurrence",
+            "replaced_node": pick.node_id,
+            "hidden_dim": h_trmp,
+            "max_steps": 4,
+            "halt_eps": 1e-2,
+            "equivariance_check": "EquivarianceContract",
+        }
+        rationale = (
+            f"Replace {pick.node_id!r} ({pick.op_kind}) with parameter-tied equivariant "
+            f"TRMP recurrence (max_steps=4, hidden_dim={h_trmp}) to gain iterative depth without "
+            f"inflating parameters."
+        )
+        return cand, recipe, rationale
+
+    # Otherwise insert a compact TRMP block after the penultimate or output node
+    node_map = spec.node_map()
+    out_node = node_map[spec.output_node]
+    prev_nodes = [inp for inp in out_node.inputs if inp in node_map]
+    anchor = prev_nodes[0] if prev_nodes else spec.output_node
+    d = node_map[anchor].out_dim
+    tid = _unique_node_id(spec, "trmp_rec")
+    blk = BlockSpec(
+        node_id=tid,
+        op_kind="trmp",
+        inputs=(anchor,),
+        in_dim=d,
+        out_dim=d,
+        config={"hidden_dim": max(1, d), "max_steps": 4, "halt_eps": 1e-2, "bias": True},
+    )
+    cand = _insert_after_node(spec, anchor, blk, name_suffix="trmp")
+    recipe = {
+        "operation": "insert_trmp_recurrence",
+        "inserted_node": tid,
+        "hidden_dim": max(1, d),
+        "max_steps": 4,
+        "halt_eps": 1e-2,
+        "equivariance_check": "EquivarianceContract",
+    }
+    rationale = (
+        f"Insert parameter-tied permutation-equivariant TRMP block {tid!r} (max_steps=4) "
+        f"after {anchor!r}."
+    )
+    return cand, recipe, rationale
+
+
+def propose_architecture_mutations(
+    spec: ArchSpec,
+    bottleneck_report: ArchitectureBottleneckReport,
+    *,
+    target: TargetProfile | None = None,
+    max_proposals: int = 5,
+    bytes_per_param: int = 4,
+) -> tuple[ArchitectureProposal, ...]:
+    """Synthesize concrete, runnable candidate :class:`ArchSpec` graphs from bottleneck diagnosis.
+
+    Generalizes :func:`arah.arch.shootout.propose_better_bert_spec` to arbitrary multimodal DAG
+    architectures. Every returned :attr:`ArchitectureProposal.candidate_spec` is guaranteed to be
+    a valid :class:`ArchSpec` that compiles cleanly via :func:`build_module`.
+    """
+    if not isinstance(spec, ArchSpec):
+        raise ArchError(
+            f"spec must be an ArchSpec, got {type(spec).__name__}",
+            code="arch.invalid",
+        )
+    if not isinstance(bottleneck_report, ArchitectureBottleneckReport):
+        raise ArchError(
+            f"bottleneck_report must be an ArchitectureBottleneckReport, "
+            f"got {type(bottleneck_report).__name__}",
+            code="arch.invalid",
+        )
+    if bottleneck_report.spec_digest != spec.digest:
+        raise ArchError(
+            f"bottleneck_report.spec_digest ({bottleneck_report.spec_digest!r}) does not match "
+            f"spec.digest ({spec.digest!r})",
+            code="arch.spec_mismatch",
+        )
+    if target is not None and not isinstance(target, TargetProfile):
+        raise ArchError(
+            f"target must be a TargetProfile or None, got {type(target).__name__}",
+            code="arch.invalid",
+        )
+    max_p = _req_int(max_proposals, "max_proposals", min_value=1)
+    bpp = _req_int(bytes_per_param, "bytes_per_param", min_value=1)
+
+    if not bottleneck_report.bottlenecks:
+        return ()
+
+    params_before = spec.total_params()
+    # Map each mutation kind to highest triggering bottleneck severity
+    kind_severity: dict[ProposalMutationKind, float] = {}
+    finding_to_muts: dict[str, tuple[ProposalMutationKind, ...]] = {
+        "capacity_rank_starved": ("widen_bottleneck", "insert_solved_residual"),
+        "representation_anisotropy": ("insert_solved_residual", "upgrade_attention_mla_glu"),
+        "redundant_depth": ("carve_and_reinvest", "insert_trmp_recurrence"),
+        "recurrence_instability": ("replace_with_ssm",),
+        "readout_limited": ("swap_readout_solver",),
+        "attention_efficiency": ("upgrade_attention_mla_glu",),
+        "hardware_budget_exceeded": ("carve_and_reinvest", "insert_trmp_recurrence"),
+    }
+    for finding in bottleneck_report.bottlenecks:
+        muts = finding_to_muts.get(finding.kind, ())
+        for idx, mk in enumerate(muts):
+            # Slight discount for secondary mutation of the same finding so primary ranks first
+            score = max(0.05, finding.severity - 0.04 * idx)
+            if mk not in kind_severity or score > kind_severity[mk]:
+                kind_severity[mk] = score
+
+    proposals: list[ArchitectureProposal] = []
+    for mk, base_sev in kind_severity.items():
+        if mk == "widen_bottleneck":
+            cand_spec, recipe, rationale = _synth_widen_bottleneck(spec, bottleneck_report)
+        elif mk == "insert_solved_residual":
+            cand_spec, recipe, rationale = _synth_insert_solved_residual(spec, bottleneck_report)
+        elif mk == "carve_and_reinvest":
+            cand_spec, recipe, rationale = _synth_carve_and_reinvest(
+                spec, bottleneck_report, target, bytes_per_param=bpp
+            )
+        elif mk == "upgrade_attention_mla_glu":
+            from arah.arch.shootout import propose_better_bert_spec
+
+            cand_spec = propose_better_bert_spec(spec)
+            recipe = {
+                "operation": "propose_better_bert_spec",
+                "attention_op": "mha_to_mla",
+                "ffn_op": "ffn_to_glu",
+                "norm_upgrade": "layernorm_to_rmsnorm",
+            }
+            rationale = (
+                "Upgrade legacy MHA/MLP/LayerNorm blocks to MLA + SwiGLU + RMSNorm at matched "
+                "parameter budget via propose_better_bert_spec."
+            )
+        elif mk == "replace_with_ssm":
+            cand_spec, recipe, rationale = _synth_replace_with_ssm(spec, bottleneck_report)
+        elif mk == "insert_trmp_recurrence":
+            cand_spec, recipe, rationale = _synth_insert_trmp_recurrence(spec, bottleneck_report)
+        else:  # swap_readout_solver
+            cand_spec = spec
+            recipe = {
+                "backbone_frozen": True,
+                "solvers": ["rlda_fit", "multinomial_irls_fit", "fit_temperature_oof"],
+                "target_node": spec.output_node,
+            }
+            rationale = (
+                "Keep backbone intact and replace/recalibrate readout head in closed form via "
+                "rlda_fit, multinomial_irls_fit, and fit_temperature_oof."
+            )
+
+        # Reject structural no-op proposals (comparing nodes/output_node, not only spec.name digest)
+        if (
+            mk != "swap_readout_solver"
+            and cand_spec.nodes == spec.nodes
+            and cand_spec.output_node == spec.output_node
+        ):
+            continue
+
+        params_after = cand_spec.total_params()
+        delta_p = params_after - params_before
+        preserves = _check_budget_preserved(
+            params_before, params_after, target, bytes_per_param=bpp
+        )
+        prio = min(1.0, max(0.0, base_sev + (0.02 if preserves else 0.0)))
+        frozen_recipe = _freeze_json_value(recipe, f"proposal({mk!r}).constructor_recipe")
+
+        proposals.append(
+            ArchitectureProposal(
+                proposal_id=f"{spec.name}__{mk}",
+                mutation_kind=mk,
+                candidate_spec=cand_spec,
+                rationale=rationale,
+                constructor_recipe=frozen_recipe,
+                params_before=params_before,
+                params_after=params_after,
+                delta_params=delta_p,
+                preserves_budget=preserves,
+                priority_score=_canonical_zero(prio),
+            )
+        )
+
+    proposals.sort(key=lambda p: (-p.priority_score, p.proposal_id))
+    return tuple(proposals[:max_p])

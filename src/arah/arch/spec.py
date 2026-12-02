@@ -65,6 +65,8 @@ OpKind = Literal[
     "exact_branch",
     "pocs_circuit",
     "retrieval_memory",
+    "ssm",
+    "trmp",
     "concat",
     "add",
 ]
@@ -90,6 +92,8 @@ OP_KINDS: tuple[OpKind, ...] = (
     "exact_branch",
     "pocs_circuit",
     "retrieval_memory",
+    "ssm",
+    "trmp",
     "concat",
     "add",
 )
@@ -97,6 +101,7 @@ OP_KINDS: tuple[OpKind, ...] = (
 _MODALITY_KIND_SET = frozenset(MODALITY_KINDS)
 _OP_KIND_SET = frozenset(OP_KINDS)
 _ACTIVATION_SET = frozenset({"gelu", "relu", "silu"})
+_SSM_DISCRETIZATION_SET = frozenset({"zoh", "bilinear"})
 
 _MODALITY_KEYS = frozenset({"name", "input_dim", "kind"})
 _BLOCK_KEYS = frozenset({"node_id", "op_kind", "inputs", "in_dim", "out_dim", "config"})
@@ -576,6 +581,62 @@ def _validate_block_config(
         cfg["residual"] = residual
         cfg["bias"] = bias
 
+    elif op_kind == "ssm":
+        if len(inputs) != 1:
+            raise ArchError(
+                f"{prefix} op 'ssm' requires exactly 1 input, got {len(inputs)}",
+                code="arch.invalid",
+            )
+        state_dim = _req_int(
+            cfg.get("state_dim", in_dim),
+            f"{prefix}.config['state_dim']",
+            min_value=1,
+        )
+        dt = _req_pos_float(cfg.get("dt", 0.1), f"{prefix}.config['dt']")
+        disc = cfg.get("discretization", "zoh")
+        if type(disc) is not str or disc not in _SSM_DISCRETIZATION_SET:
+            raise ArchError(
+                f"{prefix}.config['discretization'] must be one of "
+                f"{sorted(_SSM_DISCRETIZATION_SET)}, got {disc!r}",
+                code="arch.invalid",
+            )
+        bias = _req_bool(cfg.get("bias", True), f"{prefix}.config['bias']")
+        cfg["state_dim"] = state_dim
+        cfg["dt"] = dt
+        cfg["discretization"] = disc
+        cfg["bias"] = bias
+
+    elif op_kind == "trmp":
+        if len(inputs) != 1:
+            raise ArchError(
+                f"{prefix} op 'trmp' requires exactly 1 input, got {len(inputs)}",
+                code="arch.invalid",
+            )
+        if in_dim != out_dim:
+            raise ArchError(
+                f"{prefix} op 'trmp' requires in_dim == out_dim ({in_dim} != {out_dim})",
+                code="arch.dim_mismatch",
+            )
+        hidden_dim = _req_int(
+            cfg.get("hidden_dim", in_dim),
+            f"{prefix}.config['hidden_dim']",
+            min_value=1,
+        )
+        max_steps = _req_int(
+            cfg.get("max_steps", 4),
+            f"{prefix}.config['max_steps']",
+            min_value=1,
+        )
+        halt_eps = _req_open_unit_float(
+            cfg.get("halt_eps", 1e-2),
+            f"{prefix}.config['halt_eps']",
+        )
+        bias = _req_bool(cfg.get("bias", True), f"{prefix}.config['bias']")
+        cfg["hidden_dim"] = hidden_dim
+        cfg["max_steps"] = max_steps
+        cfg["halt_eps"] = halt_eps
+        cfg["bias"] = bias
+
     elif op_kind == "concat":
         if len(inputs) < 2:
             raise ArchError(
@@ -710,6 +771,14 @@ class BlockSpec:
             v_p = mem_dim * d_in + (d_in if bias else 0)
             o_p = d_in * d_out + (d_out if bias else 0)
             return q_p + k_p + v_p + o_p
+        if op == "ssm":
+            state_dim = int(cfg["state_dim"])
+            bias = bool(cfg["bias"])
+            return state_dim + d_in * state_dim + state_dim * d_out + (d_out if bias else 0)
+        if op == "trmp":
+            h = int(cfg["hidden_dim"])
+            bias = bool(cfg["bias"])
+            return 3 * d_in * h + d_in + ((2 * h + d_in + 1) if bias else 0)
         # concat, add
         return 0
 
@@ -1400,6 +1469,101 @@ def _build_torch_block(
                 return query + out if self.residual else out
 
         return _RetrievalMemoryBlock()
+
+    if op == "ssm":
+        state_dim = int(cfg["state_dim"])
+        dt_val = float(cfg["dt"])
+        disc_mode = str(cfg["discretization"])
+        bias = bool(cfg["bias"])
+
+        class _SSMBlock(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.state_dim = state_dim
+                self.dt = dt_val
+                self.discretization = disc_mode
+                raw_log_a = (
+                    torch.rand((state_dim,), generator=gen, dtype=torch.float32) * 2.0 - 1.5
+                ).to(dtype=dtype)
+                self.log_a = nn.Parameter(raw_log_a)
+                self.b_proj = nn.Linear(d_in, state_dim, bias=False, dtype=dtype)
+                self.c_proj = nn.Linear(state_dim, d_out, bias=bias, dtype=dtype)
+                _init_linear(self.b_proj, gen=gen, torch_mod=torch)
+                _init_linear(self.c_proj, gen=gen, torch_mod=torch)
+
+            def continuous_a(self) -> Any:
+                return -torch.exp(torch.clamp(self.log_a, min=-20.0, max=20.0))
+
+            def discrete_params(self) -> tuple[Any, Any]:
+                a_f64 = -torch.exp(torch.clamp(self.log_a.to(torch.float64), min=-20.0, max=20.0))
+                dt_f64 = float(self.dt)
+                if self.discretization == "zoh":
+                    if dt_f64 > 1e12:
+                        a_bar = torch.zeros_like(a_f64)
+                        b_scale = -1.0 / a_f64
+                    else:
+                        z = dt_f64 * a_f64
+                        a_bar = torch.exp(z)
+                        b_scale = torch.where(
+                            torch.abs(z) > 1e-8,
+                            torch.expm1(z) / a_f64,
+                            dt_f64 * (1.0 + 0.5 * z + (z * z) / 6.0),
+                        )
+                else:
+                    if dt_f64 > 1.0:
+                        inv_dt = 1.0 / dt_f64
+                        denom = inv_dt - 0.5 * a_f64
+                        a_bar = (inv_dt + 0.5 * a_f64) / denom
+                        b_scale = 1.0 / denom
+                    else:
+                        half_z = 0.5 * dt_f64 * a_f64
+                        denom = 1.0 - half_z
+                        a_bar = (1.0 + half_z) / denom
+                        b_scale = dt_f64 / denom
+                out_dt = self.log_a.dtype
+                return a_bar.to(dtype=out_dt), b_scale.to(dtype=out_dt)
+
+            def forward(self, x: Any) -> Any:
+                if x.ndim >= 3 and int(x.shape[-2]) == 0:
+                    raise ArchError(
+                        f"SSM block requires non-empty sequence dimension (T >= 1), "
+                        f"got shape {tuple(x.shape)}",
+                        code="arch.invalid",
+                    )
+                a_bar, b_scale = self.discrete_params()
+                a_bar = a_bar.to(device=x.device, dtype=x.dtype)
+                b_scale = b_scale.to(device=x.device, dtype=x.dtype)
+                if x.ndim == 1:
+                    h = self.b_proj(x) * b_scale
+                    return self.c_proj(h)
+                if x.ndim == 2:
+                    h = self.b_proj(x) * b_scale
+                    return self.c_proj(h)
+                bu = self.b_proj(x) * b_scale
+                t_len = int(bu.shape[-2])
+                lead = bu.shape[:-2]
+                h = torch.zeros((*lead, self.state_dim), device=x.device, dtype=x.dtype)
+                states: list[Any] = []
+                for t in range(t_len):
+                    h = a_bar * h + bu[..., t, :]
+                    states.append(h)
+                seq_h = torch.stack(states, dim=-2)
+                return self.c_proj(seq_h)
+
+        return _SSMBlock()
+
+    if op == "trmp":
+        from arah.arch.ops import TRMPBlock
+
+        return TRMPBlock(
+            d_model=d_in,
+            hidden_dim=int(cfg["hidden_dim"]),
+            max_steps=int(cfg["max_steps"]),
+            halt_eps=float(cfg["halt_eps"]),
+            bias=bool(cfg["bias"]),
+            dtype=dtype,
+            _generator=gen,
+        )
 
     if op == "concat":
 
