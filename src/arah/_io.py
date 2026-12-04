@@ -35,9 +35,11 @@ from arah.tensor_id import digest, dtype_from_name, dtype_name
 __all__ = [
     "NAME_RE",
     "ST_DTYPE",
+    "ST_DTYPE_BITS",
     "ST_MAX_HEADER_BYTES",
     "ST_METADATA",
     "ST_ORDER",
+    "ST_READ_DTYPE",
     "Entry",
     "TensorMeta",
     "check_name",
@@ -81,6 +83,32 @@ ST_DTYPE: dict[torch.dtype, str] = {
     torch.uint32: "U32",
     torch.uint64: "U64",
 }
+
+_FLOAT8_E8M0: torch.dtype | None = getattr(torch, "float8_e8m0fnu", None)
+
+ST_READ_DTYPE: dict[str, torch.dtype] = {
+    **{v: k for k, v in ST_DTYPE.items()},
+    "F8_E8M0": _FLOAT8_E8M0 if _FLOAT8_E8M0 is not None else torch.uint8,
+    "F4": torch.uint8,
+}
+"""Safetensors dtype tag -> PyTorch storage dtype for reading donor checkpoints.
+
+Extends :data:`ST_DTYPE` (whose round-trip checkpoint/store table is unchanged) with
+OCP Microscaling (MX) frontier dtypes:
+
+* ``"F8_E8M0"``: 8-bit unsigned power-of-two exponent block scale (``2^(e - 127)`` for
+  ``e in 0..254``, ``NaN`` for ``255``), mapped to ``torch.float8_e8m0fnu`` when present
+  in the active PyTorch build or ``torch.uint8`` otherwise.
+* ``"F4"``: 4-bit OCP FP4 E2M1 packed two elements per byte (low nibble first), mapped to
+  ``torch.uint8`` with exact safetensors 4-bit byte-boundary validation.
+"""
+
+ST_DTYPE_BITS: dict[str, int] = {
+    **{v: k.itemsize * 8 for k, v in ST_DTYPE.items()},
+    "F8_E8M0": 8,
+    "F4": 4,
+}
+"""Exact logical bit width per element for every safetensors dtype in :data:`ST_READ_DTYPE`."""
 
 # Data-section order of safetensors.torch.save_file: its Rust dtype enum, largest first
 # (itemsize descending, so every tensor starts at a multiple of its itemsize), then key.

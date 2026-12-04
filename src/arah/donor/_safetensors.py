@@ -26,7 +26,7 @@ from typing import Any
 import torch
 
 from arah import _io
-from arah._io import ST_DTYPE
+from arah._io import ST_DTYPE_BITS, ST_READ_DTYPE
 from arah.donor._pickle import (
     A_DICT,
     A_DICT_ENTRY,
@@ -73,7 +73,8 @@ MAX_JSON_DEPTH = 64
 _STR_DECODE_CHUNK = 1_048_576  # 1 MiB chunks when widening might exceed remaining budget
 _PEEK_BYTES = 4096
 
-_ST_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in ST_DTYPE.items()}
+_ST_TO_DTYPE: dict[str, torch.dtype] = dict(ST_READ_DTYPE)
+_ST_DTYPE_BITS: dict[str, int] = dict(ST_DTYPE_BITS)
 _ENTRY_KEYS = frozenset({"dtype", "shape", "data_offsets"})
 _SHARD_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*\.safetensors")
 
@@ -118,6 +119,13 @@ class TensorInfo:
 
     ``file`` indexes the donor's files (shards); ``offset`` is the absolute byte offset of
     the element at index ``(0, ..., 0)``; ``stride`` is in elements (never negative).
+    ``raw_dtype`` records the original safetensors header dtype tag when known (for example
+    ``"F8_E8M0"`` or ``"F4"``), or ``""`` when omitted (for backwards compatibility with older
+    callers and torch archives).
+    ``raw_shape`` records the original logical element shape from the safetensors header for
+    sub-byte packed dtypes (such as ``"F4"``, where ``shape`` holds the packed byte-storage
+    shape and ``raw_shape`` preserves the unpacked logical dimensions like ``(2, 3)`` vs
+    ``(6,)``), or ``None`` when identical to ``shape`` or omitted.
     ``nbytes`` is the tensor's logical size, ``numel * itemsize``; it is **not** a read
     range: a strided view (zero strides, transposes, slices) touches ``extent_bytes``
     bytes starting at ``offset``, which can be more or fewer than ``nbytes`` (``0`` for an
@@ -135,6 +143,8 @@ class TensorInfo:
     stride: tuple[int, ...]
     storage_key: str
     extent_bytes: int
+    raw_dtype: str = ""
+    raw_shape: tuple[int, ...] | None = None
 
     @property
     def numel(self) -> int:
@@ -680,7 +690,8 @@ def read_safetensors_header(
         if type(dt) is not str or dt not in _ST_TO_DTYPE:
             raise _invalid(f"{where}: unknown dtype {show(dt)}", where)
         dtype = _ST_TO_DTYPE[dt]
-        shape = _shape(e["shape"], where)
+        bits = _ST_DTYPE_BITS[dt]
+        raw_shape = _shape(e["shape"], where)
         offs = e["data_offsets"]
         if (
             type(offs) is not list
@@ -690,15 +701,41 @@ def read_safetensors_header(
         ):
             raise _invalid(f"{where}: data_offsets must be [begin, end] with begin <= end", where)
         numel = 1
-        for d in shape:
+        for d in raw_shape:
             numel *= d
         nbytes = offs[1] - offs[0]
-        if nbytes != numel * dtype.itemsize:
-            raise _invalid(
-                f"{where}: data_offsets span {nbytes} bytes but shape {list(shape)} of {dt} "
-                f"needs {numel * dtype.itemsize}",
-                where,
-            )
+        if bits < 8:
+            # Sub-byte packed safetensors dtype (e.g. OCP FP4 "F4", 4 bits/element, 2/byte).
+            # Per the safetensors specification, shape counts logical elements, total bits
+            # must end on an exact byte boundary, and data_offsets spans total_bits // 8 bytes.
+            total_bits = numel * bits
+            if total_bits % 8 != 0:
+                raise _invalid(
+                    f"{where}: sub-byte dtype {dt} with shape {list(raw_shape)} "
+                    f"({total_bits} bits) does not end on a byte boundary",
+                    where,
+                )
+            expected_nbytes = total_bits // 8
+            if nbytes != expected_nbytes:
+                raise _invalid(
+                    f"{where}: data_offsets span {nbytes} bytes but shape {list(raw_shape)} of "
+                    f"{dt} needs {expected_nbytes}",
+                    where,
+                )
+            pack_factor = 8 // bits
+            if raw_shape and raw_shape[-1] % pack_factor == 0:
+                shape = (*raw_shape[:-1], raw_shape[-1] // pack_factor)
+            else:
+                shape = (nbytes,)
+        else:
+            expected_nbytes = numel * (bits // 8)
+            if nbytes != expected_nbytes:
+                raise _invalid(
+                    f"{where}: data_offsets span {nbytes} bytes but shape {list(raw_shape)} of "
+                    f"{dt} needs {expected_nbytes}",
+                    where,
+                )
+            shape = raw_shape
         stride: list[int] = []
         acc = 1
         for d in reversed(shape):
@@ -714,6 +751,8 @@ def read_safetensors_header(
             stride=tuple(reversed(stride)),
             storage_key=name,
             extent_bytes=nbytes,  # contiguous: the view covers exactly its bytes
+            raw_dtype=dt,
+            raw_shape=raw_shape if bits < 8 else None,
         )
         spans.append((offs[0], offs[1], name))
     spans.sort()

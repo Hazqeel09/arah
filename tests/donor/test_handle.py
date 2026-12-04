@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import tracemalloc
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -648,9 +649,11 @@ class _TwoLayer(nn.Module):
 def test_torchscript_donor_open_and_view(tmp_path: Path) -> None:
     torch.manual_seed(7)
     mod = _TwoLayer()
-    scripted = torch.jit.script(mod)
     ts_path = tmp_path / "model.ts"
-    torch.jit.save(scripted, str(ts_path))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        scripted = torch.jit.script(mod)
+        torch.jit.save(scripted, str(ts_path))
 
     b"a".decode("cp437")  # warm up stdlib codec cache before hooking __import__
     calls: list[str] = []

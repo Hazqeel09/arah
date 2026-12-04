@@ -34,6 +34,7 @@ truncation, or modification raises :class:`~arah.errors.DonorError` (code ``dono
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import dataclasses
 import difflib
@@ -62,7 +63,7 @@ from typing import Any, Literal
 import torch
 
 from arah import _io, tensor_id
-from arah._canonical import canonical_digest
+from arah._canonical import canonical_digest, canonical_dumps
 from arah.donor import _safetensors, _torchzip
 from arah.donor._pickle import DEFAULT_BUDGET, WalkBudget, show
 from arah.donor._safetensors import TensorInfo, pread_exact, read_safetensors_header
@@ -83,6 +84,7 @@ __all__ = [
     "AliasGroup",
     "AliasKind",
     "AliasReport",
+    "DigestMode",
     "Donor",
     "DonorExposure",
     "DonorFormat",
@@ -96,10 +98,12 @@ ExposedKind = Literal["unknown", "claimed-none", "claimed-overlap"]
 AliasKind = Literal["shared_storage", "equal_content"]
 DonorFormat = Literal["safetensors", "pickle_zip", "torchscript"]
 DonorLoader = Literal["auto", "safetensors", "torch_zip", "torchscript"]
+DigestMode = Literal["eager", "parallel", "on_access"]
 
 _EXPOSED_KINDS = frozenset({"unknown", "claimed-none", "claimed-overlap"})
 _EXPOSURE_KEYS = frozenset({"exposed", "training_cutoff", "claimed_sources", "evidence"})
 _LOADERS = frozenset({"auto", "safetensors", "torch_zip", "torchscript"})
+_DIGEST_MODES = frozenset({"eager", "parallel", "on_access"})
 _ALIAS_KINDS = frozenset({"shared_storage", "equal_content"})
 _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _JSON_WS = frozenset(b" \t\r\n")
@@ -362,7 +366,7 @@ class _FileEntry:
     fd: int
     size: int
     stat_sig: tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
-    sha256: str
+    sha256: str | None
     stat_path: Path | None = None
 
 
@@ -413,17 +417,43 @@ def _close_fds(fds: list[int]) -> None:
 
 
 class _SharedHandleState:
-    """Shared open-fd, lock, pinned flag, and resident-ledger state for a :class:`Donor`."""
+    """Shared fd, lock, pinned flag, digest state, and resident ledger for :class:`Donor`."""
 
-    __slots__ = ("__weakref__", "closed", "fd_finalizer", "fds", "ledger", "lock", "pinned")
+    __slots__ = (
+        "__weakref__",
+        "closed",
+        "computed_digest",
+        "digest_mode",
+        "fd_finalizer",
+        "fds",
+        "hash_workers",
+        "ledger",
+        "lock",
+        "pinned",
+        "shard_digests",
+    )
 
-    def __init__(self, fds: list[int], budget_bytes: int, *, pinned: bool = False) -> None:
+    def __init__(
+        self,
+        fds: list[int],
+        budget_bytes: int,
+        *,
+        pinned: bool = False,
+        shard_digests: Sequence[str | None] = (),
+        computed_digest: str | None = None,
+        digest_mode: DigestMode = "eager",
+        hash_workers: int = 4,
+    ) -> None:
         self.fds = fds
         self.closed = False
         self.pinned = pinned
         self.lock = threading.RLock()
         self.ledger = _ResidentLedger(budget_bytes)
         self.fd_finalizer = weakref.finalize(self, _close_fds, self.fds)
+        self.shard_digests: list[str | None] = list(shard_digests)
+        self.computed_digest: str | None = computed_digest
+        self.digest_mode: DigestMode = digest_mode
+        self.hash_workers: int = hash_workers
 
     def close(self) -> None:
         with self.lock:
@@ -461,6 +491,7 @@ def _derive_logical_info(logical_name: str, phys_info: TensorInfo, reg: Region) 
             stride=_c_contiguous_stride(shape),
             storage_key=phys_info.storage_key,
             extent_bytes=0,
+            raw_dtype=phys_info.raw_dtype,
         )
     slices = [_axis_as_slice(ax) for ax in reg.axes]
     if all(sl is not None for sl in slices):
@@ -493,6 +524,7 @@ def _derive_logical_info(logical_name: str, phys_info: TensorInfo, reg: Region) 
         stride=stride,
         storage_key=phys_info.storage_key,
         extent_bytes=extent_bytes,
+        raw_dtype=phys_info.raw_dtype,
     )
 
 
@@ -844,6 +876,71 @@ def _combine_digests(file_digests: Sequence[str]) -> str:
     return canonical_digest([_SHARDS_DIGEST_VERSION, sorted(file_digests)])
 
 
+def _hash_fd_batch(
+    specs: Sequence[tuple[Path, int, int, tuple[int, int, int, int, int], Path | None]],
+    *,
+    hash_workers: int,
+) -> list[tuple[str, bytes]]:
+    """Hash one or more open file descriptors, using a thread pool when requested."""
+    if not specs:
+        return []
+    workers = min(max(1, hash_workers), len(specs))
+    if workers == 1:
+        return [_hash_fd(fd, size, path, sig, stat_path=sp) for path, fd, size, sig, sp in specs]
+    results: list[tuple[str, bytes] | None] = [None] * len(specs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(_hash_fd, fd, size, path, sig, stat_path=sp)
+            for path, fd, size, sig, sp in specs
+        ]
+        first_exc: BaseException | None = None
+        for idx, fut in enumerate(futures):
+            try:
+                results[idx] = fut.result()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+    return [r for r in results if r is not None]
+
+
+def _peek_head(fd: int, size: int, path: Path) -> bytes:
+    """Read up to the first 512 bytes of ``fd`` without hashing the file."""
+    want = min(512, size)
+    if want <= 0:
+        return b""
+    try:
+        return pread_exact(fd, want, 0, f"the start of {path.name!r}")
+    except DonorError as exc:
+        if exc.path is None:
+            raise DonorError(str(exc), code=exc.code, path=str(path), hint=exc.hint) from None
+        raise
+
+
+def _digest_tensor_with_raw_dtype(
+    t: torch.Tensor,
+    raw_dtype: str,
+    raw_shape: tuple[int, ...] | None = None,
+) -> str:
+    """Stream sha256 digest of ``t``, safely supporting frontier safetensors dtypes."""
+    if (
+        t.dtype in tensor_id._NAME_BY_DTYPE
+        and raw_dtype not in ("F4", "F8_E8M0")
+        and raw_shape is None
+    ):
+        return tensor_id.digest(t)
+    dtype_label = raw_dtype if raw_dtype else str(t.dtype).removeprefix("torch.")
+    shape_label = list(raw_shape) if raw_shape is not None else list(t.shape)
+    header = canonical_dumps(["arah-tensor-v1", dtype_label, shape_label, "le"])
+    h = hashlib.sha256()
+    h.update(header.encode("utf-8"))
+    h.update(b"\n")
+    for chunk in tensor_id.byte_chunks(t):
+        h.update(chunk)
+    return h.hexdigest()
+
+
 def _is_safetensors_head(head: bytes, size: int) -> bool:
     """True when ``head`` begins with a valid u64 header length followed by a JSON object ``{``."""
     if size < 10 or len(head) < 9:
@@ -1152,7 +1249,7 @@ class Donor:
     def __init__(
         self,
         *,
-        digest: str,
+        digest: str | None,
         pinned: bool,
         fmt: DonorFormat,
         loader: str,
@@ -1165,12 +1262,13 @@ class Donor:
         unaccounted: tuple[str, ...],
         opaque: tuple[str, ...],
         fds: list[int],
+        digest_mode: DigestMode = "eager",
+        hash_workers: int = 4,
         _state: _SharedHandleState | None = None,
         _layouts: tuple[LayoutSpec, ...] = (),
         _logical_map: dict[str, tuple[str, Region]] | None = None,
         _logical_infos: dict[str, TensorInfo] | None = None,
     ) -> None:
-        self._digest = digest
         self._format: DonorFormat = fmt
         self._loader = loader
         self._file_entries = files
@@ -1198,7 +1296,19 @@ class Donor:
         self._opaque = opaque
         self._total_params = sum(math.prod(t.shape) for t in tensors.values())
         self._total_nbytes = sum(t.nbytes for t in tensors.values())
-        state = _SharedHandleState(fds, budget_bytes, pinned=pinned) if _state is None else _state
+        state = (
+            _SharedHandleState(
+                fds,
+                budget_bytes,
+                pinned=pinned,
+                shard_digests=[f.sha256 for f in files],
+                computed_digest=digest,
+                digest_mode=digest_mode,
+                hash_workers=hash_workers,
+            )
+            if _state is None
+            else _state
+        )
         self._state = state
         self._ledger = state.ledger
         self._fds = state.fds
@@ -1214,9 +1324,69 @@ class Donor:
         return self._layouts
 
     @property
+    def digest_complete(self) -> bool:
+        """Whether every backing shard has been hashed and the full donor digest is ready."""
+        with self._lock:
+            return self._state.computed_digest is not None
+
+    @property
+    def hashed_shards(self) -> tuple[int, ...]:
+        """Sorted indices of shards whose SHA-256 digests have been computed so far."""
+        with self._lock:
+            return tuple(
+                idx for idx, val in enumerate(self._state.shard_digests) if val is not None
+            )
+
+    def finalize_digest(self) -> str:
+        """Hash any remaining unhashed shards (in parallel when configured) and return
+        the exact canonical donor digest.
+
+        Verifies all already-hashed shards remain unchanged on disk.
+        """
+        with self._lock:
+            self._check_open()
+            unhashed_indices = [
+                idx for idx, val in enumerate(self._state.shard_digests) if val is None
+            ]
+            for idx, val in enumerate(self._state.shard_digests):
+                if val is not None:
+                    entry = self._file_entries[idx]
+                    _verify_unchanged(
+                        entry.path, entry.fd, entry.stat_sig, stat_path=entry.stat_path
+                    )
+            if unhashed_indices:
+                specs = [
+                    (
+                        self._file_entries[i].path,
+                        self._file_entries[i].fd,
+                        self._file_entries[i].size,
+                        self._file_entries[i].stat_sig,
+                        self._file_entries[i].stat_path,
+                    )
+                    for i in unhashed_indices
+                ]
+                hashed = _hash_fd_batch(specs, hash_workers=self._state.hash_workers)
+                for i, (shash, _head) in zip(unhashed_indices, hashed, strict=True):
+                    self._state.shard_digests[i] = shash
+            if self._state.computed_digest is None:
+                self._state.computed_digest = _combine_digests(
+                    [d for d in self._state.shard_digests if d is not None]
+                )
+            return self._state.computed_digest
+
+    @property
     def digest(self) -> str:
-        """Content sha256 digest of the donor (combined deterministically over shards)."""
-        return self._digest
+        """Content sha256 digest of the donor (combined deterministically over shards).
+
+        When opened with ``digest_mode="on_access"``, accessing :attr:`digest` before all
+        shards have been hashed triggers :meth:`finalize_digest` so the returned digest is
+        always exact and bit-identical to ``digest_mode="eager"``. Check
+        :attr:`digest_complete` first if you want to avoid triggering deferred hashing.
+        """
+        with self._lock:
+            if self._state.computed_digest is not None:
+                return self._state.computed_digest
+        return self.finalize_digest()
 
     @property
     def pinned(self) -> bool:
@@ -1265,8 +1435,14 @@ class Donor:
 
     def __repr__(self) -> str:
         state = "closed" if self._closed else "open"
+        comp = self._state.computed_digest
+        if comp is not None:
+            dig_repr = repr(comp[:12])
+        else:
+            n_hashed = sum(1 for d in self._state.shard_digests if d is not None)
+            dig_repr = repr(f"pending:{n_hashed}/{len(self._state.shard_digests)}")
         return (
-            f"Donor(format={self._format!r}, digest={self._digest[:12]!r}, "
+            f"Donor(format={self._format!r}, digest={dig_repr}, "
             f"pinned={self._state.pinned}, tensors={len(self._tensors)}, {state})"
         )
 
@@ -1278,17 +1454,30 @@ class Donor:
                 hint="open a new Donor handle with arah.donor.open(...)",
             )
 
-    def _check_file(self, file_idx: int) -> _FileEntry:
+    def _check_file(self, file_idx: int, *, ensure_hashed: bool = False) -> _FileEntry:
         with self._lock:
             self._check_open()
             entry = self._file_entries[file_idx]
             _verify_unchanged(entry.path, entry.fd, entry.stat_sig, stat_path=entry.stat_path)
+            if ensure_hashed and self._state.shard_digests[file_idx] is None:
+                shash, _ = _hash_fd(
+                    entry.fd,
+                    entry.size,
+                    entry.path,
+                    entry.stat_sig,
+                    stat_path=entry.stat_path,
+                )
+                self._state.shard_digests[file_idx] = shash
+                if all(d is not None for d in self._state.shard_digests):
+                    self._state.computed_digest = _combine_digests(
+                        [d for d in self._state.shard_digests if d is not None]
+                    )
             return entry
 
     def pin(self) -> str:
         """Return the digest string to paste into ``arah.donor.open(..., digest=...)``."""
         self._check_open()
-        return self._digest
+        return self.finalize_digest()
 
     def pin_in_place(self, digest: str | None = None) -> str:
         """Verify all backing files remain unchanged and mark this handle pinned in place.
@@ -1299,12 +1488,11 @@ class Donor:
         """
         with self._lock:
             self._check_open()
-            for idx in range(len(self._file_entries)):
-                self._check_file(idx)
+            computed = self.finalize_digest()
             if digest is not None:
-                _check_digest(self._digest, digest)
+                _check_digest(computed, digest)
             self._state.pinned = True
-            return self._digest
+            return computed
 
     @property
     def tensors(self) -> MappingProxyType[str, TensorInfo]:
@@ -1487,7 +1675,7 @@ class Donor:
                     logical_infos[log_name] = _derive_logical_info(log_name, phys_info, reg)
 
         return Donor(
-            digest=self._digest,
+            digest=self._state.computed_digest,
             pinned=self._state.pinned,
             fmt=self._format,
             loader=self._loader,
@@ -1500,6 +1688,8 @@ class Donor:
             unaccounted=self._unaccounted,
             opaque=self._opaque,
             fds=self._fds,
+            digest_mode=self._state.digest_mode,
+            hash_workers=self._state.hash_workers,
             _state=self._state,
             _layouts=combined_specs,
             _logical_map=logical_map,
@@ -1540,7 +1730,7 @@ class Donor:
     ) -> torch.Tensor:
         with self._lock:
             _phys_name, info, eff_reg = self._resolve_physical_target(name, region)
-            entry = self._check_file(info.file)
+            entry = self._check_file(info.file, ensure_hashed=True)
             itemsize = info.dtype.itemsize
 
             if eff_reg is None:
@@ -1715,7 +1905,7 @@ class Donor:
         """
         with self._lock:
             _phys_name, info, eff_reg = self._resolve_physical_target(name, region)
-            entry = self._check_file(info.file)
+            entry = self._check_file(info.file, ensure_hashed=True)
             return self._extract_region_owned(name=name, info=info, entry=entry, reg=eff_reg)
 
     def iter_tensors(
@@ -1769,23 +1959,32 @@ class Donor:
         info = self.info(name)
         if info.extent_bytes == 0:
             with self._lock:
-                self._check_file(info.file)
-            return tensor_id.digest(torch.empty(info.shape, dtype=info.dtype, device="cpu"))
+                self._check_file(info.file, ensure_hashed=True)
+            return _digest_tensor_with_raw_dtype(
+                torch.empty(info.shape, dtype=info.dtype, device="cpu"),
+                info.raw_dtype,
+                info.raw_shape,
+            )
         v = self.view(name)
         try:
-            return tensor_id.digest(v)
+            return _digest_tensor_with_raw_dtype(v, info.raw_dtype, info.raw_shape)
         finally:
             del v
 
     def _tensors_bytes_equal(self, a: str, b: str) -> bool:
         info_a = self.info(a)
         info_b = self.info(b)
-        if info_a.shape != info_b.shape or info_a.dtype != info_b.dtype:
+        if (
+            info_a.shape != info_b.shape
+            or info_a.dtype != info_b.dtype
+            or info_a.raw_dtype != info_b.raw_dtype
+            or info_a.raw_shape != info_b.raw_shape
+        ):
             return False
         if info_a.nbytes == 0:
             with self._lock:
-                self._check_file(info_a.file)
-                self._check_file(info_b.file)
+                self._check_file(info_a.file, ensure_hashed=True)
+                self._check_file(info_b.file, ensure_hashed=True)
             return True
 
         avail = self._ledger.budget - self._ledger.live
@@ -1829,8 +2028,12 @@ class Donor:
                 cb = b""
                 try:
                     with self._lock:
-                        ea = self._check_file(info_a.file)
-                        eb = ea if info_b.file == info_a.file else self._check_file(info_b.file)
+                        ea = self._check_file(info_a.file, ensure_hashed=True)
+                        eb = (
+                            ea
+                            if info_b.file == info_a.file
+                            else self._check_file(info_b.file, ensure_hashed=True)
+                        )
                         ca = pread_exact(ea.fd, take, info_a.offset + pos, f"tensor {a!r}")
                         cb = pread_exact(eb.fd, take, info_b.offset + pos, f"tensor {b!r}")
                     if ca != cb:
@@ -1872,11 +2075,30 @@ class Donor:
         self._check_open()
         # Phase 1: shared-storage groups (metadata only).
         storage_buckets: dict[
-            tuple[int, str, int, tuple[int, ...], tuple[int, ...], torch.dtype], list[str]
+            tuple[
+                int,
+                str,
+                int,
+                tuple[int, ...],
+                tuple[int, ...],
+                torch.dtype,
+                str,
+                tuple[int, ...] | None,
+            ],
+            list[str],
         ] = {}
         for name in self._physical_names:
             info = self._tensors[name]
-            key = (info.file, info.storage_key, info.offset, info.stride, info.shape, info.dtype)
+            key = (
+                info.file,
+                info.storage_key,
+                info.offset,
+                info.stride,
+                info.shape,
+                info.dtype,
+                info.raw_dtype,
+                info.raw_shape,
+            )
             storage_buckets.setdefault(key, []).append(name)
 
         groups: list[AliasGroup] = []
@@ -1898,12 +2120,16 @@ class Donor:
 
         # Phase 2: equal-content groups over unique storage representatives only
         # (so members already deduplicated by shared_storage are never double-counted).
-        shape_buckets: dict[tuple[tuple[int, ...], torch.dtype], list[str]] = {}
+        shape_buckets: dict[
+            tuple[tuple[int, ...], torch.dtype, str, tuple[int, ...] | None], list[str]
+        ] = {}
         for rep in sorted(representatives):
             info = self._tensors[rep]
-            shape_buckets.setdefault((info.shape, info.dtype), []).append(rep)
+            shape_buckets.setdefault(
+                (info.shape, info.dtype, info.raw_dtype, info.raw_shape), []
+            ).append(rep)
 
-        for (shape, _dtype), reps in shape_buckets.items():
+        for (shape, _dtype, _raw_dtype, _raw_shape), reps in shape_buckets.items():
             if len(reps) < 2:
                 continue
             by_digest: dict[str, list[str]] = {}
@@ -1944,15 +2170,17 @@ class Donor:
     def manifest(self) -> dict[str, Any]:
         """Return a bounded, canonical-JSON-compatible summary dict (no per-element data)."""
         self._check_open()
+        computed = self.finalize_digest()
+        shard_digests = list(self._state.shard_digests)
         return {
             "format": self._format,
             "loader": self._loader,
-            "digest": self._digest,
+            "digest": computed,
             "pinned": self._state.pinned,
             "root": self._root,
             "files": [
-                {"name": f.path.name, "size": f.size, "sha256": f.sha256}
-                for f in self._file_entries
+                {"name": f.path.name, "size": f.size, "sha256": shard_digests[idx]}
+                for idx, f in enumerate(self._file_entries)
             ],
             "exposure": self._exposure.to_json(),
             "roots": {
@@ -1981,19 +2209,45 @@ class Donor:
             target_info.stride,
             target_info.shape,
             target_info.dtype,
+            target_info.raw_dtype,
+            target_info.raw_shape,
         )
         partners: set[str] = set()
         other_buckets: dict[
-            tuple[int, str, int, tuple[int, ...], tuple[int, ...], torch.dtype], list[str]
+            tuple[
+                int,
+                str,
+                int,
+                tuple[int, ...],
+                tuple[int, ...],
+                torch.dtype,
+                str,
+                tuple[int, ...] | None,
+            ],
+            list[str],
         ] = {}
         for name in self._physical_names:
             if name == physical:
                 continue
             info = self._tensors[name]
-            key = (info.file, info.storage_key, info.offset, info.stride, info.shape, info.dtype)
+            key = (
+                info.file,
+                info.storage_key,
+                info.offset,
+                info.stride,
+                info.shape,
+                info.dtype,
+                info.raw_dtype,
+                info.raw_shape,
+            )
             if key == target_key:
                 partners.add(name)
-            elif info.shape == target_info.shape and info.dtype == target_info.dtype:
+            elif (
+                info.shape == target_info.shape
+                and info.dtype == target_info.dtype
+                and info.raw_dtype == target_info.raw_dtype
+                and info.raw_shape == target_info.raw_shape
+            ):
                 other_buckets.setdefault(key, []).append(name)
 
         if other_buckets:
@@ -2102,6 +2356,8 @@ def open(
     walk_budget: WalkBudget | None = None,
     cycles: Literal["opaque", "error"] | None = None,
     allow_symlink_within: str | os.PathLike[str] | None = None,
+    digest_mode: DigestMode = "eager",
+    hash_workers: int = 4,
 ) -> Donor:
     """Open a donor checkpoint lazily with digest verification and a resident-memory budget.
 
@@ -2125,6 +2381,14 @@ def open(
     * ``allow_symlink_within`` permits opening symlinks (such as Hugging Face Hub cache
       ``snapshots/<rev>/*.safetensors -> ../../blobs/<sha256>``) only when the resolved real
       path remains strictly inside the allowed directory.
+    * ``digest_mode`` controls shard hashing: ``"eager"`` (default, sequential SHA-256 on
+      open), ``"parallel"`` (multi-threaded shard SHA-256 using up to ``hash_workers``
+      threads, producing a bit-identical digest), or ``"on_access"`` (validates headers,
+      byte tiling, symlink containment, and file metadata immediately without reading full
+      shard bodies upfront; hashes each shard on first tensor access and exposes
+      :attr:`Donor.digest_complete`, :attr:`Donor.hashed_shards`, and
+      :meth:`Donor.finalize_digest`; refuses ``digest=...`` to prevent silent unverified
+      pinning).
     """
     if sys.byteorder != "little":
         raise UnsupportedPlatformError(
@@ -2143,6 +2407,16 @@ def open(
     if type(loader) is not str or loader not in _LOADERS:
         raise DonorError(
             f"loader must be one of {sorted(_LOADERS)}, got {loader!r}",
+            code="donor.invalid",
+        )
+    if type(digest_mode) is not str or digest_mode not in _DIGEST_MODES:
+        raise DonorError(
+            f"digest_mode must be one of {sorted(_DIGEST_MODES)}, got {digest_mode!r}",
+            code="donor.invalid",
+        )
+    if type(hash_workers) is not int or hash_workers < 1:
+        raise DonorError(
+            f"hash_workers must be a positive int, got {hash_workers!r}",
             code="donor.invalid",
         )
     if walk_budget is not None and not isinstance(walk_budget, WalkBudget):
@@ -2184,6 +2458,13 @@ def open(
             f"digest must be a 64-char hex sha256 string or None, got {type(digest).__name__}",
             code="donor.invalid",
         )
+    if digest_mode == "on_access" and digest is not None:
+        raise DonorError(
+            "digest=... cannot be used with digest_mode='on_access' because full-file "
+            "hashing is deferred; use digest_mode='eager' or 'parallel' to verify a "
+            "pinned digest at open time, or call donor.pin_in_place(digest) after opening",
+            code="donor.invalid",
+        )
     allowed_symlink_root = _resolve_allowed_symlink_root(allow_symlink_within)
 
     def _finalize_namespace(
@@ -2197,6 +2478,45 @@ def open(
         final = _apply_strip_prefix(all_tensors, strip_prefix)
         roots_map = _compute_roots(final)
         return final, roots_map
+
+    def _build_shard_entries(
+        specs: Sequence[tuple[Path, int, int, tuple[int, int, int, int, int], Path | None]],
+    ) -> tuple[list[_FileEntry], str | None, bool]:
+        entries_out: list[_FileEntry] = []
+        if digest_mode == "on_access":
+            for p, fd, size, sig, sp in specs:
+                head = _peek_head(fd, size, p)
+                if loader == "auto" and not _is_safetensors_head(head, size):
+                    raise _sniff_unsafe(head, p)
+                entries_out.append(
+                    _FileEntry(
+                        path=p,
+                        fd=fd,
+                        size=size,
+                        stat_sig=sig,
+                        sha256=None,
+                        stat_path=sp,
+                    )
+                )
+            return entries_out, None, False
+        workers = hash_workers if digest_mode == "parallel" else 1
+        hashed = _hash_fd_batch(specs, hash_workers=workers)
+        for (p, fd, size, sig, sp), (shash, head) in zip(specs, hashed, strict=True):
+            if loader == "auto" and not _is_safetensors_head(head, size):
+                raise _sniff_unsafe(head, p)
+            entries_out.append(
+                _FileEntry(
+                    path=p,
+                    fd=fd,
+                    size=size,
+                    stat_sig=sig,
+                    sha256=shash,
+                    stat_path=sp,
+                )
+            )
+        computed = _combine_digests([e.sha256 for e in entries_out if e.sha256 is not None])
+        pinned_flag = _check_digest(computed, digest)
+        return entries_out, computed, pinned_flag
 
     is_seq = isinstance(path, Sequence) and not isinstance(path, (str, bytes, bytearray))
     if is_seq:
@@ -2217,7 +2537,9 @@ def open(
         if len(raw_paths) > 1:
             sorted_paths = sorted(raw_paths, key=lambda p: (p.name, str(p)))
             seen_inodes: set[tuple[int, int]] = set()
-            entries: list[_FileEntry] = []
+            shard_specs: list[
+                tuple[Path, int, int, tuple[int, int, int, int, int], Path | None]
+            ] = []
             for p in sorted_paths:
                 fd, st, sp = _open_regular(p, allow_symlink_within=allowed_symlink_root)
                 opened_fds.append(fd)
@@ -2230,21 +2552,8 @@ def open(
                     )
                 seen_inodes.add(key_ino)
                 sig = _stat_sig(st)
-                file_hash, head = _hash_fd(fd, st.st_size, p, sig, stat_path=sp)
-                if loader == "auto" and not _is_safetensors_head(head, st.st_size):
-                    raise _sniff_unsafe(head, p)
-                entries.append(
-                    _FileEntry(
-                        path=p,
-                        fd=fd,
-                        size=st.st_size,
-                        stat_sig=sig,
-                        sha256=file_hash,
-                        stat_path=sp,
-                    )
-                )
-            computed = _combine_digests([e.sha256 for e in entries])
-            pinned = _check_digest(computed, digest)
+                shard_specs.append((p, fd, st.st_size, sig, sp))
+            entries, computed, pinned = _build_shard_entries(shard_specs)
             all_tensors = _merge_safetensors_shards(entries, budget=walk_budget)
             scoped, roots_map = _finalize_namespace(all_tensors)
             return Donor(
@@ -2261,6 +2570,8 @@ def open(
                 unaccounted=(),
                 opaque=(),
                 fds=opened_fds,
+                digest_mode=digest_mode,
+                hash_workers=hash_workers,
             )
 
         # Single path: could be a single checkpoint OR a *.safetensors.index.json file.
@@ -2321,7 +2632,7 @@ def open(
                         code="donor.io",
                         path=str(single_path.parent),
                     ) from None
-            entries = []
+            shard_specs = []
             try:
                 seen_inodes = set()
                 for shard_name in shard_names:
@@ -2342,24 +2653,11 @@ def open(
                         )
                     seen_inodes.add(key_ino)
                     ssig = _stat_sig(sst)
-                    shash, shead = _hash_fd(sfd, sst.st_size, shard_path, ssig, stat_path=ssp)
-                    if loader == "auto" and not _is_safetensors_head(shead, sst.st_size):
-                        raise _sniff_unsafe(shead, shard_path)
-                    entries.append(
-                        _FileEntry(
-                            path=shard_path,
-                            fd=sfd,
-                            size=sst.st_size,
-                            stat_sig=ssig,
-                            sha256=shash,
-                            stat_path=ssp,
-                        )
-                    )
+                    shard_specs.append((shard_path, sfd, sst.st_size, ssig, ssp))
             finally:
                 os.close(dir_fd)
 
-            computed = _combine_digests([e.sha256 for e in entries])
-            pinned = _check_digest(computed, digest)
+            entries, computed, pinned = _build_shard_entries(shard_specs)
             all_tensors = _merge_safetensors_shards(
                 entries, budget=walk_budget, weight_map=weight_map
             )
@@ -2378,10 +2676,18 @@ def open(
                 unaccounted=(),
                 opaque=(),
                 fds=opened_fds,
+                digest_mode=digest_mode,
+                hash_workers=hash_workers,
             )
 
-        # Single non-index file: stream sha256 through held fd0, capturing head bytes for sniff.
-        file_hash, head = _hash_fd(fd0, st0.st_size, single_path, sig0, stat_path=sp0)
+        # Single non-index file: stream sha256 through held fd0, or peek head in on_access mode.
+        if digest_mode == "on_access":
+            file_hash: str | None = None
+            head = _peek_head(fd0, st0.st_size, single_path)
+            pinned = False
+        else:
+            file_hash, head = _hash_fd(fd0, st0.st_size, single_path, sig0, stat_path=sp0)
+            pinned = _check_digest(file_hash, digest)
         entry0 = _FileEntry(
             path=single_path,
             fd=fd0,
@@ -2390,7 +2696,6 @@ def open(
             sha256=file_hash,
             stat_path=sp0,
         )
-        pinned = _check_digest(file_hash, digest)
 
         # Decide format from explicit loader or sniffed magic bytes.
         resolved: Literal["safetensors", "torch_zip", "torchscript"]
@@ -2422,6 +2727,8 @@ def open(
                 unaccounted=(),
                 opaque=(),
                 fds=opened_fds,
+                digest_mode=digest_mode,
+                hash_workers=hash_workers,
             )
 
         # Torch zip or TorchScript archive.
@@ -2452,6 +2759,8 @@ def open(
             unaccounted=arch.unaccounted,
             opaque=arch.opaque,
             fds=opened_fds,
+            digest_mode=digest_mode,
+            hash_workers=hash_workers,
         )
     except BaseException:
         _close_fds(opened_fds)

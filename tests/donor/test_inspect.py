@@ -796,7 +796,7 @@ def test_randomized_svd_rectangular_and_complex_and_roundtrip(tmp_path: Path) ->
 
 def test_strided_shared_state_dict_and_untruncated_markdown(tmp_path: Path) -> None:
     """inspect() handles non-contiguous, transposed, zero-stride, and exotic dtypes in zip."""
-    from tests.donor.fixtures import shared_state_dict
+    from .fixtures import shared_state_dict
 
     ckpt = tmp_path / "shared.pt"
     torch.save(shared_state_dict(), ckpt)
