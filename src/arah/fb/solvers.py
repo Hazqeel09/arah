@@ -1,7 +1,9 @@
 """Closed-form gradient-free weight solvers: Woodbury/SVD/Gram & streaming ridge regression with
-exact PRESS/LOO regularization selection, Friedman (1989) Regularized LDA, Böhning (1992)
-single-Cholesky multinomial MM-IRLS, AlphaEdit null-space-projected updates, and exact
-dyadic-rational Bareiss fitting in Q.
+exact PRESS/LOO regularization selection, Friedman (1989) Regularized LDA, Ledoit-Wolf (2004)
+analytical covariance shrinkage, empirical-Bayes positive-part James-Stein shrinkage, Böhning
+(1992) single-Cholesky multinomial & prior-anchored MAP MM-IRLS, Chamberlain (1980) matched-pair
+conditional logistic regression, inductive class-null-space confounder centering, AlphaEdit
+null-space-projected updates, and exact dyadic-rational Bareiss fitting in Q.
 
 All solvers run strictly under ``torch.no_grad()`` (zero autograd / backpropagation), return
 frozen dataclasses with canonical JSON ``to_json()``, and are off-POSIX safe (zero imports of
@@ -29,14 +31,24 @@ from arah.eval.shift import linear_smoother_null_r2, loo_leverage_residuals
 from arah.tensor_id import dtype_name
 
 __all__ = [
+    "ConditionalLogitResult",
+    "ConfounderCenteringResult",
     "ExactRationalFitResult",
+    "JamesSteinResult",
+    "LedoitWolfResult",
     "MultinomialIRLSResult",
     "NullSpaceFitResult",
+    "PriorAnchoredMAPResult",
     "RLDAFitResult",
     "RidgeFitResult",
     "exact_rational_ridge_fit",
+    "james_stein_shrink",
+    "ledoit_wolf_covariance",
+    "matched_pair_conditional_logit_fit",
     "multinomial_irls_fit",
+    "null_space_confounder_center",
     "null_space_fit",
+    "prior_anchored_map_fit",
     "ridge_fit",
     "rlda_fit",
     "rlda_from_sufficient_stats",
@@ -3797,10 +3809,11 @@ def _check_gamma_grid(shrink_gamma: object) -> list[float]:
 
 def _log_softmax_f64(logits: NDArray[np.float64]) -> NDArray[np.float64]:
     """Numerically stable row-wise log-softmax in float64."""
-    row_max = np.max(logits, axis=1, keepdims=True)
-    shifted = logits - row_max
-    log_sum = np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
-    return shifted - log_sum
+    with np.errstate(over="ignore", under="ignore"):
+        row_max = np.max(logits, axis=1, keepdims=True)
+        shifted = logits - row_max
+        log_sum = np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
+        return shifted - log_sum
 
 
 @dataclass(frozen=True)
@@ -4391,11 +4404,12 @@ def rlda_fit(
     y: Any,
     *,
     lambdas: float | Sequence[float] | None = None,
-    shrink_gamma: float | Sequence[float] | None = None,
+    shrink_gamma: float | Sequence[float] | Literal["ledoit_wolf"] | None = None,
     auto_loo: bool = True,
 ) -> RLDAFitResult:
     """Exact Friedman (1989) Regularized Linear Discriminant Analysis with exact scale-invariant
-    LOO hyperparameter selection over ``(shrink_gamma, lam)`` for all ``gamma in [0, 1]``.
+    LOO hyperparameter selection over ``(shrink_gamma, lam)`` for all ``gamma in [0, 1]``,
+    or analytical Ledoit-Wolf shrinkage via ``shrink_gamma="ledoit_wolf"``.
 
     Zero autograd / zero backpropagation; runs entirely in float64 under ``torch.no_grad()``.
     """
@@ -4450,6 +4464,8 @@ def rlda_fit(
 
         if shrink_gamma is None:
             gamma_grid = [0.0, 0.25, 0.5, 0.75, 1.0] if auto_loo else [0.0]
+        elif isinstance(shrink_gamma, str) and shrink_gamma == "ledoit_wolf":
+            gamma_grid = [_within_class_ledoit_wolf_shrinkage(x_arr, y_idx, c_num)]
         else:
             cand_gammas = _check_gamma_grid(shrink_gamma)
             gamma_grid = cand_gammas if auto_loo else [cand_gammas[0]]
@@ -4818,7 +4834,8 @@ def multinomial_irls_fit(
                     code="fb.overflow",
                 )
             log_p = _log_softmax_f64(z_mat)
-            probs = np.exp(log_p)
+            with np.errstate(under="ignore"):
+                probs = np.exp(log_p)
             log_p_y = np.ascontiguousarray(log_p[rows, y_idx], dtype=np.float64)
             data_nll = float(-math.fsum(log_p_y.tolist()))
             w_reg_part = w_cur[:d]
@@ -4966,7 +4983,8 @@ def multinomial_irls_fit(
                 ):
                     search_dir = s_mm
 
-                p_cur = np.exp(_log_softmax_f64(logits_cur))
+                with np.errstate(under="ignore"):
+                    p_cur = np.exp(_log_softmax_f64(logits_cur))
                 g_dot_d = float(-math.fsum((grad_cur * search_dir).ravel().tolist()))
                 eta = 1.0
                 if g_dot_d > 0.0:
@@ -5254,4 +5272,3923 @@ def multinomial_irls_fit(
         n_samples=n,
         n_features=d,
         n_classes=k_cls,
+    )
+
+
+# ----------------------------------------- Shared pure-NumPy numerical hardening helpers
+
+
+def _canon_array_f64(arr: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return contiguous float64 array with ``-0.0`` canonicalized to ``+0.0``."""
+    out = np.ascontiguousarray(arr, dtype=np.float64)
+    return np.where(out == 0.0, 0.0, out)
+
+
+def _sigmoid_f64(x: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Numerically stable elementwise logistic sigmoid without overflow/underflow warnings."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        pos = x >= 0.0
+        out = np.empty_like(x, dtype=np.float64)
+        out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+        ex = np.exp(x[~pos])
+        out[~pos] = ex / (1.0 + ex)
+        return out
+
+
+def _bregman_psi_f64(u: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Evaluate ``exp(u) - 1 - u >= 0`` without cancellation near ``u = 0``."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        u2 = u * u
+        psi_small = u2 * (
+            0.5
+            + u
+            * (
+                1.0 / 6.0
+                + u
+                * (
+                    1.0 / 24.0
+                    + u * (1.0 / 120.0 + u * (1.0 / 720.0 + u * (1.0 / 5040.0 + u / 40320.0)))
+                )
+            )
+        )
+        return np.where(np.abs(u) <= 1e-2, psi_small, np.expm1(u) - u)
+
+
+def _scale_scalar_pow2(val: float, exp_shift: int, context: str) -> float:
+    """Compute ``val * 2**exp_shift`` with exact overflow detection and zero warnings."""
+    v = float(val)
+    if not math.isfinite(v):
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    if v == 0.0:
+        return 0.0
+    log_mag = math.log(abs(v)) + float(exp_shift) * math.log(2.0)
+    if log_mag > _LOG_MAX_F64:
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    if log_mag < -745.0:
+        return 0.0
+    try:
+        res = math.ldexp(v, exp_shift)
+    except OverflowError as exc:
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow") from exc
+    if not math.isfinite(res):
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    return _canonical_zero(res)
+
+
+def _scale_array_pow2(
+    arr: NDArray[np.float64], exp_shift: int, context: str
+) -> NDArray[np.float64]:
+    """Compute ``arr * 2**exp_shift`` with exact overflow detection and zero warnings."""
+    if arr.size == 0:
+        return _canon_array_f64(arr)
+    max_abs = float(np.max(np.abs(arr)))
+    if not math.isfinite(max_abs):
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    if max_abs == 0.0:
+        return np.zeros_like(arr, dtype=np.float64)
+    log_mag = math.log(max_abs) + float(exp_shift) * math.log(2.0)
+    if log_mag > _LOG_MAX_F64:
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    if log_mag < -745.0:
+        return np.zeros_like(arr, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        out = np.ldexp(arr, exp_shift)
+    if not bool(np.all(np.isfinite(out))):
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    return _canon_array_f64(out)
+
+
+def _pivot_center_and_scale(
+    x_arr: NDArray[np.float64], *, centered: bool
+) -> tuple[NDArray[np.float64], int, bool]:
+    """Pivot-shifted centering (when ``not centered``) and exact power-of-2 scaling.
+
+    Returns ``(x_u, scale_exp, is_zero)`` such that ``X_centered == np.ldexp(x_u, scale_exp)``
+    with ``max(|x_u|) <= 2.0``. Non-dyadic constants (e.g. ``0.1``) and 1-ULP near-constants
+    are cleanly zeroed without floating-point residual artifacts.
+    """
+    n, p = int(x_arr.shape[0]), int(x_arr.shape[1])
+    if centered:
+        max_abs = float(np.max(np.abs(x_arr)))
+        if max_abs == 0.0:
+            return np.zeros((n, p), dtype=np.float64), 0, True
+        _, exp_g = math.frexp(max_abs)
+        with np.errstate(over="ignore", under="ignore"):
+            x_u = np.ldexp(x_arr, -exp_g)
+        return _canon_array_f64(x_u), exp_g, False
+
+    col_units: list[NDArray[np.float64] | None] = [None] * p
+    col_exps: list[int] = [0] * p
+    active_cols: list[int] = []
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for j in range(p):
+            col = x_arr[:, j]
+            c_max = float(np.max(np.abs(col)))
+            if c_max == 0.0:
+                continue
+            _, e_col = math.frexp(c_max)
+            col_s = np.ldexp(col, -e_col)
+            delta = col_s - col_s[0]
+            d_max = float(np.max(np.abs(delta)))
+            col_s_max = float(np.max(np.abs(col_s)))
+            if d_max <= 16.0 * _F64_EPS * max(1.0, col_s_max):
+                continue
+            m0 = float(np.mean(delta))
+            r0 = delta - m0
+            m1 = float(np.mean(r0))
+            col_c_s = r0 - m1
+            cc_max = float(np.max(np.abs(col_c_s)))
+            if cc_max == 0.0:
+                continue
+            _, e_d = math.frexp(cc_max)
+            col_units[j] = np.ldexp(col_c_s, -e_d)
+            col_exps[j] = e_col + e_d
+            active_cols.append(j)
+
+    if not active_cols:
+        return np.zeros((n, p), dtype=np.float64), 0, True
+
+    scale_exp = max(col_exps[j] for j in active_cols)
+    x_u = np.zeros((n, p), dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        for j in active_cols:
+            cu = col_units[j]
+            assert cu is not None
+            shift = col_exps[j] - scale_exp
+            if shift >= -1074:
+                x_u[:, j] = np.ldexp(cu, shift)
+    return _canon_array_f64(x_u), scale_exp, False
+
+
+def _pivot_weighted_center(
+    x_arr: NDArray[np.float64], w_norm: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Compute row-permutation-invariant weighted column means and pivot-centered matrix."""
+    n, p = int(x_arr.shape[0]), int(x_arr.shape[1])
+    x_mean = np.zeros(p, dtype=np.float64)
+    x_centered = np.zeros((n, p), dtype=np.float64)
+
+    active = w_norm > 0.0
+    active_idx = np.flatnonzero(active)
+    w_act = w_norm[active_idx]
+    w_max = float(np.max(w_act))
+    max_w_idx = active_idx[w_act == w_max]
+    has_inactive = int(active_idx.size) < n
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for j in range(p):
+            col = x_arr[:, j]
+            col_act = col[active_idx]
+            c_act_max = float(np.max(np.abs(col_act)))
+            if c_act_max == 0.0:
+                if has_inactive:
+                    x_centered[~active, j] = col[~active]
+                continue
+
+            # Canonical max-weight pivot (permutation-invariant across weight ties)
+            if max_w_idx.size == 1:
+                p_j = float(col[int(max_w_idx[0])])
+            else:
+                sub = col[max_w_idx]
+                abs_sub = np.abs(sub)
+                min_abs = float(np.min(abs_sub))
+                p_j = float(np.min(sub[abs_sub == min_abs]))
+
+            # Check constancy over active rows only
+            _, e_act = math.frexp(c_act_max)
+            col_act_s = np.ldexp(col_act, -e_act)
+            p_j_s = math.ldexp(p_j, -e_act)
+            d_act_max = float(np.max(np.abs(col_act_s - p_j_s)))
+            col_act_s_max = float(np.max(np.abs(col_act_s)))
+            if d_act_max <= 16.0 * _F64_EPS * max(1.0, col_act_s_max):
+                mu_j = _canonical_zero(p_j)
+                x_mean[j] = mu_j
+                if has_inactive:
+                    x_centered[~active, j] = col[~active] - mu_j
+                continue
+
+            if 1e-150 <= c_act_max <= _MEAN_DOWNSCALE_THRESHOLD:
+                delta_act = col_act - p_j
+                m0 = float(math.fsum((w_act * delta_act).tolist()))
+                r0_act = delta_act - m0
+                m1 = float(math.fsum((w_act * r0_act).tolist()))
+                mu_j = _canonical_zero(p_j + (m0 + m1))
+                x_mean[j] = mu_j
+                x_centered[active_idx, j] = r0_act - m1
+                if has_inactive:
+                    x_centered[~active, j] = col[~active] - mu_j
+            else:
+                # Per-term power-of-2 scaled pivot summation avoids overflow/underflow
+                terms: list[tuple[float, int]] = []
+                deltas_scaled: list[tuple[float, int]] = []
+                for idx_i, wi in zip(active_idx.tolist(), w_act.tolist(), strict=True):
+                    xi = float(col[idx_i])
+                    mag_i = max(abs(xi), abs(p_j))
+                    if mag_i == 0.0:
+                        deltas_scaled.append((0.0, 0))
+                        continue
+                    _, e_i = math.frexp(mag_i)
+                    d_u = math.ldexp(xi, -e_i) - math.ldexp(p_j, -e_i)
+                    deltas_scaled.append((d_u, e_i))
+                    if d_u != 0.0:
+                        wi_m, wi_e = math.frexp(float(wi))
+                        tm_m, tm_de = math.frexp(wi_m * d_u)
+                        terms.append((tm_m, wi_e + e_i + tm_de))
+                if terms:
+                    max_te = max(te for _, te in terms)
+                    m0_u = float(
+                        math.fsum(
+                            math.ldexp(tm_m, te - max_te)
+                            for tm_m, te in terms
+                            if te - max_te >= -1074
+                        )
+                    )
+                else:
+                    max_te = 0
+                    m0_u = 0.0
+
+                if m0_u == 0.0:
+                    mu_j = _canonical_zero(p_j)
+                elif p_j == 0.0:
+                    mu_j = _scale_scalar_pow2(m0_u, max_te, "weighted column mean")
+                else:
+                    pm, pe = math.frexp(p_j)
+                    om, ode = math.frexp(m0_u)
+                    oe = max_te + ode
+                    ce = max(pe, oe)
+                    p_sh = math.ldexp(pm, pe - ce) if (pe - ce) >= -1074 else 0.0
+                    o_sh = math.ldexp(om, oe - ce) if (oe - ce) >= -1074 else 0.0
+                    mu_j = _scale_scalar_pow2(p_sh + o_sh, ce, "weighted column mean")
+
+                x_mean[j] = mu_j
+                om_m, om_de = math.frexp(m0_u) if m0_u != 0.0 else (0.0, 0)
+                om_e = max_te + om_de
+                for idx_i, (d_u, e_i) in zip(active_idx.tolist(), deltas_scaled, strict=True):
+                    if d_u == 0.0 and m0_u == 0.0:
+                        x_centered[idx_i, j] = 0.0
+                    elif m0_u == 0.0:
+                        x_centered[idx_i, j] = _scale_scalar_pow2(
+                            d_u, e_i, "weighted centered feature"
+                        )
+                    elif d_u == 0.0:
+                        x_centered[idx_i, j] = _scale_scalar_pow2(
+                            -m0_u, max_te, "weighted centered feature"
+                        )
+                    else:
+                        dm, dde = math.frexp(d_u)
+                        de = e_i + dde
+                        ce = max(de, om_e)
+                        d_sh = math.ldexp(dm, de - ce) if (de - ce) >= -1074 else 0.0
+                        o_sh = math.ldexp(om_m, om_e - ce) if (om_e - ce) >= -1074 else 0.0
+                        x_centered[idx_i, j] = _scale_scalar_pow2(
+                            d_sh - o_sh, ce, "weighted centered feature"
+                        )
+                if has_inactive:
+                    x_centered[~active, j] = col[~active] - mu_j
+    return _canon_array_f64(x_centered), _canon_array_f64(x_mean)
+
+
+def _validate_psd_cov(
+    nuisance_cov: object, expected_dim: int, name: str = "nuisance_cov"
+) -> NDArray[np.float64]:
+    """Validate a square symmetric positive-semidefinite covariance matrix in scale-safe form."""
+    s_arr = _as_2d_matrix(nuisance_cov, name)
+    if int(s_arr.shape[0]) != expected_dim or int(s_arr.shape[1]) != expected_dim:
+        raise FeedbackError(
+            f"{name} must have shape ({expected_dim}, {expected_dim}), got {s_arr.shape}",
+            code="fb.invalid",
+        )
+    max_abs = float(np.max(np.abs(s_arr)))
+    if max_abs == 0.0:
+        return np.zeros((expected_dim, expected_dim), dtype=np.float64)
+    _, e_s = math.frexp(max_abs)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        s_u = np.ldexp(s_arr, -e_s)
+        asym_u = float(np.max(np.abs(s_u - s_u.T)))
+    if asym_u > 1e-6:
+        raise FeedbackError(
+            f"{name} must be symmetric (relative max |S - S^T| = {asym_u:.3e})",
+            code="fb.invalid",
+        )
+    if bool(np.array_equal(s_arr, s_arr.T)):
+        s_sym = _canon_array_f64(s_arr)
+    else:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            s_sym = _canon_array_f64(0.5 * s_arr + 0.5 * s_arr.T)
+
+    diag = np.diag(s_sym)
+    if bool(np.any(diag < 0.0)):
+        min_diag = float(np.min(diag))
+        raise FeedbackError(
+            f"{name} must be positive semidefinite (min diagonal entry={min_diag:.3e})",
+            code="fb.invalid",
+        )
+
+    zero_diag_idx = np.flatnonzero(diag == 0.0)
+    if zero_diag_idx.size > 0:
+        max_zero_row = max(
+            float(np.max(np.abs(s_arr[zero_diag_idx, :]))),
+            float(np.max(np.abs(s_arr[:, zero_diag_idx]))),
+        )
+        if max_zero_row > 0.0:
+            raise FeedbackError(
+                f"{name} must be positive semidefinite "
+                f"(nonzero off-diagonal {max_zero_row:.3e} on zero-diagonal row)",
+                code="fb.invalid",
+            )
+
+    pos_idx = np.flatnonzero(diag > 0.0)
+    m_pos = int(pos_idx.size)
+    if m_pos <= 1:
+        return s_sym
+
+    # Scale-invariant correlation congruence matrix C_ij = S_ij / sqrt(S_ii * S_jj)
+    # computed in exact mantissa/power-of-2 exponent space so 1e-300..1e300 never overflows.
+    s_pos = s_sym[np.ix_(pos_idx, pos_idx)]
+    d_pos = np.diag(s_pos)
+    d_m, d_e = np.frexp(d_pos)
+    odd = (d_e & 1) != 0
+    d_m = np.where(odd, d_m * 2.0, d_m)
+    h_e = np.where(odd, (d_e - 1) >> 1, d_e >> 1).astype(np.int64)
+    inv_sqrt_dm = 1.0 / np.sqrt(d_m)
+
+    s_m, s_e = np.frexp(s_pos)
+    c_e = s_e.astype(np.int64) - h_e[:, None] - h_e[None, :]
+    nz_pos = s_pos != 0.0
+    if bool(np.any(nz_pos & (c_e > 10))):
+        raise FeedbackError(
+            f"{name} must be positive semidefinite (correlation magnitude exceeds 1)",
+            code="fb.invalid",
+        )
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        c_m = s_m * (inv_sqrt_dm[:, None] * inv_sqrt_dm[None, :])
+        c_valid = nz_pos & (c_e >= -1074)
+        c_mat = np.where(c_valid, np.ldexp(c_m, np.where(c_valid, c_e, 0).astype(np.int32)), 0.0)
+        c_mat = 0.5 * (c_mat + c_mat.T)
+        c_mat[np.diag_indices(m_pos)] = 1.0
+
+    c_off = c_mat.copy()
+    c_off[np.diag_indices(m_pos)] = 0.0
+    max_off_c = float(np.max(np.abs(c_off)))
+    if max_off_c > 1.0 + 1e-10:
+        raise FeedbackError(
+            f"{name} must be positive semidefinite "
+            f"(max off-diagonal correlation={max_off_c:.3e} > 1)",
+            code="fb.invalid",
+        )
+    eigs_c = np.linalg.eigvalsh(c_mat)
+    e_min_c = float(np.min(eigs_c))
+    if e_min_c < -1e-10:
+        raise FeedbackError(
+            f"{name} must be positive semidefinite (correlation min_eig={e_min_c:.3e})",
+            code="fb.invalid",
+        )
+    if e_min_c < 0.0:
+        # Shrink off-diagonals by 1 / (1 + |e_min_c|) to make C strictly PSD while
+        # preserving exact diagonals and exact zero off-diagonals without overflow.
+        shrink = 1.0 / (1.0 + (-e_min_c))
+        s_adj = s_sym.copy()
+        diag_orig = np.diag(s_sym).copy()
+        with np.errstate(over="ignore", under="ignore"):
+            s_adj *= shrink
+        s_adj[np.diag_indices(expected_dim)] = diag_orig
+        return _canon_array_f64(s_adj)
+    return s_sym
+
+
+def _validate_sample_weights(
+    sample_weights: object, n: int, name: str = "sample_weights"
+) -> tuple[NDArray[np.float64], float]:
+    """Validate non-negative sample weights with positive sum; return ``(w_norm, total_weight)``."""
+    if sample_weights is None:
+        return np.full(n, 1.0 / float(n), dtype=np.float64), float(n)
+    w_arr = _to_f64_array(sample_weights, name)
+    if w_arr.ndim != 1 or int(w_arr.shape[0]) != n:
+        raise FeedbackError(
+            f"{name} must be a 1-D array of length {n}, got shape {w_arr.shape}",
+            code="fb.invalid",
+        )
+    if bool(np.any(w_arr < 0.0)):
+        raise FeedbackError(f"{name} must be non-negative", code="fb.invalid")
+    w_max = float(np.max(w_arr))
+    if w_max == 0.0:
+        raise FeedbackError(f"{name} must have strictly positive total weight", code="fb.invalid")
+    _, e_w = math.frexp(w_max)
+    with np.errstate(over="ignore", under="ignore"):
+        w_u = np.ldexp(w_arr, -e_w)
+        sum_u = float(math.fsum(w_u.tolist()))
+        w_norm = w_u / sum_u
+    total_w = _scale_scalar_pow2(sum_u, e_w, f"{name} sum")
+    return _canon_array_f64(w_norm), total_w
+
+
+def _compute_effective_rank_from_eigs(eigs: NDArray[np.float64]) -> float:
+    """Roy-Vetterli (2007) spectral effective rank from non-negative covariance eigenvalues."""
+    pos = eigs[eigs > 0.0]
+    if pos.size == 0:
+        return 0.0
+    total = float(math.fsum(pos.tolist()))
+    if total <= 0.0 or not math.isfinite(total):
+        return 0.0
+    probs = pos / total
+    with np.errstate(divide="ignore", invalid="ignore", under="ignore"):
+        entropy = float(-math.fsum((probs * np.log(probs)).tolist()))
+    erank = math.exp(max(0.0, entropy))
+    return _canonical_zero(min(float(eigs.size), max(1.0, erank)))
+
+
+# ----------------------------------------- 6. Ledoit-Wolf (2004) Analytical Covariance Shrinkage
+
+
+def _ledoit_wolf_core(
+    x_u: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Compute scaled ``(S_u, Sigma_LW_u, alpha_star, mu_u)`` from unit-scaled centered ``x_u``."""
+    n, p = int(x_u.shape[0]), int(x_u.shape[1])
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        s_u = (x_u.T @ x_u) / float(n)
+        s_u = 0.5 * (s_u + s_u.T)
+        mu_u = float(math.fsum((x_u * x_u).ravel().tolist())) / float(n * p)
+        if mu_u <= 0.0:
+            zeros = np.zeros((p, p), dtype=np.float64)
+            return zeros, zeros.copy(), 1.0, 0.0
+
+        diff_s = s_u.copy()
+        diff_s[np.diag_indices(p)] -= mu_u
+        d2_u = float(math.fsum((diff_s * diff_s).ravel().tolist())) / float(p)
+
+        if d2_u <= 1e-30 * (mu_u * mu_u):
+            sigma_u = np.zeros((p, p), dtype=np.float64)
+            sigma_u[np.diag_indices(p)] = mu_u
+            return s_u, sigma_u, 1.0, mu_u
+
+        # Exact cancellation-free sum_i ||x_i x_i^T - S_u||_F^2:
+        # 1. Direct chunked sum of squares when n * p^2 <= 1e7 (zero cancellation).
+        # 2. Exact Gram non-negative pair decomposition when n <= 2048.
+        # 3. Per-sample clamped quadratic form when both n > 2048 and p > 256.
+        if p <= 256 and n * p * p <= 10_000_000:
+            chunk = max(1, min(n, 2_000_000 // max(p * p, 1)))
+            sum_sq_chunks: list[float] = []
+            for start in range(0, n, chunk):
+                xb = x_u[start : min(start + chunk, n)]
+                outer_diff = xb[:, :, None] * xb[:, None, :] - s_u[None, :, :]
+                sum_sq_chunks.append(float(np.sum(outer_diff * outer_diff)))
+            b_num = float(math.fsum(sum_sq_chunks))
+        elif n <= 2048:
+            g_mat = x_u @ x_u.T
+            g_diag = np.diag(g_mat)
+            diag_diff_sq = 0.5 * ((g_diag[:, None] - g_diag[None, :]) ** 2)
+            cauchy_gap = np.maximum(0.0, g_diag[:, None] * g_diag[None, :] - g_mat * g_mat)
+            b_num = float(np.sum(diag_diff_sq + cauchy_gap)) / float(n)
+        else:
+            s_fro_sq = float(math.fsum((s_u * s_u).ravel().tolist()))
+            chunk = max(1, min(n, 65536 // max(p, 1)))
+            per_chunk: list[float] = []
+            for start in range(0, n, chunk):
+                xb = x_u[start : min(start + chunk, n)]
+                norm2_sq = np.sum(xb * xb, axis=1)
+                xsx = np.sum((xb @ s_u) * xb, axis=1)
+                terms = np.maximum(0.0, norm2_sq * norm2_sq - 2.0 * xsx + s_fro_sq)
+                per_chunk.append(float(np.sum(terms)))
+            b_num = float(math.fsum(per_chunk))
+
+        b2_bar = max(0.0, b_num) / float(n * n * p)
+        alpha_star = min(1.0, max(0.0, b2_bar / d2_u))
+
+        sigma_u = (1.0 - alpha_star) * s_u
+        sigma_u[np.diag_indices(p)] += alpha_star * mu_u
+        sigma_u = 0.5 * (sigma_u + sigma_u.T)
+    return s_u, sigma_u, _canonical_zero(alpha_star), _canonical_zero(mu_u)
+
+
+def _within_class_pivot_scale(
+    mat: NDArray[np.float64],
+    y_idx: NDArray[np.int64],
+    c_num: int,
+) -> tuple[NDArray[np.float64], int, bool]:
+    """Compute per-class, per-column pivot-centered within-class residuals scaled onto
+    one uniform power-of-2 exponent so class-collinear columns never suppress active ones.
+    """
+    n, d = int(mat.shape[0]), int(mat.shape[1])
+    class_masks = [y_idx == c_i for c_i in range(c_num)]
+    blocks: list[tuple[NDArray[np.bool_], int, NDArray[np.float64], int]] = []
+    max_exp: int | None = None
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for j in range(d):
+            col_all = mat[:, j]
+            for mask_c in class_masks:
+                col_c = col_all[mask_c]
+                n_c = int(col_c.size)
+                if n_c <= 1:
+                    continue
+                c_max = float(np.max(np.abs(col_c)))
+                if c_max == 0.0:
+                    continue
+                _, e_c = math.frexp(c_max)
+                col_s = np.ldexp(col_c, -e_c)
+                delta = col_s - col_s[0]
+                d_max = float(np.max(np.abs(delta)))
+                col_s_max = float(np.max(np.abs(col_s)))
+                if d_max <= 16.0 * _F64_EPS * max(1.0, col_s_max):
+                    continue
+                m0 = float(math.fsum(delta.tolist())) / float(n_c)
+                r0 = delta - m0
+                m1 = float(math.fsum(r0.tolist())) / float(n_c)
+                res_s = r0 - m1
+                r_max = float(np.max(np.abs(res_s)))
+                if r_max == 0.0:
+                    continue
+                _, e_r = math.frexp(r_max)
+                blk_exp = e_c + e_r
+                blocks.append((mask_c, j, np.ldexp(res_s, -e_r), blk_exp))
+                if max_exp is None or blk_exp > max_exp:
+                    max_exp = blk_exp
+
+    if max_exp is None:
+        return np.zeros((n, d), dtype=np.float64), 0, True
+
+    mat_w_u = np.zeros((n, d), dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        for mask_c, j, unit_vec, blk_exp in blocks:
+            shift = blk_exp - max_exp
+            if shift >= -1074:
+                mat_w_u[mask_c, j] = np.ldexp(unit_vec, shift)
+    return _canon_array_f64(mat_w_u), max_exp, False
+
+
+def _within_class_ledoit_wolf_shrinkage(
+    x_arr: NDArray[np.float64],
+    y_idx: NDArray[np.int64],
+    c_num: int,
+) -> float:
+    """Return exact Ledoit-Wolf shrinkage in ``[0, 1]`` from per-class, per-column
+    pivot-centered within-class residuals scaled onto one uniform power-of-2 exponent.
+    """
+    d_u, _, is_zero = _within_class_pivot_scale(x_arr, y_idx, c_num)
+    if is_zero:
+        return 1.0
+    _, _, alpha_star, _ = _ledoit_wolf_core(d_u)
+    return alpha_star
+
+
+@dataclass(frozen=True)
+class LedoitWolfResult:
+    """Exact Ledoit-Wolf (2004) analytical linear covariance shrinkage result."""
+
+    covariance: NDArray[np.float64]
+    shrinkage: float
+    target_scale: float
+    sample_condition_number: float | None
+    shrunk_condition_number: float | None
+    condition_contraction_ratio: float | None
+    rank_wall_hit: bool
+    aspect_ratio_gamma: float
+    marchenko_pastur_cond_floor: float | None
+    marchenko_pastur_lower_floor: float | None
+    min_eigenvalue: float
+    max_eigenvalue: float
+    effective_rank: float
+    n_samples: int
+    n_features: int
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "aspect_ratio_gamma": self.aspect_ratio_gamma,
+            "condition_contraction_ratio": self.condition_contraction_ratio,
+            "covariance": self.covariance.tolist(),
+            "digest": self.digest,
+            "effective_rank": self.effective_rank,
+            "marchenko_pastur_cond_floor": self.marchenko_pastur_cond_floor,
+            "marchenko_pastur_lower_floor": self.marchenko_pastur_lower_floor,
+            "max_eigenvalue": self.max_eigenvalue,
+            "min_eigenvalue": self.min_eigenvalue,
+            "n_features": self.n_features,
+            "n_samples": self.n_samples,
+            "rank_wall_hit": self.rank_wall_hit,
+            "sample_condition_number": self.sample_condition_number,
+            "shrinkage": self.shrinkage,
+            "shrunk_condition_number": self.shrunk_condition_number,
+            "target_scale": self.target_scale,
+        }
+
+
+def ledoit_wolf_covariance(X: Any, *, centered: bool = False) -> LedoitWolfResult:
+    """Exact Ledoit-Wolf (2004) optimal linear shrinkage covariance estimator toward ``mu * I_p``.
+
+    Computes ``Sigma_LW = (1 - alpha*) S + alpha* mu I_p`` in exact power-of-2 scaled coordinates
+    with pivot-shifted centering (when ``not centered``) so non-dyadic constants, 1-ULP
+    near-constants, and extreme magnitudes never emit warnings or suffer cancellation.
+    """
+    _check_bool(centered, "centered")
+    x_arr = _as_2d_matrix(X, "X")
+    n, p = int(x_arr.shape[0]), int(x_arr.shape[1])
+    if n < 2:
+        raise FeedbackError(f"X must have at least 2 samples, got {n}", code="fb.invalid")
+
+    gamma = _canonical_zero(float(p) / float(n))
+    mp_cond_floor: float | None = None
+    mp_lower_floor: float | None = None
+    if gamma < 1.0:
+        sg = math.sqrt(gamma)
+        denom = 1.0 - sg
+        if denom > 0.0:
+            mp_cond_floor = _canonical_zero(((1.0 + sg) ** 2) / (denom * denom))
+            mp_lower_floor = _canonical_zero(1.0 / (denom * denom))
+
+    x_u, scale_exp, is_zero = _pivot_center_and_scale(x_arr, centered=centered)
+    if is_zero:
+        cov_zero = np.zeros((p, p), dtype=np.float64)
+        payload_z: dict[str, Any] = {
+            "aspect_ratio_gamma": gamma,
+            "condition_contraction_ratio": None,
+            "covariance": cov_zero.tolist(),
+            "effective_rank": 0.0,
+            "marchenko_pastur_cond_floor": mp_cond_floor,
+            "marchenko_pastur_lower_floor": mp_lower_floor,
+            "max_eigenvalue": 0.0,
+            "min_eigenvalue": 0.0,
+            "n_features": p,
+            "n_samples": n,
+            "rank_wall_hit": True,
+            "sample_condition_number": None,
+            "shrinkage": 1.0,
+            "shrunk_condition_number": None,
+            "target_scale": 0.0,
+        }
+        return LedoitWolfResult(
+            covariance=cov_zero,
+            shrinkage=1.0,
+            target_scale=0.0,
+            sample_condition_number=None,
+            shrunk_condition_number=None,
+            condition_contraction_ratio=None,
+            rank_wall_hit=True,
+            aspect_ratio_gamma=gamma,
+            marchenko_pastur_cond_floor=mp_cond_floor,
+            marchenko_pastur_lower_floor=mp_lower_floor,
+            min_eigenvalue=0.0,
+            max_eigenvalue=0.0,
+            effective_rank=0.0,
+            n_samples=n,
+            n_features=p,
+            digest=canonical_digest(payload_z),
+        )
+
+    s_u, sigma_u, alpha_star, mu_u = _ledoit_wolf_core(x_u)
+    eigs_s = np.maximum(np.linalg.eigvalsh(s_u), 0.0)
+    e_s_min = float(eigs_s[0])
+    e_s_max = float(eigs_s[-1])
+    rank_tol = max(n, p) * _F64_EPS * e_s_max
+    rank_wall_hit = (n <= p) or (e_s_max == 0.0) or (e_s_min <= rank_tol)
+
+    eigs_lw_u = np.maximum((1.0 - alpha_star) * eigs_s + alpha_star * mu_u, 0.0)
+    e_lw_min_u = float(eigs_lw_u[0])
+    e_lw_max_u = float(eigs_lw_u[-1])
+
+    cov_orig = _scale_array_pow2(sigma_u, 2 * scale_exp, "ledoit_wolf_covariance covariance")
+    mu_orig = _scale_scalar_pow2(mu_u, 2 * scale_exp, "ledoit_wolf_covariance target_scale")
+    min_eig_orig = _scale_scalar_pow2(
+        e_lw_min_u, 2 * scale_exp, "ledoit_wolf_covariance min_eigenvalue"
+    )
+    max_eig_orig = _scale_scalar_pow2(
+        e_lw_max_u, 2 * scale_exp, "ledoit_wolf_covariance max_eigenvalue"
+    )
+
+    sample_cond: float | None = None
+    if not rank_wall_hit and e_s_min > 0.0:
+        cond_s = e_s_max / e_s_min
+        if math.isfinite(cond_s):
+            sample_cond = _canonical_zero(max(1.0, cond_s))
+
+    shrunk_cond: float | None = None
+    if mu_u > 0.0 and e_lw_min_u > max(n, p) * _F64_EPS * e_lw_max_u:
+        cond_lw = e_lw_max_u / e_lw_min_u
+        if math.isfinite(cond_lw):
+            shrunk_cond = _canonical_zero(max(1.0, cond_lw))
+
+    contraction_ratio: float | None = None
+    if sample_cond is not None and shrunk_cond is not None and sample_cond > 0.0:
+        contraction_ratio = _canonical_zero(min(1.0, max(0.0, shrunk_cond / sample_cond)))
+
+    eff_rank = _compute_effective_rank_from_eigs(eigs_lw_u) if mu_u > 0.0 else 0.0
+
+    payload: dict[str, Any] = {
+        "aspect_ratio_gamma": gamma,
+        "condition_contraction_ratio": contraction_ratio,
+        "covariance": cov_orig.tolist(),
+        "effective_rank": eff_rank,
+        "marchenko_pastur_cond_floor": mp_cond_floor,
+        "marchenko_pastur_lower_floor": mp_lower_floor,
+        "max_eigenvalue": max_eig_orig,
+        "min_eigenvalue": min_eig_orig,
+        "n_features": p,
+        "n_samples": n,
+        "rank_wall_hit": rank_wall_hit,
+        "sample_condition_number": sample_cond,
+        "shrinkage": alpha_star,
+        "shrunk_condition_number": shrunk_cond,
+        "target_scale": mu_orig,
+    }
+    return LedoitWolfResult(
+        covariance=cov_orig,
+        shrinkage=alpha_star,
+        target_scale=mu_orig,
+        sample_condition_number=sample_cond,
+        shrunk_condition_number=shrunk_cond,
+        condition_contraction_ratio=contraction_ratio,
+        rank_wall_hit=rank_wall_hit,
+        aspect_ratio_gamma=gamma,
+        marchenko_pastur_cond_floor=mp_cond_floor,
+        marchenko_pastur_lower_floor=mp_lower_floor,
+        min_eigenvalue=min_eig_orig,
+        max_eigenvalue=max_eig_orig,
+        effective_rank=eff_rank,
+        n_samples=n,
+        n_features=p,
+        digest=canonical_digest(payload),
+    )
+
+
+# ----------------------------------------- 7. Empirical-Bayes James-Stein Shrinkage
+
+
+@dataclass(frozen=True)
+class JamesSteinResult:
+    """Empirical-Bayes positive-part James-Stein shrinkage and hierarchical pooling result."""
+
+    shrunk_estimates: NDArray[np.float64]
+    prior_mean_used: NDArray[np.float64]
+    shrinkage_factor: float
+    positive_part_clipped: bool
+    dominance_applicable: bool
+    mle_risk: float
+    sure_risk: float
+    risk_reduction_fraction: float
+    optimal_smoothing_m: float | None
+    hierarchical_estimates: NDArray[np.float64] | None
+    hierarchical_posterior_variances: NDArray[np.float64] | None
+    dimension: int
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "digest": self.digest,
+            "dimension": self.dimension,
+            "dominance_applicable": self.dominance_applicable,
+            "hierarchical_estimates": (
+                None
+                if self.hierarchical_estimates is None
+                else self.hierarchical_estimates.tolist()
+            ),
+            "hierarchical_posterior_variances": (
+                None
+                if self.hierarchical_posterior_variances is None
+                else self.hierarchical_posterior_variances.tolist()
+            ),
+            "mle_risk": self.mle_risk,
+            "optimal_smoothing_m": self.optimal_smoothing_m,
+            "positive_part_clipped": self.positive_part_clipped,
+            "prior_mean_used": self.prior_mean_used.tolist(),
+            "risk_reduction_fraction": self.risk_reduction_fraction,
+            "shrinkage_factor": self.shrinkage_factor,
+            "shrunk_estimates": self.shrunk_estimates.tolist(),
+            "sure_risk": self.sure_risk,
+        }
+
+
+def _scale_safe_affine_comb(
+    mu0: NDArray[np.float64],
+    est: NDArray[np.float64],
+    weight: float | NDArray[np.float64],
+    context: str,
+) -> NDArray[np.float64]:
+    """Compute ``mu0 + weight * (est - mu0)`` per coordinate in power-of-2 scaled space,
+    avoiding spurious intermediate overflow near ``+/-DBL_MAX`` and cross-coordinate underflow.
+    """
+    d = int(mu0.size)
+    w_vec = np.full(d, float(weight), dtype=np.float64) if isinstance(weight, float) else weight
+    out = np.empty(d, dtype=np.float64)
+    for j in range(d):
+        mj = float(mu0[j])
+        ej_val = float(est[j])
+        wj = float(w_vec[j])
+        if wj == 0.0:
+            out[j] = _canonical_zero(mj)
+            continue
+        if wj == 1.0:
+            out[j] = _canonical_zero(ej_val)
+            continue
+        mag = max(abs(mj), abs(ej_val))
+        if mag == 0.0:
+            out[j] = 0.0
+            continue
+        _, exp_j = math.frexp(mag)
+        m_u = math.ldexp(mj, -exp_j)
+        e_u = math.ldexp(ej_val, -exp_j)
+        comb_u = m_u + wj * (e_u - m_u)
+        out[j] = _scale_scalar_pow2(comb_u, exp_j, context)
+    return _canon_array_f64(out)
+
+
+def james_stein_shrink(
+    estimates: Any,
+    *,
+    variance: float | Sequence[float] | NDArray[np.floating[Any]] | torch.Tensor,
+    prior_mean: float | Sequence[float] | NDArray[np.floating[Any]] | torch.Tensor | None = None,
+    positive_part: bool = True,
+    group_counts: Sequence[float] | NDArray[np.floating[Any]] | torch.Tensor | None = None,
+    between_group_variance: float | None = None,
+) -> JamesSteinResult:
+    """Exact empirical-Bayes positive-part James-Stein estimator with optional hierarchical
+    empirical-Bayes target-encoding smoothing.
+
+    Handles both homoscedastic scalar variance and heteroscedastic per-coordinate variances
+    via exact whitening, Lindley grand-mean centering when ``prior_mean is None`` (``df = d - 3``
+    for ``d >= 4``), and Stein (1981) exact unbiased risk estimation (SURE).
+    """
+    _check_bool(positive_part, "positive_part")
+    est = _to_f64_array(estimates, "estimates")
+    if est.ndim != 1 or int(est.shape[0]) < 1:
+        raise FeedbackError(
+            f"estimates must be a 1-D non-empty vector, got shape {est.shape}",
+            code="fb.invalid",
+        )
+    d = int(est.shape[0])
+
+    var_is_scalar = False
+    if isinstance(variance, bool | np.bool_):
+        raise FeedbackError("variance must not be bool", code="fb.invalid")
+    if isinstance(variance, int | float | np.integer | np.floating):
+        v_s = _check_pos_float(variance, "variance")
+        var_vec = np.full(d, v_s, dtype=np.float64)
+        var_is_scalar = True
+    else:
+        var_vec = _to_f64_array(variance, "variance")
+        if var_vec.ndim != 1 or int(var_vec.shape[0]) != d:
+            raise FeedbackError(
+                f"variance must be a positive scalar or 1-D vector of length {d}, "
+                f"got shape {var_vec.shape}",
+                code="fb.invalid",
+            )
+        if bool(np.any(var_vec <= 0.0)):
+            raise FeedbackError("variance entries must be strictly > 0", code="fb.invalid")
+
+    if (group_counts is None) != (between_group_variance is None):
+        raise FeedbackError(
+            "group_counts and between_group_variance must be provided together",
+            code="fb.invalid",
+        )
+
+    counts_vec: NDArray[np.float64] | None = None
+    tau2: float | None = None
+    if group_counts is not None and between_group_variance is not None:
+        counts_vec = _to_f64_array(group_counts, "group_counts")
+        if counts_vec.ndim != 1 or int(counts_vec.shape[0]) != d:
+            raise FeedbackError(
+                f"group_counts must be a 1-D vector of length {d}, got shape {counts_vec.shape}",
+                code="fb.invalid",
+            )
+        if bool(np.any(counts_vec <= 0.0)):
+            raise FeedbackError("group_counts entries must be strictly > 0", code="fb.invalid")
+        tau2 = _check_nonneg_float(between_group_variance, "between_group_variance")
+
+    # Determine prior mean vector and degrees of freedom
+    if prior_mean is not None:
+        if isinstance(prior_mean, bool | np.bool_):
+            raise FeedbackError("prior_mean must not be bool", code="fb.invalid")
+        if isinstance(prior_mean, int | float | np.integer | np.floating):
+            pm_s = _check_finite_float(prior_mean, "prior_mean")
+            mu0 = np.full(d, pm_s, dtype=np.float64)
+        else:
+            mu0 = _to_f64_array(prior_mean, "prior_mean")
+            if mu0.ndim != 1 or int(mu0.shape[0]) != d:
+                raise FeedbackError(
+                    f"prior_mean must be a scalar or 1-D vector of length {d}, "
+                    f"got shape {mu0.shape}",
+                    code="fb.invalid",
+                )
+        df = d - 2
+        m_sub = d
+        dominance_applicable = d >= 3
+
+        # Per-coordinate scale-safe difference est - mu0 so tiny coordinates never
+        # underflow alongside extreme-magnitude coordinates.
+        diff_u = np.zeros(d, dtype=np.float64)
+        diff_exps = np.zeros(d, dtype=np.int64)
+        for j in range(d):
+            ej_val = float(est[j])
+            mj_val = float(mu0[j])
+            mag_j = max(abs(ej_val), abs(mj_val))
+            if mag_j == 0.0:
+                continue
+            _, exp_j = math.frexp(mag_j)
+            diff_u[j] = math.ldexp(ej_val, -exp_j) - math.ldexp(mj_val, -exp_j)
+            diff_exps[j] = exp_j
+    else:
+        # Lindley (1962) empirical grand mean (precision-weighted in heteroscedastic case)
+        # Pivot on the highest-precision coordinate (with canonical tie-break for full
+        # permutation invariance) and accumulate per-coordinate power-of-2 scaled offsets so
+        # huge low-precision coordinates never drown O(1) high-precision coordinates.
+        est_max = float(np.max(np.abs(est)))
+        diff_u = np.zeros(d, dtype=np.float64)
+        diff_exps = np.zeros(d, dtype=np.int64)
+        if est_max == 0.0:
+            mu0 = np.zeros(d, dtype=np.float64)
+        else:
+            min_v = float(np.min(var_vec))
+            with np.errstate(under="ignore"):
+                prec_w = min_v / var_vec
+            max_prec_idx = np.flatnonzero(var_vec == min_v)
+            if max_prec_idx.size == 1:
+                idx_p = int(max_prec_idx[0])
+            else:
+                sub_e = est[max_prec_idx]
+                abs_sub_e = np.abs(sub_e)
+                min_abs_e = float(np.min(abs_sub_e))
+                cand_mask = abs_sub_e == min_abs_e
+                cand_idx = max_prec_idx[cand_mask]
+                idx_p = int(cand_idx[int(np.argmin(est[cand_idx]))])
+            piv = float(est[idx_p])
+
+            _, e_est_max = math.frexp(est_max)
+            with np.errstate(over="ignore", under="ignore"):
+                est_s_all = np.ldexp(est, -e_est_max)
+                d_all_max = float(np.max(np.abs(est_s_all - float(est_s_all[idx_p]))))
+                est_s_max = float(np.max(np.abs(est_s_all)))
+            if d_all_max <= 16.0 * _F64_EPS * max(1.0, est_s_max):
+                mu0 = np.full(d, _canonical_zero(piv), dtype=np.float64)
+            else:
+                prec_sum = float(math.fsum(prec_w.tolist()))
+                mv_m, mv_e = math.frexp(min_v)
+                terms: list[tuple[float, int]] = []
+                for j in range(d):
+                    ej_val = float(est[j])
+                    if ej_val == piv:
+                        continue
+                    mag_j = max(abs(ej_val), abs(piv))
+                    _, exp_j = math.frexp(mag_j)
+                    d_u = math.ldexp(ej_val, -exp_j) - math.ldexp(piv, -exp_j)
+                    if d_u == 0.0:
+                        continue
+                    vj_m, vj_e = math.frexp(float(var_vec[j]))
+                    tm = (mv_m / vj_m) * d_u
+                    te = mv_e - vj_e + exp_j
+                    tm_m, tm_de = math.frexp(tm)
+                    terms.append((tm_m, te + tm_de))
+                if terms:
+                    max_te = max(te for _, te in terms)
+                    offset_u = (
+                        float(
+                            math.fsum(
+                                math.ldexp(tm_m, te - max_te)
+                                for tm_m, te in terms
+                                if te - max_te >= -1074
+                            )
+                        )
+                        / prec_sum
+                    )
+                else:
+                    max_te = 0
+                    offset_u = 0.0
+
+                if offset_u == 0.0:
+                    mu_val = _canonical_zero(piv)
+                elif piv == 0.0:
+                    mu_val = _scale_scalar_pow2(offset_u, max_te, "james_stein_shrink mean")
+                else:
+                    pm, pe = math.frexp(piv)
+                    om, ode = math.frexp(offset_u)
+                    oe = max_te + ode
+                    ce = max(pe, oe)
+                    p_sh = math.ldexp(pm, pe - ce) if (pe - ce) >= -1074 else 0.0
+                    o_sh = math.ldexp(om, oe - ce) if (oe - ce) >= -1074 else 0.0
+                    mu_val = _scale_scalar_pow2(p_sh + o_sh, ce, "james_stein_shrink mean")
+
+                mu0 = np.full(d, mu_val, dtype=np.float64)
+                for j in range(d):
+                    ej_val = float(est[j])
+                    mag_j = max(abs(ej_val), abs(mu_val))
+                    if mag_j == 0.0:
+                        continue
+                    _, exp_j = math.frexp(mag_j)
+                    diff_u[j] = math.ldexp(ej_val, -exp_j) - math.ldexp(mu_val, -exp_j)
+                    diff_exps[j] = exp_j
+        df = d - 3
+        m_sub = d - 1
+        dominance_applicable = d >= 4
+
+    # Scale-safe log(S) = log(sum_j (est_j - mu0_j)^2 / var_j)
+    nz_mask = diff_u != 0.0
+    has_nonzero_diff = bool(np.any(nz_mask))
+    log_s = -math.inf
+    if has_nonzero_diff:
+        log_terms = 2.0 * (
+            np.log(np.abs(diff_u[nz_mask])) + diff_exps[nz_mask].astype(np.float64) * math.log(2.0)
+        ) - np.log(var_vec[nz_mask])
+        max_lt = float(np.max(log_terms))
+        with np.errstate(under="ignore"):
+            sum_exp = float(math.fsum(np.exp(log_terms - max_lt).tolist()))
+        log_s = max_lt + math.log(sum_exp)
+
+    mle_risk = float(d)
+    positive_part_clipped = False
+    if not dominance_applicable:
+        c_factor = 1.0
+        sure_risk = mle_risk
+        risk_red = 0.0
+        shrunk = est.copy()
+    elif not has_nonzero_diff:
+        if positive_part:
+            c_factor = 0.0
+            positive_part_clipped = True
+            sure_risk = float(d - 2 * m_sub)
+            risk_red = 1.0
+        else:
+            c_factor = 1.0
+            sure_risk = mle_risk
+            risk_red = 0.0
+        shrunk = mu0.copy()
+    else:
+        log_df = math.log(float(df))
+        log_ratio = log_df - log_s
+        if log_ratio > 709.0:
+            if positive_part:
+                c_factor = 0.0
+                positive_part_clipped = True
+            else:
+                raise FeedbackError(
+                    "james_stein_shrink shrinkage factor overflowed float64",
+                    code="fb.overflow",
+                )
+        else:
+            ratio = 0.0 if log_ratio < -745.0 else math.exp(log_ratio)
+            c_raw = 1.0 - ratio
+            if positive_part and c_raw < 0.0:
+                c_factor = 0.0
+                positive_part_clipped = True
+            else:
+                c_factor = c_raw
+
+        if positive_part_clipped:
+            s_val = 0.0 if log_s < -745.0 else math.exp(log_s)
+            sure_risk = float(d) + s_val - float(2 * m_sub)
+            shrunk = mu0.copy()
+        else:
+            log_red_num = 2.0 * log_df - log_s
+            if log_red_num > _LOG_MAX_F64:
+                raise FeedbackError(
+                    "james_stein_shrink SURE overflowed float64",
+                    code="fb.overflow",
+                )
+            red_num = 0.0 if log_red_num < -745.0 else math.exp(log_red_num)
+            sure_risk = float(d) - red_num
+            if c_factor == 1.0:
+                shrunk = est.copy()
+            elif c_factor == 0.0:
+                shrunk = mu0.copy()
+            else:
+                shrunk = _scale_safe_affine_comb(
+                    mu0, est, c_factor, "james_stein_shrink shrunk_estimates"
+                )
+
+        if not math.isfinite(sure_risk):
+            raise FeedbackError("james_stein_shrink SURE overflowed float64", code="fb.overflow")
+        raw_red = (mle_risk - sure_risk) / mle_risk
+        risk_red = max(0.0, min(1.0, raw_red))
+
+    # Optional hierarchical precision pooling / empirical-Bayes target-encoding smoothing
+    opt_m: float | None = None
+    hier_est: NDArray[np.float64] | None = None
+    hier_var: NDArray[np.float64] | None = None
+    if counts_vec is not None and tau2 is not None:
+        if tau2 == 0.0:
+            opt_m = None
+            hier_est = mu0.copy()
+            hier_var = np.zeros(d, dtype=np.float64)
+        else:
+            log_tau2 = math.log(tau2)
+            log_v = np.log(var_vec)
+            if var_is_scalar:
+                log_var_sum = float(log_v[0])
+            else:
+                max_lv = float(np.max(log_v))
+                with np.errstate(under="ignore"):
+                    mean_exp_v = float(math.fsum(np.exp(log_v - max_lv).tolist())) / float(d)
+                log_var_sum = max_lv + math.log(mean_exp_v)
+            log_m_sum = log_var_sum - log_tau2
+            if log_m_sum <= _LOG_MAX_F64:
+                opt_m = _canonical_zero(0.0 if log_m_sum < -745.0 else math.exp(log_m_sum))
+            else:
+                opt_m = None
+
+            log_n = np.log(counts_vec)
+            # alpha_j = sigmoid(log(n_j) + log(tau2) - log(sigma_j^2)) in [0, 1]
+            alpha_eb = _sigmoid_f64((log_n + log_tau2) - log_v)
+            if not has_nonzero_diff:
+                hier_est = _canon_array_f64(mu0.copy())
+            else:
+                hier_est = _scale_safe_affine_comb(
+                    mu0, est, alpha_eb, "james_stein_shrink hierarchical_estimates"
+                )
+
+            # Posterior variance: (sigma_j^2 * tau2) / (n_j * tau2 + sigma_j^2)
+            log_denom_eb = np.logaddexp(log_n + log_tau2, log_v)
+            log_pv = log_v + log_tau2 - log_denom_eb
+            hier_var_arr = np.empty(d, dtype=np.float64)
+            for j in range(d):
+                lpv = float(log_pv[j])
+                if lpv > _LOG_MAX_F64:
+                    raise FeedbackError(
+                        "james_stein_shrink posterior variance overflowed float64",
+                        code="fb.overflow",
+                    )
+                hier_var_arr[j] = 0.0 if lpv < -745.0 else _canonical_zero(math.exp(lpv))
+            hier_var = _canon_array_f64(hier_var_arr)
+
+    shrunk = _canon_array_f64(shrunk)
+    mu0 = _canon_array_f64(mu0)
+    c_out = _canonical_zero(c_factor)
+    sure_out = _canonical_zero(sure_risk)
+    red_out = _canonical_zero(risk_red)
+
+    payload: dict[str, Any] = {
+        "dimension": d,
+        "dominance_applicable": dominance_applicable,
+        "hierarchical_estimates": None if hier_est is None else hier_est.tolist(),
+        "hierarchical_posterior_variances": None if hier_var is None else hier_var.tolist(),
+        "mle_risk": mle_risk,
+        "optimal_smoothing_m": opt_m,
+        "positive_part_clipped": positive_part_clipped,
+        "prior_mean_used": mu0.tolist(),
+        "risk_reduction_fraction": red_out,
+        "shrinkage_factor": c_out,
+        "shrunk_estimates": shrunk.tolist(),
+        "sure_risk": sure_out,
+    }
+    return JamesSteinResult(
+        shrunk_estimates=shrunk,
+        prior_mean_used=mu0,
+        shrinkage_factor=c_out,
+        positive_part_clipped=positive_part_clipped,
+        dominance_applicable=dominance_applicable,
+        mle_risk=mle_risk,
+        sure_risk=sure_out,
+        risk_reduction_fraction=red_out,
+        optimal_smoothing_m=opt_m,
+        hierarchical_estimates=hier_est,
+        hierarchical_posterior_variances=hier_var,
+        dimension=d,
+        digest=canonical_digest(payload),
+    )
+
+
+# ----------------------------------------- 8. Single-Cholesky Prior-Anchored Böhning MAP MM-IRLS
+
+
+def _compute_balanced_col_exps(
+    x_work: NDArray[np.float64],
+    w_norm: NDArray[np.float64],
+    lam: float,
+    nuis_weight: float,
+    s_nuis: NDArray[np.float64] | None,
+) -> NDArray[np.int64]:
+    """Choose exact power-of-2 column scaling exponents balancing feature RMS and regularization."""
+    p = int(x_work.shape[1])
+    log2 = math.log(2.0)
+    log_lam_half = 0.5 * math.log(lam) if lam > 0.0 else -math.inf
+    log_nw = math.log(nuis_weight) if nuis_weight > 0.0 else -math.inf
+    col_exps = np.zeros(p, dtype=np.int64)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for j in range(p):
+            col = x_work[:, j]
+            c_max = float(np.max(np.abs(col)))
+            if c_max == 0.0:
+                log_rms = -math.inf
+            else:
+                _, e_c = math.frexp(c_max)
+                col_u = np.ldexp(col, -e_c)
+                ms_u = float(math.fsum((w_norm * (col_u * col_u)).tolist()))
+                log_rms = 0.5 * math.log(ms_u) + float(e_c) * log2 if ms_u > 0.0 else -math.inf
+
+            log_nuis_half = -math.inf
+            if s_nuis is not None and nuis_weight > 0.0:
+                diag_j = float(s_nuis[j, j])
+                if diag_j > 0.0:
+                    log_nuis_half = 0.5 * (log_nw + math.log(diag_j))
+
+            max_log = max(log_rms, log_lam_half, log_nuis_half)
+            if math.isfinite(max_log):
+                col_exps[j] = math.ceil(max_log / log2)
+    return col_exps
+
+
+def _scale_nuisance_matrix_balanced(
+    s_nuis: NDArray[np.float64] | None,
+    nuis_weight: float,
+    col_exps: NDArray[np.int64],
+) -> NDArray[np.float64]:
+    """Compute ``nuis_weight * D^{-1} s_nuis D^{-1}`` with ``D = diag(2**col_exps)``."""
+    p = int(col_exps.size)
+    if s_nuis is None or nuis_weight == 0.0:
+        return np.zeros((p, p), dtype=np.float64)
+    s_max = float(np.max(np.abs(s_nuis)))
+    if s_max == 0.0:
+        return np.zeros((p, p), dtype=np.float64)
+    _, e_s = math.frexp(s_max)
+    g_m, e_g = math.frexp(nuis_weight)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        s_u = np.ldexp(s_nuis, -e_s)
+        shifts = (e_g + e_s) - col_exps[:, None] - col_exps[None, :]
+        valid = shifts >= -1074
+        out = np.where(valid, g_m * np.ldexp(s_u, np.where(valid, shifts, 0)), 0.0)
+        out = 0.5 * (out + out.T)
+    if not bool(np.all(np.isfinite(out))):
+        raise FeedbackError("scaled nuisance covariance overflowed float64", code="fb.overflow")
+    return _canon_array_f64(out)
+
+
+def _logsumexp_to_nonneg_float(log_terms: list[float], context: str) -> float:
+    """Exponentiate ``log(sum(exp(log_terms)))`` safely with overflow detection."""
+    if not log_terms:
+        return 0.0
+    max_lt = max(log_terms)
+    with np.errstate(under="ignore"):
+        sum_exp = float(
+            math.fsum(math.exp(lt - max_lt) for lt in log_terms if lt - max_lt >= -745.0)
+        )
+    if sum_exp <= 0.0:
+        return 0.0
+    total_log = max_lt + math.log(sum_exp)
+    if total_log > _LOG_MAX_F64:
+        raise FeedbackError(f"{context} overflowed float64", code="fb.overflow")
+    if total_log < -745.0:
+        return 0.0
+    return _canonical_zero(math.exp(total_log))
+
+
+def _compute_nuisance_quad_half(
+    weights_2d: NDArray[np.float64],
+    s_nuis: NDArray[np.float64] | None,
+    *,
+    mult: float = 1.0,
+) -> float:
+    """Compute ``0.5 * mult * tr(W^T Sigma_nuis W)`` safely without intermediate overflow."""
+    if s_nuis is None or mult == 0.0:
+        return 0.0
+    w_max = float(np.max(np.abs(weights_2d)))
+    s_max = float(np.max(np.abs(s_nuis)))
+    if w_max == 0.0 or s_max == 0.0:
+        return 0.0
+    diag_s = np.diag(s_nuis)
+    if bool(np.array_equal(s_nuis, np.diag(diag_s))):
+        log_pref = math.log(0.5 * mult)
+        log_terms: list[float] = []
+        for j in range(int(weights_2d.shape[0])):
+            s_jj = float(diag_s[j])
+            if s_jj <= 0.0:
+                continue
+            row = weights_2d[j]
+            r_max = float(np.max(np.abs(row)))
+            if r_max == 0.0:
+                continue
+            _, e_r = math.frexp(r_max)
+            with np.errstate(over="ignore", under="ignore"):
+                r_u = np.ldexp(row, -e_r)
+                r_sq_u = float(math.fsum((r_u * r_u).tolist()))
+            if r_sq_u <= 0.0:
+                continue
+            log_terms.append(
+                log_pref + math.log(s_jj) + math.log(r_sq_u) + float(2 * e_r) * math.log(2.0)
+            )
+        return _logsumexp_to_nonneg_float(log_terms, "nuisance_penalty_value")
+    _, e_w = math.frexp(w_max)
+    _, e_s = math.frexp(s_max)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        w_u = np.ldexp(weights_2d, -e_w)
+        s_u = np.ldexp(s_nuis, -e_s)
+        quad_u = 0.5 * float(math.fsum((w_u * (s_u @ w_u)).ravel().tolist()))
+    quad_u = max(0.0, quad_u)
+    if quad_u == 0.0:
+        return 0.0
+    log_val = math.log(quad_u) + math.log(mult) + float(2 * e_w + e_s) * math.log(2.0)
+    if log_val > _LOG_MAX_F64:
+        raise FeedbackError("nuisance_penalty_value overflowed float64", code="fb.overflow")
+    if log_val < -745.0:
+        return 0.0
+    return _canonical_zero(math.exp(log_val))
+
+
+def _project_row_zero_sum(mat: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Project each row of a 2-D matrix onto the row-zero-sum subspace safely."""
+    if mat.size == 0:
+        return mat.copy()
+    max_abs = float(np.max(np.abs(mat)))
+    if max_abs == 0.0:
+        return np.zeros_like(mat)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if max_abs <= _MEAN_DOWNSCALE_THRESHOLD:
+            r0 = mat - np.mean(mat, axis=1, keepdims=True)
+            out = r0 - np.mean(r0, axis=1, keepdims=True)
+        else:
+            p_r, k_c = int(mat.shape[0]), int(mat.shape[1])
+            out = np.empty((p_r, k_c), dtype=np.float64)
+            inv_k = 1.0 / float(k_c)
+            for j in range(p_r):
+                row = mat[j]
+                r_max = float(np.max(np.abs(row)))
+                if r_max == 0.0:
+                    out[j] = 0.0
+                    continue
+                _, e_r = math.frexp(r_max)
+                row_s = np.ldexp(row, -e_r)
+                m0 = float(math.fsum(row_s.tolist())) * inv_k
+                r0_j = row_s - m0
+                m1 = float(math.fsum(r0_j.tolist())) * inv_k
+                out[j] = np.ldexp(r0_j - m1, e_r)
+    return out
+
+
+def _decompose_multiclass_prior(
+    theta0: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Orthogonally decompose ``theta0 = theta0_tilde + c0[:, None]`` with row-zero-sum."""
+    p_r, k_c = int(theta0.shape[0]), int(theta0.shape[1])
+    c0 = np.zeros(p_r, dtype=np.float64)
+    theta0_tilde = np.zeros((p_r, k_c), dtype=np.float64)
+    inv_k = 1.0 / float(k_c)
+    for j in range(p_r):
+        row = theta0[j]
+        r_max = float(np.max(np.abs(row)))
+        if r_max == 0.0:
+            continue
+        if bool(np.all(row == row[0])):
+            c0[j] = _canonical_zero(float(row[0]))
+            continue
+        _, e_r = math.frexp(r_max)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            row_s = np.ldexp(row, -e_r)
+        piv = float(row_s[0])
+        delta = row_s - piv
+        m0 = float(math.fsum(delta.tolist())) * inv_k
+        r0 = delta - m0
+        m1 = float(math.fsum(r0.tolist())) * inv_k
+        r1 = r0 - m1
+        c0[j] = _scale_scalar_pow2(piv + m0 + m1, e_r, "prior_anchored_map_fit prior row mean")
+        theta0_tilde[j] = _scale_array_pow2(
+            r1, e_r, "prior_anchored_map_fit prior zero-sum projection"
+        )
+    return _canon_array_f64(c0), _canon_array_f64(theta0_tilde)
+
+
+def _solve_multiclass_mean_block(
+    c0: NDArray[np.float64],
+    k_cls: int,
+    lam_f: float,
+    gamma_f: float,
+    s_nuis: NDArray[np.float64] | None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Solve ``(lam_f I + gamma_f S) c* = lam_f c0`` in closed form without Cholesky.
+
+    Returns ``(c_star, c_diff, mean_pen_l2, mean_pen_nuis)`` where ``c_diff = c_star - c0``.
+    """
+    p_r = int(c0.size)
+    if lam_f == 0.0 or not bool(np.any(c0 != 0.0)):
+        return np.zeros(p_r, dtype=np.float64), _canon_array_f64(-c0), 0.0, 0.0
+    if gamma_f == 0.0 or s_nuis is None or float(np.max(np.abs(s_nuis))) == 0.0:
+        return _canon_array_f64(c0.copy()), np.zeros(p_r, dtype=np.float64), 0.0, 0.0
+
+    log_half_k = math.log(0.5 * float(k_cls))
+    log_lam = math.log(lam_f)
+    log_gamma = math.log(gamma_f)
+    log2 = math.log(2.0)
+
+    diag_s = np.diag(s_nuis)
+    if bool(np.array_equal(s_nuis, np.diag(diag_s))):
+        c_star = np.zeros(p_r, dtype=np.float64)
+        c_diff = np.zeros(p_r, dtype=np.float64)
+        log_l2_terms: list[float] = []
+        log_nuis_terms: list[float] = []
+        for j in range(p_r):
+            c0_j = float(c0[j])
+            if c0_j == 0.0:
+                continue
+            s_jj = float(diag_s[j])
+            if s_jj <= 0.0:
+                c_star[j] = _canonical_zero(c0_j)
+                continue
+            log_rj = log_gamma + math.log(s_jj) - log_lam
+            log_fj = -float(np.logaddexp(0.0, log_rj))
+            log_omfj = -float(np.logaddexp(0.0, -log_rj))
+            log_abs_c0 = math.log(abs(c0_j))
+            log_cs = log_fj + log_abs_c0
+            log_cd = log_omfj + log_abs_c0
+            c_star[j] = (
+                0.0 if log_cs < -745.0 else _canonical_zero(math.copysign(math.exp(log_cs), c0_j))
+            )
+            c_diff[j] = (
+                0.0 if log_cd < -745.0 else _canonical_zero(-math.copysign(math.exp(log_cd), c0_j))
+            )
+            log_l2_terms.append(log_half_k + log_lam + 2.0 * log_cd)
+            log_nuis_terms.append(log_half_k + log_gamma + math.log(s_jj) + 2.0 * log_cs)
+        mean_pen_l2 = _logsumexp_to_nonneg_float(log_l2_terms, "prior_anchored_map_fit objective")
+        mean_pen_nuis = _logsumexp_to_nonneg_float(
+            log_nuis_terms, "prior_anchored_map_fit objective"
+        )
+        return _canon_array_f64(c_star), _canon_array_f64(c_diff), mean_pen_l2, mean_pen_nuis
+
+    s_max = float(np.max(np.abs(s_nuis)))
+    _, e_s = math.frexp(s_max)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        s_u = np.ldexp(s_nuis, -e_s)
+        s_u = 0.5 * (s_u + s_u.T)
+    eigs_u, vecs = np.linalg.eigh(s_u)
+    eigs_u = np.maximum(eigs_u, 0.0)
+
+    c0_max = float(np.max(np.abs(c0)))
+    _, e_c0 = math.frexp(c0_max)
+    with np.errstate(over="ignore", under="ignore"):
+        c0_u = np.ldexp(c0, -e_c0)
+        z_u = vecs.T @ c0_u
+
+    f_vec = np.ones(p_r, dtype=np.float64)
+    omf_vec = np.zeros(p_r, dtype=np.float64)
+    log_l2_terms = []
+    log_nuis_terms = []
+    for m in range(p_r):
+        em = float(eigs_u[m])
+        if em <= 0.0:
+            continue
+        log_em = float(e_s) * log2 + math.log(em)
+        log_rm = log_gamma + log_em - log_lam
+        log_fm = -float(np.logaddexp(0.0, log_rm))
+        log_omfm = -float(np.logaddexp(0.0, -log_rm))
+        f_vec[m] = 0.0 if log_fm < -745.0 else math.exp(log_fm)
+        omf_vec[m] = 0.0 if log_omfm < -745.0 else math.exp(log_omfm)
+        zm = float(z_u[m])
+        if zm != 0.0:
+            log_abs_z = math.log(abs(zm)) + float(e_c0) * log2
+            log_l2_terms.append(log_half_k + log_lam + 2.0 * (log_omfm + log_abs_z))
+            log_nuis_terms.append(log_half_k + log_gamma + log_em + 2.0 * (log_fm + log_abs_z))
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        c_star_u = vecs @ (f_vec * z_u)
+        c_diff_u = -vecs @ (omf_vec * z_u)
+    c_star = _scale_array_pow2(c_star_u, e_c0, "prior_anchored_map_fit mean weights")
+    c_diff = _scale_array_pow2(c_diff_u, e_c0, "prior_anchored_map_fit mean shift")
+    mean_pen_l2 = _logsumexp_to_nonneg_float(log_l2_terms, "prior_anchored_map_fit objective")
+    mean_pen_nuis = _logsumexp_to_nonneg_float(log_nuis_terms, "prior_anchored_map_fit objective")
+    return _canon_array_f64(c_star), _canon_array_f64(c_diff), mean_pen_l2, mean_pen_nuis
+
+
+def _coerce_binary_prior_logits(prior_logits: object, n: int) -> NDArray[np.float64]:
+    arr = _to_f64_array(prior_logits, "prior_logits")
+    if arr.ndim == 1 and int(arr.shape[0]) == n:
+        return arr[:, None]
+    if arr.ndim == 2 and int(arr.shape[0]) == n and int(arr.shape[1]) == 1:
+        return arr
+    if arr.ndim == 2 and int(arr.shape[0]) == n and int(arr.shape[1]) == 2:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            diff = arr[:, 1] - arr[:, 0]
+        if not bool(np.all(np.isfinite(diff))):
+            raise FeedbackError("prior_logits difference overflowed float64", code="fb.overflow")
+        return diff[:, None]
+    raise FeedbackError(
+        f"prior_logits for binary classification must have shape ({n},), ({n}, 1), or ({n}, 2), "
+        f"got {arr.shape}",
+        code="fb.invalid",
+    )
+
+
+@dataclass(frozen=True)
+class PriorAnchoredMAPResult:
+    """Single-Cholesky offset-anchored Böhning MM-IRLS MAP classification result."""
+
+    weights: NDArray[np.float64]
+    intercept: NDArray[np.float64]
+    classes: NDArray[np.int64]
+    n_cholesky_factorizations: int
+    n_iterations: int
+    converged: bool
+    monotone_objective_verified: bool
+    initial_objective: float
+    final_objective: float
+    gradient_norm: float
+    weight_shift_fro: float
+    nuisance_penalty_value: float
+    effective_dof: float
+    train_accuracy: float
+    train_nll: float
+    alpha_prior: float
+    fit_intercept: bool
+    digest: str
+
+    def predict_logits(self, X_new: Any, prior_logits: Any = None) -> NDArray[np.float64]:
+        """Compute predictive logits ``alpha_prior * z_prior + X_new @ W + b``."""
+        x_arr = _as_2d_matrix(X_new, "X_new")
+        m, p = int(x_arr.shape[0]), int(x_arr.shape[1])
+        expected_p = int(self.weights.shape[0])
+        if p != expected_p:
+            raise FeedbackError(
+                f"X_new has {p} features, expected {expected_p}",
+                code="fb.invalid",
+            )
+        is_binary = self.weights.ndim == 1
+        if is_binary:
+            w_2d = self.weights[:, None]
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                logits_2d = _safe_matmul(x_arr, w_2d) + self.intercept[None, :]
+            if prior_logits is not None:
+                z_p = _coerce_binary_prior_logits(prior_logits, m)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    logits_2d = logits_2d + _safe_scale(z_p, self.alpha_prior)
+            if not bool(np.all(np.isfinite(logits_2d))):
+                raise FeedbackError(
+                    "prior_anchored_map_fit predict_logits overflowed float64",
+                    code="fb.overflow",
+                )
+            return _canon_array_f64(logits_2d[:, 0])
+
+        k_cls = int(self.weights.shape[1])
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            logits_2d = _safe_matmul(x_arr, self.weights) + self.intercept[None, :]
+        if prior_logits is not None:
+            z_p = _as_2d_matrix(prior_logits, "prior_logits")
+            if int(z_p.shape[0]) != m or int(z_p.shape[1]) != k_cls:
+                raise FeedbackError(
+                    f"prior_logits must have shape ({m}, {k_cls}), got {z_p.shape}",
+                    code="fb.invalid",
+                )
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                logits_2d = logits_2d + _safe_scale(z_p, self.alpha_prior)
+        if not bool(np.all(np.isfinite(logits_2d))):
+            raise FeedbackError(
+                "prior_anchored_map_fit predict_logits overflowed float64",
+                code="fb.overflow",
+            )
+        return _canon_array_f64(logits_2d)
+
+    def predict_proba(self, X_new: Any, prior_logits: Any = None) -> NDArray[np.float64]:
+        """Compute calibrated class probabilities matching ``self.classes``."""
+        logits = self.predict_logits(X_new, prior_logits=prior_logits)
+        if self.weights.ndim == 1:
+            p_pos = _sigmoid_f64(logits)
+            p_neg = _sigmoid_f64(-logits)
+            return _canon_array_f64(np.column_stack([p_neg, p_pos]))
+        log_p = _log_softmax_f64(logits)
+        with np.errstate(under="ignore"):
+            probs = np.exp(log_p)
+        return _canon_array_f64(probs)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "alpha_prior": self.alpha_prior,
+            "classes": self.classes.tolist(),
+            "converged": self.converged,
+            "digest": self.digest,
+            "effective_dof": self.effective_dof,
+            "final_objective": self.final_objective,
+            "fit_intercept": self.fit_intercept,
+            "gradient_norm": self.gradient_norm,
+            "initial_objective": self.initial_objective,
+            "intercept": self.intercept.tolist(),
+            "monotone_objective_verified": self.monotone_objective_verified,
+            "n_cholesky_factorizations": self.n_cholesky_factorizations,
+            "n_iterations": self.n_iterations,
+            "nuisance_penalty_value": self.nuisance_penalty_value,
+            "train_accuracy": self.train_accuracy,
+            "train_nll": self.train_nll,
+            "weight_shift_fro": self.weight_shift_fro,
+            "weights": self.weights.tolist(),
+        }
+
+
+def prior_anchored_map_fit(
+    X: Any,
+    y: Any,
+    *,
+    prior_logits: Any = None,
+    prior_weights: Any = None,
+    nuisance_cov: Any = None,
+    lam: float = 1.0,
+    gamma_nuisance: float = 0.0,
+    alpha_prior: float = 1.0,
+    sample_weights: Any = None,
+    fit_intercept: bool = True,
+    max_iter: int = 200,
+    tol: float = 1e-8,
+) -> PriorAnchoredMAPResult:
+    """Exact single-Cholesky offset-anchored Böhning MM-IRLS solver for binary and multiclass
+    prior-anchored MAP classification under domain shift and nuisance covariance penalties.
+
+    Minimizes the strictly convex objective
+
+    ``J(Theta, b) = (1/n_w) sum_i w_i l_CE(y_i, alpha_prior z_i^prior + X_i Theta + b)
+                    + (lam/2) ||Theta - Theta_0||_F^2 + (gamma/2) tr(Theta^T Sigma_nuis Theta)``
+
+    using ONE Cholesky factorization of the Böhning uniform majorizer (factor ``1/4`` for binary,
+    ``1/2`` for multiclass), guaranteeing strictly monotone objective descent.
+    """
+    lam_f = _check_nonneg_float(lam, "lam")
+    gamma_f = _check_nonneg_float(gamma_nuisance, "gamma_nuisance")
+    alpha_f = _check_finite_float(alpha_prior, "alpha_prior")
+    _check_bool(fit_intercept, "fit_intercept")
+    iters = _check_pos_int(max_iter, "max_iter")
+    tol_f = _check_pos_float(tol, "tol")
+
+    x_arr = _as_2d_matrix(X, "X")
+    n, p = int(x_arr.shape[0]), int(x_arr.shape[1])
+    y_idx, classes_tuple = _as_class_labels(y, "y", n)
+    k_cls = len(classes_tuple)
+    classes_arr = np.asarray(classes_tuple, dtype=np.int64)
+    is_binary = k_cls == 2
+    m_cols = 1 if is_binary else k_cls
+
+    w_norm, _ = _validate_sample_weights(sample_weights, n)
+    s_nuis = (
+        _validate_psd_cov(nuisance_cov, p, "nuisance_cov") if nuisance_cov is not None else None
+    )
+
+    if prior_logits is None:
+        offset = np.zeros((n, m_cols), dtype=np.float64)
+    elif is_binary:
+        z_p = _coerce_binary_prior_logits(prior_logits, n)
+        offset = _safe_scale(z_p, alpha_f)
+    else:
+        z_p = _as_2d_matrix(prior_logits, "prior_logits")
+        if int(z_p.shape[0]) != n or int(z_p.shape[1]) != k_cls:
+            raise FeedbackError(
+                f"prior_logits must have shape ({n}, {k_cls}), got {z_p.shape}",
+                code="fb.invalid",
+            )
+        offset = _safe_scale(z_p, alpha_f)
+    if not bool(np.all(np.isfinite(offset))):
+        raise FeedbackError(
+            "prior_anchored_map_fit scaled prior_logits overflowed float64",
+            code="fb.overflow",
+        )
+
+    if prior_weights is None:
+        theta0 = np.zeros((p, m_cols), dtype=np.float64)
+    elif is_binary:
+        pw_arr = _to_f64_array(prior_weights, "prior_weights")
+        if pw_arr.ndim == 1 and int(pw_arr.shape[0]) == p:
+            theta0 = pw_arr[:, None].copy()
+        elif pw_arr.ndim == 2 and int(pw_arr.shape[0]) == p and int(pw_arr.shape[1]) == 1:
+            theta0 = pw_arr.copy()
+        else:
+            raise FeedbackError(
+                f"prior_weights for binary classification must have shape ({p},) or ({p}, 1), "
+                f"got {pw_arr.shape}",
+                code="fb.invalid",
+            )
+    else:
+        pw_arr = _as_2d_matrix(prior_weights, "prior_weights")
+        if int(pw_arr.shape[0]) != p or int(pw_arr.shape[1]) != k_cls:
+            raise FeedbackError(
+                f"prior_weights must have shape ({p}, {k_cls}), got {pw_arr.shape}",
+                code="fb.invalid",
+            )
+        theta0 = pw_arr.copy()
+
+    # For multiclass, softmax NLL is identically invariant to row-constant shifts
+    # Theta -> Theta + c[:, None], so the row-mean block c decouples orthogonally from
+    # the identifiable row-zero-sum subspace Theta_tilde and is solved in exact closed form.
+    c_star: NDArray[np.float64] | None = None
+    c_diff: NDArray[np.float64] | None = None
+    theta0_tilde: NDArray[np.float64] | None = None
+    mean_pen_const = 0.0
+    if is_binary:
+        theta0_opt = theta0
+    else:
+        c0_prior, theta0_tilde = _decompose_multiclass_prior(theta0)
+        c_star, c_diff, mean_pen_l2, mean_pen_nuis = _solve_multiclass_mean_block(
+            c0_prior, k_cls, lam_f, gamma_f, s_nuis
+        )
+        mean_pen_const = _canonical_zero(mean_pen_l2 + mean_pen_nuis)
+        if not math.isfinite(mean_pen_const):
+            raise FeedbackError(
+                "prior_anchored_map_fit objective overflowed float64",
+                code="fb.overflow",
+            )
+        theta0_opt = theta0_tilde
+
+    # Weighted pivot-shifted centering decouples intercept block identically in the majorizer
+    if fit_intercept:
+        x_work, x_mean = _pivot_weighted_center(x_arr, w_norm)
+    else:
+        x_work = x_arr
+        x_mean = np.zeros(p, dtype=np.float64)
+
+    # Zero-weight rows contribute identically 0 to objective, gradient, Gram, and Fisher terms
+    active_rows = w_norm > 0.0
+    if not bool(np.all(active_rows)):
+        x_work = x_work[active_rows]
+        w_norm = w_norm[active_rows]
+        y_idx = y_idx[active_rows]
+        offset = offset[active_rows]
+    n_eff = int(x_work.shape[0])
+
+    col_exps = _compute_balanced_col_exps(x_work, w_norm, lam_f, gamma_f, s_nuis)
+    x_u = np.empty((n_eff, p), dtype=np.float64)
+    lam_u = np.zeros(p, dtype=np.float64)
+    sqrt_lam_u = np.zeros(p, dtype=np.float64)
+    sqrt_lam_f = math.sqrt(lam_f) if lam_f > 0.0 else 0.0
+    phi0 = np.zeros((p, m_cols), dtype=np.float64)
+    phi0_finite = np.ones(p, dtype=np.bool_)
+    sqrt_lam_theta0 = np.zeros((p, m_cols), dtype=np.float64)
+    for j in range(p):
+        ej = int(col_exps[j])
+        x_u[:, j] = _scale_array_pow2(x_work[:, j], -ej, "prior_anchored_map_fit scaled X")
+        lam_u[j] = _scale_scalar_pow2(lam_f, -2 * ej, "prior_anchored_map_fit scaled lam")
+        sqrt_lam_u[j] = _scale_scalar_pow2(
+            sqrt_lam_f, -ej, "prior_anchored_map_fit scaled sqrt_lam"
+        )
+        sqrt_lam_theta0[j] = _safe_scale(theta0_opt[j], sqrt_lam_f)
+        try:
+            phi0[j] = _scale_array_pow2(
+                theta0_opt[j], ej, "prior_anchored_map_fit scaled prior_weights"
+            )
+        except FeedbackError:
+            phi0_finite[j] = False
+    if not is_binary and bool(np.all(phi0_finite)):
+        phi0 = _project_row_zero_sum(phi0)
+    use_direct_s_diff = (~phi0_finite) | ((lam_f > 0.0) & (sqrt_lam_u == 0.0))
+    has_direct_s_diff = bool(np.any(use_direct_s_diff))
+
+    gamma_nuis_u = _scale_nuisance_matrix_balanced(s_nuis, gamma_f, col_exps)
+    lambda_phi = gamma_nuis_u.copy()
+    lambda_phi[np.diag_indices(p)] += lam_u
+
+    # Build Böhning uniform majorizer H_phi = c_b * X_u^T diag(w_norm) X_u + Lambda_phi
+    c_b = 0.25 if is_binary else 0.5
+    sqrt_w = np.sqrt(w_norm)
+    gram_u = np.zeros((p, p), dtype=np.float64)
+    chunk = 4096
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for start in range(0, n_eff, chunk):
+            end = min(start + chunk, n_eff)
+            xb = x_u[start:end] * sqrt_w[start:end, None]
+            gram_u += xb.T @ xb
+    if not bool(np.all(np.isfinite(gram_u))):
+        raise FeedbackError(
+            "prior_anchored_map_fit Gram matrix overflowed float64",
+            code="fb.overflow",
+        )
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        h_phi = c_b * 0.5 * (gram_u + gram_u.T) + lambda_phi
+        h_phi = 0.5 * (h_phi + h_phi.T)
+    if not bool(np.all(np.isfinite(h_phi))):
+        raise FeedbackError(
+            "prior_anchored_map_fit majorizer matrix overflowed float64",
+            code="fb.overflow",
+        )
+
+    # ONE single Cholesky factorization reused across every iteration
+    try:
+        chol_l = np.linalg.cholesky(h_phi)
+    except np.linalg.LinAlgError as exc:
+        raise FeedbackError(
+            "prior_anchored_map_fit majorizer matrix is not positive definite",
+            code="fb.singular",
+            hint="provide strictly positive lam > 0 or full-rank features",
+        ) from exc
+    n_cholesky = 1
+    l_inv = np.linalg.solve(chol_l, np.eye(p, dtype=np.float64))
+
+    def _solve_h_phi(rhs: NDArray[np.float64]) -> NDArray[np.float64]:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            return l_inv.T @ (l_inv @ rhs)
+
+    y_bin = (y_idx == 1).astype(np.float64)[:, None] if is_binary else np.empty((0, 0))
+    y_onehot = np.zeros((n_eff, k_cls), dtype=np.float64) if not is_binary else np.empty((0, 0))
+    if not is_binary:
+        y_onehot[np.arange(n_eff), y_idx] = 1.0
+    rows = np.arange(n_eff)
+
+    def _eval_obj_and_grad(
+        phi_cur: NDArray[np.float64], b_cur: NDArray[np.float64]
+    ) -> tuple[
+        float,
+        float,
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ]:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            z_mat = offset + x_u @ phi_cur
+            if fit_intercept:
+                z_mat = z_mat + b_cur[None, :]
+        if not bool(np.all(np.isfinite(z_mat))):
+            raise FeedbackError(
+                "prior_anchored_map_fit logits overflowed float64",
+                code="fb.overflow",
+            )
+        if is_binary:
+            p_pos = _sigmoid_f64(z_mat)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                per_loss = np.where(
+                    y_bin == 1.0,
+                    np.logaddexp(0.0, -z_mat),
+                    np.logaddexp(0.0, z_mat),
+                )[:, 0]
+            if not bool(np.all(np.isfinite(per_loss))):
+                raise FeedbackError(
+                    "prior_anchored_map_fit objective overflowed float64",
+                    code="fb.overflow",
+                )
+            try:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    data_nll = float(math.fsum((w_norm * per_loss).tolist()))
+            except OverflowError as exc:
+                raise FeedbackError(
+                    "prior_anchored_map_fit objective overflowed float64",
+                    code="fb.overflow",
+                ) from exc
+            resid = (p_pos - y_bin) * w_norm[:, None]
+            p_state = p_pos
+        else:
+            log_p = _log_softmax_f64(z_mat)
+            with np.errstate(under="ignore"):
+                probs = np.exp(log_p)
+            per_loss = -log_p[rows, y_idx]
+            if not bool(np.all(np.isfinite(per_loss))):
+                raise FeedbackError(
+                    "prior_anchored_map_fit objective overflowed float64",
+                    code="fb.overflow",
+                )
+            try:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    data_nll = float(math.fsum((w_norm * per_loss).tolist()))
+            except OverflowError as exc:
+                raise FeedbackError(
+                    "prior_anchored_map_fit objective overflowed float64",
+                    code="fb.overflow",
+                ) from exc
+            resid = (probs - y_onehot) * w_norm[:, None]
+            p_state = probs
+
+        try:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                if has_direct_s_diff:
+                    s_diff = np.empty((p, m_cols), dtype=np.float64)
+                    for j in range(p):
+                        if bool(use_direct_s_diff[j]):
+                            s_diff[j] = sqrt_lam_u[j] * phi_cur[j] - sqrt_lam_theta0[j]
+                        else:
+                            s_diff[j] = sqrt_lam_u[j] * (phi_cur[j] - phi0[j])
+                else:
+                    s_diff = sqrt_lam_u[:, None] * (phi_cur - phi0)
+                reg_l2 = 0.5 * float(math.fsum((s_diff * s_diff).ravel().tolist()))
+                nuis_phi = (
+                    gamma_nuis_u @ phi_cur if (s_nuis is not None and gamma_f > 0.0) else None
+                )
+                reg_nuis = (
+                    0.5 * float(math.fsum((phi_cur * nuis_phi).ravel().tolist()))
+                    if nuis_phi is not None
+                    else 0.0
+                )
+                obj = _canonical_zero(data_nll + reg_l2 + reg_nuis)
+                g_phi = x_u.T @ resid + sqrt_lam_u[:, None] * s_diff
+                if nuis_phi is not None:
+                    g_phi = g_phi + nuis_phi
+                if not is_binary:
+                    g_phi = _project_row_zero_sum(g_phi)
+                if fit_intercept:
+                    g_b = np.array(
+                        [float(math.fsum(resid[:, c].tolist())) for c in range(m_cols)],
+                        dtype=np.float64,
+                    )
+                    if not is_binary:
+                        g_b = g_b - float(math.fsum(g_b.tolist())) / float(m_cols)
+                else:
+                    g_b = np.zeros(m_cols, dtype=np.float64)
+        except OverflowError as exc:
+            raise FeedbackError(
+                "prior_anchored_map_fit objective or gradient overflowed float64",
+                code="fb.overflow",
+            ) from exc
+        if not math.isfinite(obj) or not bool(np.all(np.isfinite(g_phi))):
+            raise FeedbackError(
+                "prior_anchored_map_fit objective or gradient overflowed float64",
+                code="fb.overflow",
+            )
+        return obj, data_nll, g_phi, g_b, z_mat, p_state
+
+    def _unscaled_grad_components(
+        g_phi: NDArray[np.float64], g_b: NDArray[np.float64]
+    ) -> tuple[float, float]:
+        g_orig = np.empty((p, m_cols), dtype=np.float64)
+        for j in range(p):
+            ej = int(col_exps[j])
+            gj = _scale_array_pow2(g_phi[j], ej, "prior_anchored_map_fit unscaled gradient")
+            if fit_intercept:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    gj = gj + _safe_scale(g_b, float(x_mean[j]))
+            g_orig[j] = gj
+        g_orig_norm = _safe_fro_norm(g_orig)
+        g_full = np.vstack([g_orig, g_b[None, :]]) if fit_intercept else g_orig
+        gn = _safe_fro_norm(g_full)
+        if not (math.isfinite(g_orig_norm) and math.isfinite(gn)):
+            raise FeedbackError(
+                "prior_anchored_map_fit gradient norm overflowed float64",
+                code="fb.overflow",
+            )
+        return _canonical_zero(gn), _canonical_zero(g_orig_norm)
+
+    def _exact_delta_obj(
+        d_phi: NDArray[np.float64],
+        d_b: NDArray[np.float64],
+        g_phi_c: NDArray[np.float64],
+        g_b_c: NDArray[np.float64],
+        logits_c: NDArray[np.float64],
+        p_state_c: NDArray[np.float64],
+    ) -> float:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            dz = x_u @ d_phi
+            if fit_intercept:
+                dz = dz + d_b[None, :]
+            if not bool(np.all(np.isfinite(dz))):
+                return math.inf
+            try:
+                lin = float(math.fsum((g_phi_c * d_phi).ravel().tolist()))
+                if fit_intercept:
+                    lin += float(math.fsum((g_b_c * d_b).tolist()))
+                if is_binary:
+                    delta = dz[:, 0]
+                    z_c = logits_c[:, 0]
+                    p_c = p_state_c[:, 0]
+                    q_c = _sigmoid_f64(-z_c)
+                    small = np.abs(delta) <= 50.0
+                    row_breg = np.empty(n_eff, dtype=np.float64)
+                    if bool(np.any(small)):
+                        d_s = delta[small]
+                        p_s = p_c[small]
+                        q_s = q_c[small]
+                        psi_neg = _bregman_psi_f64(-p_s * d_s)
+                        psi_pos = _bregman_psi_f64(q_s * d_s)
+                        row_breg[small] = np.log1p(np.maximum(0.0, q_s * psi_neg + p_s * psi_pos))
+                    if bool(np.any(~small)):
+                        d_l = delta[~small]
+                        z_l = z_c[~small]
+                        p_l = p_c[~small]
+                        q_l = q_c[~small]
+                        z_new = z_l + d_l
+                        if not bool(np.all(np.isfinite(z_new))):
+                            return math.inf
+                        z_pos = z_l >= 0.0
+                        zn_pos = z_new >= 0.0
+                        lin_b = np.where(
+                            z_pos & zn_pos,
+                            q_l * d_l,
+                            np.where(
+                                (~z_pos) & (~zn_pos),
+                                -p_l * d_l,
+                                np.where(
+                                    (~z_pos) & zn_pos,
+                                    q_l * z_new + p_l * z_l,
+                                    -p_l * z_new - q_l * z_l,
+                                ),
+                            ),
+                        )
+                        row_breg[~small] = np.maximum(
+                            0.0,
+                            lin_b
+                            + np.log1p(np.exp(-np.abs(z_new)))
+                            - np.log1p(np.exp(-np.abs(z_l))),
+                        )
+                    breg = float(math.fsum((w_norm * row_breg).tolist()))
+                else:
+                    c_star_r = np.argmax(logits_c, axis=1)
+                    dz_shift = dz - dz[rows, c_star_r][:, None]
+                    mean_dz = np.sum(p_state_c * dz_shift, axis=1, keepdims=True)
+                    dz_c = dz_shift - mean_dz
+                    if not bool(np.all(np.isfinite(dz_c))):
+                        return math.inf
+                    large = np.max(dz_c, axis=1) > 50.0
+                    row_breg = np.empty(n_eff, dtype=np.float64)
+                    if bool(np.any(~large)):
+                        psi = _bregman_psi_f64(dz_c[~large])
+                        row_breg[~large] = np.log1p(
+                            np.maximum(0.0, np.sum(p_state_c[~large] * psi, axis=1))
+                        )
+                    if bool(np.any(large)):
+                        log_p_lg = _log_softmax_f64(logits_c[large])
+                        p_lg = p_state_c[large]
+                        dz_lg = dz_c[large]
+                        s_lg = log_p_lg + dz_lg
+                        if bool(np.any(np.isnan(s_lg))) or bool(np.any(s_lg == math.inf)):
+                            return math.inf
+                        m_lg = np.max(s_lg, axis=1)
+                        hi = m_lg > 1.0
+                        b_lg = np.empty(int(np.sum(large)), dtype=np.float64)
+                        if bool(np.any(hi)):
+                            b_lg[hi] = m_lg[hi] + np.log(
+                                np.sum(np.exp(s_lg[hi] - m_lg[hi, None]), axis=1)
+                            )
+                        if bool(np.any(~hi)):
+                            dz_lo = dz_lg[~hi]
+                            p_lo = p_lg[~hi]
+                            s_lo = s_lg[~hi]
+                            safe_dz = np.where(dz_lo <= 50.0, dz_lo, 0.0)
+                            terms = np.where(
+                                dz_lo <= 50.0,
+                                p_lo * _bregman_psi_f64(safe_dz),
+                                np.maximum(
+                                    0.0, np.exp(np.minimum(s_lo, 1.0)) - p_lo * (1.0 + dz_lo)
+                                ),
+                            )
+                            b_lg[~hi] = np.log1p(np.maximum(0.0, np.sum(terms, axis=1)))
+                        row_breg[large] = np.maximum(0.0, b_lg)
+                    breg = float(math.fsum((w_norm * row_breg).tolist()))
+                reg_q = 0.5 * float(math.fsum((d_phi * (lambda_phi @ d_phi)).ravel().tolist()))
+            except OverflowError:
+                return math.inf
+        if not (math.isfinite(lin) and math.isfinite(breg) and math.isfinite(reg_q)):
+            return math.inf
+        total = lin + breg + reg_q
+        if total == 0.0 and lin == 0.0 and breg == 0.0 and reg_q == 0.0:
+            # Handle float64 underflow of O(||d||^2) on tiny-scale problems (e.g. X ~ 1e-200)
+            # where Delta J = d_max * (g^T u + 0.5 * d_max * u^T H u) is nonzero in scaled space.
+            d_max = max(
+                float(np.max(np.abs(d_phi))) if d_phi.size > 0 else 0.0,
+                float(np.max(np.abs(d_b))) if (fit_intercept and d_b.size > 0) else 0.0,
+            )
+            if d_max > 0.0 and float(np.max(np.abs(dz))) <= 1e-8:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_phi = d_phi / d_max
+                    u_b = d_b / d_max if fit_intercept else d_b
+                    lin_s = float(math.fsum((g_phi_c * u_phi).ravel().tolist()))
+                    if fit_intercept:
+                        lin_s += float(math.fsum((g_b_c * u_b).tolist()))
+                    curv_s = _directional_curvature(u_phi, u_b, logits_c, p_state_c)
+                    quad_s = 0.5 * d_max * curv_s
+                    net_s = lin_s + quad_s
+                if math.isfinite(net_s) and net_s < 0.0:
+                    log_mag = math.log(d_max) + math.log(-net_s)
+                    return -1e-308 / (1.0 + max(0.0, -(log_mag + 700.0)))
+        return total
+
+    # Compare prior_weights (in identifiable subspace) with b_cur = 0, prior_weights with
+    # original intercept b_orig = 0 (b_cur = x_mean @ theta0_opt), and the origin (phi = 0, b = 0);
+    # initialize at whichever finite candidate achieves the strictly lowest objective.
+    all_phi0_finite = bool(np.all(phi0_finite))
+    init_candidates: list[tuple[NDArray[np.float64], NDArray[np.float64]]] = []
+    if all_phi0_finite:
+        init_candidates.append((phi0.copy(), np.zeros(m_cols, dtype=np.float64)))
+        if fit_intercept:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                b_alt = _safe_matmul(x_mean.reshape(1, p), theta0_opt).reshape(m_cols)
+                if not is_binary:
+                    b_alt = b_alt - float(math.fsum(b_alt.tolist())) / float(m_cols)
+            if bool(np.all(np.isfinite(b_alt))) and float(np.max(np.abs(b_alt))) > 0.0:
+                init_candidates.append((phi0.copy(), b_alt))
+    if (not all_phi0_finite) or float(np.max(np.abs(phi0))) > 0.0:
+        init_candidates.append(
+            (np.zeros((p, m_cols), dtype=np.float64), np.zeros(m_cols, dtype=np.float64))
+        )
+
+    best_init: (
+        tuple[
+            NDArray[np.float64],
+            NDArray[np.float64],
+            float,
+            float,
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+        ]
+        | None
+    ) = None
+    first_init_err: FeedbackError | None = None
+    for phi_cand, b_cand in init_candidates:
+        try:
+            cand_state = _eval_obj_and_grad(phi_cand, b_cand)
+        except FeedbackError as exc:
+            if first_init_err is None:
+                first_init_err = exc
+            continue
+        if best_init is None or cand_state[0] < best_init[2]:
+            best_init = (phi_cand, b_cand, *cand_state)
+    if best_init is None:
+        assert first_init_err is not None
+        raise first_init_err
+    (
+        phi_cur,
+        b_cur,
+        obj_cur,
+        nll_cur,
+        g_phi_cur,
+        g_b_cur,
+        logits_cur,
+        p_state_cur,
+    ) = best_init
+
+    def _pack(a_phi: NDArray[np.float64], a_b: NDArray[np.float64]) -> NDArray[np.float64]:
+        return np.vstack([a_phi, a_b[None, :]]) if fit_intercept else a_phi.copy()
+
+    def _unpack(vec: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        phi_part = vec[:p].copy() if fit_intercept else vec.copy()
+        if not is_binary:
+            phi_part = _project_row_zero_sum(phi_part)
+        if fit_intercept:
+            b_part = vec[p].copy()
+            if not is_binary:
+                b_part = b_part - float(math.fsum(b_part.tolist())) / float(m_cols)
+            return phi_part, b_part
+        return phi_part, np.zeros(m_cols, dtype=np.float64)
+
+    def _apply_h_inv(vec: NDArray[np.float64]) -> NDArray[np.float64]:
+        v_phi, v_b = _unpack(vec)
+        out_phi = _solve_h_phi(v_phi)
+        if not is_binary:
+            out_phi = _project_row_zero_sum(out_phi)
+        if fit_intercept:
+            out_b = v_b / c_b
+            if not is_binary:
+                out_b = out_b - float(math.fsum(out_b.tolist())) / float(m_cols)
+            return np.vstack([out_phi, out_b[None, :]])
+        return out_phi
+
+    init_obj = obj_cur
+    grad_norm, g_orig_norm = _unscaled_grad_components(g_phi_cur, g_b_cur)
+    grad_pre_norm = _safe_fro_norm(_pack(g_phi_cur, g_b_cur))
+    init_g_orig_norm = g_orig_norm
+    init_g_phi_norm = _safe_fro_norm(g_phi_cur)
+    init_grad_pre_norm = grad_pre_norm
+
+    max_feature_scale = float(np.max(np.abs(x_work)))
+    x_u_scale = float(np.max(np.abs(x_u)))
+    tol_b = max(tol_f, 16.0 * math.sqrt(float(m_cols)) * _F64_EPS)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        lam_theta0_norm = _safe_fro_norm(_safe_scale(theta0_opt, lam_f))
+        lam_phi0_norm = _safe_fro_norm(sqrt_lam_u[:, None] * sqrt_lam_theta0)
+    reg_floor_orig = (
+        min(tol_f, 16.0 * _F64_EPS * lam_theta0_norm) if math.isfinite(lam_theta0_norm) else 0.0
+    )
+    reg_floor_pre = (
+        min(tol_f, 16.0 * _F64_EPS * lam_phi0_norm) if math.isfinite(lam_phi0_norm) else 0.0
+    )
+
+    if 0.0 < max_feature_scale < 1.0:
+        orig_scale = max(max_feature_scale, init_g_orig_norm) if init_g_orig_norm < 1.0 else 1.0
+        tol_orig_feat = max(tol_f * orig_scale, 16.0 * _F64_EPS * orig_scale, reg_floor_orig)
+    else:
+        tol_orig_feat = tol_f
+
+    if 0.0 < x_u_scale < 1.0 and init_g_phi_norm < 1.0:
+        phi_scale = max(x_u_scale, init_g_phi_norm)
+        tol_phi_pre = max(tol_f * phi_scale, 16.0 * _F64_EPS * phi_scale, reg_floor_pre)
+        use_block_pre = True
+        tol_pre = tol_phi_pre
+    else:
+        tol_phi_pre = tol_f * max(1.0, init_grad_pre_norm)
+        use_block_pre = False
+        tol_pre = tol_phi_pre
+
+    log_tol_f = math.log(tol_f)
+    log2_const = math.log(2.0)
+    slope_eps_floor = 256.0 * _F64_EPS
+    log_slope_eps = math.log(slope_eps_floor)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        col_abs_sum = np.array(
+            [float(math.fsum((w_norm * np.abs(x_u[:, j])).tolist())) for j in range(p)],
+            dtype=np.float64,
+        )
+        abs_gamma_nuis_u = np.abs(gamma_nuis_u) if (s_nuis is not None and gamma_f > 0.0) else None
+        phi0_abs_max = np.max(np.abs(phi0), axis=1)
+        sqrt_lam_t0_abs_max = np.max(np.abs(sqrt_lam_theta0), axis=1)
+
+    b_floor_exceeds_tol = False
+    if fit_intercept:
+        for j in range(p):
+            xm_j = abs(float(x_mean[j]))
+            if xm_j > 0.0 and math.log(xm_j) + log_slope_eps >= log_tol_f:
+                b_floor_exceeds_tol = True
+                break
+
+    def _coord_grad_floors(phi_v: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Per-coordinate float64 rounding floor of ``g_phi`` from actual data and penalty terms."""
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            phi_abs_max = np.max(np.abs(phi_v), axis=1)
+            l2_mag = np.where(
+                use_direct_s_diff,
+                np.maximum(lam_u * phi_abs_max, sqrt_lam_u * sqrt_lam_t0_abs_max),
+                lam_u * np.maximum(phi_abs_max, phi0_abs_max),
+            )
+            if abs_gamma_nuis_u is not None:
+                nuis_mag = np.max(abs_gamma_nuis_u @ np.abs(phi_v), axis=1)
+                reg_mag = l2_mag + nuis_mag
+            else:
+                reg_mag = l2_mag
+            coord_scale = np.maximum(col_abs_sum, reg_mag)
+            return np.where(np.isfinite(coord_scale), slope_eps_floor * coord_scale, math.inf)
+
+    def _per_coord_slopes_ok(g_phi_v: NDArray[np.float64], floors: NDArray[np.float64]) -> bool:
+        for j in range(p):
+            g_j = float(np.max(np.abs(g_phi_v[j])))
+            if g_j <= float(floors[j]):
+                continue
+            ej = int(col_exps[j])
+            if math.log(g_j) + float(ej) * log2_const > log_tol_f:
+                return False
+        return True
+
+    def _is_converged(
+        gn: float,
+        g_orig_n: float,
+        g_phi_v: NDArray[np.float64],
+        g_b_v: NDArray[np.float64],
+        gp_n: float,
+        phi_v: NDArray[np.float64],
+    ) -> bool:
+        g_b_n = _safe_fro_norm(g_b_v) if fit_intercept else 0.0
+        b_ok = (not fit_intercept) or (g_b_n <= tol_b)
+        if 0.0 < max_feature_scale < 1.0:
+            unscaled_ok = (g_orig_n <= tol_orig_feat) and b_ok
+        else:
+            unscaled_ok = (gn <= tol_f) and b_ok
+        if unscaled_ok:
+            return True
+        floors = _coord_grad_floors(phi_v)
+        floor_exceeds = b_floor_exceeds_tol
+        if not floor_exceeds:
+            for j in range(p):
+                fl_j = float(floors[j])
+                if not math.isfinite(fl_j) or (
+                    fl_j > 0.0
+                    and math.log(fl_j) + float(int(col_exps[j])) * log2_const >= log_tol_f
+                ):
+                    floor_exceeds = True
+                    break
+        if floor_exceeds:
+            bal_ok = (
+                (_safe_fro_norm(g_phi_v) <= tol_phi_pre) if use_block_pre else (gp_n <= tol_pre)
+            )
+            return bal_ok and b_ok and _per_coord_slopes_ok(g_phi_v, floors)
+        return False
+
+    def _directional_curvature(
+        u_phi: NDArray[np.float64],
+        u_b: NDArray[np.float64],
+        logits_c: NDArray[np.float64],
+        p_state_c: NDArray[np.float64],
+    ) -> float:
+        """Compute exact directional curvature ``u^T H_exact u`` without overflow or NaN."""
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            dz_u = x_u @ u_phi
+            if fit_intercept:
+                dz_u = dz_u + u_b[None, :]
+            if is_binary:
+                p_c = p_state_c[:, 0]
+                q_c = _sigmoid_f64(-logits_c[:, 0])
+                v_w = w_norm * p_c * q_c
+                s_term = np.where(v_w > 0.0, np.sqrt(np.maximum(v_w, 0.0)) * dz_u[:, 0], 0.0)
+            else:
+                m_dz = np.sum(
+                    np.where(p_state_c > 0.0, p_state_c * dz_u, 0.0),
+                    axis=1,
+                    keepdims=True,
+                )
+                wp = w_norm[:, None] * p_state_c
+                s_term = np.where(wp > 0.0, np.sqrt(np.maximum(wp, 0.0)) * (dz_u - m_dz), 0.0)
+            s_max = float(np.max(np.abs(s_term))) if s_term.size > 0 else 0.0
+            if not math.isfinite(s_max):
+                curv_data = math.inf
+            elif s_max == 0.0:
+                curv_data = 0.0
+            else:
+                ss = s_term / s_max
+                sum_sq = float(math.fsum((ss * ss).ravel().tolist()))
+                log_cd = math.log(sum_sq) + 2.0 * math.log(s_max) if sum_sq > 0.0 else -math.inf
+                if log_cd > _LOG_MAX_F64:
+                    curv_data = math.inf
+                elif log_cd < -745.0:
+                    curv_data = 0.0
+                else:
+                    curv_data = math.exp(log_cd)
+            curv_reg = max(0.0, float(math.fsum((u_phi * (lambda_phi @ u_phi)).ravel().tolist())))
+            return curv_data + curv_reg
+
+    def _eval_trial_step(
+        phi_c: NDArray[np.float64],
+        b_c: NDArray[np.float64],
+        dp: NDArray[np.float64],
+        db: NDArray[np.float64],
+    ) -> (
+        tuple[
+            NDArray[np.float64],
+            NDArray[np.float64],
+            float,
+            float,
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            float,
+            float,
+            float,
+            NDArray[np.float64],
+            NDArray[np.float64],
+        ]
+        | None
+    ):
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            phi_t = phi_c + dp
+            if not is_binary:
+                phi_t = _project_row_zero_sum(phi_t)
+            b_t = b_c + db
+            if fit_intercept and not is_binary:
+                b_t = b_t - float(math.fsum(b_t.tolist())) / float(m_cols)
+        if not (bool(np.all(np.isfinite(phi_t))) and bool(np.all(np.isfinite(b_t)))):
+            return None
+        if bool(np.array_equal(phi_t, phi_c)) and bool(np.array_equal(b_t, b_c)):
+            return None
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            dp_real = phi_t - phi_c
+            db_real = b_t - b_c
+        try:
+            o_t, nll_t, gp_t, gb_t, log_t, ps_t = _eval_obj_and_grad(phi_t, b_t)
+            gn_t, go_t = _unscaled_grad_components(gp_t, gb_t)
+        except FeedbackError:
+            return None
+        gp_norm_t = _safe_fro_norm(_pack(gp_t, gb_t))
+        return (
+            phi_t,
+            b_t,
+            o_t,
+            nll_t,
+            gp_t,
+            gb_t,
+            log_t,
+            ps_t,
+            gn_t,
+            gp_norm_t,
+            go_t,
+            dp_real,
+            db_real,
+        )
+
+    history: list[float] = [obj_cur]
+    n_iter_done = 0
+
+    if not _is_converged(grad_norm, g_orig_norm, g_phi_cur, g_b_cur, grad_pre_norm, phi_cur):
+        s_hist: list[NDArray[np.float64]] = []
+        y_hist: list[NDArray[np.float64]] = []
+        rho_hist: list[float] = []
+        m_lbfgs = 20
+        lbfgs_precond = True
+
+        for _ in range(iters):
+            g_pack = _pack(g_phi_cur, g_b_cur)
+            s_mm = -_apply_h_inv(g_pack)
+            if not bool(np.all(np.isfinite(s_mm))):
+                raise FeedbackError(
+                    "prior_anchored_map_fit MM step overflowed float64",
+                    code="fb.overflow",
+                )
+
+            # L-BFGS direction (H_MM-preconditioned using the SINGLE Cholesky factor, switching
+            # to identity-scaled L-BFGS if the majorizer preconditioner stalls on saturated rows)
+            q_vec = g_pack.copy()
+            alphas_l: list[float] = []
+            for si, yi, rhoi in zip(
+                reversed(s_hist), reversed(y_hist), reversed(rho_hist), strict=True
+            ):
+                ai = rhoi * float(math.fsum((si * q_vec).ravel().tolist()))
+                alphas_l.append(ai)
+                q_vec = q_vec - ai * yi
+            if lbfgs_precond:
+                r_vec = _apply_h_inv(q_vec)
+                if s_hist:
+                    si_l, yi_l = s_hist[-1], y_hist[-1]
+                    hy_l = _apply_h_inv(yi_l)
+                    yhy = float(math.fsum((yi_l * hy_l).ravel().tolist()))
+                    sy_l = float(math.fsum((si_l * yi_l).ravel().tolist()))
+                    if math.isfinite(yhy) and yhy > 0.0 and sy_l > 0.0:
+                        r_vec = min(1e12, max(1.0, sy_l / yhy)) * r_vec
+            else:
+                r_vec = q_vec.copy()
+                if s_hist:
+                    si_l, yi_l = s_hist[-1], y_hist[-1]
+                    s_max_l = float(np.max(np.abs(si_l)))
+                    y_max_l = float(np.max(np.abs(yi_l)))
+                    if s_max_l > 0.0 and y_max_l > 0.0:
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            si_u = si_l / s_max_l
+                            yi_u = yi_l / y_max_l
+                            sy_u = float(math.fsum((si_u * yi_u).ravel().tolist()))
+                            yy_u = float(math.fsum((yi_u * yi_u).ravel().tolist()))
+                        if (
+                            math.isfinite(sy_u)
+                            and math.isfinite(yy_u)
+                            and sy_u > 0.0
+                            and yy_u > 0.0
+                        ):
+                            log_gam = (
+                                math.log(s_max_l)
+                                + math.log(sy_u)
+                                - math.log(y_max_l)
+                                - math.log(yy_u)
+                            )
+                            r_vec = math.exp(max(-700.0, min(700.0, log_gam))) * r_vec
+            for si, yi, rhoi, ai in zip(s_hist, y_hist, rho_hist, reversed(alphas_l), strict=True):
+                bi = rhoi * float(math.fsum((yi * r_vec).ravel().tolist()))
+                r_vec = r_vec + si * (ai - bi)
+            search_dir = -r_vec
+            if not is_binary:
+                if fit_intercept:
+                    search_dir[:p] = _project_row_zero_sum(search_dir[:p])
+                    search_dir[p] -= float(math.fsum(search_dir[p].tolist())) / float(m_cols)
+                else:
+                    search_dir = _project_row_zero_sum(search_dir)
+
+            g_max_p = float(np.max(np.abs(g_pack)))
+            d_max_p = float(np.max(np.abs(search_dir)))
+            if g_max_p > 0.0 and d_max_p > 0.0:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    g_dot_d_unit = float(
+                        -math.fsum(((g_pack / g_max_p) * (search_dir / d_max_p)).ravel().tolist())
+                    )
+            else:
+                g_dot_d_unit = 0.0
+            if not bool(np.all(np.isfinite(search_dir))) or g_dot_d_unit <= 0.0:
+                search_dir = s_mm if lbfgs_precond else -g_pack
+                d_max_p = float(np.max(np.abs(search_dir)))
+                if g_max_p > 0.0 and d_max_p > 0.0:
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        g_dot_d_unit = float(
+                            -math.fsum(
+                                ((g_pack / g_max_p) * (search_dir / d_max_p)).ravel().tolist()
+                            )
+                        )
+                else:
+                    g_dot_d_unit = 0.0
+
+            # Curvature-matched trial step length
+            d_phi_s, d_b_s = _unpack(search_dir)
+            eta = 1.0
+            if (
+                d_max_p > 0.0
+                and g_max_p > 0.0
+                and math.isfinite(g_dot_d_unit)
+                and g_dot_d_unit > 0.0
+            ):
+                curv_u = _directional_curvature(
+                    d_phi_s / d_max_p, d_b_s / d_max_p, logits_cur, p_state_cur
+                )
+                if math.isfinite(curv_u) and curv_u > 0.0:
+                    log_eta = (
+                        math.log(g_max_p)
+                        + math.log(g_dot_d_unit)
+                        - math.log(d_max_p)
+                        - math.log(curv_u)
+                    )
+                    if log_eta >= math.log(1e12):
+                        eta = 1e12
+                    elif log_eta <= math.log(1e-4):
+                        eta = 1e-4
+                    else:
+                        eta = math.exp(log_eta)
+
+            obj_ulp = 16.0 * _F64_EPS * max(1.0, abs(obj_cur))
+            dir_scales: tuple[float, ...]
+            if s_hist:
+                dir_scales = (
+                    (1.0, eta, 0.5 * eta, math.sqrt(eta)) if eta > 4.0 else (1.0, eta, 0.5 * eta)
+                )
+            else:
+                dir_scales = (eta, math.sqrt(eta), 1.0) if eta > 4.0 else (eta, 1.0)
+            dp_mm, db_mm = _unpack(s_mm)
+
+            best_cand: (
+                tuple[
+                    NDArray[np.float64],
+                    NDArray[np.float64],
+                    float,
+                    float,
+                    NDArray[np.float64],
+                    NDArray[np.float64],
+                    NDArray[np.float64],
+                    NDArray[np.float64],
+                    float,
+                    float,
+                    float,
+                ]
+                | None
+            ) = None
+
+            cands = []
+            dir_dropped = False
+            for sc in dir_scales:
+                dp_s, db_s = _unpack(sc * search_dir)
+                cand_s = _eval_trial_step(phi_cur, b_cur, dp_s, db_s)
+                if cand_s is not None:
+                    cands.append(cand_s)
+                    if cand_s[2] < obj_cur - obj_ulp:
+                        dir_dropped = True
+            if not dir_dropped:
+                sc_bt = 0.5 * min(1.0, eta)
+                for step_i in range(20):
+                    if sc_bt < 1e-12:
+                        break
+                    dp_s, db_s = _unpack(sc_bt * search_dir)
+                    cand_s = _eval_trial_step(phi_cur, b_cur, dp_s, db_s)
+                    if cand_s is not None:
+                        cands.append(cand_s)
+                        if cand_s[2] < obj_cur - obj_ulp:
+                            break
+                    sc_bt *= 0.5 if step_i < 4 else 0.25
+            cand_mm = _eval_trial_step(phi_cur, b_cur, dp_mm, db_mm)
+            if cand_mm is not None:
+                cands.append(cand_mm)
+
+            drop_cands = [c for c in cands if c[2] < obj_cur - obj_ulp]
+            if drop_cands:
+                min_o = min(c[2] for c in drop_cands)
+                near_b = [c for c in drop_cands if c[2] <= min_o + obj_ulp]
+                chosen = min(
+                    near_b,
+                    key=lambda c: (
+                        (0, c[9])
+                        if _is_converged(c[8], c[10], c[4], c[5], c[9], c[0])
+                        else (1, c[9])
+                    ),
+                )
+                best_cand = chosen[:11]
+            else:
+                valid_plat: list[tuple[Any, float, bool]] = []
+                for c in cands:
+                    if c[2] <= obj_cur + obj_ulp:
+                        dj = _exact_delta_obj(
+                            c[11], c[12], g_phi_cur, g_b_cur, logits_cur, p_state_cur
+                        )
+                        if dj < 0.0:
+                            valid_plat.append((c, dj, False))
+
+                if not valid_plat:
+                    alpha_bt = 0.5
+                    while alpha_bt >= 1e-6:
+                        cand_bt = _eval_trial_step(
+                            phi_cur, b_cur, alpha_bt * dp_mm, alpha_bt * db_mm
+                        )
+                        if cand_bt is not None:
+                            if cand_bt[2] < obj_cur - obj_ulp:
+                                best_cand = cand_bt[:11]
+                                break
+                            if cand_bt[2] <= obj_cur + obj_ulp:
+                                dj_bt = _exact_delta_obj(
+                                    cand_bt[11],
+                                    cand_bt[12],
+                                    g_phi_cur,
+                                    g_b_cur,
+                                    logits_cur,
+                                    p_state_cur,
+                                )
+                                if dj_bt < 0.0:
+                                    valid_plat.append((cand_bt, dj_bt, False))
+                                    break
+                        alpha_bt *= 0.5
+
+                # Curvature-matched steepest-descent fallback + L-BFGS reset when
+                # preconditioned directions stall or fail to make a macroscopic drop.
+                if best_cand is None and g_max_p > 0.0:
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        u_sd = -g_pack / g_max_p
+                    u_phi_sd, u_b_sd = _unpack(u_sd)
+                    u_sd = _pack(u_phi_sd, u_b_sd)
+                    curv_sd = _directional_curvature(u_phi_sd, u_b_sd, logits_cur, p_state_cur)
+                    u_sq = float(math.fsum((u_sd * u_sd).ravel().tolist()))
+                    if math.isfinite(curv_sd) and curv_sd > 0.0 and u_sq > 0.0:
+                        log_eta_sd = math.log(g_max_p) + math.log(u_sq) - math.log(curv_sd)
+                        eta_u_sd = math.exp(max(-700.0, min(700.0, log_eta_sd)))
+                    else:
+                        eta_u_sd = g_max_p
+
+                    if not valid_plat:
+                        s_hist.clear()
+                        y_hist.clear()
+                        rho_hist.clear()
+                        lbfgs_precond = False
+                        sc_sd = eta_u_sd
+                        for step_i in range(60):
+                            cand_sd = _eval_trial_step(
+                                phi_cur, b_cur, sc_sd * u_phi_sd, sc_sd * u_b_sd
+                            )
+                            if cand_sd is not None:
+                                if cand_sd[2] < obj_cur - obj_ulp:
+                                    best_cand = cand_sd[:11]
+                                    break
+                                if cand_sd[2] <= obj_cur + obj_ulp:
+                                    dj_sd = _exact_delta_obj(
+                                        cand_sd[11],
+                                        cand_sd[12],
+                                        g_phi_cur,
+                                        g_b_cur,
+                                        logits_cur,
+                                        p_state_cur,
+                                    )
+                                    if dj_sd < 0.0:
+                                        best_cand = cand_sd[:11]
+                                        break
+                            sc_sd *= 0.5 if step_i < 12 else 0.25
+                            if sc_sd == 0.0:
+                                break
+                    else:
+                        min_pre_dj = min(dj for _c, dj, _sd in valid_plat)
+                        pre_has_conv = any(
+                            _is_converged(c[8], c[10], c[4], c[5], c[9], c[0])
+                            for c, _dj, _sd in valid_plat
+                        )
+                        sd_macro: list[Any] = []
+                        sd_plat: list[tuple[Any, float, bool]] = []
+                        for mult_sd in (1.0, 0.5):
+                            sc_sd = mult_sd * eta_u_sd
+                            cand_sd = _eval_trial_step(
+                                phi_cur, b_cur, sc_sd * u_phi_sd, sc_sd * u_b_sd
+                            )
+                            if cand_sd is None:
+                                continue
+                            if cand_sd[2] < obj_cur - obj_ulp:
+                                sd_macro.append(cand_sd)
+                            elif cand_sd[2] <= obj_cur + obj_ulp:
+                                dj_sd = _exact_delta_obj(
+                                    cand_sd[11],
+                                    cand_sd[12],
+                                    g_phi_cur,
+                                    g_b_cur,
+                                    logits_cur,
+                                    p_state_cur,
+                                )
+                                if dj_sd < 0.0 and (
+                                    dj_sd < 0.01 * min_pre_dj
+                                    or (
+                                        not pre_has_conv
+                                        and _is_converged(
+                                            cand_sd[8],
+                                            cand_sd[10],
+                                            cand_sd[4],
+                                            cand_sd[5],
+                                            cand_sd[9],
+                                            cand_sd[0],
+                                        )
+                                    )
+                                ):
+                                    sd_plat.append((cand_sd, dj_sd, True))
+                        if sd_macro:
+                            s_hist.clear()
+                            y_hist.clear()
+                            rho_hist.clear()
+                            lbfgs_precond = False
+                            best_cand = min(sd_macro, key=lambda c: c[2])[:11]
+                        elif sd_plat:
+                            valid_plat.extend(sd_plat)
+
+                if best_cand is None and valid_plat:
+                    conv_plat = [
+                        (c, dj, is_sd)
+                        for c, dj, is_sd in valid_plat
+                        if _is_converged(c[8], c[10], c[4], c[5], c[9], c[0])
+                    ]
+                    if conv_plat:
+                        chosen_p, _dj_p, used_sd = min(conv_plat, key=lambda item: item[0][9])
+                    else:
+                        min_dj = min(dj for _c, dj, _sd in valid_plat)
+                        near_dj = [
+                            (c, dj, is_sd) for c, dj, is_sd in valid_plat if dj <= 0.5 * min_dj
+                        ]
+                        chosen_p, _dj_p, used_sd = min(near_dj, key=lambda item: item[0][9])
+                    if used_sd and lbfgs_precond:
+                        s_hist.clear()
+                        y_hist.clear()
+                        rho_hist.clear()
+                        lbfgs_precond = False
+                    best_cand = chosen_p[:11]
+
+            if best_cand is None:
+                break
+
+            (
+                phi_next,
+                b_next,
+                obj_next,
+                nll_next,
+                g_phi_next,
+                g_b_next,
+                logits_next,
+                p_state_next,
+                gn_next,
+                gp_norm_next,
+                go_next,
+            ) = best_cand
+            obj_next = min(obj_cur, obj_next)
+
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                sk = _pack(phi_next - phi_cur, b_next - b_cur)
+                yk = _pack(g_phi_next - g_phi_cur, g_b_next - g_b_cur)
+                sy = float(math.fsum((sk * yk).ravel().tolist()))
+            sk_n = _safe_fro_norm(sk)
+            yk_n = _safe_fro_norm(yk)
+            if math.isfinite(sy) and sy > 1e-24 * sk_n * yk_n:
+                if len(s_hist) >= m_lbfgs:
+                    s_hist.pop(0)
+                    y_hist.pop(0)
+                    rho_hist.pop(0)
+                s_hist.append(sk)
+                y_hist.append(yk)
+                rho_hist.append(1.0 / sy)
+
+            phi_cur = phi_next
+            b_cur = b_next
+            obj_cur = obj_next
+            nll_cur = nll_next
+            g_phi_cur = g_phi_next
+            g_b_cur = g_b_next
+            logits_cur = logits_next
+            p_state_cur = p_state_next
+            grad_norm = gn_next
+            g_orig_norm = go_next
+            grad_pre_norm = gp_norm_next
+            n_iter_done += 1
+            history.append(obj_cur)
+            if _is_converged(grad_norm, g_orig_norm, g_phi_cur, g_b_cur, grad_pre_norm, phi_cur):
+                break
+
+    converged = _is_converged(grad_norm, g_orig_norm, g_phi_cur, g_b_cur, grad_pre_norm, phi_cur)
+    monotone_ok = all(history[t + 1] <= history[t] for t in range(len(history) - 1))
+
+    # Map scaled parameters back to original feature coordinates
+    theta_tilde_orig = np.empty((p, m_cols), dtype=np.float64)
+    for j in range(p):
+        theta_tilde_orig[j] = _scale_array_pow2(
+            phi_cur[j], -int(col_exps[j]), "prior_anchored_map_fit weights"
+        )
+    if is_binary:
+        theta_orig = _canon_array_f64(theta_tilde_orig)
+    else:
+        assert c_star is not None
+        assert c_diff is not None
+        assert theta0_tilde is not None
+        theta_tilde_orig = _canon_array_f64(_project_row_zero_sum(theta_tilde_orig))
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            theta_orig = theta_tilde_orig + c_star[:, None]
+        if not bool(np.all(np.isfinite(theta_orig))):
+            raise FeedbackError(
+                "prior_anchored_map_fit weights overflowed float64",
+                code="fb.overflow",
+            )
+        theta_orig = _canon_array_f64(theta_orig)
+
+    if fit_intercept:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            shift_target = theta_orig if is_binary else theta_tilde_orig
+            shift_b = _safe_matmul(x_mean.reshape(1, p), shift_target).reshape(m_cols)
+            b_orig = b_cur - shift_b
+            if not is_binary:
+                b_orig = b_orig - float(math.fsum(b_orig.tolist())) / float(m_cols)
+        if not bool(np.all(np.isfinite(b_orig))):
+            raise FeedbackError(
+                "prior_anchored_map_fit intercept overflowed float64",
+                code="fb.overflow",
+            )
+        b_orig = _canon_array_f64(b_orig)
+    else:
+        b_orig = np.zeros(m_cols, dtype=np.float64)
+
+    # Effective degrees of freedom at converged Fisher weights (no extra Cholesky call)
+    eff_dof_acc = 0.0
+    if is_binary:
+        p_c = p_state_cur[:, 0]
+        v_w = w_norm * p_c * (1.0 - p_c)
+        f_data = np.zeros((p, p), dtype=np.float64)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            sv = np.sqrt(np.maximum(v_w, 0.0))
+            for start in range(0, n_eff, chunk):
+                end = min(start + chunk, n_eff)
+                xb = x_u[start:end] * sv[start:end, None]
+                f_data += xb.T @ xb
+            f_data = 0.5 * (f_data + f_data.T)
+            f_tot = 0.5 * ((f_data + lambda_phi) + (f_data + lambda_phi).T)
+        eigs_t, vecs_t = np.linalg.eigh(f_tot)
+        e_max_t = float(np.max(eigs_t)) if p > 0 else 0.0
+        tol_t = max(p, 1) * _F64_EPS * max(e_max_t, 0.0)
+        inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            quad_f = np.sum(vecs_t * (f_data @ vecs_t), axis=0)
+            eff_dof_acc = float(math.fsum((inv_t * np.maximum(quad_f, 0.0)).tolist())) + (
+                1.0 if fit_intercept else 0.0
+            )
+        max_dof = float(p + (1 if fit_intercept else 0))
+    else:
+        kp = k_cls * p
+        max_dof = float((k_cls - 1) * (p + (1 if fit_intercept else 0)))
+        if kp <= 1024:
+            f_coupled = np.zeros((kp, kp), dtype=np.float64)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                for c_i in range(k_cls):
+                    pi = p_state_cur[:, c_i]
+                    v_ii = w_norm * pi * (1.0 - pi)
+                    sv_ii = np.sqrt(np.maximum(v_ii, 0.0))
+                    blk_ii = np.zeros((p, p), dtype=np.float64)
+                    for start in range(0, n_eff, chunk):
+                        end = min(start + chunk, n_eff)
+                        xb = x_u[start:end] * sv_ii[start:end, None]
+                        blk_ii += xb.T @ xb
+                    blk_ii = 0.5 * (blk_ii + blk_ii.T)
+                    r0, r1 = c_i * p, (c_i + 1) * p
+                    f_coupled[r0:r1, r0:r1] = blk_ii
+                    for c_j in range(c_i + 1, k_cls):
+                        pj = p_state_cur[:, c_j]
+                        v_ij = w_norm * pi * pj
+                        sv_ij = np.sqrt(np.maximum(v_ij, 0.0))
+                        blk_ij = np.zeros((p, p), dtype=np.float64)
+                        for start in range(0, n_eff, chunk):
+                            end = min(start + chunk, n_eff)
+                            xb = x_u[start:end] * sv_ij[start:end, None]
+                            blk_ij -= xb.T @ xb
+                        blk_ij = 0.5 * (blk_ij + blk_ij.T)
+                        c0, c1 = c_j * p, (c_j + 1) * p
+                        f_coupled[r0:r1, c0:c1] = blk_ij
+                        f_coupled[c0:c1, r0:r1] = blk_ij
+                f_coupled = 0.5 * (f_coupled + f_coupled.T)
+                f_tot = f_coupled.copy()
+                for c_i in range(k_cls):
+                    r0, r1 = c_i * p, (c_i + 1) * p
+                    f_tot[r0:r1, r0:r1] += lambda_phi
+                f_tot = 0.5 * (f_tot + f_tot.T)
+            eigs_t, vecs_t = np.linalg.eigh(f_tot)
+            e_max_t = float(np.max(eigs_t)) if kp > 0 else 0.0
+            tol_t = max(kp, 1) * _F64_EPS * max(e_max_t, 0.0)
+            inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                quad_f = np.sum(vecs_t * (f_coupled @ vecs_t), axis=0)
+                eff_dof_acc = float(math.fsum((inv_t * np.maximum(quad_f, 0.0)).tolist()))
+        else:
+            for c_i in range(k_cls):
+                pc = p_state_cur[:, c_i]
+                v_w = w_norm * pc * (1.0 - pc)
+                f_data = np.zeros((p, p), dtype=np.float64)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    sv = np.sqrt(np.maximum(v_w, 0.0))
+                    for start in range(0, n_eff, chunk):
+                        end = min(start + chunk, n_eff)
+                        xb = x_u[start:end] * sv[start:end, None]
+                        f_data += xb.T @ xb
+                    f_data = 0.5 * (f_data + f_data.T)
+                    f_tot = 0.5 * ((f_data + lambda_phi) + (f_data + lambda_phi).T)
+                eigs_t, vecs_t = np.linalg.eigh(f_tot)
+                e_max_t = float(np.max(eigs_t)) if p > 0 else 0.0
+                tol_t = max(p, 1) * _F64_EPS * max(e_max_t, 0.0)
+                inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    quad_f = np.sum(vecs_t * (f_data @ vecs_t), axis=0)
+                    eff_dof_acc += float(math.fsum((inv_t * np.maximum(quad_f, 0.0)).tolist()))
+            eff_dof_acc *= float(k_cls - 1) / float(k_cls)
+        if fit_intercept:
+            eff_dof_acc += float(k_cls - 1)
+    eff_dof = _canonical_zero(max(0.0, min(max_dof, eff_dof_acc)))
+
+    # Metrics
+    if is_binary:
+        preds = (logits_cur[:, 0] >= 0.0).astype(np.int64)
+    else:
+        preds = np.argmax(logits_cur, axis=1).astype(np.int64)
+    train_acc = _canonical_zero(float(math.fsum((w_norm * (preds == y_idx)).tolist())))
+    train_nll = _canonical_zero(nll_cur)
+
+    init_obj_full = _canonical_zero(init_obj + mean_pen_const)
+    final_obj_full = _canonical_zero(obj_cur + mean_pen_const)
+    if not (math.isfinite(init_obj_full) and math.isfinite(final_obj_full)):
+        raise FeedbackError(
+            "prior_anchored_map_fit objective overflowed float64",
+            code="fb.overflow",
+        )
+
+    if is_binary:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            w_diff_orig = theta_orig - theta0
+        weight_shift_fro = _safe_fro_norm(w_diff_orig)
+        nuis_pen_val = _compute_nuisance_quad_half(theta_orig, s_nuis)
+    else:
+        assert c_star is not None
+        assert c_diff is not None
+        assert theta0_tilde is not None
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            w_diff_tilde = theta_tilde_orig - theta0_tilde
+        shift_tilde = _safe_fro_norm(w_diff_tilde)
+        shift_mean = math.sqrt(float(k_cls)) * _safe_fro_norm(c_diff)
+        weight_shift_fro = _canonical_zero(math.hypot(shift_tilde, shift_mean))
+        nuis_tilde = _compute_nuisance_quad_half(theta_tilde_orig, s_nuis)
+        nuis_mean = _compute_nuisance_quad_half(c_star[:, None], s_nuis, mult=float(k_cls))
+        nuis_pen_val = _canonical_zero(nuis_tilde + nuis_mean)
+        if not math.isfinite(nuis_pen_val):
+            raise FeedbackError(
+                "prior_anchored_map_fit nuisance_penalty_value overflowed float64",
+                code="fb.overflow",
+            )
+    if not math.isfinite(weight_shift_fro):
+        raise FeedbackError(
+            "prior_anchored_map_fit weight_shift_fro overflowed float64",
+            code="fb.overflow",
+        )
+
+    weights_out = _canon_array_f64(theta_orig[:, 0]) if is_binary else theta_orig
+    payload: dict[str, Any] = {
+        "alpha_prior": alpha_f,
+        "classes": classes_arr.tolist(),
+        "converged": converged,
+        "effective_dof": eff_dof,
+        "final_objective": final_obj_full,
+        "fit_intercept": fit_intercept,
+        "gradient_norm": grad_norm,
+        "initial_objective": init_obj_full,
+        "intercept": b_orig.tolist(),
+        "monotone_objective_verified": monotone_ok,
+        "n_cholesky_factorizations": n_cholesky,
+        "n_iterations": n_iter_done,
+        "nuisance_penalty_value": nuis_pen_val,
+        "train_accuracy": train_acc,
+        "train_nll": train_nll,
+        "weight_shift_fro": weight_shift_fro,
+        "weights": weights_out.tolist(),
+    }
+    return PriorAnchoredMAPResult(
+        weights=weights_out,
+        intercept=b_orig,
+        classes=classes_arr,
+        n_cholesky_factorizations=n_cholesky,
+        n_iterations=n_iter_done,
+        converged=converged,
+        monotone_objective_verified=monotone_ok,
+        initial_objective=init_obj_full,
+        final_objective=final_obj_full,
+        gradient_norm=grad_norm,
+        weight_shift_fro=weight_shift_fro,
+        nuisance_penalty_value=nuis_pen_val,
+        effective_dof=eff_dof,
+        train_accuracy=train_acc,
+        train_nll=train_nll,
+        alpha_prior=alpha_f,
+        fit_intercept=fit_intercept,
+        digest=canonical_digest(payload),
+    )
+
+
+# ----------------------------------------- 9. Chamberlain (1980) Matched-Pair Conditional Logit
+
+
+def _coerce_pair_inputs(
+    x_pos: object, x_neg: object, expected_dim: int
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    xp = _to_f64_array(x_pos, "x_pos")
+    xn = _to_f64_array(x_neg, "x_neg")
+    if xp.shape != xn.shape:
+        raise FeedbackError(
+            f"x_pos shape {xp.shape} must match x_neg shape {xn.shape}",
+            code="fb.invalid",
+        )
+    if xp.ndim == 1:
+        if int(xp.shape[0]) != expected_dim:
+            raise FeedbackError(
+                f"x_pos length ({int(xp.shape[0])}) must match n_features ({expected_dim})",
+                code="fb.invalid",
+            )
+        return xp[None, :], xn[None, :]
+    if xp.ndim == 2:
+        if int(xp.shape[1]) != expected_dim or int(xp.shape[0]) < 1:
+            raise FeedbackError(
+                f"x_pos shape {xp.shape} must have >= 1 row and {expected_dim} features",
+                code="fb.invalid",
+            )
+        return xp, xn
+    raise FeedbackError(
+        f"x_pos and x_neg must be 1-D or 2-D, got shape {xp.shape}",
+        code="fb.invalid",
+    )
+
+
+@dataclass(frozen=True)
+class ConditionalLogitResult:
+    """Chamberlain (1980) matched-pair conditional logistic regression result."""
+
+    weights: NDArray[np.float64]
+    standard_errors: NDArray[np.float64] | None
+    hessian_condition_number: float | None
+    pair_concordance: float
+    conditional_log_likelihood: float
+    conditional_nll: float
+    initial_objective: float
+    final_objective: float
+    gradient_norm: float
+    n_iterations: int
+    converged: bool
+    monotone_objective_verified: bool
+    nuisance_penalty_value: float
+    n_pairs: int
+    n_features: int
+    digest: str
+
+    def score_pair(self, x_pos: Any, x_neg: Any) -> NDArray[np.float64]:
+        """Return matched-pair linear score ``w^T (x_pos - x_neg)`` (shape ``(m,)`` or ``(1,)``)."""
+        xp, xn = _coerce_pair_inputs(x_pos, x_neg, self.n_features)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            diff = xp - xn
+        if not bool(np.all(np.isfinite(diff))):
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit score_pair difference overflowed float64",
+                code="fb.overflow",
+            )
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            scores = _safe_matmul(diff, self.weights[:, None])[:, 0]
+        if not bool(np.all(np.isfinite(scores))):
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit score_pair overflowed float64",
+                code="fb.overflow",
+            )
+        return _canon_array_f64(scores)
+
+    def predict_pair_proba(self, x_pos: Any, x_neg: Any) -> NDArray[np.float64]:
+        """Return matched-pair conditional probability ``sigmoid(w^T (x_pos - x_neg))``."""
+        return _canon_array_f64(_sigmoid_f64(self.score_pair(x_pos, x_neg)))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "conditional_log_likelihood": self.conditional_log_likelihood,
+            "conditional_nll": self.conditional_nll,
+            "converged": self.converged,
+            "digest": self.digest,
+            "final_objective": self.final_objective,
+            "gradient_norm": self.gradient_norm,
+            "hessian_condition_number": self.hessian_condition_number,
+            "initial_objective": self.initial_objective,
+            "monotone_objective_verified": self.monotone_objective_verified,
+            "n_features": self.n_features,
+            "n_iterations": self.n_iterations,
+            "n_pairs": self.n_pairs,
+            "nuisance_penalty_value": self.nuisance_penalty_value,
+            "pair_concordance": self.pair_concordance,
+            "standard_errors": (
+                None if self.standard_errors is None else self.standard_errors.tolist()
+            ),
+            "weights": self.weights.tolist(),
+        }
+
+
+def matched_pair_conditional_logit_fit(
+    X_pos: Any,
+    X_neg: Any,
+    *,
+    nuisance_features: Any = None,
+    nuisance_cov: Any = None,
+    lam: float = 1.0,
+    beta_nuisance: float = 0.0,
+    sample_weights: Any = None,
+    max_iter: int = 100,
+    tol: float = 1e-9,
+) -> ConditionalLogitResult:
+    """Exact Chamberlain (1980) conditional logistic regression for matched pairs ``(x_i+, x_i-)``.
+
+    Cancels arbitrary unobserved pair-specific fixed effects ``u_i`` via exact differences
+    ``D_i = x_i+ - x_i-`` and solves the penalized conditional negative log-likelihood via
+    exact damped Newton-IRLS with Armijo backtracking line search.
+    """
+    lam_f = _check_nonneg_float(lam, "lam")
+    beta_f = _check_nonneg_float(beta_nuisance, "beta_nuisance")
+    iters = _check_pos_int(max_iter, "max_iter")
+    tol_f = _check_pos_float(tol, "tol")
+
+    xp = _as_2d_matrix(X_pos, "X_pos")
+    xn = _as_2d_matrix(X_neg, "X_neg")
+    if xp.shape != xn.shape:
+        raise FeedbackError(
+            f"X_pos shape {xp.shape} must match X_neg shape {xn.shape}",
+            code="fb.invalid",
+        )
+    n_pairs, p = int(xp.shape[0]), int(xp.shape[1])
+
+    if nuisance_features is not None and nuisance_cov is not None:
+        raise FeedbackError(
+            "provide at most one of nuisance_features or nuisance_cov",
+            code="fb.invalid",
+        )
+
+    s_nuis: NDArray[np.float64] | None = None
+    if nuisance_cov is not None:
+        s_nuis = _validate_psd_cov(nuisance_cov, p, "nuisance_cov")
+    elif nuisance_features is not None:
+        z_arr = _as_2d_matrix(nuisance_features, "nuisance_features")
+        if int(z_arr.shape[1]) != p:
+            raise FeedbackError(
+                f"nuisance_features has {int(z_arr.shape[1])} columns, expected {p}",
+                code="fb.invalid",
+            )
+        m_z = int(z_arr.shape[0])
+        z_u, z_exp, z_is_zero = _pivot_center_and_scale(z_arr, centered=False)
+        if z_is_zero:
+            s_nuis = np.zeros((p, p), dtype=np.float64)
+        else:
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                cov_zu = (z_u.T @ z_u) / float(m_z)
+                cov_zu = 0.5 * (cov_zu + cov_zu.T)
+            s_nuis = _scale_array_pow2(cov_zu, 2 * z_exp, "nuisance_features covariance")
+
+    w_norm, total_weight = _validate_sample_weights(sample_weights, n_pairs)
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        diff_mat = xp - xn
+    if not bool(np.all(np.isfinite(diff_mat))):
+        raise FeedbackError(
+            "matched_pair_conditional_logit_fit pair differences overflowed float64",
+            code="fb.overflow",
+        )
+
+    col_exps = _compute_balanced_col_exps(diff_mat, w_norm, lam_f, beta_f, s_nuis)
+    d_u = np.empty((n_pairs, p), dtype=np.float64)
+    lam_u = np.zeros(p, dtype=np.float64)
+    for j in range(p):
+        ej = int(col_exps[j])
+        d_u[:, j] = _scale_array_pow2(
+            diff_mat[:, j], -ej, "matched_pair_conditional_logit_fit scaled differences"
+        )
+        lam_u[j] = _scale_scalar_pow2(
+            lam_f, -2 * ej, "matched_pair_conditional_logit_fit scaled lam"
+        )
+
+    beta_nuis_u = _scale_nuisance_matrix_balanced(s_nuis, beta_f, col_exps)
+    reg_u = beta_nuis_u.copy()
+    reg_u[np.diag_indices(p)] += lam_u
+
+    def _eval_state(
+        v_cur: NDArray[np.float64],
+    ) -> tuple[float, float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            eta = d_u @ v_cur
+        if not bool(np.all(np.isfinite(eta))):
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit scores overflowed float64",
+                code="fb.overflow",
+            )
+        q_prob = _sigmoid_f64(-eta)
+        p_prob = _sigmoid_f64(eta)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            losses = np.logaddexp(0.0, -eta)
+            nll = float(math.fsum((w_norm * losses).tolist()))
+            rv = reg_u @ v_cur
+            reg_pen = 0.5 * float(math.fsum((v_cur * rv).tolist()))
+            obj = _canonical_zero(nll + reg_pen)
+            g_v = -(d_u.T @ (w_norm * q_prob)) + rv
+        if not math.isfinite(obj) or not bool(np.all(np.isfinite(g_v))):
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit objective overflowed float64",
+                code="fb.overflow",
+            )
+        return obj, nll, g_v, eta, p_prob
+
+    def _unscaled_grad_norm_v(g_v: NDArray[np.float64]) -> float:
+        g_w = np.empty(p, dtype=np.float64)
+        for j in range(p):
+            g_w[j] = _scale_scalar_pow2(
+                float(g_v[j]), int(col_exps[j]), "matched_pair_conditional_logit_fit gradient"
+            )
+        gn = _safe_fro_norm(g_w)
+        if not math.isfinite(gn):
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit gradient norm overflowed float64",
+                code="fb.overflow",
+            )
+        return _canonical_zero(gn)
+
+    def _exact_delta_obj_v(
+        dv: NDArray[np.float64], g_v_c: NDArray[np.float64], p_c: NDArray[np.float64]
+    ) -> float:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            d_eta = d_u @ dv
+            if float(np.max(np.abs(d_eta))) > 50.0:
+                return math.inf
+            lin = float(math.fsum((g_v_c * dv).tolist()))
+            q_c = 1.0 - p_c
+            psi_neg = _bregman_psi_f64(-p_c * d_eta)
+            psi_pos = _bregman_psi_f64(q_c * d_eta)
+            breg = float(math.fsum((w_norm * np.log1p(q_c * psi_neg + p_c * psi_pos)).tolist()))
+            reg_q = 0.5 * float(math.fsum((dv * (reg_u @ dv)).tolist()))
+        return lin + breg + reg_q
+
+    def _compute_hessian_v(eta: NDArray[np.float64]) -> NDArray[np.float64]:
+        p_prob = _sigmoid_f64(eta)
+        q_prob = _sigmoid_f64(-eta)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            weights_h = w_norm * p_prob * q_prob
+            sw = np.sqrt(np.maximum(weights_h, 0.0))
+            ds = d_u * sw[:, None]
+            h_v = ds.T @ ds + reg_u
+            h_v = 0.5 * (h_v + h_v.T)
+        if not bool(np.all(np.isfinite(h_v))):
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit Hessian overflowed float64",
+                code="fb.overflow",
+            )
+        return h_v
+
+    v_cur = np.zeros(p, dtype=np.float64)
+    obj_cur, nll_cur, g_v_cur, eta_cur, p_cur = _eval_state(v_cur)
+    init_obj = obj_cur
+    grad_norm = _unscaled_grad_norm_v(g_v_cur)
+    init_grad_norm = grad_norm
+    grad_pre_norm = _safe_fro_norm(g_v_cur)
+    init_grad_pre_norm = grad_pre_norm
+
+    max_feature_scale = float(np.max(np.abs(diff_mat)))
+    d_u_scale = float(np.max(np.abs(d_u)))
+    if 0.0 < max_feature_scale < 1.0 and init_grad_norm < 1.0:
+        orig_scale = max(max_feature_scale, init_grad_norm)
+        tol_eff = max(tol_f * orig_scale, 16.0 * _F64_EPS * orig_scale)
+    else:
+        tol_eff = tol_f
+
+    if 0.0 < d_u_scale < 1.0 and init_grad_pre_norm < 1.0:
+        pre_scale = max(d_u_scale, init_grad_pre_norm)
+        tol_pre = max(tol_f * pre_scale, 16.0 * _F64_EPS * pre_scale)
+    else:
+        tol_pre = tol_f * max(1.0, init_grad_pre_norm)
+
+    log2_amp_max = max(0.0, float(int(np.max(col_exps)))) if p > 0 else 0.0
+    unscaled_floor_exceeds_tol = (log2_amp_max + math.log2(256.0 * _F64_EPS)) >= math.log2(tol_f)
+
+    def _is_converged_v(gn: float, gp: float) -> bool:
+        if gn <= tol_eff:
+            return True
+        return unscaled_floor_exceeds_tol and gp <= tol_pre
+
+    history: list[float] = [obj_cur]
+    n_iter_done = 0
+
+    if not _is_converged_v(grad_norm, grad_pre_norm):
+        for _ in range(iters):
+            h_v = _compute_hessian_v(eta_cur)
+            step: NDArray[np.float64] | None = None
+            h_scale = max(1.0, float(np.trace(h_v)) / float(p))
+            for jitter in (0.0, 1e-12, 1e-9, 1e-6, 1e-3):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    h_try = h_v if jitter == 0.0 else h_v + (jitter * h_scale) * np.eye(p)
+                try:
+                    chol_h = np.linalg.cholesky(h_try)
+                    y_sol = np.linalg.solve(chol_h, -g_v_cur)
+                    step = np.linalg.solve(chol_h.T, y_sol)
+                    break
+                except np.linalg.LinAlgError:
+                    continue
+            if step is None or not bool(np.all(np.isfinite(step))):
+                step = -g_v_cur.copy()
+
+            g_max_v = float(np.max(np.abs(g_v_cur)))
+            s_max_v = float(np.max(np.abs(step)))
+            if g_max_v == 0.0:
+                break
+            if s_max_v > 0.0:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    slope_unit = float(math.fsum(((g_v_cur / g_max_v) * (step / s_max_v)).tolist()))
+            else:
+                slope_unit = 0.0
+            if not math.isfinite(slope_unit) or slope_unit >= 0.0:
+                step = -g_v_cur.copy()
+                s_max_v = g_max_v
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    slope_unit = float(math.fsum(((g_v_cur / g_max_v) * (step / s_max_v)).tolist()))
+            if slope_unit >= 0.0:
+                break
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                slope = float(math.fsum((g_v_cur * step).tolist()))
+
+            obj_ulp = 16.0 * _F64_EPS * max(1.0, abs(obj_cur))
+            alpha_ls = 1.0
+            accepted = False
+            for _ls in range(45):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    dv = alpha_ls * step
+                    v_try = v_cur + dv
+                try:
+                    o_try, nll_try, g_try, eta_try, p_try = _eval_state(v_try)
+                    gn_try = _unscaled_grad_norm_v(g_try)
+                except FeedbackError:
+                    alpha_ls *= 0.5
+                    continue
+                gp_try = _safe_fro_norm(g_try)
+                if o_try <= obj_cur + 1e-4 * alpha_ls * slope and o_try <= obj_cur:
+                    accepted = True
+                elif o_try <= obj_cur + obj_ulp:
+                    dj = _exact_delta_obj_v(dv, g_v_cur, p_cur)
+                    if dj <= 0.0 and (gp_try < grad_pre_norm or gn_try < grad_norm or dj < 0.0):
+                        o_try = min(obj_cur, o_try)
+                        accepted = True
+                if accepted:
+                    v_cur = v_try
+                    obj_cur = o_try
+                    nll_cur = nll_try
+                    g_v_cur = g_try
+                    eta_cur = eta_try
+                    p_cur = p_try
+                    grad_norm = gn_try
+                    grad_pre_norm = gp_try
+                    break
+                alpha_ls *= 0.5
+
+            if not accepted:
+                break
+            n_iter_done += 1
+            history.append(obj_cur)
+            if _is_converged_v(grad_norm, grad_pre_norm):
+                break
+
+    converged = _is_converged_v(grad_norm, grad_pre_norm)
+    monotone_ok = all(history[t + 1] <= history[t] for t in range(len(history) - 1))
+
+    # Map scaled v back to original w
+    w_orig = np.empty(p, dtype=np.float64)
+    for j in range(p):
+        w_orig[j] = _scale_scalar_pow2(
+            float(v_cur[j]), -int(col_exps[j]), "matched_pair_conditional_logit_fit weights"
+        )
+    w_orig = _canon_array_f64(w_orig)
+
+    # Exact final Hessian, standard errors sqrt(diag((n_w * H)^{-1})), and condition number
+    h_final_v = _compute_hessian_v(eta_cur)
+    eigs_hv, vecs_hv = np.linalg.eigh(h_final_v)
+    e_hv_max = float(np.max(eigs_hv)) if p > 0 else 0.0
+    e_hv_min = float(np.min(eigs_hv)) if p > 0 else 0.0
+    hv_tol = max(p, 1) * _F64_EPS * max(e_hv_max, 0.0)
+
+    std_errs: NDArray[np.float64] | None = None
+    if e_hv_max > 0.0 and e_hv_min > hv_tol:
+        inv_hv = (vecs_hv / eigs_hv[None, :]) @ vecs_hv.T
+        diag_inv = np.maximum(np.diag(inv_hv), 0.0)
+        se_arr = np.empty(p, dtype=np.float64)
+        se_ok = True
+        log_nw = math.log(total_weight)
+        for j in range(p):
+            dj = float(diag_inv[j])
+            if dj <= 0.0:
+                se_arr[j] = 0.0
+            else:
+                log_se = 0.5 * (math.log(dj) - log_nw) - float(int(col_exps[j])) * math.log(2.0)
+                if log_se > _LOG_MAX_F64:
+                    se_ok = False
+                    break
+                se_arr[j] = 0.0 if log_se < -745.0 else _canonical_zero(math.exp(log_se))
+        if se_ok:
+            std_errs = _canon_array_f64(se_arr)
+
+    # Unscaled Hessian condition number (scale-safe via uniform shift by max column exponent)
+    hess_cond: float | None = None
+    if e_hv_max > 0.0 and e_hv_min > hv_tol:
+        max_ce = int(np.max(col_exps))
+        rel_exps = col_exps - max_ce
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            shift_mat = rel_exps[:, None] + rel_exps[None, :]
+            valid_s = shift_mat >= -1074
+            h_rel = np.where(valid_s, np.ldexp(h_final_v, np.where(valid_s, shift_mat, 0)), 0.0)
+            h_rel = 0.5 * (h_rel + h_rel.T)
+        if bool(np.all(np.isfinite(h_rel))):
+            eigs_hr = np.linalg.eigvalsh(h_rel)
+            er_max = float(np.max(eigs_hr))
+            er_min = float(np.min(eigs_hr))
+            if er_max > 0.0 and er_min > max(p, 1) * _F64_EPS * er_max:
+                cond_val = er_max / er_min
+                if math.isfinite(cond_val):
+                    hess_cond = _canonical_zero(max(1.0, cond_val))
+
+    concordance = _canonical_zero(float(math.fsum((w_norm * (eta_cur > 0.0)).tolist())))
+    cond_nll = _canonical_zero(nll_cur)
+    if cond_nll == 0.0:
+        cond_ll = 0.0
+    else:
+        log_ll_mag = math.log(cond_nll) + math.log(total_weight)
+        if log_ll_mag > _LOG_MAX_F64:
+            raise FeedbackError(
+                "matched_pair_conditional_logit_fit log-likelihood overflowed float64",
+                code="fb.overflow",
+            )
+        cond_ll = _canonical_zero(0.0 if log_ll_mag < -745.0 else -math.exp(log_ll_mag))
+    nuis_pen_val = _compute_nuisance_quad_half(w_orig[:, None], s_nuis)
+
+    payload: dict[str, Any] = {
+        "conditional_log_likelihood": cond_ll,
+        "conditional_nll": cond_nll,
+        "converged": converged,
+        "final_objective": _canonical_zero(obj_cur),
+        "gradient_norm": grad_norm,
+        "hessian_condition_number": hess_cond,
+        "initial_objective": _canonical_zero(init_obj),
+        "monotone_objective_verified": monotone_ok,
+        "n_features": p,
+        "n_iterations": n_iter_done,
+        "n_pairs": n_pairs,
+        "nuisance_penalty_value": nuis_pen_val,
+        "pair_concordance": concordance,
+        "standard_errors": None if std_errs is None else std_errs.tolist(),
+        "weights": w_orig.tolist(),
+    }
+    return ConditionalLogitResult(
+        weights=w_orig,
+        standard_errors=std_errs,
+        hessian_condition_number=hess_cond,
+        pair_concordance=concordance,
+        conditional_log_likelihood=cond_ll,
+        conditional_nll=cond_nll,
+        initial_objective=_canonical_zero(init_obj),
+        final_objective=_canonical_zero(obj_cur),
+        gradient_norm=grad_norm,
+        n_iterations=n_iter_done,
+        converged=converged,
+        monotone_objective_verified=monotone_ok,
+        nuisance_penalty_value=nuis_pen_val,
+        n_pairs=n_pairs,
+        n_features=p,
+        digest=canonical_digest(payload),
+    )
+
+
+# ----------------------------------------- 10. Inductive N=1 Class-Null-Space Confounder Centering
+
+
+def _pivot_col_means(mat: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Compute column means via per-column power-of-2 pivot shifting with zero constant drift."""
+    n, d = int(mat.shape[0]), int(mat.shape[1])
+    col_mean = np.zeros(d, dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for j in range(d):
+            col = mat[:, j]
+            c_max = float(np.max(np.abs(col)))
+            if c_max == 0.0:
+                continue
+            _, e_col = math.frexp(c_max)
+            col_s = np.ldexp(col, -e_col)
+            pivot = float(col_s[0])
+            delta = col_s - pivot
+            d_max = float(np.max(np.abs(delta)))
+            col_s_max = float(np.max(np.abs(col_s)))
+            if d_max <= 16.0 * _F64_EPS * max(1.0, col_s_max):
+                col_mean[j] = _canonical_zero(float(col[0]))
+                continue
+            m0 = float(math.fsum(delta.tolist())) / float(n)
+            r0 = delta - m0
+            m1 = float(math.fsum(r0.tolist())) / float(n)
+            col_mean[j] = _scale_scalar_pow2(pivot + m0 + m1, e_col, "confounder column mean")
+    return _canon_array_f64(col_mean)
+
+
+def _uniform_pivot_scale(
+    mat: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], int, bool, NDArray[np.float64]]:
+    """Pivot-shift each column in its own power-of-2 scale to zero out non-dyadic and 1-ULP
+    constants without suppressing smaller active columns, then scale all active centered
+    columns uniformly by a single power of 2 so Euclidean orthogonality is preserved exactly.
+
+    Returns ``(mat_u, scale_exp, is_zero, col_mean_orig)``.
+    """
+    n, d = int(mat.shape[0]), int(mat.shape[1])
+    col_mean = np.zeros(d, dtype=np.float64)
+    col_units: list[NDArray[np.float64] | None] = [None] * d
+    col_exps: list[int] = [0] * d
+    active_cols: list[int] = []
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        for j in range(d):
+            col = mat[:, j]
+            c_max = float(np.max(np.abs(col)))
+            if c_max == 0.0:
+                continue
+            _, e_col = math.frexp(c_max)
+            col_s = np.ldexp(col, -e_col)
+            pivot = float(col_s[0])
+            delta = col_s - pivot
+            d_max = float(np.max(np.abs(delta)))
+            col_s_max = float(np.max(np.abs(col_s)))
+            if d_max <= 16.0 * _F64_EPS * max(1.0, col_s_max):
+                col_mean[j] = _canonical_zero(float(col[0]))
+                continue
+            m0 = float(math.fsum(delta.tolist())) / float(n)
+            r0 = delta - m0
+            m1 = float(math.fsum(r0.tolist())) / float(n)
+            col_c_s = r0 - m1
+            col_mean[j] = _scale_scalar_pow2(pivot + m0 + m1, e_col, "confounder column mean")
+            cc_max = float(np.max(np.abs(col_c_s)))
+            if cc_max == 0.0:
+                continue
+            _, e_d = math.frexp(cc_max)
+            col_units[j] = np.ldexp(col_c_s, -e_d)
+            col_exps[j] = e_col + e_d
+            active_cols.append(j)
+
+    col_mean = _canon_array_f64(col_mean)
+    if not active_cols:
+        return np.zeros((n, d), dtype=np.float64), 0, True, col_mean
+
+    scale_exp = max(col_exps[j] for j in active_cols)
+    mat_u = np.zeros((n, d), dtype=np.float64)
+    with np.errstate(over="ignore", under="ignore"):
+        for j in active_cols:
+            cu = col_units[j]
+            assert cu is not None
+            shift = col_exps[j] - scale_exp
+            if shift >= -1074:
+                mat_u[:, j] = np.ldexp(cu, shift)
+    return _canon_array_f64(mat_u), scale_exp, False, col_mean
+
+
+@dataclass(frozen=True)
+class ConfounderCenteringResult:
+    """Inductive ``N = 1`` class-null-space virtual confounder centering operator."""
+
+    operator: NDArray[np.float64]
+    confounder_mean: NDArray[np.float64]
+    class_signal_basis: NDArray[np.float64]
+    class_signal_dim: int
+    ridge_lam: float
+    class_signal_preservation_error: float
+    within_class_confounder_variance_removed: float
+    n_samples: int
+    n_features: int
+    n_confounders: int
+    n_classes: int
+    digest: str
+
+    def transform(self, X_new: Any, confounder_new: Any) -> NDArray[np.float64]:
+        """Inductively remove confounder variation in the class-mean null space:
+        ``x_clean = x_new - (z_new - z_bar) @ A``.
+
+        Supports both single-sample 1-D inputs ``((p,), (q,))`` and 2-D batches
+        ``((m, p), (m, q))``.
+        """
+        x_arr = _to_f64_array(X_new, "X_new")
+        z_arr = _to_f64_array(confounder_new, "confounder_new")
+
+        if x_arr.ndim == 1:
+            if int(x_arr.shape[0]) != self.n_features:
+                raise FeedbackError(
+                    f"X_new length ({int(x_arr.shape[0])}) must match n_features "
+                    f"({self.n_features})",
+                    code="fb.invalid",
+                )
+            if z_arr.ndim == 1 and int(z_arr.shape[0]) == self.n_confounders:
+                z_2d = z_arr[None, :]
+            else:
+                raise FeedbackError(
+                    f"for 1-D X_new, confounder_new must be 1-D of length {self.n_confounders}, "
+                    f"got shape {z_arr.shape}",
+                    code="fb.invalid",
+                )
+            x_2d = x_arr[None, :]
+            is_1d = True
+        elif x_arr.ndim == 2:
+            if int(x_arr.shape[0]) < 1 or int(x_arr.shape[1]) != self.n_features:
+                raise FeedbackError(
+                    f"X_new shape {x_arr.shape} must have >= 1 row and {self.n_features} features",
+                    code="fb.invalid",
+                )
+            m = int(x_arr.shape[0])
+            if (
+                z_arr.ndim == 2
+                and int(z_arr.shape[0]) == m
+                and int(z_arr.shape[1]) == self.n_confounders
+            ):
+                z_2d = z_arr
+            elif z_arr.ndim == 1 and int(z_arr.shape[0]) == m and self.n_confounders == 1:
+                z_2d = z_arr[:, None]
+            else:
+                raise FeedbackError(
+                    f"confounder_new must have shape ({m}, {self.n_confounders}), "
+                    f"got {z_arr.shape}",
+                    code="fb.invalid",
+                )
+            x_2d = x_arr
+            is_1d = False
+        else:
+            raise FeedbackError(
+                f"X_new must be 1-D or 2-D, got shape {x_arr.shape}",
+                code="fb.invalid",
+            )
+
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            z_centered = z_2d - self.confounder_mean[None, :]
+        if not bool(np.all(np.isfinite(z_centered))):
+            raise FeedbackError(
+                "null_space_confounder_center transform confounder centering overflowed float64",
+                code="fb.overflow",
+            )
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            active_rows = np.any(self.operator != 0.0, axis=1)
+            if bool(np.any(active_rows)):
+                corr = _safe_matmul(z_centered[:, active_rows], self.operator[active_rows])
+            else:
+                corr = np.zeros_like(x_2d)
+            out_2d = x_2d - corr
+        if not bool(np.all(np.isfinite(out_2d))):
+            raise FeedbackError(
+                "null_space_confounder_center transform overflowed float64",
+                code="fb.overflow",
+            )
+        out_2d = _canon_array_f64(out_2d)
+        return out_2d[0] if is_1d else out_2d
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "class_signal_basis": self.class_signal_basis.tolist(),
+            "class_signal_dim": self.class_signal_dim,
+            "class_signal_preservation_error": self.class_signal_preservation_error,
+            "confounder_mean": self.confounder_mean.tolist(),
+            "digest": self.digest,
+            "n_classes": self.n_classes,
+            "n_confounders": self.n_confounders,
+            "n_features": self.n_features,
+            "n_samples": self.n_samples,
+            "operator": self.operator.tolist(),
+            "ridge_lam": self.ridge_lam,
+            "within_class_confounder_variance_removed": (
+                self.within_class_confounder_variance_removed
+            ),
+        }
+
+
+def null_space_confounder_center(
+    X: Any,
+    y: Any,
+    confounder_features: Any,
+    *,
+    ridge_lam: float | None = None,
+) -> ConfounderCenteringResult:
+    """Construct an inductive ``N = 1`` linear confounder-centering operator ``A`` in the
+    exact orthogonal complement (null space) of the between-class mean signal subspace.
+
+    Single test samples ``(x_new, z_new)`` are transformed inductively via
+    ``x_clean = x_new - (z_new - z_bar) @ A`` with zero transductive peeking and exact
+    preservation of all linear between-class mean projections ``U_cls``.
+    """
+    x_arr = _as_2d_matrix(X, "X")
+    n, p = int(x_arr.shape[0]), int(x_arr.shape[1])
+    y_idx, classes_tuple = _as_class_labels(y, "y", n)
+    c_num = len(classes_tuple)
+
+    z_raw = _to_f64_array(confounder_features, "confounder_features")
+    if z_raw.ndim == 1:
+        if int(z_raw.shape[0]) != n:
+            raise FeedbackError(
+                f"confounder_features length ({int(z_raw.shape[0])}) must match X rows ({n})",
+                code="fb.invalid",
+            )
+        z_arr = z_raw[:, None]
+    elif z_raw.ndim == 2:
+        if int(z_raw.shape[0]) != n or int(z_raw.shape[1]) < 1:
+            raise FeedbackError(
+                f"confounder_features shape {z_raw.shape} must have {n} rows and >= 1 column",
+                code="fb.invalid",
+            )
+        z_arr = z_raw
+    else:
+        raise FeedbackError(
+            f"confounder_features must be 1-D or 2-D, got shape {z_raw.shape}",
+            code="fb.invalid",
+        )
+    q = int(z_arr.shape[1])
+
+    lam_orig: float | None = None
+    if ridge_lam is not None:
+        lam_orig = _check_nonneg_float(ridge_lam, "ridge_lam")
+
+    x_u, exp_x, x_is_zero, _ = _uniform_pivot_scale(x_arr)
+    z_mean = _pivot_col_means(z_arr)
+
+    # 1. Orthonormal basis U_cls for the between-class mean subspace span{mu_c - mu_bar}
+    if x_is_zero:
+        u_cls = np.zeros((p, 0), dtype=np.float64)
+        r_c = 0
+        x_w_u = np.zeros((n, p), dtype=np.float64)
+    else:
+        mu_x_u = np.zeros((c_num, p), dtype=np.float64)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            for c_i in range(c_num):
+                xc = x_u[y_idx == c_i]
+                piv_x = xc[0]
+                dx = xc - piv_x[None, :]
+                m0 = np.mean(dx, axis=0)
+                m1 = np.mean(dx - m0[None, :], axis=0)
+                mu_x_u[c_i] = piv_x + m0 + m1
+            mu_bar_u = np.mean(mu_x_u, axis=0, keepdims=True)
+            m_centered = mu_x_u - mu_bar_u
+        u_m, sv_m, _ = np.linalg.svd(m_centered, full_matrices=False)
+        sv_max = float(sv_m[0]) if sv_m.size > 0 else 0.0
+        tol_m = max(max(c_num, p) * _F64_EPS * sv_max, 16.0 * max(n, p) * _F64_EPS)
+        r_c_raw = min(int(np.sum(sv_m > tol_m)) if sv_max > tol_m else 0, c_num - 1, p)
+        if r_c_raw == 0:
+            u_cls = np.zeros((p, 0), dtype=np.float64)
+            r_c = 0
+        else:
+            # Construct right singular vectors strictly in the row space of m_centered via
+            # M^T (U / S) followed by two-pass Modified Gram-Schmidt so exact-zero and
+            # tiny-scale feature columns never absorb right-Householder cross-column noise.
+            cols_u: list[NDArray[np.float64]] = []
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                v_raw = m_centered.T @ (u_m[:, :r_c_raw] / sv_m[:r_c_raw][None, :])
+                for k in range(r_c_raw):
+                    vk = v_raw[:, k].copy()
+                    for _ in range(2):
+                        for q_prev in cols_u:
+                            proj = float(math.fsum((q_prev * vk).tolist()))
+                            vk = vk - proj * q_prev
+                    nrm = _safe_fro_norm(vk)
+                    if nrm > 0.0 and math.isfinite(nrm):
+                        cols_u.append(vk / nrm)
+            u_cls = (
+                _canon_array_f64(np.column_stack(cols_u))
+                if cols_u
+                else np.zeros((p, 0), dtype=np.float64)
+            )
+            r_c = int(u_cls.shape[1])
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            x_w_u = x_u - mu_x_u[y_idx]
+
+    # 2. Within-class confounder residuals Z_w = Z - z_bar_{y} via per-class per-column
+    #    pivot centering scaled onto one uniform power-of-2 exponent exp_zw.
+    z_w_u, exp_zw, zw_is_zero = _within_class_pivot_scale(z_arr, y_idx, c_num)
+
+    # 3. Fit ridge confounder map B_u = (Z_w_u^T Z_w_u + lam_u I_q)^{-1} Z_w_u^T X_w_u via SVD
+    #    on active within-class confounder columns so class-collinear and constant columns
+    #    produce exact zero operator rows without suppressing smaller active confounders.
+    active_z_mask = np.any(z_w_u != 0.0, axis=0)
+    q_active = int(np.sum(active_z_mask))
+    if zw_is_zero or q_active == 0:
+        u_z = np.zeros((n, 0), dtype=np.float64)
+        s_z = np.zeros(0, dtype=np.float64)
+        vt_z_act = np.zeros((0, 0), dtype=np.float64)
+        s_z_max = 0.0
+        tol_z = 0.0
+        has_zw_signal = False
+        tr_zw_u = 0.0
+    else:
+        z_w_act = z_w_u[:, active_z_mask]
+        u_z, s_z, vt_z_act = np.linalg.svd(z_w_act, full_matrices=False)
+        s_z_max = float(s_z[0]) if s_z.size > 0 else 0.0
+        tol_z = max(max(n, q_active) * _F64_EPS * s_z_max, 16.0 * max(n, q_active) * _F64_EPS)
+        has_zw_signal = s_z_max > tol_z
+        tr_zw_u = float(math.fsum((s_z * s_z).tolist())) if has_zw_signal else 0.0
+
+    if lam_orig is None:
+        lam_u = (1e-4 * tr_zw_u / float(max(1, q_active))) if tr_zw_u > 0.0 else 1e-4
+        if not has_zw_signal:
+            lam_rep = _canonical_zero(lam_u)
+        else:
+            log_lrep = math.log(lam_u) + 2.0 * float(exp_zw) * math.log(2.0)
+            if log_lrep > _LOG_MAX_F64:
+                lam_rep = sys.float_info.max
+            elif log_lrep < -745.0:
+                lam_rep = 0.0
+            else:
+                lam_rep = _canonical_zero(math.exp(log_lrep))
+        use_lam_u = True
+    else:
+        lam_rep = _canonical_zero(lam_orig)
+        use_lam_u = False
+        lam_u = 0.0
+
+    r_z = int(s_z.size)
+    factors = np.zeros(r_z, dtype=np.float64)
+    if has_zw_signal:
+        if use_lam_u:
+            for j in range(r_z):
+                sj = float(s_z[j])
+                if sj > tol_z:
+                    factors[j] = sj / (sj * sj + lam_u)
+        else:
+            assert lam_orig is not None
+            if lam_orig == 0.0:
+                for j in range(r_z):
+                    sj = float(s_z[j])
+                    if sj > tol_z:
+                        factors[j] = 1.0 / sj
+            else:
+                log_lam = math.log(lam_orig)
+                log_2z = float(exp_zw) * math.log(2.0)
+                for j in range(r_z):
+                    sj = float(s_z[j])
+                    if sj <= tol_z:
+                        continue
+                    log_s_orig = math.log(sj) + log_2z
+                    diff_l = log_lam - 2.0 * log_s_orig
+                    if diff_l <= 0.0:
+                        log_inv_s = -log_s_orig - (
+                            0.0 if diff_l < -745.0 else math.log1p(math.exp(diff_l))
+                        )
+                    else:
+                        log_inv_s = (
+                            log_s_orig
+                            - log_lam
+                            - (0.0 if diff_l > 745.0 else math.log1p(math.exp(-diff_l)))
+                        )
+                    # Convert factor back to Z_w_u coordinates: factor_u = factor_orig * 2**exp_zw
+                    log_fu = log_inv_s + log_2z
+                    if log_fu > _LOG_MAX_F64:
+                        raise FeedbackError(
+                            "null_space_confounder_center ridge factor overflowed float64",
+                            code="fb.overflow",
+                        )
+                    factors[j] = 0.0 if log_fu < -745.0 else math.exp(log_fu)
+
+    if x_is_zero or (not has_zw_signal) or r_c >= p:
+        a_u = np.zeros((q, p), dtype=np.float64)
+        a_orig = np.zeros((q, p), dtype=np.float64)
+    else:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            uz_t_xw = u_z.T @ x_w_u
+            b_act_u = vt_z_act.T @ (factors[:, None] * uz_t_xw)
+            if r_c > 0:
+                # Double Gram-Schmidt projection onto exact orthogonal complement of U_cls
+                a_act_u = b_act_u - (b_act_u @ u_cls) @ u_cls.T
+                a_act_u = a_act_u - (a_act_u @ u_cls) @ u_cls.T
+            else:
+                a_act_u = b_act_u
+        a_u = np.zeros((q, p), dtype=np.float64)
+        a_u[active_z_mask] = a_act_u
+        a_orig = _scale_array_pow2(a_u, exp_x - exp_zw, "null_space_confounder_center operator")
+
+    # 4. Exact diagnostics
+    # (a) Class-signal preservation error:
+    #     max_c ||(mu_c_after - mu_c_before) U_cls||_2 / max(1, ||mu_c||_2)
+    pres_err = 0.0
+    if r_c > 0 and not x_is_zero and has_zw_signal and float(np.max(np.abs(a_orig))) > 0.0:
+        a_act_orig = a_orig[active_z_mask]
+        # Compute per-class original means for normalization denominator max(1, ||mu_c||_2)
+        for c_i in range(c_num):
+            xc_orig = x_arr[y_idx == c_i]
+            mu_c_orig = _safe_col_mean(xc_orig).reshape(p)
+            mu_c_norm = _safe_fro_norm(mu_c_orig)
+            denom_c = max(1.0, mu_c_norm) if math.isfinite(mu_c_norm) else math.inf
+            # Exact shift in class mean: -(zbar_c - z_bar) @ A (inactive rows of A are 0)
+            zc_orig = z_arr[y_idx == c_i]
+            zbar_c_orig = _safe_col_mean(zc_orig).reshape(q)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                dz_c = zbar_c_orig[active_z_mask] - z_mean[active_z_mask]
+            shift_c = _safe_matmul(dz_c.reshape(1, q_active), a_act_orig)
+            proj_c = _safe_matmul(shift_c, u_cls)
+            err_num = _safe_fro_norm(proj_c)
+            if math.isfinite(err_num) and math.isfinite(denom_c) and denom_c > 0.0:
+                pres_err = max(pres_err, err_num / denom_c)
+    pres_err = _canonical_zero(pres_err)
+
+    # (b) Fraction of confounder-explained within-class variance removed by actual returned operator
+    var_removed = 0.0
+    if not x_is_zero and has_zw_signal and float(np.max(np.abs(a_orig))) > 0.0:
+        nz_z = s_z > tol_z
+        if bool(np.any(nz_z)):
+            u_z_act = u_z[:, nz_z]
+            shift_back = exp_zw - exp_x
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                if shift_back == 0:
+                    a_eff_u = a_orig
+                else:
+                    s1 = shift_back // 2
+                    s2 = shift_back - s1
+                    a_eff_u = np.ldexp(np.ldexp(a_orig, s1), s2)
+                if not bool(np.all(np.isfinite(a_eff_u))):
+                    a_eff_u = a_u
+                proj_before = u_z_act.T @ x_w_u
+                v_before = float(math.fsum((proj_before * proj_before).ravel().tolist()))
+                if v_before > 0.0:
+                    x_w_after_u = x_w_u - z_w_u[:, active_z_mask] @ a_eff_u[active_z_mask]
+                    proj_after = u_z_act.T @ x_w_after_u
+                    v_after = float(math.fsum((proj_after * proj_after).ravel().tolist()))
+                    var_removed = max(0.0, min(1.0, 1.0 - (v_after / v_before)))
+    var_removed = _canonical_zero(var_removed)
+
+    payload: dict[str, Any] = {
+        "class_signal_basis": u_cls.tolist(),
+        "class_signal_dim": r_c,
+        "class_signal_preservation_error": pres_err,
+        "confounder_mean": z_mean.tolist(),
+        "n_classes": c_num,
+        "n_confounders": q,
+        "n_features": p,
+        "n_samples": n,
+        "operator": a_orig.tolist(),
+        "ridge_lam": lam_rep,
+        "within_class_confounder_variance_removed": var_removed,
+    }
+    return ConfounderCenteringResult(
+        operator=a_orig,
+        confounder_mean=z_mean,
+        class_signal_basis=u_cls,
+        class_signal_dim=r_c,
+        ridge_lam=lam_rep,
+        class_signal_preservation_error=pres_err,
+        within_class_confounder_variance_removed=var_removed,
+        n_samples=n,
+        n_features=p,
+        n_confounders=q,
+        n_classes=c_num,
+        digest=canonical_digest(payload),
     )
