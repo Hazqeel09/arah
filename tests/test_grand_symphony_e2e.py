@@ -1146,7 +1146,7 @@ def test_grand_symphony_5_mcp_server_formal_theorems_and_supply_chain_interop(
 
     list_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-    assert len(tool_names) == 24
+    assert len(tool_names) == 36
     assert {
         "arah_ridge_fit",
         "arah_diagnose_capacity",

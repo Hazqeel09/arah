@@ -11,7 +11,7 @@ Provides:
   with optional training-free certification enforcement when ``model`` is supplied on
   ``"no-training-observed"`` runs.
 * :class:`ArahMCPServer` — zero-dependency, sandboxed JSON-RPC 2.0 / MCP tool server exposing
-  thirty real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
+  thirty-six real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
   UTF-8 and finite-number checks, bounded request/response payloads, zero ``eval``/``exec`` or
   shell execution, and structured JSON-RPC error mapping.
 
@@ -114,6 +114,20 @@ _MCP_MAX_ARGMAX_CLASSES = 1024
 _MCP_MAX_NSP_ROWS = 512
 _MCP_MAX_NSP_COLS = 1024
 _MCP_MAX_NSP_SIGNAL_ROWS = 2048
+_MCP_MAX_TAPED_ARCH_NODES = 256
+_MCP_MAX_MARKOV_STATES = 128
+_MCP_MAX_PLAN_STREAMS = 32
+_MCP_MAX_PLAN_SAMPLES = 4096
+_MCP_MAX_PLAN_CANDIDATES = 32
+_MCP_MAX_PLAN_NOTES_LEN = 2048
+_MCP_MAX_LW_SAMPLES = 2048
+_MCP_MAX_LW_FEATURES = 256
+_MCP_MAX_PAM_SAMPLES = 2048
+_MCP_MAX_PAM_FEATURES = 128
+_MCP_MAX_PAM_CLASSES = 32
+_MCP_MAX_PAM_ITER = 500
+_MCP_MAX_KERNEL_TILE_DIM = 4096
+_MCP_MAX_KERNEL_INDEX = 1 << 48
 
 _MCP_PARAM_ERROR_CODES = frozenset(
     {
@@ -311,6 +325,7 @@ def _check_mcp_1d_or_2d_dims(
     max_rows: int,
     max_cols: int,
     allow_1d: bool = True,
+    max_1d_len: int | None = None,
 ) -> None:
     expected_rank = "1-D or 2-D" if allow_1d else "2-D"
     if not isinstance(raw, list) or len(raw) == 0:
@@ -371,9 +386,10 @@ def _check_mcp_1d_or_2d_dims(
                 f"{name} must be a 2-D numeric array",
                 code="src.mcp_invalid_params",
             )
-        if len(raw) > max_cols:
+        limit_1d = max_cols if max_1d_len is None else max_1d_len
+        if len(raw) > limit_1d:
             raise SourceError(
-                f"{name} length ({len(raw)}) exceeds server cap of {max_cols}",
+                f"{name} length ({len(raw)}) exceeds server cap of {limit_1d}",
                 code="src.mcp_invalid_params",
             )
         for idx, elem in enumerate(raw):
@@ -1535,7 +1551,7 @@ class ArahMCPServer:
             )
         return resp
 
-    # ------------------------------------------------------------------ Built-in 30 arah tools
+    # ------------------------------------------------------------------ Built-in 36 arah tools
 
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
@@ -2776,8 +2792,8 @@ class ArahMCPServer:
             _tool_compile_lqr_circuit,
         )
 
-        # Shared helpers for architecture-copilot MCP tools (23 & 24)
-        def _parse_arch_spec_mcp(raw_spec: Any) -> Any:
+        # Shared helpers for architecture-copilot MCP tools (23, 24, 31, 36)
+        def _parse_arch_spec_mcp(raw_spec: Any, *, max_nodes: int = _MCP_MAX_ARCH_NODES) -> Any:
             if not isinstance(raw_spec, Mapping):
                 raise SourceError(
                     "spec must be a JSON object representing an ArchSpec",
@@ -2801,10 +2817,9 @@ class ArahMCPServer:
                         )
             raw_nodes = raw_spec.get("nodes")
             if isinstance(raw_nodes, list):
-                if len(raw_nodes) > _MCP_MAX_ARCH_NODES:
+                if len(raw_nodes) > max_nodes:
                     raise SourceError(
-                        f"spec.nodes length ({len(raw_nodes)}) exceeds server cap of "
-                        f"{_MCP_MAX_ARCH_NODES}",
+                        f"spec.nodes length ({len(raw_nodes)}) exceeds server cap of {max_nodes}",
                         code="src.mcp_invalid_params",
                     )
                 for idx, node in enumerate(raw_nodes):
@@ -3940,4 +3955,784 @@ class ArahMCPServer:
                 "additionalProperties": False,
             },
             _tool_audit_compressed_sensing_nsp,
+        )
+
+        # 31. arah_pebble_memory_schedule
+        def _tool_pebble_memory_schedule(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            spec_obj = _parse_arch_spec_mcp(args["spec"], max_nodes=_MCP_MAX_TAPED_ARCH_NODES)
+            bpe = _check_mcp_int_bound(
+                args.get("bytes_per_element", 4),
+                "bytes_per_element",
+                min_value=1,
+                max_value=_MCP_MAX_ARCH_BYTES_PER_PARAM,
+            )
+            raw_budget = args.get("memory_budget_bytes")
+            budget_val: int | None = None
+            if raw_budget is not None:
+                budget_val = _check_mcp_int_bound(
+                    raw_budget,
+                    "memory_budget_bytes",
+                    min_value=1,
+                    max_value=1 << 60,
+                )
+            seq_len = _check_mcp_int_bound(
+                args.get("seq_len", 1),
+                "seq_len",
+                min_value=1,
+                max_value=1_000_000,
+            )
+            batch_size = _check_mcp_int_bound(
+                args.get("batch_size", 1),
+                "batch_size",
+                min_value=1,
+                max_value=65_536,
+            )
+
+            raw_cut = args.get("cut_nodes")
+            cut_clean: list[str] | None = None
+            if raw_cut is not None:
+                if not isinstance(raw_cut, list) or len(raw_cut) == 0:
+                    raise SourceError(
+                        "cut_nodes must be a non-empty array of node IDs or null",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(raw_cut) > _MCP_MAX_TAPED_ARCH_NODES:
+                    raise SourceError(
+                        f"cut_nodes length ({len(raw_cut)}) exceeds server cap of "
+                        f"{_MCP_MAX_TAPED_ARCH_NODES}",
+                        code="src.mcp_invalid_params",
+                    )
+                cut_clean = [
+                    _check_utf8_str(node_id, f"cut_nodes[{i}]") for i, node_id in enumerate(raw_cut)
+                ]
+
+            raw_glue = args.get("glue_rewire")
+            glue_clean: dict[str, str] | None = None
+            if raw_glue is not None:
+                if cut_clean is None:
+                    raise SourceError(
+                        "glue_rewire requires cut_nodes to be provided",
+                        code="src.mcp_invalid_params",
+                    )
+                if not isinstance(raw_glue, Mapping):
+                    raise SourceError(
+                        "glue_rewire must be a JSON object mapping node IDs to slot IDs",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(raw_glue) > _MCP_MAX_TAPED_ARCH_NODES:
+                    raise SourceError(
+                        f"glue_rewire length ({len(raw_glue)}) exceeds server cap of "
+                        f"{_MCP_MAX_TAPED_ARCH_NODES}",
+                        code="src.mcp_invalid_params",
+                    )
+                glue_clean = {
+                    _check_utf8_str(k, "glue_rewire key"): _check_utf8_str(v, f"glue_rewire[{k!r}]")
+                    for k, v in raw_glue.items()
+                }
+
+            from arah.arch.taped import (
+                arch_spec_to_taped_graph,
+                cut_and_glue_taped_graph,
+                pebble_memory_schedule,
+            )
+
+            graph = arch_spec_to_taped_graph(spec_obj, bytes_per_element=bpe)
+            sched = pebble_memory_schedule(
+                graph,
+                memory_budget_bytes=budget_val,
+                bytes_per_element=bpe,
+                seq_len=seq_len,
+                batch_size=batch_size,
+            )
+            cut_glue_json: dict[str, Any] | None = None
+            if cut_clean is not None:
+                cg = cut_and_glue_taped_graph(
+                    graph,
+                    cut_clean,
+                    glue_rewire=glue_clean,
+                    allow_output_cut=args.get("allow_output_cut", False),
+                )
+                cut_glue_json = cg.to_json()
+
+            out: dict[str, Any] = dict(sched.to_json())
+            out["n_slots"] = len(graph.slots)
+            out["n_morphisms"] = len(graph.morphisms)
+            out["cut_glue"] = cut_glue_json
+            if args.get("include_graph", False):
+                out["taped_graph"] = graph.to_json()
+            return out
+
+        self.register_tool(
+            "arah_pebble_memory_schedule",
+            "Compile an ArchSpec to a taped category graph, compute formal Sethi-Ullman / "
+            "Griewank pebbling memory bounds and optimal schedule, and optionally run "
+            "categorical cut-and-glue surgery.",
+            {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": "object"},
+                    "bytes_per_element": {"type": "integer"},
+                    "memory_budget_bytes": {"type": ["integer", "null"]},
+                    "seq_len": {"type": "integer"},
+                    "batch_size": {"type": "integer"},
+                    "cut_nodes": {"type": ["array", "null"]},
+                    "glue_rewire": {"type": ["object", "null"]},
+                    "allow_output_cut": {"type": "boolean"},
+                    "include_graph": {"type": "boolean"},
+                },
+                "required": ["spec"],
+                "additionalProperties": False,
+            },
+            _tool_pebble_memory_schedule,
+        )
+
+        # 32. arah_markov_mixing_diagnostic
+        def _tool_markov_mixing_diagnostic(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_tm = args["transition_matrix"]
+            _check_mcp_1d_or_2d_dims(
+                raw_tm,
+                "transition_matrix",
+                max_rows=_MCP_MAX_MARKOV_STATES,
+                max_cols=_MCP_MAX_MARKOV_STATES,
+                allow_1d=False,
+            )
+            n_states = len(raw_tm)
+            if n_states < 2 or len(raw_tm[0]) != n_states:
+                raise SourceError(
+                    f"transition_matrix must be a square n x n matrix with 2 <= n <= "
+                    f"{_MCP_MAX_MARKOV_STATES}, got {n_states} x {len(raw_tm[0])}",
+                    code="src.mcp_invalid_params",
+                )
+            mat_clean: list[list[float]] = []
+            for i, row in enumerate(raw_tm):
+                row_clean: list[float] = []
+                for j, cell in enumerate(row):
+                    val = _to_finite_mcp_float(cell, f"transition_matrix[{i}][{j}]")
+                    if val < 0.0 or val > 1.0 + 1e-6:
+                        raise SourceError(
+                            f"transition_matrix[{i}][{j}] must be in [0, 1], got {val}",
+                            code="src.mcp_invalid_params",
+                        )
+                    row_clean.append(val)
+                mat_clean.append(row_clean)
+
+            raw_stat = args.get("stationary")
+            stat_clean: list[float] | None = None
+            if raw_stat is not None:
+                _check_mcp_1d_or_2d_dims(
+                    raw_stat,
+                    "stationary",
+                    max_rows=1,
+                    max_cols=_MCP_MAX_MARKOV_STATES,
+                    allow_1d=True,
+                )
+                if isinstance(raw_stat[0], list) or len(raw_stat) != n_states:
+                    raise SourceError(
+                        f"stationary must be a 1-D probability vector of length {n_states}",
+                        code="src.mcp_invalid_params",
+                    )
+                stat_clean = []
+                for i, v in enumerate(raw_stat):
+                    sval = _to_finite_mcp_float(v, f"stationary[{i}]")
+                    if sval < 0.0 or sval > 1.0 + 1e-6:
+                        raise SourceError(
+                            f"stationary[{i}] must be in [0, 1], got {sval}",
+                            code="src.mcp_invalid_params",
+                        )
+                    stat_clean.append(sval)
+
+            eps_val = _to_finite_mcp_float(args.get("eps", 0.01), "eps")
+            if not (0.0 < eps_val < 1.0):
+                raise SourceError(
+                    f"eps must be strictly inside (0, 1), got {eps_val}",
+                    code="src.mcp_invalid_params",
+                )
+
+            from arah.arch.diagnostics import markov_mixing_diagnostic
+
+            rep = markov_mixing_diagnostic(
+                mat_clean,
+                stationary=stat_clean,
+                eps=eps_val,
+                lazy=args.get("lazy", False),
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_markov_mixing_diagnostic",
+            "Analyze Markov chain spectral gap, reversibility, relaxation and mixing time "
+            "bounds, and two-sided Cheeger conductance.",
+            {
+                "type": "object",
+                "properties": {
+                    "transition_matrix": {"type": "array"},
+                    "stationary": {"type": ["array", "null"]},
+                    "eps": {"type": "number"},
+                    "lazy": {"type": "boolean"},
+                },
+                "required": ["transition_matrix"],
+                "additionalProperties": False,
+            },
+            _tool_markov_mixing_diagnostic,
+        )
+
+        # 33. arah_plan_next_experiment
+        def _tool_plan_next_experiment(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_base = args["baseline_errors"]
+            if not isinstance(raw_base, Mapping) or len(raw_base) == 0:
+                raise SourceError(
+                    "baseline_errors must be a non-empty object mapping stream name to 1-D errors",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_base) > _MCP_MAX_PLAN_STREAMS:
+                raise SourceError(
+                    f"baseline_errors stream count ({len(raw_base)}) exceeds server cap of "
+                    f"{_MCP_MAX_PLAN_STREAMS}",
+                    code="src.mcp_invalid_params",
+                )
+            base_clean: dict[str, list[float]] = {}
+            panel_len: int | None = None
+            for sname, raw_vec in raw_base.items():
+                sk = _check_utf8_str(sname, "baseline_errors key")
+                if not isinstance(raw_vec, list) or len(raw_vec) < 2:
+                    raise SourceError(
+                        f"baseline_errors[{sk!r}] must be a 1-D list of at least 2 finite numbers",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(raw_vec) > _MCP_MAX_PLAN_SAMPLES:
+                    raise SourceError(
+                        f"baseline_errors[{sk!r}] length ({len(raw_vec)}) exceeds server cap of "
+                        f"{_MCP_MAX_PLAN_SAMPLES}",
+                        code="src.mcp_invalid_params",
+                    )
+                if panel_len is None:
+                    panel_len = len(raw_vec)
+                elif len(raw_vec) != panel_len:
+                    raise SourceError(
+                        f"baseline_errors[{sk!r}] length ({len(raw_vec)}) must match panel "
+                        f"length ({panel_len})",
+                        code="src.mcp_invalid_params",
+                    )
+                base_clean[sk] = [
+                    _to_finite_mcp_float(v, f"baseline_errors[{sk!r}][{i}]")
+                    for i, v in enumerate(raw_vec)
+                ]
+
+            raw_cands = args["candidates"]
+            if not isinstance(raw_cands, list) or len(raw_cands) == 0:
+                raise SourceError(
+                    "candidates must be a non-empty array of candidate stream specifications",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_cands) > _MCP_MAX_PLAN_CANDIDATES:
+                raise SourceError(
+                    f"candidates length ({len(raw_cands)}) exceeds server cap of "
+                    f"{_MCP_MAX_PLAN_CANDIDATES}",
+                    code="src.mcp_invalid_params",
+                )
+
+            from arah.eval.cache import HARDWARE_TIERS
+            from arah.eval.sequential import CandidateStreamSpec, plan_next_experiment
+
+            allowed_cand_keys = frozenset(
+                {
+                    "name",
+                    "hardware_tier",
+                    "estimated_cost_usd",
+                    "estimated_wall_seconds",
+                    "pilot_errors",
+                    "prior_correlation_with_baseline",
+                    "expected_error_std",
+                    "stream_family",
+                    "recommended_lever",
+                }
+            )
+            cand_specs: list[CandidateStreamSpec] = []
+            for idx, item in enumerate(raw_cands):
+                if not isinstance(item, Mapping):
+                    raise SourceError(
+                        f"candidates[{idx}] must be a JSON object",
+                        code="src.mcp_invalid_params",
+                    )
+                unk = sorted(set(item) - allowed_cand_keys)
+                if unk:
+                    raise SourceError(
+                        f"candidates[{idx}] has unknown field(s): {unk}",
+                        code="src.mcp_invalid_params",
+                    )
+                for req_k in (
+                    "name",
+                    "hardware_tier",
+                    "estimated_cost_usd",
+                    "estimated_wall_seconds",
+                ):
+                    if req_k not in item:
+                        raise SourceError(
+                            f"candidates[{idx}] missing required field {req_k!r}",
+                            code="src.mcp_invalid_params",
+                        )
+                c_name = _check_utf8_str(item["name"], f"candidates[{idx}].name")
+                c_tier = item["hardware_tier"]
+                if type(c_tier) is not str or c_tier not in HARDWARE_TIERS:
+                    raise SourceError(
+                        f"candidates[{idx}].hardware_tier must be one of "
+                        f"{list(HARDWARE_TIERS)!r}, got {c_tier!r}",
+                        code="src.mcp_invalid_params",
+                    )
+                c_cost = _to_finite_mcp_float(
+                    item["estimated_cost_usd"], f"candidates[{idx}].estimated_cost_usd"
+                )
+                c_wall = _to_finite_mcp_float(
+                    item["estimated_wall_seconds"], f"candidates[{idx}].estimated_wall_seconds"
+                )
+                raw_pilot = item.get("pilot_errors")
+                pilot_clean: Any = None
+                if raw_pilot is not None:
+                    if not isinstance(raw_pilot, list) or len(raw_pilot) == 0:
+                        raise SourceError(
+                            f"candidates[{idx}].pilot_errors must be a non-empty 1-D array or null",
+                            code="src.mcp_invalid_params",
+                        )
+                    if len(raw_pilot) > _MCP_MAX_PLAN_SAMPLES:
+                        raise SourceError(
+                            f"candidates[{idx}].pilot_errors length ({len(raw_pilot)}) exceeds "
+                            f"server cap of {_MCP_MAX_PLAN_SAMPLES}",
+                            code="src.mcp_invalid_params",
+                        )
+                    pilot_clean = [
+                        _to_finite_mcp_float(v, f"candidates[{idx}].pilot_errors[{j}]")
+                        for j, v in enumerate(raw_pilot)
+                    ]
+                raw_corr = item.get("prior_correlation_with_baseline")
+                corr_val = (
+                    None
+                    if raw_corr is None
+                    else _to_finite_mcp_float(
+                        raw_corr, f"candidates[{idx}].prior_correlation_with_baseline"
+                    )
+                )
+                raw_std = item.get("expected_error_std")
+                std_val = (
+                    None
+                    if raw_std is None
+                    else _to_finite_mcp_float(raw_std, f"candidates[{idx}].expected_error_std")
+                )
+                c_family = _check_utf8_str(
+                    item.get("stream_family", "general"), f"candidates[{idx}].stream_family"
+                )
+                raw_lever = item.get("recommended_lever")
+                c_lever = (
+                    None
+                    if raw_lever is None
+                    else _check_utf8_str(raw_lever, f"candidates[{idx}].recommended_lever")
+                )
+                cand_specs.append(
+                    CandidateStreamSpec(
+                        name=c_name,
+                        hardware_tier=c_tier,
+                        estimated_cost_usd=c_cost,
+                        estimated_wall_seconds=c_wall,
+                        pilot_errors=pilot_clean,
+                        prior_correlation_with_baseline=corr_val,
+                        expected_error_std=std_val,
+                        stream_family=c_family,
+                        recommended_lever=c_lever,
+                    )
+                )
+
+            ds_digest = _check_utf8_str(args["dataset_digest"], "dataset_digest")
+            val_gain = _to_finite_mcp_float(
+                args.get("value_per_unit_gain", 1.0), "value_per_unit_gain"
+            )
+            min_indep = _to_finite_mcp_float(
+                args.get("min_independence_ratio", 0.15), "min_independence_ratio"
+            )
+            min_roi = _to_finite_mcp_float(args.get("min_voi_roi", 1.0), "min_voi_roi")
+            raw_max_b = args.get("max_budget_usd")
+            max_b = None if raw_max_b is None else _to_finite_mcp_float(raw_max_b, "max_budget_usd")
+            alpha_val = _to_finite_mcp_float(args.get("alpha", 0.05), "alpha")
+            raw_mde = args.get("min_detectable_effect")
+            mde_val = (
+                None if raw_mde is None else _to_finite_mcp_float(raw_mde, "min_detectable_effect")
+            )
+            notes = _check_utf8_str(
+                args.get("preregistration_notes", ""), "preregistration_notes", allow_empty=True
+            )
+            if len(notes) > _MCP_MAX_PLAN_NOTES_LEN:
+                raise SourceError(
+                    f"preregistration_notes length ({len(notes)}) exceeds server cap of "
+                    f"{_MCP_MAX_PLAN_NOTES_LEN}",
+                    code="src.mcp_invalid_params",
+                )
+
+            rep = plan_next_experiment(
+                base_clean,
+                cand_specs,
+                dataset_digest=ds_digest,
+                value_per_unit_gain=val_gain,
+                min_independence_ratio=min_indep,
+                min_voi_roi=min_roi,
+                max_budget_usd=max_b,
+                alpha=alpha_val,
+                min_detectable_effect=mde_val,
+                preregistration_notes=notes,
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_plan_next_experiment",
+            "Plan the highest-ROI cross-tier experiment against cached baseline streams using "
+            "multi-stream orthogonal projection, GLS variance reduction, VoI gating, and "
+            "fingerprinted pre-registration.",
+            {
+                "type": "object",
+                "properties": {
+                    "baseline_errors": {"type": "object"},
+                    "candidates": {"type": "array"},
+                    "dataset_digest": {"type": "string"},
+                    "value_per_unit_gain": {"type": "number"},
+                    "min_independence_ratio": {"type": "number"},
+                    "min_voi_roi": {"type": "number"},
+                    "max_budget_usd": {"type": ["number", "null"]},
+                    "alpha": {"type": "number"},
+                    "min_detectable_effect": {"type": ["number", "null"]},
+                    "preregistration_notes": {"type": "string"},
+                },
+                "required": ["baseline_errors", "candidates", "dataset_digest"],
+                "additionalProperties": False,
+            },
+            _tool_plan_next_experiment,
+        )
+
+        # 34. arah_ledoit_wolf_covariance
+        def _tool_ledoit_wolf_covariance(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_x = args["x"]
+            _check_mcp_1d_or_2d_dims(
+                raw_x,
+                "x",
+                max_rows=_MCP_MAX_LW_SAMPLES,
+                max_cols=_MCP_MAX_LW_FEATURES,
+                allow_1d=False,
+            )
+            if len(raw_x) < 2:
+                raise SourceError(
+                    f"x must have at least 2 rows, got {len(raw_x)}",
+                    code="src.mcp_invalid_params",
+                )
+            x_clean = [
+                [_to_finite_mcp_float(cell, f"x[{i}][{j}]") for j, cell in enumerate(row)]
+                for i, row in enumerate(raw_x)
+            ]
+            from arah.fb.solvers import ledoit_wolf_covariance
+
+            res = ledoit_wolf_covariance(x_clean, centered=args.get("centered", False))
+            return res.to_json()
+
+        self.register_tool(
+            "arah_ledoit_wolf_covariance",
+            "Compute the exact Ledoit-Wolf (2004) optimal linear shrinkage covariance estimator "
+            "with Marchenko-Pastur rank-wall and condition-number diagnostics.",
+            {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "array"},
+                    "centered": {"type": "boolean"},
+                },
+                "required": ["x"],
+                "additionalProperties": False,
+            },
+            _tool_ledoit_wolf_covariance,
+        )
+
+        # 35. arah_prior_anchored_map_fit
+        def _tool_prior_anchored_map_fit(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_x = args["x"]
+            _check_mcp_1d_or_2d_dims(
+                raw_x,
+                "x",
+                max_rows=_MCP_MAX_PAM_SAMPLES,
+                max_cols=_MCP_MAX_PAM_FEATURES,
+                allow_1d=False,
+            )
+            n_rows = len(raw_x)
+            if n_rows < 2:
+                raise SourceError(
+                    f"x must have at least 2 rows, got {n_rows}",
+                    code="src.mcp_invalid_params",
+                )
+            x_clean = [
+                [_to_finite_mcp_float(cell, f"x[{i}][{j}]") for j, cell in enumerate(row)]
+                for i, row in enumerate(raw_x)
+            ]
+
+            raw_y = args["y"]
+            if not isinstance(raw_y, list) or len(raw_y) != n_rows:
+                raise SourceError(
+                    f"y must be a 1-D integer label list of length {n_rows}",
+                    code="src.mcp_invalid_params",
+                )
+            y_clean = [_check_mcp_int_bound(v, f"y[{i}]") for i, v in enumerate(raw_y)]
+            n_classes = len(set(y_clean))
+            if n_classes < 2 or n_classes > _MCP_MAX_PAM_CLASSES:
+                raise SourceError(
+                    f"y must contain between 2 and {_MCP_MAX_PAM_CLASSES} distinct integer "
+                    f"classes, got {n_classes}",
+                    code="src.mcp_invalid_params",
+                )
+
+            def _clean_opt_1d_or_2d(
+                raw: Any,
+                name: str,
+                *,
+                max_rows: int,
+                max_cols: int,
+                allow_1d: bool,
+                max_1d_len: int | None = None,
+            ) -> Any:
+                if raw is None:
+                    return None
+                _check_mcp_1d_or_2d_dims(
+                    raw,
+                    name,
+                    max_rows=max_rows,
+                    max_cols=max_cols,
+                    allow_1d=allow_1d,
+                    max_1d_len=max_1d_len,
+                )
+                if isinstance(raw[0], list):
+                    return [
+                        [
+                            _to_finite_mcp_float(cell, f"{name}[{i}][{j}]")
+                            for j, cell in enumerate(row)
+                        ]
+                        for i, row in enumerate(raw)
+                    ]
+                return [_to_finite_mcp_float(v, f"{name}[{i}]") for i, v in enumerate(raw)]
+
+            pl_clean = _clean_opt_1d_or_2d(
+                args.get("prior_logits"),
+                "prior_logits",
+                max_rows=_MCP_MAX_PAM_SAMPLES,
+                max_cols=_MCP_MAX_PAM_CLASSES,
+                allow_1d=True,
+                max_1d_len=_MCP_MAX_PAM_SAMPLES,
+            )
+            pw_clean = _clean_opt_1d_or_2d(
+                args.get("prior_weights"),
+                "prior_weights",
+                max_rows=_MCP_MAX_PAM_FEATURES,
+                max_cols=_MCP_MAX_PAM_CLASSES,
+                allow_1d=True,
+                max_1d_len=_MCP_MAX_PAM_FEATURES,
+            )
+            nc_clean = _clean_opt_1d_or_2d(
+                args.get("nuisance_cov"),
+                "nuisance_cov",
+                max_rows=_MCP_MAX_PAM_FEATURES,
+                max_cols=_MCP_MAX_PAM_FEATURES,
+                allow_1d=False,
+            )
+            lam_val = _to_finite_mcp_float(args.get("lam", 1.0), "lam")
+            gamma_val = _to_finite_mcp_float(args.get("gamma_nuisance", 0.0), "gamma_nuisance")
+            alpha_val = _to_finite_mcp_float(args.get("alpha_prior", 1.0), "alpha_prior")
+            max_iter = _check_mcp_int_bound(
+                args.get("max_iter", 200),
+                "max_iter",
+                min_value=1,
+                max_value=_MCP_MAX_PAM_ITER,
+            )
+            tol_val = _to_finite_mcp_float(args.get("tol", 1e-8), "tol")
+
+            from arah.fb.solvers import prior_anchored_map_fit
+
+            res = prior_anchored_map_fit(
+                x_clean,
+                y_clean,
+                prior_logits=pl_clean,
+                prior_weights=pw_clean,
+                nuisance_cov=nc_clean,
+                lam=lam_val,
+                gamma_nuisance=gamma_val,
+                alpha_prior=alpha_val,
+                fit_intercept=args.get("fit_intercept", True),
+                max_iter=max_iter,
+                tol=tol_val,
+            )
+            return res.to_json()
+
+        self.register_tool(
+            "arah_prior_anchored_map_fit",
+            "Fit an exact single-Cholesky offset-anchored Böhning MM-IRLS MAP classifier with "
+            "optional prior logits, prior weights, and nuisance covariance penalty.",
+            {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "array"},
+                    "y": {"type": "array"},
+                    "prior_logits": {"type": ["array", "null"]},
+                    "prior_weights": {"type": ["array", "null"]},
+                    "nuisance_cov": {"type": ["array", "null"]},
+                    "lam": {"type": "number"},
+                    "gamma_nuisance": {"type": "number"},
+                    "alpha_prior": {"type": "number"},
+                    "fit_intercept": {"type": "boolean"},
+                    "max_iter": {"type": "integer"},
+                    "tol": {"type": "number"},
+                },
+                "required": ["x", "y"],
+                "additionalProperties": False,
+            },
+            _tool_prior_anchored_map_fit,
+        )
+
+        # 36. arah_audit_arch_kernel_readiness
+        def _tool_audit_arch_kernel_readiness(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_spec = args.get("spec")
+            raw_preset = args.get("preset")
+            if (raw_spec is None) == (raw_preset is None):
+                raise SourceError(
+                    "arah_audit_arch_kernel_readiness requires exactly one of 'spec' or 'preset'",
+                    code="src.mcp_invalid_params",
+                )
+            if raw_spec is not None:
+                spec_obj = _parse_arch_spec_mcp(raw_spec, max_nodes=_MCP_MAX_TAPED_ARCH_NODES)
+            else:
+                from arah.arch.shootout import make_bert_encoder_spec, propose_better_bert_spec
+
+                if raw_preset == "bert":
+                    spec_obj = make_bert_encoder_spec()
+                elif raw_preset == "better_bert":
+                    spec_obj = propose_better_bert_spec(make_bert_encoder_spec())
+                else:
+                    raise SourceError(
+                        f"unknown preset {raw_preset!r}; expected 'bert' or 'better_bert'",
+                        code="src.mcp_invalid_params",
+                    )
+
+            from arah.tgt.kernel_verify import IndexRange, audit_arch_kernel_readiness
+
+            def _parse_int_or_range(val: Any, name: str, *, min_value: int) -> int | IndexRange:
+                if isinstance(val, list):
+                    if len(val) != 2:
+                        raise SourceError(
+                            f"{name} range must be a 2-element [lo, hi] integer array",
+                            code="src.mcp_invalid_params",
+                        )
+                    lo = _check_mcp_int_bound(
+                        val[0], f"{name}[0]", min_value=min_value, max_value=_MCP_MAX_KERNEL_INDEX
+                    )
+                    hi = _check_mcp_int_bound(
+                        val[1], f"{name}[1]", min_value=min_value, max_value=_MCP_MAX_KERNEL_INDEX
+                    )
+                    if lo > hi:
+                        raise SourceError(
+                            f"{name} range requires lo <= hi, got [{lo}, {hi}]",
+                            code="src.mcp_invalid_params",
+                        )
+                    return IndexRange(lo, hi)
+                return _check_mcp_int_bound(
+                    val, name, min_value=min_value, max_value=_MCP_MAX_KERNEL_INDEX
+                )
+
+            batch_val = _parse_int_or_range(args.get("batch", 1), "batch", min_value=1)
+            seqlen_q_val = _parse_int_or_range(args.get("seqlen_q", 512), "seqlen_q", min_value=1)
+            raw_sk = args.get("seqlen_k")
+            seqlen_k_val = (
+                None if raw_sk is None else _parse_int_or_range(raw_sk, "seqlen_k", min_value=0)
+            )
+
+            raw_tile = args.get("tile_shape", [128, 64, 64])
+            if not isinstance(raw_tile, list) or len(raw_tile) != 3:
+                raise SourceError(
+                    "tile_shape must be a 3-element [M, N, K] positive integer array",
+                    code="src.mcp_invalid_params",
+                )
+            tile_tuple = (
+                _check_mcp_int_bound(
+                    raw_tile[0], "tile_shape[0]", min_value=1, max_value=_MCP_MAX_KERNEL_TILE_DIM
+                ),
+                _check_mcp_int_bound(
+                    raw_tile[1], "tile_shape[1]", min_value=1, max_value=_MCP_MAX_KERNEL_TILE_DIM
+                ),
+                _check_mcp_int_bound(
+                    raw_tile[2], "tile_shape[2]", min_value=1, max_value=_MCP_MAX_KERNEL_TILE_DIM
+                ),
+            )
+            index_bits_val = _check_mcp_int_bound(args.get("index_bits", 32), "index_bits")
+            if index_bits_val not in (32, 64):
+                raise SourceError(
+                    f"index_bits must be 32 or 64, got {index_bits_val}",
+                    code="src.mcp_invalid_params",
+                )
+            vec_align = _check_mcp_int_bound(
+                args.get("vector_align_bytes", 16),
+                "vector_align_bytes",
+                min_value=1,
+                max_value=256,
+            )
+
+            raw_target = args.get("target")
+            if raw_target is not None:
+                _check_utf8_str(raw_target, "target")
+            in_fmt = _check_utf8_str(args.get("input_format", "bf16"), "input_format")
+            acc_fmt = _check_utf8_str(args.get("accum_format", "fp32"), "accum_format")
+            raw_out_fmt = args.get("output_format")
+            out_fmt = None if raw_out_fmt is None else _check_utf8_str(raw_out_fmt, "output_format")
+            raw_scale_fmt = args.get("scale_format")
+            scale_fmt = (
+                None if raw_scale_fmt is None else _check_utf8_str(raw_scale_fmt, "scale_format")
+            )
+
+            rep = audit_arch_kernel_readiness(
+                spec_obj,
+                target=raw_target,
+                batch=batch_val,
+                seqlen_q=seqlen_q_val,
+                seqlen_k=seqlen_k_val,
+                input_format=in_fmt,
+                accum_format=acc_fmt,
+                output_format=out_fmt,
+                scale_format=scale_fmt,
+                tile_shape=tile_tuple,
+                index_bits=index_bits_val,  # type: ignore[arg-type]
+                signed_index=args.get("signed_index", True),
+                vector_align_bytes=vec_align,
+                predicated_tail=args.get("predicated_tail", True),
+                allow_all_masked_first_tile=args.get("allow_all_masked_first_tile", False),
+                uses_varlen_div=args.get("uses_varlen_div", False),
+                allows_zero_context=args.get("allows_zero_context", False),
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_audit_arch_kernel_readiness",
+            "Run formal tensor-kernel readiness verification (exact index arithmetic, "
+            "IEEE/MXFP numerics, tile memory footprints, and pipeline DRF/DLF) over an "
+            "ArchSpec or named preset, emitting exact counterexamples on violations.",
+            {
+                "type": "object",
+                "properties": {
+                    "spec": {"type": ["object", "null"]},
+                    "preset": {"type": ["string", "null"], "enum": ["bert", "better_bert", None]},
+                    "target": {"type": ["string", "null"]},
+                    "batch": {"type": ["integer", "array"]},
+                    "seqlen_q": {"type": ["integer", "array"]},
+                    "seqlen_k": {"type": ["integer", "array", "null"]},
+                    "input_format": {"type": "string"},
+                    "accum_format": {"type": "string"},
+                    "output_format": {"type": ["string", "null"]},
+                    "scale_format": {"type": ["string", "null"]},
+                    "tile_shape": {"type": "array"},
+                    "index_bits": {"type": "integer", "enum": [32, 64]},
+                    "signed_index": {"type": "boolean"},
+                    "vector_align_bytes": {"type": "integer"},
+                    "predicated_tail": {"type": "boolean"},
+                    "allow_all_masked_first_tile": {"type": "boolean"},
+                    "uses_varlen_div": {"type": "boolean"},
+                    "allows_zero_context": {"type": "boolean"},
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+            _tool_audit_arch_kernel_readiness,
         )

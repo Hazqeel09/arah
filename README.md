@@ -12,8 +12,8 @@ PyTorch made *gradient training* a solved engineering problem. Arah brings the s
 
 By offloading exact linear algebra, null-space preservation, active architecture synthesis, quantization compensation, hardware budgeting, and anytime-valid statistical gates into deterministic local tools, Arah works in two complementary ways:
 
-- **Copilot + Autopilot:** Guides mid-tier LLMs (such as DeepSeek or local Ollama models) through leak-screened `EpochBrief` prompts and 24 sandboxed MCP tools — or runs autonomously (`author_fn=None`) using `ProcedureLibrary.default_library()`, negative guardrails, and `UCB1EditPrior`.
-- **Rigorous Verifier:** Enforces training-free certification, matched random/inference-only/mechanical controls, Pareto multi-objective gating, anytime-valid e-processes, Lyapunov stability contracts, sealed holdout exposure ledgers, and supply-chain provenance.
+- **Copilot + Autopilot:** Guides hosted or local LLMs through leak-screened `EpochBrief` prompts and 36 sandboxed MCP tools — or runs autonomously (`author_fn=None`) using `ProcedureLibrary.default_library()` (24 built-in recipes and negative guardrails) and `UCB1EditPrior`.
+- **Rigorous Verifier:** Enforces training-free certification, matched random/inference-only/mechanical controls, Pareto multi-objective gating, anytime-valid e-processes, Lyapunov and POCS stability contracts, formal tensor-kernel readiness verification (exact index arithmetic, IEEE/MXFP numerics, tile footprints, pipeline DRF/DLF), sealed holdout exposure ledgers, and supply-chain provenance.
 
 ## Installation
 
@@ -85,9 +85,9 @@ assert summary.n_committed == 1 and summary.search_closed
 assert summary.epochs[0].edit_family == "rlda_fit"
 ```
 
-### 2. Sandboxed 24-Tool MCP Server (`ArahMCPServer`)
+### 2. Sandboxed 36-Tool MCP Server (`ArahMCPServer`)
 
-Expose 24 built-in scientific, solver, evaluation, control, and architecture-synthesis tools over strict JSON-RPC 2.0 — with default-deny parameter validation, finite-number checks, server-side DoS caps, and zero `eval`/`exec` or shell access:
+Expose 36 built-in scientific, solver, evaluation, control, surgery, kernel-verification, and architecture-synthesis tools over strict JSON-RPC 2.0 — with default-deny parameter validation, finite-number checks, server-side DoS caps, and zero `eval`/`exec` or shell access:
 
 ```python
 import json
@@ -123,9 +123,16 @@ arch_resp = mcp.handle_request(
         },
     }
 )
-assert len(tools["result"]["tools"]) == 24
+
+# Formal tensor-kernel readiness audit over JSON-RPC
+kr_resp = mcp.call_tool(
+    "arah_audit_arch_kernel_readiness",
+    {"preset": "better_bert", "index_bits": 64, "input_format": "bf16", "output_format": "bf16"},
+)
+assert len(tools["result"]["tools"]) == 36
 assert abs(json.loads(ridge_resp["result"]["content"][0]["text"])["weights"][0][0] - 2.0) < 1e-4
 assert arch_resp["result"]["structuredContent"]["n_proposals"] >= 1
+assert kr_resp["ok"] and kr_resp["result"]["ready_for_deployment"]
 ```
 
 ## Core Capabilities
@@ -133,15 +140,15 @@ assert arch_resp["result"]["structuredContent"]["n_proposals"] >= 1
 | Area | Key APIs | What it does |
 | --- | --- | --- |
 | **Deterministic Recipes & Checkpoints** | `arah.recipe`, `arah.author`, `arah.save`/`load`/`verify` | Bit-identical float64 weight recipes with reasons, bases, `blame`, drift detection, and budgeted verification. |
-| **Transactional History & Edit Algebra** | `arah.edit`, `arah.Store`, `LowRankUpdateOp`, `compose_patches`, `bisect_regression` | Atomic edit transactions in a content-addressed `.arah/` store with rollback, blame, revert, and `O(log N)` bisect. |
-| **Closed-Form Solvers, Constructors & Failure Analysis** | `stream_ridge_fit`, `rlda_fit`, `multinomial_irls_fit`, `null_space_fit`, `solve_residual_block`, `construct_whitened_patch_filters`, `analyze_failures` | Streaming Chan-TSQR ridge, exact RLDA, Böhning MM-IRLS, AlphaEdit null-space projection, 2D/3D whitened filters, and automated failure slicing. |
-| **Active Architecture Synthesis & Recurrence** | `ArchSpec`, `diagnose_architecture_bottlenecks`, `propose_architecture_mutations`, `carve_sublayers`, `TRMPBlock`, `ssm_stability_diagnostic`, `LosslessSpeculativeDecoder` | Quantitative bottleneck diagnosis, runnable candidate DAG synthesis, compute-normalized carving, equivariant TRMP blocks, SSM stability, and lossless speculative decoding. |
-| **Out-of-Core Donor Compiler & Compression** | `arah.donor`, `arah.compress`, `gptq_compensate_block`, `water_filling_bit_allocation`, `write_composite`, `export_plain_safetensors`, `fit_bezier_simplex`, `moe_routing_capacity_audit` | Lazy zero-pickle loading, `O(T)` runtime verification, FP32 `Int8ChannelLinear`, GPTQ compensation, water-filling bits, composite artifacts, plain safetensors export, and Bezier weight manifolds. |
-| **Cross-Model Transfer & Concept Manifolds** | `build_concept_manifold`, `spectral_initialize_student`, `fit_procrustes_map`, `fit_shared_canonical_probe`, `imprint_trajectory_into_layers`, `fold_self_gated_amplification` | Structured concept manifolds, cross-width spectral init, subspace/SO(3) Kabsch Procrustes, zero-shot shared probes, null-space imprinting, and zero-hook rank-1 folding. |
-| **Robotics Control, Circuits & Tracing** | `compile_lqr_circuit`, `LyapunovStabilityContract`, `SE3FrameCircuit`, `decompile_mod_add_circuit`, `run_cegis`, `trace_calls` | Zero-training DARE LQR feedback controllers with Lyapunov stability certificates, exact geometric circuits, symbolic IR decompilation, CEGIS repair, and zero-overhead call tracing. |
-| **Capacity, Sampling & Hardware Budgeting** | `diagnose_capacity`, `diagnose_three_axis_bottleneck`, `diagnose_stochastic_sampling`, `compute_multiplier_report`, `preflight_budget`, `speculative_decoding_plan`, `profile_model_on_target` | 3-axis capacity/data/SNR attribution, best-of-k stochastic diagnosis, compute multipliers, wall-time/VRAM preflight checks, roofline ceilings, and exact live-buffer scheduling. |
-| **Isolated Evaluation, Calibration & Protocols** | `HoldoutGuard`, `LadderGate`, `self_normalized_eprocess`, `fit_temperature_oof`, `stress_test_regimes`, `fit_bradley_terry`, `compile_and_verify_protocol` | Tier isolation, LadderGate public-test protection, Catoni/GRAPA e-processes, OOF temperature calibration, regime stress tests, Bradley-Terry rankings, and protocol verification. |
-| **Claims, Theorems & Supply-Chain Interop** | `TwoLayerClaim`, `check_artifact_claim`, `ReportGuard`, `LeanTheoremAdapter`, `export_cyclonedx_ml_bom`, `export_in_toto_statement` | Evidence-gated claims, sealed `exposure_verified` reporting, Lean 4 / TorchLean proof linking, CycloneDX 1.7 ML-BOMs, and in-toto/DSSE provenance export. |
+| **Transactional History & Edit Algebra** | `arah.edit`, `arah.Store`, `LowRankUpdateOp`, `compose_patches`, `bisect_regression`, `noisy_bisect_budget` | Atomic edit transactions in a content-addressed `.arah/` store with rollback, blame, revert, `O(log N)` bisect, and noisy bisect budgets. |
+| **Closed-Form & Zero-SGD Statistical Solvers** | `stream_ridge_fit`, `rlda_fit`, `ledoit_wolf_covariance`, `james_stein_shrink`, `prior_anchored_map_fit`, `matched_pair_conditional_logit_fit`, `null_space_confounder_center`, `solve_residual_block` | Streaming Chan-TSQR ridge, Ledoit-Wolf shrinkage RLDA, James-Stein dominance, single-Cholesky prior-anchored MAP, conditional logit, confounder orthogonalization, and failure slicing. |
+| **Active Architecture, Taped Pebbling & Markov Mixing** | `ArchSpec`, `diagnose_architecture_bottlenecks`, `propose_architecture_mutations`, `arch_spec_to_taped_graph`, `cut_and_glue_taped_graph`, `pebble_memory_schedule`, `markov_mixing_diagnostic`, `TRMPBlock` | Bottleneck diagnosis, runnable DAG synthesis, taped-category cut/glue congruence, Sethi-Ullman & Griewank pebbling schedules, Markov mixing / Cheeger conductance, and equivariant recurrence. |
+| **Multimodal Surgery, MXFP & Compression** | `dequantize_mxfp_block`, `identify_modality_components`, `excise_modality`, `metamorphose_causal_to_bidirectional`, `gptq_compensate_block`, `water_filling_bit_allocation`, `quantization_argmax_margin_certificate`, `export_plain_safetensors` | Lazy zero-pickle loading (`digest_mode="on_access"`), OCP MXFP8/MXFP4 (`F8_E8M0`/`F4`) dequantization, modality excision, causal-to-bidirectional metamorphosis, GPTQ, water-filling bits, and exact argmax margin certificates. |
+| **Cross-Model Keys, Platonic Bridges & Subspace Geometry** | `fit_platos_key`, `chain_platos_keys`, `unlock_dark_memories`, `fit_platonic_bridge`, `select_anchor_labeling_samples`, `platonic_view_search`, `audit_subspace_imprint_interference`, `audit_compressed_sensing_nsp` | Minimal cross-model key rotation & chaining, dark memory unlocking against matched Haar/shuffled controls, few-pair cross-modal bridges, concept manifolds, contrastive alignment/uniformity, and NSP coherence certificates. |
+| **Robotics Control, Circuits & Real-Time Scheduling** | `compile_lqr_circuit`, `LyapunovStabilityContract`, `pocs_convergence_certificate`, `realtime_anytime_schedule`, `SE3FrameCircuit`, `decompile_mod_add_circuit`, `run_cegis`, `trace_calls` | Zero-training DARE LQR controllers, Fejér-monotone POCS projection certificates, lockstep Zilberstein anytime scheduling, exact geometric circuits, symbolic IR decompilation, and CEGIS repair. |
+| **Formal Kernel Verification, Capacity & Targets** | `audit_arch_kernel_readiness`, `certify_index_arithmetic`, `certify_kernel_numerics`, `certify_tile_memory_footprint`, `verify_pipeline_drf_dlf`, `three_axis_mallows_audit`, `preflight_budget`, `profile_model_on_target` | Exact counterexample-generating proofs for 32/64-bit indexing, IEEE/MXFP numerics and scale upcasts, tile OOB footprints, pipeline DRF/DLF, Mallows `Cp` / 3-axis scaling, and roofline/VRAM budgets. |
+| **Cached Experiment Planning & Statistical Evaluation** | `PredictionCache`, `plan_next_experiment`, `audit_crn_variance_reduction`, `solve_zero_sum_nash_equilibrium`, `chernoff_stein_sample_floor`, `fano_lecam_minimax_floor`, `renyi_dp_composition_audit`, `HoldoutGuard`, `LadderGate` | Disk-backed zero-rerun prediction caching, multi-stream orthogonal VoI experiment planning with pre-registration, CRN variance audits, Nash equilibria, sample floors, Rényi DP composition, and isolated evaluation tiers. |
+| **Claims, Formal Proof Interop & Supply-Chain BOMs** | `TwoLayerClaim`, `check_artifact_claim`, `ReportGuard`, `LeanTheoremAdapter`, `compile_and_verify_protocol`, `export_cyclonedx_ml_bom`, `export_in_toto_statement` | Evidence-gated claims, sealed `exposure_verified` reporting, formal theorem receipt linking, protocol verification, CycloneDX 1.7 ML-BOMs, and in-toto/DSSE provenance export. |
 
 ## Examples
 
@@ -419,6 +426,88 @@ stmt = arah.export_in_toto_statement(
 )
 assert cert.passed and rep.text == "err=0" and bom["specVersion"] == "1.7"
 assert stmt["_type"].endswith("/v1")
+```
+
+### 6. Formal Kernel Readiness, Taped Pebbling, Platonic Keys & Cached Experiment Planning
+
+Certify safe tensor-kernel configurations and disprove overflow bugs with exact counterexamples, compute taped-category pebbling schedules and cut-and-glue surgery, align cross-model representations with minimal anchor pairs, and plan non-redundant experiments over cached error streams alongside zero-SGD domain-shift solvers:
+
+```python
+import numpy as np
+import arah
+from arah.arch import make_bert_encoder_spec
+
+# 1. Taped category pebbling + cut-and-glue congruence + formal kernel readiness
+bert = make_bert_encoder_spec(d_model=128, n_layers=2, n_heads=4, d_ff=256)
+taped = arah.arch_spec_to_taped_graph(bert, bytes_per_element=2)
+cut = arah.cut_and_glue_taped_graph(taped, ["l0_ffn"])
+peb = arah.pebble_memory_schedule(taped, bytes_per_element=2, seq_len=64, batch_size=2)
+safe_kr = arah.audit_arch_kernel_readiness(
+    bert,
+    batch=arah.IndexRange(1, 8),
+    seqlen_q=arah.IndexRange(128, 2048),
+    input_format="bf16",
+    accum_format="fp32",
+    output_format="bf16",
+    index_bits=64,
+)
+unsafe_kr = arah.audit_arch_kernel_readiness(
+    bert,
+    batch=32,
+    seqlen_q=524_288,
+    input_format="fp4_e2m1",
+    output_format="fp16",
+    scale_format="e8m0",
+    index_bits=32,
+    predicated_tail=False,
+)
+assert cut.congruence_valid and peb.peak_memory_floor_holds
+assert safe_kr.ready_for_deployment and not unsafe_kr.ready_for_deployment
+assert not unsafe_kr.index_cert.all_safe and not unsafe_kr.numerics_cert.all_safe
+
+# 2. Active 10-pair Platonic bridge + Plato's Key rotation + anytime robotics schedule
+rng = np.random.default_rng(7)
+q_rot, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+x_emb = rng.normal(size=(48, 8))
+y_emb = 1.5 * (x_emb @ q_rot) + 0.01 * rng.normal(size=(48, 8))
+sel = arah.select_anchor_labeling_samples(x_emb, 10, strategy="farthest_first", seed=0)
+idx = list(sel.selected_indices)
+bridge = arah.fit_platonic_bridge(x_emb[idx], y_emb[idx], mode="auto", n_folds=5)
+key_map = arah.fit_platos_key(x_emb[:24], y_emb[:24])
+anytime = arah.realtime_anytime_schedule(
+    tick_period_ms=10.0,
+    sensor_latency_ms=1.0,
+    actuator_latency_ms=0.5,
+    stage_compute_ms={"perception": 3.0, "bridge": 0.4, "control": 0.6},
+)
+assert bridge.fit_r2 > 0.95 and key_map.fit_r2 > 0.99 and anytime.deadline_met
+
+# 3. Cached multi-stream VoI experiment planning + Ledoit-Wolf RLDA & prior-anchored MAP
+cache = arah.PredictionCache("pred_cache")
+e0, _, _ = cache.get_or_compute(
+    lambda: rng.normal(size=128), stream_name="base_a", model_digest="m0", dataset_digest="ds0"
+)
+e1, _, _ = cache.get_or_compute(
+    lambda: rng.normal(size=128), stream_name="base_b", model_digest="m1", dataset_digest="ds0"
+)
+plan = arah.plan_next_experiment(
+    {"base_a": e0, "base_b": e1},
+    [
+        arah.CandidateStreamSpec(
+            "redundant", "remote_pod", 40.0, 1800.0, pilot_errors=0.6 * e0 + 0.4 * e1
+        ),
+        arah.CandidateStreamSpec("orthogonal", "cpu", 0.25, 4.0, pilot_errors=rng.normal(size=128)),
+    ],
+    dataset_digest="ds0",
+    value_per_unit_gain=200.0,
+    max_budget_usd=10.0,
+)
+x_cls = np.vstack([rng.normal(loc=1.6, size=(20, 6)), rng.normal(loc=-1.6, size=(20, 6))])
+y_cls = np.array([0] * 20 + [1] * 20)
+lw = arah.ledoit_wolf_covariance(rng.normal(size=(8, 12)))
+pam = arah.prior_anchored_map_fit(x_cls, y_cls, nuisance_cov=np.eye(6), lam=0.5, gamma_nuisance=0.1)
+assert plan.selected_candidate == "orthogonal" and plan.preregistration is not None
+assert lw.rank_wall_hit and pam.converged and pam.monotone_objective_verified
 ```
 
 ## CLI Reference

@@ -3561,13 +3561,30 @@ def plan_next_experiment(
         # Panel statistical power check via fano_lecam_minimax_floor & chernoff_stein_sample_floor
         target_eff = expected_gain if mde is None else mde
         kl_per_sample = 0.0
-        if target_eff > 0.0 and base_gls_var > 0.0 and gls_red > 0.0:
-            if new_comp_err is not None and has_pilot:
+        if (
+            math.isfinite(target_eff)
+            and math.isfinite(base_gls_var)
+            and math.isfinite(gls_red)
+            and target_eff > 0.0
+            and base_gls_var > 0.0
+            and gls_red > 0.0
+        ):
+            if (
+                new_comp_err is not None
+                and has_pilot
+                and bool(np.all(np.isfinite(base_comp_err)))
+                and bool(np.all(np.isfinite(new_comp_err)))
+            ):
+                log_diff_std: float | None = None
                 with np.errstate(all="ignore"):
                     if metric_is_linear:
                         pair_diff = np.abs(base_comp_err) - np.abs(new_comp_err)
+                        if bool(np.all(np.isfinite(pair_diff))):
+                            _, _, _, diff_std = _center_and_norm_scale_safe(pair_diff)
+                            if math.isfinite(diff_std) and diff_std > 0.0:
+                                log_diff_std = math.log(diff_std)
                     else:
-                        # Scale-safe squared error difference
+                        # Scale-safe squared error difference in log-space
                         s_comp = _pow2_scale(
                             max(
                                 float(np.max(np.abs(base_comp_err))),
@@ -3578,26 +3595,30 @@ def plan_next_experiment(
                         base_s = base_comp_err / s_comp
                         new_s = new_comp_err / s_comp
                         pair_diff_s = (base_s * base_s) - (new_s * new_s)
-                        _, _, _, diff_std_s = _center_and_norm_scale_safe(pair_diff_s)
-                        diff_std = (diff_std_s * s_comp) * s_comp
-                        pair_diff = None
-                if pair_diff is not None:
-                    _, _, _, diff_std = _center_and_norm_scale_safe(pair_diff)
-                if math.isfinite(diff_std) and diff_std > 0.0:
-                    ratio_d = target_eff / diff_std
-                    kl_per_sample = 0.5 * ratio_d * ratio_d
+                        if bool(np.all(np.isfinite(pair_diff_s))):
+                            _, _, _, diff_std_s = _center_and_norm_scale_safe(pair_diff_s)
+                            if math.isfinite(diff_std_s) and diff_std_s > 0.0:
+                                log_diff_std = math.log(diff_std_s) + 2.0 * math.log(s_comp)
+                if log_diff_std is not None and math.isfinite(log_diff_std):
+                    log_kl = math.log(0.5) + 2.0 * (math.log(target_eff) - log_diff_std)
+                    kl_per_sample = 0.0 if log_kl < -745.0 else _safe_exp(log_kl)
                 else:
                     kl_per_sample = 0.25 * rel_var_red
             else:
                 if metric_is_linear:
-                    ratio_lin = target_eff / math.sqrt(base_gls_var)
-                    kl_per_sample = 0.5 * ratio_lin * ratio_lin
+                    # 0.5 * (target_eff / sqrt(base_gls_var))^2 in log-space
+                    log_kl = math.log(0.5) + 2.0 * math.log(target_eff) - math.log(base_gls_var)
                 else:
-                    # Gaussian squared-error paired difference SNR:
+                    # Gaussian squared-error paired difference SNR in log-space:
                     # Var(e_0^2 - e_1^2) ~= 2 * v0 * delta_v
-                    # => D_KL = target_eff^2 / (4 * v0 * delta_v)
-                    ratio_sq = target_eff / math.sqrt(2.0 * base_gls_var * gls_red)
-                    kl_per_sample = 0.5 * ratio_sq * ratio_sq
+                    # => D_KL = 0.25 * target_eff^2 / (v0 * delta_v)
+                    log_kl = (
+                        math.log(0.25)
+                        + 2.0 * math.log(target_eff)
+                        - math.log(base_gls_var)
+                        - math.log(gls_red)
+                    )
+                kl_per_sample = 0.0 if log_kl < -745.0 else _safe_exp(log_kl)
 
         if not math.isfinite(kl_per_sample):
             kl_per_sample = 1e6

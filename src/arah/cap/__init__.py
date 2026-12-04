@@ -32,12 +32,14 @@ if TYPE_CHECKING:
         ThreeAxisAction,
         ThreeAxisBottleneck,
         ThreeAxisDiagnosis,
+        ThreeAxisMallowsReport,
         compare_architecture_noise_robustness,
         compute_multiplier_report,
         diagnose_stochastic_sampling,
         diagnose_three_axis_bottleneck,
         fit_noise_scaling_law,
         probe_noise_scaling,
+        three_axis_mallows_audit,
     )
     from arah.cap.planner import (
         DiagnosticExperiment,
@@ -78,6 +80,7 @@ __all__ = [
     "ThreeAxisAction",
     "ThreeAxisBottleneck",
     "ThreeAxisDiagnosis",
+    "ThreeAxisMallowsReport",
     "analyze_scaling",
     "compare_architecture_noise_robustness",
     "compute_editability_score",
@@ -90,6 +93,7 @@ __all__ = [
     "plan_diagnostic_experiment",
     "power_law_extrapolation",
     "probe_noise_scaling",
+    "three_axis_mallows_audit",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
@@ -125,6 +129,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "ThreeAxisAction": ("arah.cap.noise_scaling", "ThreeAxisAction"),
     "ThreeAxisBottleneck": ("arah.cap.noise_scaling", "ThreeAxisBottleneck"),
     "ThreeAxisDiagnosis": ("arah.cap.noise_scaling", "ThreeAxisDiagnosis"),
+    "ThreeAxisMallowsReport": ("arah.cap.noise_scaling", "ThreeAxisMallowsReport"),
     "compare_architecture_noise_robustness": (
         "arah.cap.noise_scaling",
         "compare_architecture_noise_robustness",
@@ -137,6 +142,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     ),
     "fit_noise_scaling_law": ("arah.cap.noise_scaling", "fit_noise_scaling_law"),
     "probe_noise_scaling": ("arah.cap.noise_scaling", "probe_noise_scaling"),
+    "three_axis_mallows_audit": ("arah.cap.noise_scaling", "three_axis_mallows_audit"),
 }
 
 

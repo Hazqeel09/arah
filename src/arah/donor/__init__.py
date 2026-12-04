@@ -18,9 +18,10 @@ Public entry points:
 * Descriptive inspection: :func:`inspect`, :class:`InspectionRecord`,
   :class:`UnitSummary`, :class:`UnitStats`.
 * Out-of-core streaming, static/comparative dissection, selection, surgical transplant,
-  float-exact growth, and multi-parent merges: submodules :mod:`arah.donor.stream`,
-  :mod:`arah.donor.dissect`, :mod:`arah.donor.select`, :mod:`arah.donor.transplant`,
-  :mod:`arah.donor.growth`, and :mod:`arah.donor.merge`.
+  float-exact growth, multi-parent merges, and modality/encoder surgery: submodules
+  :mod:`arah.donor.stream`, :mod:`arah.donor.dissect`, :mod:`arah.donor.select`,
+  :mod:`arah.donor.transplant`, :mod:`arah.donor.growth`, :mod:`arah.donor.merge`,
+  and :mod:`arah.donor.surgery`.
 
 The format readers live in private modules: :mod:`arah.donor._safetensors`,
 :mod:`arah.donor._pickle`, and :mod:`arah.donor._torchzip`. They describe where every
@@ -33,7 +34,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from arah.donor import dissect, growth, merge, select, stream, transplant
+    from arah.donor import dissect, growth, merge, select, stream, surgery, transplant
     from arah.donor._pickle import WalkBudget
     from arah.donor._safetensors import TensorInfo
     from arah.donor.convert import convert
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
         AliasGroup,
         AliasKind,
         AliasReport,
+        DigestMode,
         Donor,
         DonorExposure,
         DonorFormat,
@@ -160,6 +162,19 @@ if TYPE_CHECKING:
         stream_layers,
         stream_moe_block,
     )
+    from arah.donor.surgery import (
+        BidirectionalEncoderModule,
+        BidirectionalMetamorphosisResult,
+        ModalityComponent,
+        ModalityExcisionResult,
+        ModalityInventory,
+        ModalityKind,
+        PoolingKind,
+        dequantize_mxfp_block,
+        excise_modality,
+        identify_modality_components,
+        metamorphose_causal_to_bidirectional,
+    )
     from arah.donor.transplant import (
         InterfaceKind,
         LocalEquivalenceResult,
@@ -184,6 +199,8 @@ __all__ = [
     "AliasReport",
     "AlignedAnchor",
     "BezierSimplexManifold",
+    "BidirectionalEncoderModule",
+    "BidirectionalMetamorphosisResult",
     "BlockScaledLayout",
     "CandidateOutcome",
     "CapabilityClassification",
@@ -192,6 +209,7 @@ __all__ = [
     "ComparativeDissectionReport",
     "CorrelatedFusionResult",
     "CrossTokenizerAlignment",
+    "DigestMode",
     "Donor",
     "DonorExposure",
     "DonorFormat",
@@ -225,9 +243,14 @@ __all__ = [
     "MoEGeometrySpec",
     "MoERoutingCapacityReport",
     "MoEStreamResult",
+    "ModalityComponent",
+    "ModalityExcisionResult",
+    "ModalityInventory",
+    "ModalityKind",
     "PairwiseDonorComparison",
     "ParameterAccounting",
     "PermutationResult",
+    "PoolingKind",
     "PoolingMode",
     "QKVOrder",
     "Rationale",
@@ -268,17 +291,20 @@ __all__ = [
     "cheeger_spectral_conductance",
     "compare_donors",
     "convert",
+    "dequantize_mxfp_block",
     "dissect",
     "dissect_static_circuits",
     "evaluate_manifold_ensemble",
     "evaluate_surgical_ladder",
     "evaluate_three_arm_teacher_ablation",
+    "excise_modality",
     "fit_bezier_simplex",
     "fused_qkv",
     "gate_up_glu",
     "get_layout",
     "ground_donors",
     "growth",
+    "identify_modality_components",
     "imported_lazy",
     "insert_identity_block",
     "inspect",
@@ -286,6 +312,7 @@ __all__ = [
     "load_activation_checkpoint",
     "merge",
     "merge_parent_weights",
+    "metamorphose_causal_to_bidirectional",
     "moe_expert_stack",
     "moe_routing_capacity_audit",
     "open",
@@ -304,6 +331,7 @@ __all__ = [
     "stream",
     "stream_layers",
     "stream_moe_block",
+    "surgery",
     "tied",
     "transplant",
     "verify_on_probes",
@@ -319,6 +347,7 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "merge": ("arah.donor.merge", None),
     "select": ("arah.donor.select", None),
     "stream": ("arah.donor.stream", None),
+    "surgery": ("arah.donor.surgery", None),
     "transplant": ("arah.donor.transplant", None),
     # INH 7a core donor handles, conversion, inspection, layouts, lazy recipes
     "WalkBudget": ("arah.donor._pickle", "WalkBudget"),
@@ -327,6 +356,7 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "AliasGroup": ("arah.donor.handle", "AliasGroup"),
     "AliasKind": ("arah.donor.handle", "AliasKind"),
     "AliasReport": ("arah.donor.handle", "AliasReport"),
+    "DigestMode": ("arah.donor.handle", "DigestMode"),
     "Donor": ("arah.donor.handle", "Donor"),
     "DonorExposure": ("arah.donor.handle", "DonorExposure"),
     "DonorFormat": ("arah.donor.handle", "DonorFormat"),
@@ -458,6 +488,24 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "optimal_correlated_fusion": ("arah.donor.merge", "optimal_correlated_fusion"),
     "reweight_subset_mass": ("arah.donor.merge", "reweight_subset_mass"),
     "sample_manifold_weights": ("arah.donor.merge", "sample_manifold_weights"),
+    # surgery
+    "BidirectionalEncoderModule": ("arah.donor.surgery", "BidirectionalEncoderModule"),
+    "BidirectionalMetamorphosisResult": (
+        "arah.donor.surgery",
+        "BidirectionalMetamorphosisResult",
+    ),
+    "ModalityComponent": ("arah.donor.surgery", "ModalityComponent"),
+    "ModalityExcisionResult": ("arah.donor.surgery", "ModalityExcisionResult"),
+    "ModalityInventory": ("arah.donor.surgery", "ModalityInventory"),
+    "ModalityKind": ("arah.donor.surgery", "ModalityKind"),
+    "PoolingKind": ("arah.donor.surgery", "PoolingKind"),
+    "dequantize_mxfp_block": ("arah.donor.surgery", "dequantize_mxfp_block"),
+    "excise_modality": ("arah.donor.surgery", "excise_modality"),
+    "identify_modality_components": ("arah.donor.surgery", "identify_modality_components"),
+    "metamorphose_causal_to_bidirectional": (
+        "arah.donor.surgery",
+        "metamorphose_causal_to_bidirectional",
+    ),
 }
 
 
