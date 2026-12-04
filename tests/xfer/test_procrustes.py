@@ -15,9 +15,11 @@ from arah.xfer.procrustes import (
     CausalABI,
     CausalCapabilityModule,
     CausalInterface,
+    ContrastiveAlignmentReport,
     SharedCanonicalProbe,
     SharedProbeTransferResult,
     apply_procrustes_map,
+    audit_contrastive_alignment_uniformity,
     check_n_model_cycle_consistency,
     compose_via_causal_interface,
     fit_causal_interface,
@@ -1203,3 +1205,193 @@ def test_shared_canonical_probe_extreme_1e308_logits_zero_warnings() -> None:
     with pytest.raises(XferError) as exc_pred_ovf:
         probe_ovf.predict_logits_canonical(z_ext)
     assert exc_pred_ovf.value.code == "xfer.overflow"
+
+
+# ----------------------------------------------------------------------- Contrastive & EWC
+
+
+def test_contrastive_alignment_uniformity_sphere_infonce_and_ewc() -> None:
+    # 1. Exact orthonormal perfectly aligned uniform pairs
+    n = 8
+    eye = np.eye(n, dtype=np.float64)
+    fisher = np.array([2.0, 4.0, 0.0, 6.0], dtype=np.float64)
+    delta = np.array([0.5, -1.0, 3.0, 0.25], dtype=np.float64)
+    expected_ewc = 0.5 * (2.0 * 0.25 + 4.0 * 1.0 + 0.0 + 6.0 * 0.0625)
+
+    rep = audit_contrastive_alignment_uniformity(
+        eye, eye, temperature=0.1, ewc_fisher_diag=fisher, param_delta=delta
+    )
+    assert isinstance(rep, ContrastiveAlignmentReport)
+    assert rep.alignment_loss == pytest.approx(0.0, abs=1e-14)
+    assert rep.mean_positive_cosine == pytest.approx(1.0, abs=1e-14)
+    assert rep.sphere_identity_error < 1e-14
+    # All off-diagonal orthogonal pairs have ||u_i - u_j||^2 = 2 => uniformity = -2*2 = -4.0
+    assert rep.uniformity_loss == pytest.approx(-4.0, abs=1e-13)
+    assert rep.log_k_cap == pytest.approx(math.log(n), rel=1e-14)
+    assert rep.infonce_loss < 0.01
+    assert rep.mutual_info_lower_bound == pytest.approx(rep.log_k_cap - rep.infonce_loss, rel=1e-14)
+    assert rep.top1_retrieval_accuracy == pytest.approx(1.0)
+    assert rep.tied_logit_collapsed is False
+    assert rep.ewc_penalty == pytest.approx(expected_ewc, rel=1e-14)
+    assert rep.ewc_active_param_count == 3
+    assert rep.ewc_max_term == pytest.approx(0.5 * 4.0 * 1.0, rel=1e-14)
+    assert json.dumps(rep.to_json(), allow_nan=False)
+    assert canonical_dumps(rep.to_json())
+
+    # 2. General noisy pairs: exact unit-sphere identity ||u - v||^2 = 2 - 2<u, v>
+    rng = np.random.default_rng(801)
+    a = rng.standard_normal((24, 12))
+    p = a + 0.4 * rng.standard_normal((24, 12))
+    rep_noisy = audit_contrastive_alignment_uniformity(a, p, temperature=0.15)
+    assert rep_noisy.sphere_identity_error < 1e-14
+    assert rep_noisy.alignment_loss == pytest.approx(
+        2.0 - 2.0 * rep_noisy.mean_positive_cosine, abs=1e-13
+    )
+    assert rep_noisy.ewc_penalty is None
+    assert rep_noisy.mutual_info_lower_bound > 0.0
+
+    # 3. Representation collapse (all rows identical) hits exact ln(K) tied-logit cap!
+    collapsed = np.tile(np.array([[1.0, 2.0, -1.0, 0.5]]), (n, 1))
+    rep_col = audit_contrastive_alignment_uniformity(collapsed, collapsed, temperature=0.1)
+    assert rep_col.uniformity_loss == pytest.approx(0.0, abs=1e-14)
+    assert rep_col.infonce_loss == pytest.approx(math.log(n), abs=1e-13)
+    assert rep_col.mutual_info_lower_bound == pytest.approx(0.0, abs=1e-13)
+    assert rep_col.tied_logit_collapsed is True
+    assert rep_col.top1_retrieval_accuracy == pytest.approx(1.0 / n, abs=1e-14)
+    assert json.dumps(rep_col.to_json(), allow_nan=False)
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e200])
+def test_contrastive_alignment_extreme_scales_zeros_and_validation(scale: float) -> None:
+    rng = np.random.default_rng(802)
+    a = rng.standard_normal((6, 5)) * scale
+    p = a + 0.1 * rng.standard_normal((6, 5)) * scale
+
+    rep = audit_contrastive_alignment_uniformity(a, p, temperature=0.1)
+    assert rep.sphere_identity_error < 1e-14
+    assert rep.mutual_info_lower_bound > 0.0
+    assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Cross-extreme EWC: F = 1e-200, Delta = 1e200 => 0.5 * F * Delta^2 = 0.5 * 1e200 (finite!)
+    rep_ewc = audit_contrastive_alignment_uniformity(
+        a,
+        p,
+        ewc_fisher_diag=np.array([1e-200, 2e-200]),
+        param_delta=np.array([1e200, 1e200]),
+    )
+    assert rep_ewc.ewc_penalty == pytest.approx(1.5e200, rel=1e-12)
+    assert json.dumps(rep_ewc.to_json(), allow_nan=False)
+
+    # Zero matrices -> strictly finite JSON at exact ln(K) tied-logit cap
+    z = np.zeros((4, 3), dtype=np.float64)
+    rep_z = audit_contrastive_alignment_uniformity(z, z)
+    assert rep_z.infonce_loss == pytest.approx(math.log(4.0), abs=1e-13)
+    assert rep_z.mutual_info_lower_bound == 0.0
+    assert rep_z.tied_logit_collapsed is True
+    assert rep_z.n_zero_norm_anchors == 4
+    assert json.dumps(rep_z.to_json(), allow_nan=False)
+
+    # Minimal n_pairs = 2 case
+    rep2 = audit_contrastive_alignment_uniformity(
+        np.array([[1.0, 0.0], [0.0, 1.0]]), np.array([[1.0, 0.0], [0.0, 1.0]])
+    )
+    assert rep2.log_k_cap == pytest.approx(math.log(2.0), rel=1e-14)
+    assert rep2.top1_retrieval_accuracy == pytest.approx(1.0)
+    assert json.dumps(rep2.to_json(), allow_nan=False)
+
+    # Validation & overflow errors
+    with pytest.raises(XferError) as exc_ovf:
+        audit_contrastive_alignment_uniformity(
+            a, p, ewc_fisher_diag=np.array([1e200]), param_delta=np.array([1e200])
+        )
+    assert exc_ovf.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError) as exc_temp:
+        audit_contrastive_alignment_uniformity(a, p, temperature=1e-308)
+    assert exc_temp.value.code == "xfer.overflow"
+
+    with pytest.raises(XferError):
+        audit_contrastive_alignment_uniformity(
+            a, p, ewc_fisher_diag=np.array([-1.0]), param_delta=np.array([1.0])
+        )
+    with pytest.raises(XferError):
+        audit_contrastive_alignment_uniformity(a, p, ewc_fisher_diag=np.array([1.0]))
+    with pytest.raises(XferError):
+        audit_contrastive_alignment_uniformity(np.array([[True, False], [False, True]]), z[:2, :2])
+    with pytest.raises(XferError):
+        audit_contrastive_alignment_uniformity(np.array([[1 + 1j, 0j], [0j, 1j]]), z[:2, :2])
+
+
+def test_contrastive_ewc_mixed_extreme_scales_log_space() -> None:
+    """Per-element log-space EWC handles mixed 1e200 / 1e-200 terms accurately."""
+    eye = np.eye(4, dtype=np.float64)
+
+    # Opposing extreme scales: 0.5 * (1e200 * 1e-400 + 1e-200 * 1e400) == 5e199
+    rep = audit_contrastive_alignment_uniformity(
+        eye,
+        eye,
+        ewc_fisher_diag=np.array([1e200, 1e-200], dtype=np.float64),
+        param_delta=np.array([1e-200, 1e200], dtype=np.float64),
+    )
+    assert rep.ewc_penalty == pytest.approx(5e199, rel=1e-12)
+    assert rep.ewc_max_term == pytest.approx(5e199, rel=1e-12)
+    assert rep.ewc_active_param_count == 2
+    assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Multiple mixed extreme terms sum accurately in log-space
+    rep_multi = audit_contrastive_alignment_uniformity(
+        eye,
+        eye,
+        ewc_fisher_diag=np.array([1e-200, 1e200, 1e-200], dtype=np.float64),
+        param_delta=np.array([1e200, 1e-200, 1e200], dtype=np.float64),
+    )
+    assert rep_multi.ewc_penalty == pytest.approx(1e200, rel=1e-12)
+    assert rep_multi.ewc_max_term == pytest.approx(5e199, rel=1e-12)
+    assert rep_multi.ewc_active_param_count == 3
+
+    # Deep underflow clamps cleanly to 0.0 without warnings
+    rep_under = audit_contrastive_alignment_uniformity(
+        eye,
+        eye,
+        ewc_fisher_diag=np.array([1e-200], dtype=np.float64),
+        param_delta=np.array([1e-200], dtype=np.float64),
+    )
+    assert rep_under.ewc_penalty == 0.0
+    assert rep_under.ewc_max_term == 0.0
+    assert rep_under.ewc_active_param_count == 1
+
+    # Sum overflow across multiple near-max terms raises clean xfer.overflow
+    with pytest.raises(XferError) as exc_ovf:
+        audit_contrastive_alignment_uniformity(
+            eye,
+            eye,
+            ewc_fisher_diag=np.array([1e308, 1e308, 1e308, 1e308], dtype=np.float64),
+            param_delta=np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float64),
+        )
+    assert exc_ovf.value.code == "xfer.overflow"
+
+
+@pytest.mark.parametrize("tau", [1e-12, 1e-15, 1e-100])
+def test_contrastive_infonce_no_catastrophic_cancellation_tiny_temperature(tau: float) -> None:
+    """Log-sum-exp shift (mi - logits[i, i]) + log_sum avoids cancellation at tiny temperatures."""
+    n = 8
+    collapsed = np.tile(np.array([[1.0, 2.0, -1.0, 0.5]]), (n, 1))
+    rep_col = audit_contrastive_alignment_uniformity(collapsed, collapsed, temperature=tau)
+    assert rep_col.infonce_loss == pytest.approx(math.log(n), rel=1e-13, abs=1e-14)
+    assert rep_col.mutual_info_lower_bound == pytest.approx(0.0, abs=1e-13)
+    assert rep_col.tied_logit_collapsed is True
+    assert json.dumps(rep_col.to_json(), allow_nan=False)
+
+    # Partially tied rows: first 2 rows identical, remaining 6 mutually orthogonal
+    partial = np.eye(n, dtype=np.float64)
+    partial[1] = partial[0]
+    rep_part = audit_contrastive_alignment_uniformity(partial, partial, temperature=tau)
+    expected_loss = (2.0 * math.log(2.0)) / float(n)
+    assert rep_part.infonce_loss == pytest.approx(expected_loss, rel=1e-13, abs=1e-14)
+    assert rep_part.mutual_info_lower_bound == pytest.approx(math.log(n) - expected_loss, rel=1e-13)
+
+    # Perfectly aligned distinct orthonormal rows at tiny temperature achieve exact 0 loss
+    eye = np.eye(n, dtype=np.float64)
+    rep_orth = audit_contrastive_alignment_uniformity(eye, eye, temperature=tau)
+    assert rep_orth.infonce_loss == pytest.approx(0.0, abs=1e-14)
+    assert rep_orth.mutual_info_lower_bound == pytest.approx(math.log(n), rel=1e-13)
