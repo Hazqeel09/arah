@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -17,10 +18,12 @@ from arah.src_comp.circuits import (
     FiniteStateTransitionCircuit,
     FourierModAddCircuit,
     LinearThresholdCircuit,
+    POCSConvergenceReport,
     POCSProjectionLayer,
     SE3FrameCircuit,
     decompile_mod_add_circuit,
     decompile_to_symbolic_ir,
+    pocs_convergence_certificate,
     recompile_portable,
     verify_se3_equivariance,
 )
@@ -64,7 +67,7 @@ def test_se3_frame_circuit_equivariance_with_local_offset_and_batch() -> None:
     offset = torch.tensor([0.25, -0.5, 1.0], dtype=torch.float64)
 
     def _shifted(x: torch.Tensor) -> torch.Tensor:
-        return circuit(x, local_offset=offset)
+        return circuit.forward(x, local_offset=offset)
 
     gen = torch.Generator().manual_seed(42)
     probes = [
@@ -106,7 +109,7 @@ def test_se3_frame_circuit_rejects_degenerate_and_invalid_inputs() -> None:
     assert exc_info.value.code == "src.degenerate_frame"
 
     with pytest.raises(SourceError):
-        SE3FrameCircuit(eps=True)  # type: ignore[arg-type]
+        SE3FrameCircuit(eps=True)
 
     with pytest.raises(SourceError):
         SE3FrameCircuit(eps=float("nan"))
@@ -175,7 +178,7 @@ def test_pocs_projection_layer_validation() -> None:
     with pytest.raises(SourceError):
         POCSProjectionLayer([(0, 1, 1.0)], min_clearance=-0.5)
     with pytest.raises(SourceError):
-        POCSProjectionLayer([(0, 1, 1.0)], n_iters=True)  # type: ignore[arg-type]
+        POCSProjectionLayer([(0, 1, 1.0)], n_iters=True)
 
     layer = POCSProjectionLayer([(0, 1, 1.0)], min_clearance=0.5)
     coincident = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float64)
@@ -385,7 +388,7 @@ def test_circuits_strict_input_validation() -> None:
     with pytest.raises(SourceError):
         FourierModAddCircuit(1)
     with pytest.raises(SourceError):
-        FourierModAddCircuit(True)  # type: ignore[arg-type]
+        FourierModAddCircuit(True)
     with pytest.raises(SourceError):
         decompile_mod_add_circuit(np.zeros((5, 5, 5)), 5, energy_threshold=0.0)
     with pytest.raises(SourceError):
@@ -493,7 +496,7 @@ def test_inverse_compiler_honest_exactness_for_zero_donor_and_xor() -> None:
     ir_zero = decompile_to_symbolic_ir(np.zeros((7, 7, 7)), "mod_add_fourier", modulus_p=7)
     assert ir_zero.round_trip_exact is False
     for target in ("python", "torch_exact_recipe"):
-        res = recompile_portable(ir_zero, target=target)  # type: ignore[arg-type]
+        res = recompile_portable(ir_zero, target=target)
         assert res.exact_on_domain is False
         assert res.held_out_accuracy == 0.0
         assert res.evidence_kind == "sampled"
@@ -573,10 +576,12 @@ def test_linear_threshold_sigmoid_classifier_and_nan_rejection() -> None:
 
 
 def test_symbolic_program_ir_strict_params_schema_validation() -> None:
+    from collections.abc import Mapping
+
     from arah.src_comp.circuits import SymbolicProgramIR
 
     def _make_ir(
-        kind: str, params: dict[str, object], round_trip_exact: bool = True
+        kind: str, params: Mapping[str, object], round_trip_exact: bool = True
     ) -> SymbolicProgramIR:
         return SymbolicProgramIR(
             kind=kind,  # type: ignore[arg-type]
@@ -686,7 +691,7 @@ def test_linear_threshold_signed_logit_and_custom_threshold_round_trip() -> None
     for target in ("python", "torch_exact_recipe"):
         res = recompile_portable(
             ir,
-            target=target,  # type: ignore[arg-type]
+            target=target,
             verify_inputs=train_in,
             reference_fn=_signed_logit_donor,
             held_out_inputs=held_in,
@@ -1146,3 +1151,287 @@ def test_lqr_scale_invariance_overflow_safety_float32_and_disturbance_shapes() -
     x_with_w = lqr2.circuit.step(x2d, a2, b2, disturbance=w_list_2d)
     assert x_with_w.shape == (2, 2)
     assert torch.allclose(x_with_w - x_no_w, torch.tensor(w_list_2d, dtype=torch.float64))
+
+
+# ------------------------------------------------------------ POCS Convergence Certificates
+
+
+def test_pocs_projection_layer_forward_with_trajectory_and_certificate() -> None:
+    constraints = [(0, 1, 1.5), (1, 2, 1.5)]
+    layer = POCSProjectionLayer(
+        constraints,
+        min_clearance=1.2,
+        n_iters=12,
+        inner_rigid_iters=6,
+        max_clearance_step=0.25,
+    )
+    coords = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [2.1, 0.1, 0.0],
+            [0.3, 0.4, 0.0],
+        ],
+        dtype=torch.float64,
+    )
+    out_plain = layer(coords)
+    out_traj, traj = layer.forward_with_trajectory(coords)
+    out_flag, traj_flag = layer(coords, return_trajectory=True)
+
+    assert torch.equal(out_plain, out_traj)
+    assert torch.equal(out_plain, out_flag)
+    assert len(traj) == layer.n_iters + 1
+    assert len(traj_flag) == layer.n_iters + 1
+    assert torch.equal(traj[0], coords)
+    assert torch.equal(traj[-1], out_plain)
+
+    cert = pocs_convergence_certificate(traj)
+    assert isinstance(cert, POCSConvergenceReport)
+    assert cert.n_steps == layer.n_iters
+    assert cert.final_step_norm <= cert.initial_step_norm
+    json.dumps(cert.to_json(), allow_nan=False)
+
+    with pytest.raises(SourceError):
+        layer(coords, return_trajectory=1)
+
+    # Autograd preservation on out, zero grad graph leakage on traj, out is not traj[-1]
+    coords_grad = coords.clone().requires_grad_(True)
+    out_g, traj_g = layer.forward_with_trajectory(coords_grad)
+    assert out_g.requires_grad is True
+    assert out_g is not traj_g[-1]
+    assert torch.equal(out_g.detach(), traj_g[-1])
+    assert all(not t.requires_grad and t.grad_fn is None for t in traj_g)
+    (grad_c,) = torch.autograd.grad(out_g.sum(), (coords_grad,))
+    assert bool(torch.isfinite(grad_c).all().item())
+    # Mutating detached trajectory snapshot must not mutate output
+    orig_out_val = out_g.detach().clone()
+    traj_g[-1].add_(99.0)
+    assert torch.equal(out_g.detach(), orig_out_val)
+
+
+def test_pocs_five_theorems_fejer_friedrichs_gap_lipschitz_and_relaxation() -> None:
+    # 1. Fejér monotonicity & exact variational contraction on half-space C = {x_0 <= 0}
+    # Projection of [4, 0] onto {x_0 <= 0} is [0, 0]; interior feasible point y = [-2, 0]
+    traj_half = [np.array([4.0, 0.0]), np.array([0.0, 0.0])]
+    cert_sub = pocs_convergence_certificate(traj_half, reference_point=np.array([0.0, 0.0]))
+    assert cert_sub.fejer_monotone is True
+    assert cert_sub.variational_contraction_holds is True
+    assert cert_sub.min_contraction_surplus == pytest.approx(0.0, abs=1e-12)
+
+    cert_int = pocs_convergence_certificate(traj_half, reference_point=np.array([-2.0, 0.0]))
+    assert cert_int.fejer_monotone is True
+    assert cert_int.variational_contraction_holds is True
+    # ||x-y||^2 = 36, ||p-y||^2 = 4, ||x-p||^2 = 16 -> surplus = (36 - 20) / 36 = 4/9
+    assert cert_int.min_contraction_surplus == pytest.approx(4.0 / 9.0, abs=1e-12)
+
+    # Non-monotone expanding trajectory violates Fejér & non-expansiveness
+    bad_traj = [np.array([1.0, 0.0]), np.array([2.0, 0.0]), np.array([4.0, 0.0])]
+    cert_bad = pocs_convergence_certificate(bad_traj, reference_point=np.array([0.0, 0.0]))
+    assert cert_bad.fejer_monotone is False
+    assert cert_bad.variational_contraction_holds is False
+    assert cert_bad.non_expansive is False
+    assert cert_bad.empirical_lipschitz == pytest.approx(2.0, abs=1e-12)
+
+    # 2. Friedrichs alternating projections on two lines at angle theta = pi/6 (c = cos(pi/6))
+    theta = math.pi / 6.0
+    c = math.cos(theta)
+    u = np.array([math.cos(theta), math.sin(theta)], dtype=np.float64)
+
+    def _proj_a(v: np.ndarray) -> np.ndarray:
+        return np.array([v[0], 0.0], dtype=np.float64)
+
+    def _proj_b(v: np.ndarray) -> np.ndarray:
+        return float(np.dot(v, u)) * u
+
+    # Full-cycle iterates x_{k+1} = P_A(P_B(x_k)) satisfy exact e_k = c^(2k) * e_0
+    x = np.array([10.0, 0.0], dtype=np.float64)
+    traj_f = [x]
+    for _ in range(10):
+        x = _proj_a(_proj_b(x))
+        traj_f.append(x)
+
+    cert_f = pocs_convergence_certificate(
+        traj_f,
+        reference_point=np.array([0.0, 0.0]),
+        friedrichs_cosine=c,
+    )
+    assert cert_f.fejer_monotone is True
+    assert cert_f.variational_contraction_holds is True
+    assert cert_f.friedrichs_rate_bound == pytest.approx(c * c, abs=1e-12)
+    assert cert_f.friedrichs_bound_holds is True
+    assert cert_f.non_expansive is True
+    assert cert_f.empirical_lipschitz == pytest.approx(c * c, abs=1e-12)
+
+    eps_target = 1e-4
+    k_needed = cert_f.steps_to_eps(eps_target)
+    assert (c ** (2 * k_needed)) * 10.0 <= eps_target
+    assert (c ** (2 * (k_needed - 1))) * 10.0 > eps_target
+    # Zero Friedrichs cosine (orthogonal subspaces) converges in 1 step
+    cert_orth = pocs_convergence_certificate(
+        [[3.0, 4.0], [0.0, 0.0]],
+        reference_point=[0.0, 0.0],
+        friedrichs_cosine=0.0,
+    )
+    assert cert_orth.steps_to_eps(1e-9) == 1
+    assert cert_orth.steps_to_eps(10.0) == 0
+
+    # 3. Infeasible gap floor: disjoint parallel lines y=0 and y=3 (gap delta = 3.0)
+    disjoint_traj = [
+        np.array([1.0, 0.0]),
+        np.array([1.0, 3.0]),
+        np.array([1.0, 0.0]),
+        np.array([1.0, 3.0]),
+    ]
+    cert_gap_ok = pocs_convergence_certificate(disjoint_traj, infeasible_gap=3.0)
+    assert cert_gap_ok.min_step_norm == pytest.approx(3.0, abs=1e-12)
+    assert cert_gap_ok.infeasible_gap_consistent is True
+    cert_gap_hi = pocs_convergence_certificate(disjoint_traj, infeasible_gap=3.5)
+    assert cert_gap_hi.infeasible_gap_consistent is False
+
+    # 4. Firm non-expansiveness across paired trajectories
+    y_state = np.array([-4.0, 0.0], dtype=np.float64)
+    traj_f2 = [y_state]
+    for _ in range(10):
+        y_state = _proj_a(_proj_b(y_state))
+        traj_f2.append(y_state)
+    cert_pair = pocs_convergence_certificate(traj_f, second_trajectory=traj_f2)
+    assert cert_pair.non_expansive is True
+    assert cert_pair.empirical_lipschitz is not None
+    assert cert_pair.empirical_lipschitz <= 1.0 + 1e-9
+
+    # Stationary-then-jump trajectory yields empirical_lipschitz=None (no inf in JSON)
+    cert_jump = pocs_convergence_certificate([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0]])
+    assert cert_jump.non_expansive is False
+    assert cert_jump.empirical_lipschitz is None
+    json.dumps(cert_jump.to_json(), allow_nan=False)
+
+    # 5. Optimal relaxed POCS rate: omega * (2 - omega) == 1 - (omega - 1)^2 <= 1
+    best_factor = 0.0
+    for omega in (0.25, 0.5, 1.0, 1.5, 1.75):
+        rep_w = pocs_convergence_certificate(traj_half, relaxation_omega=omega)
+        expected = omega * (2.0 - omega)
+        assert rep_w.relaxation_descent_factor == pytest.approx(expected, abs=1e-15)
+        assert rep_w.relaxation_descent_factor == pytest.approx(1.0 - (omega - 1.0) ** 2, abs=1e-15)
+        assert rep_w.relaxation_descent_factor <= 1.0
+        assert rep_w.relaxation_identity_residual < 1e-15
+        if omega == 1.0:
+            best_factor = rep_w.relaxation_descent_factor
+    assert best_factor == 1.0
+
+
+def test_pocs_certificate_scale_invariance_and_validation() -> None:
+    base_traj = [
+        np.array([10.0, 0.0], dtype=np.float64),
+        np.array([7.5, 0.0], dtype=np.float64),
+        np.array([5.625, 0.0], dtype=np.float64),
+    ]
+    ref = np.array([0.0, 0.0], dtype=np.float64)
+    c = math.sqrt(0.75)
+
+    base_rep = pocs_convergence_certificate(
+        base_traj,
+        reference_point=ref,
+        friedrichs_cosine=c,
+        infeasible_gap=1.0,
+    )
+    for scale in (1e-200, 1e200):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            scaled_rep = pocs_convergence_certificate(
+                [v * scale for v in base_traj],
+                reference_point=ref * scale,
+                friedrichs_cosine=c,
+                infeasible_gap=1.0 * scale,
+            )
+        assert scaled_rep.fejer_monotone is True
+        assert scaled_rep.variational_contraction_holds is True
+        assert scaled_rep.friedrichs_bound_holds is True
+        assert scaled_rep.infeasible_gap_consistent is True
+        assert scaled_rep.non_expansive is True
+        assert scaled_rep.step_contraction_surplus == pytest.approx(
+            base_rep.step_contraction_surplus, rel=1e-12
+        )
+        assert scaled_rep.empirical_lipschitz == pytest.approx(
+            base_rep.empirical_lipschitz, rel=1e-12
+        )
+        json.dumps(scaled_rep.to_json(), allow_nan=False)
+
+    # Reject invalid inputs (bool, complex, NaN, Inf, short trajectory, invalid omega/cosine)
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0, 0.0]])  # < 2 states
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[True, False], [False, True]])
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0 + 2j], [0.0 + 0j]])
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[float("nan")], [0.0]])
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0, 0.0], [0.0, 0.0]], friedrichs_cosine=1.0)
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0, 0.0], [0.0, 0.0]], friedrichs_cosine=-0.1)
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0, 0.0], [0.0, 0.0]], relaxation_omega=0.0)
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0, 0.0], [0.0, 0.0]], relaxation_omega=2.0)
+    with pytest.raises(SourceError):
+        pocs_convergence_certificate([[1.0, 0.0], [0.0, 0.0]]).steps_to_eps(1e-3)
+
+
+def test_pocs_two_stage_scaling_friedrichs_tol_and_single_step_lipschitz() -> None:
+    # Two-stage power-of-2 scaling prevents underflow when huge common offset cancels
+    traj_offset = [
+        np.array([1e200, 1.0], dtype=np.float64),
+        np.array([1e200, 100.0], dtype=np.float64),
+        np.array([1e200, 10000.0], dtype=np.float64),
+    ]
+    ref_offset = np.array([1e200, 0.0], dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cert = pocs_convergence_certificate(traj_offset, reference_point=ref_offset)
+    assert cert.step_norms == pytest.approx((99.0, 9900.0), rel=1e-12)
+    assert cert.distances_to_reference == pytest.approx((1.0, 100.0, 10000.0), rel=1e-12)
+    assert cert.fejer_monotone is False
+    assert cert.variational_contraction_holds is False
+    assert cert.non_expansive is False
+    assert cert.empirical_lipschitz == pytest.approx(100.0, rel=1e-12)
+    json.dumps(cert.to_json(), allow_nan=False)
+
+    # Overflow check: [-1e308, 0] to [1e308, 0] raises SourceError(code="src.overflow")
+    with pytest.raises(SourceError) as exc_ovf:
+        pocs_convergence_certificate([[-1e308, 0.0], [1e308, 0.0]])
+    assert exc_ovf.value.code == "src.overflow"
+
+    # Extreme tiny difference alongside 1e308 common offset
+    cert_308 = pocs_convergence_certificate(
+        [[1e308, 1e-100], [1e308, 0.5e-100], [1e308, 0.25e-100]],
+        reference_point=[1e308, 0.0],
+    )
+    assert cert_308.distances_to_reference == pytest.approx(
+        (1e-100, 0.5e-100, 0.25e-100), rel=1e-12
+    )
+    assert cert_308.fejer_monotone is True
+    assert cert_308.non_expansive is True
+    assert cert_308.empirical_lipschitz == pytest.approx(0.5, rel=1e-12)
+
+    # Friedrichs tolerance scales with bk (not e0), catching late-step stalls
+    c = 0.5
+    # Exact geometric decay for 19 steps, then stalls at 1e-11 > c^(2*20) = 9.09e-13
+    stalled_states = [np.array([0.25**k, 0.0], dtype=np.float64) for k in range(20)]
+    stalled_states.append(np.array([1e-11, 0.0], dtype=np.float64))
+    cert_stall_ref = pocs_convergence_certificate(
+        stalled_states,
+        reference_point=np.array([0.0, 0.0], dtype=np.float64),
+        friedrichs_cosine=c,
+    )
+    assert cert_stall_ref.friedrichs_bound_holds is False
+
+    # Same late-step stall check without reference_point (step-norm bound tol_s)
+    cert_stall_noref = pocs_convergence_certificate(stalled_states, friedrichs_cosine=c)
+    assert cert_stall_noref.friedrichs_bound_holds is False
+
+    # Single-step trajectory with neither reference_point nor second_trajectory -> None / None
+    for single_traj in ([[0.0, 0.0], [100.0, 0.0]], [[1.0, 0.0], [1.0, 0.0]]):
+        cert_single = pocs_convergence_certificate(single_traj)
+        assert cert_single.n_steps == 1
+        assert cert_single.empirical_lipschitz is None
+        assert cert_single.non_expansive is None
+        json.dumps(cert_single.to_json(), allow_nan=False)

@@ -5,9 +5,11 @@ Implements:
 * :class:`SE3FrameCircuit` and :func:`verify_se3_equivariance` — zero-parameter right-handed
   Gram-Schmidt orthonormal ``SO(3)`` frame construction and exact ``SE(3)``-equivariant coordinate
   transforms.
-* :class:`POCSProjectionLayer` — zero-parameter alternating-projection (POCS / Shake-Rattle)
-  constraint solver combining ``SO(3)``-equivariant soft clearance repulsion with inner exact
-  rigid pairwise-distance projections.
+* :class:`POCSProjectionLayer`, :class:`POCSConvergenceReport`, and
+  :func:`pocs_convergence_certificate` — zero-parameter alternating-projection (POCS /
+  Shake-Rattle) constraint solver combining ``SO(3)``-equivariant soft clearance repulsion with
+  inner exact rigid pairwise-distance projections, plus exact Fejér, Friedrichs, infeasible-gap,
+  non-expansiveness, and relaxed-POCS convergence certificates.
 * :class:`FourierModAddCircuit` and :func:`decompile_mod_add_circuit` — exact compiled DFT/Givens
   modular-addition circuit and 2D-DFT neural decompiler with exhaustive ``p^2`` round-trip
   verification via :func:`arah.eval.contracts.check_contract`.
@@ -30,13 +32,14 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 import numpy as np
 import torch
 from torch import nn
 
 from arah._canonical import canonical_digest, canonical_dumps
+from arah.arch.spec import _pow2_scale
 from arah.errors import ArahError, SourceError
 from arah.eval.contracts import (
     ContractVerdict,
@@ -63,6 +66,7 @@ __all__ = [
     "LQRCircuit",
     "LQRCompileResult",
     "LinearThresholdCircuit",
+    "POCSConvergenceReport",
     "POCSProjectionLayer",
     "RecompileTarget",
     "SE3EquivarianceReport",
@@ -71,6 +75,7 @@ __all__ = [
     "compile_lqr_circuit",
     "decompile_mod_add_circuit",
     "decompile_to_symbolic_ir",
+    "pocs_convergence_certificate",
     "recompile_portable",
     "verify_se3_equivariance",
 ]
@@ -802,8 +807,12 @@ class POCSProjectionLayer(nn.Module):
             raise SourceError(degenerate_msg, code="src.degenerate_coords")
         return dist, unit
 
-    def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        """Project ``coords`` of shape ``(..., N, D)`` onto clearance and rigid-distance sets."""
+    def _run_iterations(
+        self,
+        coords: torch.Tensor,
+        *,
+        collect_trajectory: bool,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         xt = self._validate_coords(coords)
         n_points = int(xt.shape[-2])
         clr_pairs = (
@@ -811,6 +820,7 @@ class POCSProjectionLayer(nn.Module):
         )
 
         x = xt.to(torch.float64).clone()
+        traj: list[torch.Tensor] = [xt.detach().clone()] if collect_trajectory else []
         for _ in range(self._n_iters):
             # Sub-step A: SO(3)-equivariant soft clearance repulsion with norm cap
             if self._min_clearance is not None and clr_pairs:
@@ -872,12 +882,61 @@ class POCSProjectionLayer(nn.Module):
                                 code="src.nonfinite",
                             )
 
+            if collect_trajectory:
+                step_out = x.detach().to(xt.dtype).clone()
+                if not bool(torch.isfinite(step_out).all().item()):
+                    raise SourceError(
+                        "POCS projection overflowed output dtype to non-finite values",
+                        code="src.nonfinite",
+                    )
+                traj.append(step_out)
+
         out = x.to(xt.dtype)
-        if not bool(torch.isfinite(out).all().item()):
+        if not bool(torch.isfinite(out.detach()).all().item()):
             raise SourceError(
                 "POCS projection overflowed output dtype to non-finite values",
                 code="src.nonfinite",
             )
+        return out, tuple(traj)
+
+    def forward_with_trajectory(
+        self,
+        coords: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Project ``coords`` and return ``(projected_coords, (x_0, x_1, ..., x_K))``."""
+        return self._run_iterations(coords, collect_trajectory=True)
+
+    @overload
+    def forward(
+        self,
+        coords: torch.Tensor,
+        *,
+        return_trajectory: Literal[False] = False,
+    ) -> torch.Tensor: ...
+
+    @overload
+    def forward(
+        self,
+        coords: torch.Tensor,
+        *,
+        return_trajectory: Literal[True],
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]: ...
+
+    def forward(
+        self,
+        coords: torch.Tensor,
+        *,
+        return_trajectory: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """Project ``coords`` of shape ``(..., N, D)`` onto clearance and rigid-distance sets."""
+        if type(return_trajectory) is not bool:
+            raise SourceError(
+                f"return_trajectory must be a bool, got {type(return_trajectory).__name__}",
+                code="src.invalid",
+            )
+        if return_trajectory:
+            return self.forward_with_trajectory(coords)
+        out, _ = self._run_iterations(coords, collect_trajectory=False)
         return out
 
     def constraint_violations(self, coords: torch.Tensor) -> dict[str, float]:
@@ -918,6 +977,559 @@ class POCSProjectionLayer(nn.Module):
             "max_clearance_violation": _canon_zero(max_clr_viol),
             "max_distance_err": _canon_zero(max_dist_err),
         }
+
+
+@dataclass(frozen=True)
+class POCSConvergenceReport:
+    """Alternating-projection (POCS) convergence, Fejér, Friedrichs, and relaxation certificate."""
+
+    n_steps: int
+    step_norms: tuple[float, ...]
+    initial_step_norm: float
+    final_step_norm: float
+    min_step_norm: float
+    distances_to_reference: tuple[float, ...] | None
+    fejer_monotone: bool | None
+    variational_contraction_holds: bool | None
+    step_contraction_surplus: tuple[float, ...] | None
+    min_contraction_surplus: float | None
+    friedrichs_cosine: float | None
+    friedrichs_rate_bound: float | None
+    friedrichs_error_bounds: tuple[float, ...] | None
+    friedrichs_bound_holds: bool | None
+    infeasible_gap: float | None
+    infeasible_gap_consistent: bool | None
+    empirical_lipschitz: float | None
+    non_expansive: bool | None
+    relaxation_omega: float
+    relaxation_descent_factor: float
+    relaxation_identity_residual: float
+
+    def steps_to_eps(
+        self,
+        eps: float,
+        *,
+        initial_error: float | None = None,
+    ) -> int:
+        """Exact iteration ceiling ``K`` certifying ``c^(2K) * e_0 <= eps``."""
+        eps_f = _check_finite_float(eps, "eps", min_value=0.0, strict_min=True)
+        if self.friedrichs_cosine is None:
+            raise SourceError(
+                "steps_to_eps requires friedrichs_cosine to be set on POCSConvergenceReport",
+                code="src.invalid",
+            )
+        c = self.friedrichs_cosine
+        if initial_error is not None:
+            e0 = _check_finite_float(initial_error, "initial_error", min_value=0.0)
+        elif self.distances_to_reference is not None:
+            e0 = self.distances_to_reference[0]
+        else:
+            e0 = 1.0
+
+        if e0 <= eps_f:
+            return 0
+        if c == 0.0:
+            return 1
+        neg_log_c = -math.log1p(c - 1.0) if c > 0.5 else -math.log(c)
+        rhs = math.log(e0) - math.log(eps_f)
+        k = max(1, math.ceil(rhs / (2.0 * neg_log_c)))
+        if 2.0 * k * neg_log_c < rhs:
+            k += 1
+        return k
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "n_steps": self.n_steps,
+            "step_norms": list(self.step_norms),
+            "initial_step_norm": self.initial_step_norm,
+            "final_step_norm": self.final_step_norm,
+            "min_step_norm": self.min_step_norm,
+            "distances_to_reference": (
+                None if self.distances_to_reference is None else list(self.distances_to_reference)
+            ),
+            "fejer_monotone": self.fejer_monotone,
+            "variational_contraction_holds": self.variational_contraction_holds,
+            "step_contraction_surplus": (
+                None
+                if self.step_contraction_surplus is None
+                else list(self.step_contraction_surplus)
+            ),
+            "min_contraction_surplus": self.min_contraction_surplus,
+            "friedrichs_cosine": self.friedrichs_cosine,
+            "friedrichs_rate_bound": self.friedrichs_rate_bound,
+            "friedrichs_error_bounds": (
+                None if self.friedrichs_error_bounds is None else list(self.friedrichs_error_bounds)
+            ),
+            "friedrichs_bound_holds": self.friedrichs_bound_holds,
+            "infeasible_gap": self.infeasible_gap,
+            "infeasible_gap_consistent": self.infeasible_gap_consistent,
+            "empirical_lipschitz": self.empirical_lipschitz,
+            "non_expansive": self.non_expansive,
+            "relaxation_omega": self.relaxation_omega,
+            "relaxation_descent_factor": self.relaxation_descent_factor,
+            "relaxation_identity_residual": self.relaxation_identity_residual,
+        }
+
+
+def _pocs_to_f64_state(value: object, name: str) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Validate and convert a trajectory state (tensor, ndarray, or sequence) to finite float64."""
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise SourceError(
+                f"{name} must be real numeric (not bool/complex), got dtype={value.dtype}",
+                code="src.invalid",
+            )
+        if value.numel() == 0:
+            raise SourceError(f"{name} must not be empty", code="src.invalid")
+        arr = value.detach().cpu().to(torch.float64).numpy()
+        if not bool(np.isfinite(arr).all()):
+            raise SourceError(f"{name} contains non-finite values", code="src.nonfinite")
+        return np.asarray(arr, dtype=np.float64)
+
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_ or np.iscomplexobj(value) or value.dtype.kind not in "iuf":
+            raise SourceError(
+                f"{name} must be real numeric (not bool/complex), got dtype={value.dtype}",
+                code="src.invalid",
+            )
+        if value.size == 0:
+            raise SourceError(f"{name} must not be empty", code="src.invalid")
+        try:
+            arr = np.asarray(value, dtype=np.float64)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise SourceError(
+                f"{name} cannot be converted to float64: {exc}",
+                code="src.invalid",
+            ) from exc
+        if not bool(np.isfinite(arr).all()):
+            raise SourceError(f"{name} contains non-finite values", code="src.nonfinite")
+        return arr
+
+    if isinstance(value, str | bytes) or not isinstance(value, Sequence):
+        raise SourceError(
+            f"{name} must be a tensor, ndarray, or numeric sequence, got {type(value).__name__}",
+            code="src.invalid",
+        )
+    if len(value) == 0:
+        raise SourceError(f"{name} must not be empty", code="src.invalid")
+
+    def _parse(seq: Sequence[Any]) -> tuple[Any, tuple[int, ...]]:
+        if len(seq) == 0:
+            raise SourceError(f"{name} must not contain empty dimensions", code="src.invalid")
+        first = seq[0]
+        is_nested = (
+            isinstance(first, Sequence) and not isinstance(first, str | bytes)
+        ) or isinstance(first, np.ndarray | torch.Tensor)
+        if is_nested:
+            rows: list[Any] = []
+            sub_shape: tuple[int, ...] | None = None
+            for idx, item in enumerate(seq):
+                if isinstance(item, np.ndarray | torch.Tensor):
+                    sub_arr = _pocs_to_f64_state(item, f"{name}[{idx}]")
+                    cur_shape = tuple(sub_arr.shape)
+                    cur_val: Any = sub_arr.tolist()
+                elif isinstance(item, Sequence) and not isinstance(item, str | bytes):
+                    cur_val, cur_shape = _parse(item)
+                else:
+                    raise SourceError(
+                        f"{name} has ragged/mixed element at index {idx}",
+                        code="src.invalid",
+                    )
+                if sub_shape is None:
+                    sub_shape = cur_shape
+                elif cur_shape != sub_shape:
+                    raise SourceError(
+                        f"{name} is ragged: expected subshape {sub_shape}, got {cur_shape}",
+                        code="src.invalid",
+                    )
+                rows.append(cur_val)
+            assert sub_shape is not None
+            return rows, (len(seq), *sub_shape)
+        vals = [_check_finite_float(item, f"{name}[{i}]") for i, item in enumerate(seq)]
+        return vals, (len(vals),)
+
+    parsed, _ = _parse(value)
+    arr = np.asarray(parsed, dtype=np.float64)
+    if not bool(np.isfinite(arr).all()):
+        raise SourceError(f"{name} contains non-finite values", code="src.nonfinite")
+    return arr
+
+
+def _pocs_parse_trajectory(
+    trajectory: Any,
+    name: str,
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], ...]:
+    """Parse a POCS trajectory into a tuple of >= 2 equal-shape flat float64 vectors."""
+    if isinstance(trajectory, torch.Tensor | np.ndarray):
+        full = _pocs_to_f64_state(trajectory, name)
+        if full.ndim < 2 or int(full.shape[0]) < 2:
+            raise SourceError(
+                f"{name} array must have ndim >= 2 and at least 2 steps along axis 0, "
+                f"got shape {tuple(full.shape)}",
+                code="src.invalid",
+            )
+        return tuple(full[k].reshape(-1) for k in range(int(full.shape[0])))
+
+    if isinstance(trajectory, str | bytes) or not isinstance(trajectory, Sequence):
+        raise SourceError(
+            f"{name} must be a sequence of at least 2 states or a 2D+ array/tensor",
+            code="src.invalid",
+        )
+    if len(trajectory) < 2:
+        raise SourceError(
+            f"{name} requires at least 2 states [x_0, x_1, ...], got {len(trajectory)}",
+            code="src.invalid",
+        )
+    states: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    expected_shape: tuple[int, ...] | None = None
+    for idx, item in enumerate(trajectory):
+        arr = _pocs_to_f64_state(item, f"{name}[{idx}]")
+        cur_shape = tuple(arr.shape)
+        if expected_shape is None:
+            expected_shape = cur_shape
+        elif cur_shape != expected_shape:
+            raise SourceError(
+                f"{name}[{idx}] shape {cur_shape} does not match {name}[0] shape {expected_shape}",
+                code="src.invalid",
+            )
+        states.append(arr.reshape(-1))
+    return tuple(states)
+
+
+def _pocs_safe_pair_dist(
+    a: np.ndarray[Any, np.dtype[np.float64]],
+    b: np.ndarray[Any, np.dtype[np.float64]],
+    label: str,
+) -> float:
+    """Overflow- and underflow-safe Euclidean distance ``||a - b||_2`` via 2-stage pow2 scaling."""
+    max_abs = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+    if max_abs == 0.0:
+        return 0.0
+    if max_abs > 1e307:
+        scale = 4.0
+        exp_scale = 2
+        diff_s = (a / scale) - (b / scale)
+    else:
+        exp_scale = 0
+        diff_s = a - b
+    d_max = float(np.max(np.abs(diff_s)))
+    if d_max == 0.0:
+        return 0.0
+    d_scale = _pow2_scale(d_max)
+    _, raw_dexp = math.frexp(d_scale)
+    exp_dscale = raw_dexp - 1
+    diff_ss = diff_s / d_scale
+    sum_sq = math.fsum(float(v * v) for v in diff_ss.tolist())
+    try:
+        dist = math.ldexp(math.sqrt(sum_sq), exp_scale + exp_dscale)
+    except OverflowError as exc:
+        raise SourceError(f"{label} overflowed float64", code="src.overflow") from exc
+    if not math.isfinite(dist):
+        raise SourceError(f"{label} overflowed float64", code="src.overflow")
+    return _canon_zero(dist)
+
+
+def pocs_convergence_certificate(
+    trajectory: Any,
+    *,
+    reference_point: Any = None,
+    friedrichs_cosine: float | None = None,
+    infeasible_gap: float | None = None,
+    relaxation_omega: float = 1.0,
+    second_trajectory: Any = None,
+) -> POCSConvergenceReport:
+    """Certify alternating-projection (POCS) convergence theorems on a state trajectory.
+
+    Verifies:
+
+    1. **Fejér monotonicity & exact variational contraction**:
+       ``||x_{k+1} - y||^2 + ||x_{k+1} - x_k||^2 <= ||x_k - y||^2`` against feasible ``y``;
+    2. **Friedrichs geometric convergence rate**: ``e_k <= c^(2k) * e_0`` for ``c in [0, 1)``,
+       providing ``friedrichs_rate_bound = c^2`` and :meth:`POCSConvergenceReport.steps_to_eps`;
+    3. **Infeasible gap floor**: ``||x_{k+1} - x_k|| >= delta`` for disjoint sets (gap ``delta``);
+    4. **Firm non-expansiveness / 1-Lipschitz check** across paired trajectories or consecutive
+       steps (``empirical_lipschitz <= 1.0 + 1e-9``);
+    5. **Optimal relaxed POCS rate**: ``omega * (2 - omega) = 1 - (omega - 1)^2 <= 1`` for
+       ``0 < omega < 2``.
+    """
+    states = _pocs_parse_trajectory(trajectory, "trajectory")
+    n_states = len(states)
+    n_steps = n_states - 1
+    state_size = int(states[0].size)
+
+    ref_vec: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    if reference_point is not None:
+        ref_arr = _pocs_to_f64_state(reference_point, "reference_point").reshape(-1)
+        if int(ref_arr.size) != state_size:
+            raise SourceError(
+                f"reference_point element count {int(ref_arr.size)} != trajectory state size "
+                f"{state_size}",
+                code="src.invalid",
+            )
+        ref_vec = ref_arr
+
+    c_val: float | None = None
+    if friedrichs_cosine is not None:
+        c_val = _check_finite_float(friedrichs_cosine, "friedrichs_cosine", min_value=0.0)
+        if c_val >= 1.0:
+            raise SourceError(
+                f"friedrichs_cosine must lie in [0, 1), got {c_val!r}",
+                code="src.invalid",
+            )
+
+    gap_val: float | None = None
+    if infeasible_gap is not None:
+        gap_val = _check_finite_float(infeasible_gap, "infeasible_gap", min_value=0.0)
+
+    omega = _check_finite_float(
+        relaxation_omega,
+        "relaxation_omega",
+        min_value=0.0,
+        strict_min=True,
+    )
+    if omega >= 2.0:
+        raise SourceError(
+            f"relaxation_omega must lie strictly in (0, 2), got {omega!r}",
+            code="src.invalid",
+        )
+
+    other_states: tuple[np.ndarray[Any, np.dtype[np.float64]], ...] | None = None
+    if second_trajectory is not None:
+        other_states = _pocs_parse_trajectory(second_trajectory, "second_trajectory")
+        if len(other_states) != n_states or int(other_states[0].size) != state_size:
+            raise SourceError(
+                f"second_trajectory length/size ({len(other_states)}, {int(other_states[0].size)}) "
+                f"must match trajectory ({n_states}, {state_size})",
+                code="src.invalid",
+            )
+
+    # Step norms ||x_{k+1} - x_k||_2
+    step_norms = tuple(
+        _pocs_safe_pair_dist(states[k + 1], states[k], f"step_norm[{k}]") for k in range(n_steps)
+    )
+    min_step = min(step_norms)
+
+    # 1. Fejér monotonicity & exact variational contraction (scale-invariant)
+    dists_ref: tuple[float, ...] | None = None
+    fejer_ok: bool | None = None
+    var_ok: bool | None = None
+    surpluses: tuple[float, ...] | None = None
+    min_surplus: float | None = None
+
+    if ref_vec is not None:
+        dists_ref = tuple(
+            _pocs_safe_pair_dist(states[k], ref_vec, f"distance_to_reference[{k}]")
+            for k in range(n_states)
+        )
+        fejer_all = True
+        var_all = True
+        surplus_list: list[float] = []
+        for k in range(n_steps):
+            xk = states[k]
+            pk = states[k + 1]
+            max_xyz = max(
+                float(np.max(np.abs(xk))),
+                float(np.max(np.abs(pk))),
+                float(np.max(np.abs(ref_vec))),
+            )
+            if max_xyz == 0.0:
+                surplus_list.append(0.0)
+                continue
+            if max_xyz > 1e307:
+                sc = 4.0
+                xk_s = xk / sc
+                pk_s = pk / sc
+                y_s = ref_vec / sc
+            else:
+                xk_s = xk
+                pk_s = pk
+                y_s = ref_vec
+            d_xy = xk_s - y_s
+            d_py = pk_s - y_s
+            d_xp = xk_s - pk_s
+            d_max = max(
+                float(np.max(np.abs(d_xy))),
+                float(np.max(np.abs(d_py))),
+                float(np.max(np.abs(d_xp))),
+            )
+            if d_max == 0.0:
+                surplus_list.append(0.0)
+                continue
+            d_sc = _pow2_scale(d_max)
+            d_xy_ss = d_xy / d_sc
+            d_py_ss = d_py / d_sc
+            d_xp_ss = d_xp / d_sc
+            sq_xy = math.fsum(float(v * v) for v in d_xy_ss.tolist())
+            sq_py = math.fsum(float(v * v) for v in d_py_ss.tolist())
+            sq_xp = math.fsum(float(v * v) for v in d_xp_ss.tolist())
+            ref_scale = max(sq_xy, sq_py, sq_xp)
+            tol = 1e-11 * ref_scale
+            if sq_py > sq_xy + tol:
+                fejer_all = False
+            if sq_py + sq_xp > sq_xy + tol:
+                var_all = False
+            if sq_xy == 0.0:
+                rel_surp = 0.0 if (sq_py + sq_xp) == 0.0 else -1.0
+            else:
+                rel_surp = (sq_xy - (sq_py + sq_xp)) / sq_xy
+                if not math.isfinite(rel_surp):
+                    rel_surp = -1.0
+            surplus_list.append(_canon_zero(rel_surp))
+
+        fejer_ok = fejer_all
+        var_ok = var_all
+        surpluses = tuple(surplus_list)
+        min_surplus = min(surpluses)
+
+    # 2. Friedrichs alternating-projection geometric rate: e_k <= c^(2k) * e_0
+    f_rate: float | None = None
+    f_bounds: tuple[float, ...] | None = None
+    f_holds: bool | None = None
+    if c_val is not None:
+        f_rate = _canon_zero(c_val * c_val)
+        if dists_ref is not None:
+            e0 = dists_ref[0]
+            bounds_list: list[float] = []
+            holds_all = True
+            for k in range(n_states):
+                if k == 0:
+                    bk = e0
+                elif c_val == 0.0 or e0 == 0.0:
+                    bk = 0.0
+                else:
+                    log_bk = math.log(e0) + 2.0 * k * math.log(c_val)
+                    bk = 0.0 if log_bk < -745.0 else math.exp(log_bk)
+                bk = _canon_zero(bk)
+                bounds_list.append(bk)
+                tol_b = 1e-11 * bk + 1e-15 * e0 if e0 > 0.0 else 0.0
+                if dists_ref[k] > bk + tol_b:
+                    holds_all = False
+            f_bounds = tuple(bounds_list)
+            f_holds = holds_all
+        else:
+            # Normalized geometric factor sequence c^(2k) for k = 0..n_steps
+            norm_bounds: list[float] = []
+            for k in range(n_states):
+                if k == 0:
+                    bk = 1.0
+                elif c_val == 0.0:
+                    bk = 0.0
+                else:
+                    log_bk = 2.0 * k * math.log(c_val)
+                    bk = 0.0 if log_bk < -745.0 else math.exp(log_bk)
+                norm_bounds.append(_canon_zero(bk))
+            f_bounds = tuple(norm_bounds)
+            # Check step-norm geometric decay d_k <= c^(2k) * d_0 when no reference point supplied
+            d0 = step_norms[0]
+            holds_steps = True
+            for k in range(n_steps):
+                target_k = d0 * norm_bounds[k]
+                tol_s = 1e-11 * target_k + 1e-15 * d0 if d0 > 0.0 else 0.0
+                if step_norms[k] > target_k + tol_s:
+                    holds_steps = False
+                    break
+            f_holds = holds_steps
+
+    # 3. Infeasible gap floor: ||x_{k+1} - x_k|| >= delta
+    gap_consistent: bool | None = None
+    if gap_val is not None:
+        gap_tol = 1e-11 * max(gap_val, min_step)
+        gap_consistent = min_step >= gap_val - gap_tol
+
+    # 4. Firm non-expansiveness / empirical Lipschitz check
+    emp_lip: float | None
+    non_exp: bool | None
+    if other_states is not None:
+        pair_dists = [
+            _pocs_safe_pair_dist(states[k], other_states[k], f"pair_dist[{k}]")
+            for k in range(n_states)
+        ]
+        max_ratio: float | None = 0.0
+        for k in range(n_steps):
+            dk = pair_dists[k]
+            dk1 = pair_dists[k + 1]
+            if dk == 0.0:
+                if dk1 > 0.0:
+                    max_ratio = None
+                    break
+            else:
+                ratio = dk1 / dk
+                if not math.isfinite(ratio):
+                    max_ratio = None
+                    break
+                if max_ratio is not None and ratio > max_ratio:
+                    max_ratio = ratio
+        if max_ratio is None:
+            emp_lip = None
+            non_exp = False
+        else:
+            emp_lip = _canon_zero(max_ratio)
+            non_exp = emp_lip <= 1.0 + 1e-9
+    elif n_steps >= 2:
+        max_ratio = 0.0
+        for k in range(1, n_steps):
+            d_prev = step_norms[k - 1]
+            d_cur = step_norms[k]
+            if d_prev == 0.0:
+                if d_cur > 0.0:
+                    max_ratio = None
+                    break
+            else:
+                ratio = d_cur / d_prev
+                if not math.isfinite(ratio):
+                    max_ratio = None
+                    break
+                if max_ratio is not None and ratio > max_ratio:
+                    max_ratio = ratio
+        if max_ratio is None:
+            emp_lip = None
+            non_exp = False
+        else:
+            emp_lip = _canon_zero(max_ratio)
+            non_exp = emp_lip <= 1.0 + 1e-9
+    elif dists_ref is not None:
+        d0_ref, d1_ref = dists_ref[0], dists_ref[1]
+        if d0_ref == 0.0:
+            emp_lip = 0.0 if d1_ref == 0.0 else None
+            non_exp = d1_ref == 0.0
+        else:
+            ratio = d1_ref / d0_ref
+            emp_lip = _canon_zero(ratio) if math.isfinite(ratio) else None
+            non_exp = emp_lip is not None and emp_lip <= 1.0 + 1e-9
+    else:
+        # Single-step trajectory with neither reference_point nor second_trajectory cannot
+        # empirically identify a Lipschitz constant or certify non-expansiveness.
+        emp_lip = None
+        non_exp = None
+
+    # 5. Optimal relaxed POCS descent factor: omega * (2 - omega) = 1 - (omega - 1)^2 <= 1
+    relax_factor = _canon_zero(omega * (2.0 - omega))
+    relax_alt = 1.0 - (omega - 1.0) * (omega - 1.0)
+    relax_resid = _canon_zero(abs(relax_factor - relax_alt))
+
+    return POCSConvergenceReport(
+        n_steps=n_steps,
+        step_norms=step_norms,
+        initial_step_norm=step_norms[0],
+        final_step_norm=step_norms[-1],
+        min_step_norm=min_step,
+        distances_to_reference=dists_ref,
+        fejer_monotone=fejer_ok,
+        variational_contraction_holds=var_ok,
+        step_contraction_surplus=surpluses,
+        min_contraction_surplus=min_surplus,
+        friedrichs_cosine=c_val,
+        friedrichs_rate_bound=f_rate,
+        friedrichs_error_bounds=f_bounds,
+        friedrichs_bound_holds=f_holds,
+        infeasible_gap=gap_val,
+        infeasible_gap_consistent=gap_consistent,
+        empirical_lipschitz=emp_lip,
+        non_expansive=non_exp,
+        relaxation_omega=omega,
+        relaxation_descent_factor=relax_factor,
+        relaxation_identity_residual=relax_resid,
+    )
 
 
 # --------------------------------------------------------------------------- 3. Fourier Mod-Add

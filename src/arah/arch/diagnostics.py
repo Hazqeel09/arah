@@ -22,6 +22,10 @@ Implements exact finite-dimensional geometry bounds and active architecture diag
 * :func:`diagnose_architecture_bottlenecks`: quantitative scale-invariant bottleneck diagnosis
   ranking capacity starvation, representation anisotropy, redundant depth, recurrence
   instability, readout limits, attention efficiency, and hardware VRAM constraints.
+* :func:`markov_mixing_diagnostic`: exact stationary distribution, detailed-balance reversibility
+  audit, spectral gap, relaxation time, mixing time bounds, and Cheeger conductance sandwich
+  ``Phi^2 / 2 <= 1 - lambda_2 <= 2 * Phi`` (equivalently ``1 / (2 * Phi) <= t_rel <= 2 / Phi^2``
+  for lazy/PSD reversible chains) for row-stochastic attention and routing matrices.
 
 Pure Python + NumPy with power-of-2 scaling for extreme numerical ranges (off-POSIX safe,
 zero eager ``torch``, ``arah.store``, or ``fcntl`` imports).
@@ -33,6 +37,7 @@ import contextlib
 import math
 import numbers
 import sys
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -63,6 +68,7 @@ __all__ = [
     "LSELipschitzResult",
     "LinearAttentionWallResult",
     "LoopSelfCorrectionReport",
+    "MarkovMixingReport",
     "SSMDiscretization",
     "SSMStabilityReport",
     "WindowTruncationResult",
@@ -71,6 +77,7 @@ __all__ = [
     "dobrushin_rank_collapse_diagnostic",
     "linear_attention_rank_wall",
     "lse_lipschitz_check",
+    "markov_mixing_diagnostic",
     "multihead_pruning_bound",
     "sliding_window_truncation_bound",
     "ssm_stability_diagnostic",
@@ -2853,4 +2860,2402 @@ def diagnose_architecture_bottlenecks(
         recommended_width_multiplier=recommended_width_mult,
         metrics=MappingProxyType(metrics),
         brief_summary=summary,
+    )
+
+
+# ------------------------------------------------------------ 9. Markov Mixing & Cheeger Gap
+
+
+@dataclass(frozen=True)
+class MarkovMixingReport:
+    """Markov chain mixing time, spectral gap, reversibility, and Cheeger conductance report."""
+
+    n_states: int
+    lazy_applied: bool
+    eps: float
+    stationary: tuple[float, ...]
+    pi_min: float
+    is_reversible: bool
+    reversibility_residual: float
+    second_eigenvalue_modulus: float
+    spectral_gap: float
+    right_spectral_gap: float
+    relaxation_time: float | None
+    mixing_time_lower_bound: float | None
+    mixing_time_upper_bound: float | None
+    cheeger_conductance: float | None
+    cheeger_exact: bool
+    cheeger_lower_bound: float | None
+    cheeger_upper_bound: float | None
+    cheeger_sandwich_holds: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "n_states": self.n_states,
+            "lazy_applied": self.lazy_applied,
+            "eps": self.eps,
+            "stationary": list(self.stationary),
+            "pi_min": self.pi_min,
+            "is_reversible": self.is_reversible,
+            "reversibility_residual": self.reversibility_residual,
+            "second_eigenvalue_modulus": self.second_eigenvalue_modulus,
+            "spectral_gap": self.spectral_gap,
+            "right_spectral_gap": self.right_spectral_gap,
+            "relaxation_time": self.relaxation_time,
+            "mixing_time_lower_bound": self.mixing_time_lower_bound,
+            "mixing_time_upper_bound": self.mixing_time_upper_bound,
+            "cheeger_conductance": self.cheeger_conductance,
+            "cheeger_exact": self.cheeger_exact,
+            "cheeger_lower_bound": self.cheeger_lower_bound,
+            "cheeger_upper_bound": self.cheeger_upper_bound,
+            "cheeger_sandwich_holds": self.cheeger_sandwich_holds,
+        }
+
+
+def _tarjan_closed_sccs(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]]]:
+    """Iterative Tarjan SCC decomposition returning ``(all_sccs, closed_sccs)``."""
+    n = int(p.shape[0])
+    adj: list[list[int]] = [[j for j in range(n) if float(p[i, j]) > 0.0] for i in range(n)]
+
+    index_counter = 0
+    indices = [-1] * n
+    lowlink = [0] * n
+    on_stack = [False] * n
+    stack: list[int] = []
+    sccs: list[tuple[int, ...]] = []
+
+    for start in range(n):
+        if indices[start] != -1:
+            continue
+        call_stack: list[tuple[int, int]] = [(start, 0)]
+        indices[start] = index_counter
+        lowlink[start] = index_counter
+        index_counter += 1
+        stack.append(start)
+        on_stack[start] = True
+
+        while call_stack:
+            v, edge_idx = call_stack[-1]
+            neighbors = adj[v]
+            if edge_idx < len(neighbors):
+                call_stack[-1] = (v, edge_idx + 1)
+                w = neighbors[edge_idx]
+                if indices[w] == -1:
+                    indices[w] = index_counter
+                    lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack[w] = True
+                    call_stack.append((w, 0))
+                elif on_stack[w] and indices[w] < lowlink[v]:
+                    lowlink[v] = indices[w]
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+                if lowlink[v] == indices[v]:
+                    comp: list[int] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack[w] = False
+                        comp.append(w)
+                        if w == v:
+                            break
+                    comp.sort()
+                    sccs.append(tuple(comp))
+
+    comp_id = [0] * n
+    for cid, comp_t in enumerate(sccs):
+        for v in comp_t:
+            comp_id[v] = cid
+
+    closed: list[tuple[int, ...]] = []
+    for cid, comp_t in enumerate(sccs):
+        is_closed = True
+        for v in comp_t:
+            for w in adj[v]:
+                if comp_id[w] != cid:
+                    is_closed = False
+                    break
+            if not is_closed:
+                break
+        if is_closed:
+            closed.append(comp_t)
+
+    return sccs, closed
+
+
+def _scc_period(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    comp: tuple[int, ...],
+) -> int:
+    """Compute the exact Markov period of a strongly connected component ``comp``."""
+    m = len(comp)
+    if m <= 1:
+        return 1
+    for u in comp:
+        if float(p[u, u]) > 0.0:
+            return 1
+    local_idx = {u: idx for idx, u in enumerate(comp)}
+    adj: list[list[int]] = [[local_idx[v] for v in comp if float(p[u, v]) > 0.0] for u in comp]
+    dist = [-1] * m
+    dist[0] = 0
+    queue: deque[int] = deque([0])
+    period = 0
+    while queue:
+        u_i = queue.popleft()
+        du = dist[u_i]
+        for v_i in adj[u_i]:
+            if dist[v_i] == -1:
+                dist[v_i] = du + 1
+                queue.append(v_i)
+            else:
+                cycle_len = abs(du + 1 - dist[v_i])
+                if cycle_len > 0:
+                    period = math.gcd(period, cycle_len)
+                    if period == 1:
+                        return 1
+    return period if period > 0 else 1
+
+
+_MIN_NORMAL_FLOAT64 = sys.float_info.min
+
+
+def _me_sum(terms: Sequence[tuple[float, int]]) -> tuple[float, int]:
+    """Underflow- and overflow-free sum of nonnegative ``(mantissa, exponent)`` pairs."""
+    pos = [(m, e) for m, e in terms if m > 0.0]
+    if not pos:
+        return 0.0, 0
+    max_e = max(e for _, e in pos)
+    acc = math.fsum(math.ldexp(m, e - max_e) for m, e in pos if e - max_e >= -1074)
+    if acc <= 0.0:
+        return 0.0, 0
+    am, ae = math.frexp(acc)
+    return am, max_e + ae
+
+
+def _gth_stationary_scaled(
+    sub: np.ndarray[Any, np.dtype[np.float64]],
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Exact ``(mantissa, exponent)`` subtraction-free GTH solver immune to float64 underflow."""
+    m = int(sub.shape[0])
+    if m == 1:
+        return np.array([1.0], dtype=np.float64)
+
+    w_m: list[list[float]] = [[0.0] * m for _ in range(m)]
+    w_e: list[list[int]] = [[0] * m for _ in range(m)]
+    for i in range(m):
+        row_i = sub[i].tolist()
+        for j in range(m):
+            v = float(row_i[j])
+            if v > 0.0:
+                w_m[i][j], w_e[i][j] = math.frexp(v)
+
+    s_m = [0.0] * m
+    s_e = [0] * m
+
+    for k in range(m - 1, 0, -1):
+        pos_row = [(w_m[k][j], w_e[k][j]) for j in range(k) if w_m[k][j] > 0.0]
+        if not pos_row:
+            continue
+        sk_m, sk_e = _me_sum(pos_row)
+        s_m[k] = sk_m
+        s_e[k] = sk_e
+
+        nz_cols: list[tuple[int, float, int]] = []
+        for j in range(k):
+            if w_m[k][j] > 0.0:
+                pm, pe = math.frexp(w_m[k][j] / sk_m)
+                nz_cols.append((j, pm, w_e[k][j] - sk_e + pe))
+
+        for i in range(k):
+            wik_m = w_m[i][k]
+            if wik_m == 0.0:
+                continue
+            wik_e = w_e[i][k]
+            row_im = w_m[i]
+            row_ie = w_e[i]
+            for j, pj_m, pj_e in nz_cols:
+                if i == j:
+                    continue
+                fm, fe = math.frexp(wik_m * pj_m)
+                add_e = wik_e + pj_e + fe
+                cur_m = row_im[j]
+                if cur_m == 0.0:
+                    row_im[j] = fm
+                    row_ie[j] = add_e
+                else:
+                    cur_e = row_ie[j]
+                    if cur_e >= add_e:
+                        diff = add_e - cur_e
+                        if diff >= -60:
+                            nm, ne = math.frexp(cur_m + math.ldexp(fm, diff))
+                            row_im[j] = nm
+                            row_ie[j] = cur_e + ne
+                    else:
+                        diff = cur_e - add_e
+                        if diff >= -60:
+                            nm, ne = math.frexp(fm + math.ldexp(cur_m, diff))
+                            row_im[j] = nm
+                            row_ie[j] = add_e + ne
+                        else:
+                            row_im[j] = fm
+                            row_ie[j] = add_e
+
+    r_m = [0.0] * m
+    r_e = [0] * m
+    r_m[0], r_e[0] = 0.5, 1  # exact 1.0
+    for j in range(1, m):
+        sj_m = s_m[j]
+        if sj_m == 0.0:
+            continue
+        sj_e = s_e[j]
+        terms: list[tuple[float, int]] = []
+        for i in range(j):
+            if r_m[i] == 0.0 or w_m[i][j] == 0.0:
+                continue
+            tm, te = math.frexp((r_m[i] * w_m[i][j]) / sj_m)
+            terms.append((tm, r_e[i] + w_e[i][j] - sj_e + te))
+        if terms:
+            r_m[j], r_e[j] = _me_sum(terms)
+
+    nz_terms = [(r_m[i], r_e[i]) for i in range(m) if r_m[i] > 0.0]
+    if not nz_terms:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    tot_m, tot_e = _me_sum(nz_terms)
+
+    sol = np.zeros(m, dtype=np.float64)
+    for i in range(m):
+        if r_m[i] > 0.0:
+            pm, pe = math.frexp(r_m[i] / tot_m)
+            exp = r_e[i] - tot_e + pe
+            sol[i] = 0.0 if exp < -1075 else math.ldexp(pm, exp)
+
+    sol = np.where(sol < 0.0, 0.0, sol)
+    total = math.fsum(sol.tolist())
+    if not math.isfinite(total) or total <= 0.0:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    if total != 1.0:
+        sol = sol / total
+    return sol
+
+
+def _gth_stationary(
+    sub: np.ndarray[Any, np.dtype[np.float64]],
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Subtraction-free Grassmann-Taksar-Heyman (GTH) stationary solver on an irreducible SCC.
+
+    Guards against off-diagonal fill-in underflow via row-and-column pivot selection, falling
+    back to exact ``(mantissa, exponent)`` GTH elimination whenever no float64 pivot avoids
+    fill-in underflow, and performs exact ``(mantissa, exponent)`` forward substitution via
+    :func:`math.frexp` / :func:`math.ldexp` for permutation-invariant accuracy across extreme
+    stationary dynamic ranges (e.g. ``1e-290``).
+    """
+    m = int(sub.shape[0])
+    if m == 1:
+        return np.array([1.0], dtype=np.float64)
+
+    w = sub.copy()
+    perm = list(range(m))
+    s_diag = np.zeros(m, dtype=np.float64)
+
+    for k in range(m - 1, 0, -1):
+        row_k = w[k, :k]
+        col_k = w[:k, k]
+        s_k = math.fsum(row_k.tolist())
+        pos_r_idx = np.flatnonzero(row_k > 0.0)
+        pos_c_idx = np.flatnonzero(col_k > 0.0)
+        no_off_fill = (
+            pos_r_idx.size == 0
+            or pos_c_idx.size == 0
+            or (
+                pos_r_idx.size == 1
+                and pos_c_idx.size == 1
+                and int(pos_r_idx[0]) == int(pos_c_idx[0])
+            )
+        )
+        pivot_k_safe = s_k > 0.0 and (
+            no_off_fill
+            or float(np.min(col_k[pos_c_idx])) * (float(np.min(row_k[pos_r_idx])) / s_k) >= 1e-280
+        )
+        if not pivot_k_safe:
+            best_piv = -1
+            best_score: tuple[int, float, int] = (0, -1.0, 0)
+            for cand in range(k + 1):
+                row_nz = [j for j in range(k + 1) if j != cand and float(w[cand, j]) > 0.0]
+                if not row_nz:
+                    continue
+                s_c = math.fsum(float(w[cand, j]) for j in row_nz)
+                if s_c <= 0.0:
+                    continue
+                col_nz = [i for i in range(k + 1) if i != cand and float(w[i, cand]) > 0.0]
+                if not col_nz or (len(row_nz) == 1 and len(col_nz) == 1 and row_nz[0] == col_nz[0]):
+                    score = (2, 1.0, -len(row_nz))
+                else:
+                    min_r = min(float(w[cand, j]) for j in row_nz)
+                    min_c = min(float(w[i, cand]) for i in col_nz)
+                    min_fill = min_c * (min_r / s_c)
+                    if min_fill >= 1e-280:
+                        score = (1, min_fill, -len(row_nz))
+                    else:
+                        score = (0, min_fill, -len(row_nz))
+                if score[0] > 0 and (best_piv == -1 or score > best_score):
+                    best_score = score
+                    best_piv = cand
+            if best_piv == -1:
+                return _gth_stationary_scaled(sub)
+            if best_piv != k:
+                w[[best_piv, k], :] = w[[k, best_piv], :]
+                w[:, [best_piv, k]] = w[:, [k, best_piv]]
+                perm[best_piv], perm[k] = perm[k], perm[best_piv]
+            row_k = w[k, :k]
+            col_k = w[:k, k]
+            s_k = math.fsum(row_k.tolist())
+            no_off_fill = best_score[0] == 2
+        if s_k <= 0.0:
+            return _gth_stationary_scaled(sub)
+        s_diag[k] = s_k
+        if not no_off_fill:
+            p_k = row_k / s_k
+            w[:k, :k] += np.outer(col_k, p_k)
+
+    r_m = [0.0] * m
+    r_e = [0] * m
+    r_m[0], r_e[0] = 0.5, 1  # exact 1.0
+    for j in range(1, m):
+        s_j = float(s_diag[j])
+        if s_j <= 0.0:
+            continue
+        s_m, s_e = math.frexp(s_j)
+        terms: list[tuple[float, int]] = []
+        for i in range(j):
+            wij = float(w[i, j])
+            if r_m[i] == 0.0 or wij == 0.0:
+                continue
+            w_m, w_e = math.frexp(wij)
+            tm, te = math.frexp((r_m[i] * w_m) / s_m)
+            terms.append((tm, r_e[i] + w_e - s_e + te))
+        if terms:
+            r_m[j], r_e[j] = _me_sum(terms)
+
+    nz_terms = [(r_m[i], r_e[i]) for i in range(m) if r_m[i] > 0.0]
+    if not nz_terms:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    tot_m, tot_full_e = _me_sum(nz_terms)
+
+    sol = np.zeros(m, dtype=np.float64)
+    for i in range(m):
+        if r_m[i] > 0.0:
+            pm, pe = math.frexp(r_m[i] / tot_m)
+            exp = r_e[i] - tot_full_e + pe
+            sol[perm[i]] = 0.0 if exp < -1075 else math.ldexp(pm, exp)
+
+    sol = np.where(sol < 0.0, 0.0, sol)
+    total = math.fsum(sol.tolist())
+    if not math.isfinite(total) or total <= 0.0:
+        return np.full(m, 1.0 / m, dtype=np.float64)
+    if total != 1.0:
+        sol = sol / total
+    return sol
+
+
+def _deflate_perron_jacobi(
+    lap: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    compute_vecs: bool = False,
+    max_sweeps: int = 50,
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]] | None]:
+    """Perron-deflated Demmel-Veselic cyclic Jacobi eigensolver for graded Laplacians.
+
+    Deflates the exact unit nullvector ``sqrt_pi`` via ascending-order Givens rotations so the
+    zero Perron mode never pollutes tiny nonzero eigenvalues, then runs cyclic Jacobi on the
+    strictly positive-definite ``(n - 1) x (n - 1)`` reduced block for permutation-invariant
+    high relative accuracy across extreme diagonal dynamic ranges.
+    """
+    n = int(lap.shape[0])
+    order = np.argsort(sqrt_pi, kind="mergesort")
+    a = lap[np.ix_(order, order)].copy()
+    v0 = sqrt_pi[order].copy()
+
+    rotations: list[tuple[int, float, float]] = []
+    for k in range(n - 1):
+        vk = float(v0[k])
+        vn = float(v0[n - 1])
+        if vk == 0.0:
+            continue
+        r = math.hypot(vn, vk)
+        c = vn / r
+        s = vk / r
+        v0[k] = 0.0
+        v0[n - 1] = r
+        rotations.append((k, c, s))
+
+        rk = a[k, :].copy()
+        rn = a[n - 1, :].copy()
+        a[k, :] = c * rk - s * rn
+        a[n - 1, :] = s * rk + c * rn
+
+        ck = a[:, k].copy()
+        cn = a[:, n - 1].copy()
+        a[:, k] = c * ck - s * cn
+        a[:, n - 1] = s * ck + c * cn
+
+    m = n - 1
+    a_red = 0.5 * (a[:m, :m] + a[:m, :m].T)
+    v_red = np.eye(m, dtype=np.float64) if compute_vecs else None
+
+    for _ in range(max_sweeps):
+        changed = False
+        for p_idx in range(m - 1):
+            for q_idx in range(p_idx + 1, m):
+                apq = float(a_red[p_idx, q_idx])
+                if apq == 0.0:
+                    continue
+                app = float(a_red[p_idx, p_idx])
+                aqq = float(a_red[q_idx, q_idx])
+                scale_pq = math.sqrt(abs(app)) * math.sqrt(abs(aqq))
+                thresh = 1e-16 * scale_pq if scale_pq > 0.0 else 1e-16 * max(abs(app), abs(aqq))
+                if abs(apq) <= thresh:
+                    continue
+                diff = aqq - app
+                if diff == 0.0:
+                    t = 1.0 if apq >= 0.0 else -1.0
+                elif abs(apq) < 1e-150 * abs(diff):
+                    t = apq / diff
+                else:
+                    tau = diff / (2.0 * apq)
+                    t = math.copysign(1.0 / (abs(tau) + math.hypot(1.0, tau)), tau)
+                c = 1.0 / math.hypot(1.0, t)
+                s = t * c
+                if s == 0.0:
+                    continue
+                changed = True
+                a_red[p_idx, p_idx] = app - t * apq
+                a_red[q_idx, q_idx] = aqq + t * apq
+                a_red[p_idx, q_idx] = 0.0
+                a_red[q_idx, p_idx] = 0.0
+
+                col_p = a_red[:, p_idx].copy()
+                col_q = a_red[:, q_idx].copy()
+                new_p = c * col_p - s * col_q
+                new_q = s * col_p + c * col_q
+                new_p[p_idx] = a_red[p_idx, p_idx]
+                new_p[q_idx] = 0.0
+                new_q[p_idx] = 0.0
+                new_q[q_idx] = a_red[q_idx, q_idx]
+                a_red[:, p_idx] = new_p
+                a_red[p_idx, :] = new_p
+                a_red[:, q_idx] = new_q
+                a_red[q_idx, :] = new_q
+
+                if v_red is not None:
+                    vp = v_red[:, p_idx].copy()
+                    vq = v_red[:, q_idx].copy()
+                    v_red[:, p_idx] = c * vp - s * vq
+                    v_red[:, q_idx] = s * vp + c * vq
+        if not changed:
+            break
+
+    diag_vals = np.diag(a_red)
+    ord_d = np.argsort(diag_vals, kind="mergesort")
+    eigvals = np.concatenate((np.array([0.0], dtype=np.float64), diag_vals[ord_d]))
+    if v_red is None:
+        return eigvals, None
+
+    full_v = np.zeros((n, n), dtype=np.float64)
+    full_v[n - 1, 0] = 1.0
+    full_v[:m, 1:] = v_red[:, ord_d]
+    for k, c, s in reversed(rotations):
+        rk = full_v[k, :].copy()
+        rn = full_v[n - 1, :].copy()
+        full_v[k, :] = c * rk + s * rn
+        full_v[n - 1, :] = -s * rk + c * rn
+    inv_order = np.empty(n, dtype=np.intp)
+    inv_order[order] = np.arange(n)
+    return eigvals, full_v[inv_order, :]
+
+
+_IncidenceEdges = tuple[
+    np.ndarray[Any, np.dtype[np.intp]],
+    np.ndarray[Any, np.dtype[np.intp]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.bool_]],
+    np.ndarray[Any, np.dtype[np.float64]],
+]
+
+
+def _build_incidence_edges(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+) -> _IncidenceEdges:
+    """Extract unordered edge endpoints, square-root weights, and detailed-balance flux scales."""
+    tri_i, tri_j = np.nonzero((np.triu(p, k=1) > 0.0) | (np.triu(p.T, k=1) > 0.0))
+    wi = np.sqrt(p[tri_i, tri_j])
+    wj = np.sqrt(p[tri_j, tri_i])
+    flux_i = wi * sqrt_pi[tri_i]
+    flux_j = wj * sqrt_pi[tri_j]
+    eps_m = float(np.finfo(np.float64).eps)
+    db_exact = (
+        (flux_i >= _MIN_NORMAL_FLOAT64)
+        & (flux_j >= _MIN_NORMAL_FLOAT64)
+        & (np.abs(flux_i - flux_j) <= 64.0 * eps_m * np.maximum(flux_i, flux_j))
+    )
+    sqrt_q = 0.5 * (flux_i + flux_j)
+    return tri_i, tri_j, wi, wj, db_exact, sqrt_q
+
+
+def _build_incidence_matrix(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    edges: _IncidenceEdges | None = None,
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Build square-root edge-incidence matrix ``B`` satisfying ``B^T B == L``."""
+    n = int(p.shape[0])
+    if edges is None:
+        tri_i, tri_j = np.nonzero((np.triu(p, k=1) > 0.0) | (np.triu(p.T, k=1) > 0.0))
+        wi = np.sqrt(p[tri_i, tri_j])
+        wj = np.sqrt(p[tri_j, tri_i])
+    else:
+        tri_i, tri_j, wi, wj, _, _ = edges
+    n_edges = int(tri_i.shape[0])
+    b_mat = np.zeros((n_edges, n), dtype=np.float64)
+    if n_edges > 0:
+        edge_idx = np.arange(n_edges, dtype=np.intp)
+        b_mat[edge_idx, tri_i] = wi
+        b_mat[edge_idx, tri_j] = -wj
+    return b_mat
+
+
+def _b_matvec(
+    edges: _IncidenceEdges,
+    v: np.ndarray[Any, np.dtype[np.float64]],
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Exact sparse ``B @ v`` avoiding dense BLAS SIMD lane-accumulation noise."""
+    tri_i, tri_j, wi, wj, _, _ = edges
+    return np.asarray(wi * v[tri_i] - wj * v[tri_j], dtype=np.float64)
+
+
+def _bt_matvec(
+    edges: _IncidenceEdges,
+    r: np.ndarray[Any, np.dtype[np.float64]],
+    n: int,
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Exact sparse ``B^T @ r`` via scatter-add over edge endpoints."""
+    tri_i, tri_j, wi, wj, _, _ = edges
+    out = np.zeros(n, dtype=np.float64)
+    np.add.at(out, tri_i, wi * r)
+    np.add.at(out, tri_j, -wj * r)
+    return out
+
+
+def _orth_perron(
+    vec: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Two-pass Modified Gram-Schmidt projection orthogonal to ``sqrt_pi``."""
+    out = vec - float(np.dot(vec, sqrt_pi)) * sqrt_pi
+    out = out - float(np.dot(out, sqrt_pi)) * sqrt_pi
+    return out
+
+
+def _orth_perron_and_v(
+    vec: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    v: np.ndarray[Any, np.dtype[np.float64]],
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Two-pass Modified Gram-Schmidt projection orthogonal to both ``sqrt_pi`` and ``v``."""
+    out = vec - float(np.dot(vec, sqrt_pi)) * sqrt_pi
+    out = out - float(np.dot(out, v)) * v
+    out = out - float(np.dot(out, sqrt_pi)) * sqrt_pi
+    out = out - float(np.dot(out, v)) * v
+    return out
+
+
+def _safe_vec_sq_norm(vec: np.ndarray[Any, np.dtype[np.float64]]) -> float:
+    """Scale-safe ``||vec||_2^2`` via ``frexp``/``ldexp`` and ``math.fsum``."""
+    if vec.size == 0:
+        return 0.0
+    max_v = float(np.max(np.abs(vec)))
+    if max_v == 0.0:
+        return 0.0
+    if max_v < 1e-100 or max_v > 1e100:
+        _, exp = math.frexp(max_v)
+        scale = math.ldexp(1.0, exp)
+        scaled = vec / scale
+        acc = math.fsum(float(x * x) for x in scaled.tolist())
+        return math.ldexp(acc, 2 * exp)
+    return math.fsum(float(x * x) for x in vec.tolist())
+
+
+def _safe_vec_sq_norm_fast(vec: np.ndarray[Any, np.dtype[np.float64]]) -> float:
+    """Fast scale-safe ``||vec||_2^2`` via ``frexp``/``ldexp`` for iterative loops."""
+    if vec.size == 0:
+        return 0.0
+    max_v = float(np.max(np.abs(vec)))
+    if max_v == 0.0:
+        return 0.0
+    if max_v < 1e-100 or max_v > 1e100:
+        _, exp = math.frexp(max_v)
+        scale = math.ldexp(1.0, exp)
+        scaled = vec / scale
+        return math.ldexp(float(np.dot(scaled, scaled)), 2 * exp)
+    return float(np.dot(vec, vec))
+
+
+def _safe_vec_norm_me(
+    vec: np.ndarray[Any, np.dtype[np.float64]],
+) -> tuple[float, int, float]:
+    """Return ``(scaled_norm, exp, scale)`` such that ``||vec||_2 == scaled_norm * scale``."""
+    if vec.size == 0:
+        return 0.0, 0, 1.0
+    max_v = float(np.max(np.abs(vec)))
+    if max_v == 0.0:
+        return 0.0, 0, 1.0
+    _, exp = math.frexp(max_v)
+    scale = math.ldexp(1.0, exp)
+    scaled = vec / scale
+    return math.sqrt(float(np.dot(scaled, scaled))), exp, scale
+
+
+def _flat_component_rr_polish_step(
+    edges: _IncidenceEdges,
+    v: np.ndarray[Any, np.dtype[np.float64]],
+    bv: np.ndarray[Any, np.dtype[np.float64]],
+    rq: float,
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    cur_basis: Sequence[np.ndarray[Any, np.dtype[np.float64]]] | None,
+    *,
+    allow_jacobi: bool = True,
+    allow_sub_descent: bool = True,
+) -> tuple[
+    np.ndarray[Any, np.dtype[np.float64]],
+    np.ndarray[Any, np.dtype[np.float64]],
+    float,
+    int | None,
+    list[np.ndarray[Any, np.dtype[np.float64]]] | None,
+]:
+    """Single certified piecewise-constant subspace Rayleigh-Ritz polish pass."""
+    n = int(sqrt_pi.shape[0])
+    tri_i, tri_j, wi, wj, db_exact, sqrt_q = edges
+    basis_checks: list[
+        tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]]]
+    ] = []
+    if cur_basis is not None and len(cur_basis) > 0:
+        for vk_raw in cur_basis:
+            vk = _orth_perron(vk_raw, sqrt_pi)
+            vkn = float(np.linalg.norm(vk))
+            if vkn < 1e-6:
+                continue
+            vk /= vkn
+            max_vk = float(np.max(np.abs(vk)))
+            if max_vk == 0.0:
+                continue
+            bv_k = _b_matvec(edges, vk)
+            edge_scale_k = np.maximum(
+                wi * np.abs(vk[tri_i]) + wj * np.abs(vk[tri_j]),
+                (wi + wj) * (max_vk * 1e-3),
+            )
+            basis_checks.append((np.abs(bv_k), edge_scale_k))
+    else:
+        max_v = float(np.max(np.abs(v)))
+        if max_v == 0.0:
+            return v, bv, rq, None, None
+        edge_scale = np.maximum(
+            wi * np.abs(v[tri_i]) + wj * np.abs(v[tri_j]),
+            (wi + wj) * (max_v * 1e-3),
+        )
+        basis_checks.append((np.abs(bv), edge_scale))
+
+    if not basis_checks:
+        return v, bv, rq, None, None
+
+    best_v = v
+    best_bv = bv
+    best_rq = rq
+    best_part_m: int | None = None
+    best_sub_basis: list[np.ndarray[Any, np.dtype[np.float64]]] | None = None
+    prev_flat_mask: np.ndarray[Any, np.dtype[np.bool_]] | None = None
+    eps_m = float(np.finfo(np.float64).eps)
+
+    for tol in (1e-12, 1e-9):
+        flat_mask = basis_checks[0][0] <= tol * basis_checks[0][1]
+        for abs_bv_k, edge_scale_k in basis_checks[1:]:
+            flat_mask &= abs_bv_k <= tol * edge_scale_k
+        if not bool(np.any(flat_mask)):
+            continue
+        if prev_flat_mask is not None and bool(np.array_equal(flat_mask, prev_flat_mask)):
+            continue
+        prev_flat_mask = flat_mask
+
+        parent = list(range(n))
+
+        def _find(x: int, p_arr: list[int] = parent) -> int:
+            while p_arr[x] != x:
+                p_arr[x] = p_arr[p_arr[x]]
+                x = p_arr[x]
+            return x
+
+        for u, w in zip(tri_i[flat_mask].tolist(), tri_j[flat_mask].tolist(), strict=True):
+            ru = _find(u)
+            rw = _find(w)
+            if ru != rw:
+                if ru < rw:
+                    parent[rw] = ru
+                else:
+                    parent[ru] = rw
+
+        comp_map: dict[int, int] = {}
+        comp_nodes: list[list[int]] = []
+        comp_id = np.empty(n, dtype=np.intp)
+        for u in range(n):
+            root = _find(u)
+            cid = comp_map.get(root)
+            if cid is None:
+                cid = len(comp_nodes)
+                comp_map[root] = cid
+                comp_nodes.append([])
+            comp_nodes[cid].append(u)
+            comp_id[u] = cid
+
+        m = len(comp_nodes)
+        if m <= 1 or m == n:
+            continue
+
+        q_red = np.empty(m, dtype=np.float64)
+        u_vals = np.empty(n, dtype=np.float64)
+        for cid, nodes in enumerate(comp_nodes):
+            idx = np.asarray(nodes, dtype=np.intp)
+            sp_c = sqrt_pi[idx]
+            max_sp = float(np.max(sp_c))
+            if max_sp <= 0.0:
+                q_red[cid] = 0.0
+                u_vals[idx] = 0.0
+            else:
+                sp_u = sp_c / max_sp
+                nrm_u = math.sqrt(float(np.dot(sp_u, sp_u)))
+                q_red[cid] = max_sp * nrm_u
+                u_vals[idx] = sp_u / nrm_u
+
+        q_nrm = float(np.linalg.norm(q_red))
+        if q_nrm <= 0.0:
+            continue
+        q_red /= q_nrm
+
+        def _lift_reduced_vec(
+            y_raw: np.ndarray[Any, np.dtype[np.float64]],
+            q_loc: np.ndarray[Any, np.dtype[np.float64]] = q_red,
+            cid_loc: np.ndarray[Any, np.dtype[np.intp]] = comp_id,
+        ) -> (
+            tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]]]
+            | None
+        ):
+            y_red = _orth_perron(y_raw, q_loc)
+            yn = float(np.linalg.norm(y_red))
+            if yn < 0.5:
+                return None
+            y_red /= yn
+            if abs(float(np.dot(y_red, q_loc))) > 1e-12:
+                return None
+
+            f_comp = np.divide(y_red, q_loc, out=np.zeros_like(y_red), where=q_loc > 0.0)
+            if not bool(np.isfinite(f_comp).all()):
+                return None
+            f_snap = f_comp[cid_loc]
+            v_snap = f_snap * sqrt_pi
+            for _ in range(2):
+                f_mean = float(np.dot(v_snap, sqrt_pi))
+                f_comp = f_comp - f_mean
+                f_snap = f_comp[cid_loc]
+                v_snap = f_snap * sqrt_pi
+            vn = float(np.linalg.norm(v_snap))
+            if vn < 0.5 or not math.isfinite(vn):
+                return None
+            f_comp = f_comp / vn
+            f_snap = f_comp[cid_loc]
+            v_snap = f_snap * sqrt_pi
+            vn2 = float(np.linalg.norm(v_snap))
+            if vn2 < 0.5 or not math.isfinite(vn2):
+                return None
+            if abs(vn2 - 1.0) > 1e-14:
+                f_comp = f_comp / vn2
+                f_snap = f_comp[cid_loc]
+                v_snap = f_snap * sqrt_pi
+            if not bool(np.isfinite(f_snap).all()) or not bool(np.isfinite(v_snap).all()):
+                return None
+            if abs(float(np.dot(v_snap, sqrt_pi))) > 1e-12:
+                return None
+            if abs(float(np.linalg.norm(v_snap)) - 1.0) > 1e-9:
+                return None
+            return f_snap, v_snap
+
+        y_candidates: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+        sub_null_y: list[np.ndarray[Any, np.dtype[np.float64]]] | None = None
+        inter_ci: np.ndarray[Any, np.dtype[np.intp]] | None = None
+        inter_cj: np.ndarray[Any, np.dtype[np.intp]] | None = None
+        if m == 2:
+            y_candidates.append(np.array([float(q_red[1]), -float(q_red[0])], dtype=np.float64))
+        else:
+            inter = comp_id[tri_i] != comp_id[tri_j]
+            n_inter = int(np.count_nonzero(inter))
+            if 0 < n_inter <= 4096 and m <= 64:
+                ii = tri_i[inter]
+                jj = tri_j[inter]
+                ci = comp_id[ii]
+                cj = comp_id[jj]
+                inter_ci = ci
+                inter_cj = cj
+                b_red = np.zeros((n_inter, m), dtype=np.float64)
+                e_idx = np.arange(n_inter, dtype=np.intp)
+                b_red[e_idx, ci] = wi[inter] * u_vals[ii]
+                b_red[e_idx, cj] = -wj[inter] * u_vals[jj]
+                max_br = float(np.max(np.abs(b_red)))
+                if max_br > 0.0:
+                    br_sc = _pow2_scale(max_br) if (max_br < 1e-100 or max_br > 1e100) else 1.0
+                    b_red_s = b_red / br_sc if br_sc != 1.0 else b_red
+                    sv_r_min: float | None = None
+                    sv_r_max = 0.0
+                    with contextlib.suppress(np.linalg.LinAlgError):
+                        _, sv_r, vt_r = np.linalg.svd(b_red_s, full_matrices=(n_inter < m))
+                        if int(sv_r.shape[0]) < m:
+                            sv_r = np.concatenate(
+                                (sv_r, np.zeros(m - int(sv_r.shape[0]), dtype=np.float64))
+                            )
+                        sv_r_max = float(sv_r[0]) if sv_r.size > 0 else 0.0
+                        ov_r = np.abs(vt_r @ q_red)
+                        p_r = int(np.argmax(ov_r))
+                        keep_r = [idx_r for idx_r in range(m) if idx_r != p_r]
+                        if keep_r:
+                            keep_r.sort(key=lambda idx_r: float(sv_r[idx_r]))
+                            sv_r_min = float(sv_r[keep_r[0]])
+                            y_candidates.append(vt_r[keep_r[0]].copy())
+                            sv_r_null_thresh = max(256.0 * eps_m * sv_r_max, 1e-8 * sv_r_max)
+                            near_null_r = [
+                                idx_r for idx_r in keep_r if float(sv_r[idx_r]) <= sv_r_null_thresh
+                            ]
+                            if len(near_null_r) >= 2:
+                                for idx_r in near_null_r[1 : min(len(near_null_r), 8)]:
+                                    y_candidates.append(vt_r[idx_r].copy())
+                                if allow_sub_descent:
+                                    sub_null_y = [vt_r[idx_r].copy() for idx_r in near_null_r]
+                    b_red_row_max = np.max(np.abs(b_red), axis=1)
+                    pos_rm = b_red_row_max[b_red_row_max > 0.0]
+                    br_graded = pos_rm.size >= 2 and float(np.min(pos_rm)) * 1e6 < float(
+                        np.max(pos_rm)
+                    )
+                    sv_ill = sv_r_min is not None and sv_r_max > 0.0 and sv_r_min <= 1e-6 * sv_r_max
+                    if allow_jacobi and (
+                        (m <= 32 and (n_inter == m - 1 or br_graded or sv_ill or sv_r_min is None))
+                        or (n_inter == m - 1 and (br_graded or sv_ill or sv_r_min is None))
+                    ):
+                        jac_ev_r, jac_vecs_r = _deflated_incidence_jacobi(
+                            b_red, q_red, compute_vecs=True
+                        )
+                        if jac_vecs_r is not None and int(jac_vecs_r.shape[1]) >= 2:
+                            y_candidates.append(jac_vecs_r[:, 1].copy())
+                            if (
+                                int(jac_vecs_r.shape[1]) >= 3
+                                and float(jac_ev_r[-1]) > 0.0
+                                and float(jac_ev_r[2]) <= 1e-12 * float(jac_ev_r[-1])
+                            ):
+                                y_candidates.append(jac_vecs_r[:, 2].copy())
+            y_proj = np.empty(m, dtype=np.float64)
+            for cid, nodes in enumerate(comp_nodes):
+                idx = np.asarray(nodes, dtype=np.intp)
+                y_proj[cid] = float(np.dot(u_vals[idx], best_v[idx]))
+            y_candidates.append(y_proj)
+
+        tol_improved = False
+        for y_raw in y_candidates:
+            lifted = _lift_reduced_vec(y_raw)
+            if lifted is None:
+                continue
+            f_snap, v_snap = lifted
+            bv_b = _b_matvec(edges, v_snap)
+            bv_snap = np.where(db_exact, sqrt_q * (f_snap[tri_i] - f_snap[tri_j]), bv_b)
+            if not bool(np.isfinite(bv_snap).all()):
+                continue
+            rq_snap = _safe_vec_sq_norm(bv_snap)
+            if 0.0 < rq_snap < best_rq:
+                best_v = v_snap
+                best_bv = bv_snap
+                best_rq = rq_snap
+                tol_improved = True
+
+            # Collapse 1-ULP flat inter-cluster ties on this candidate directly so an
+            # uncollapsed strong bridge never causes a suboptimal candidate to win.
+            if m >= 3 and inter_ci is not None and inter_cj is not None:
+                f_c = np.array(
+                    [float(f_snap[nodes[0]]) for nodes in comp_nodes],
+                    dtype=np.float64,
+                )
+                max_fc = float(np.max(np.abs(f_c)))
+                if max_fc > 0.0:
+                    fc_diff = np.abs(f_c[inter_ci] - f_c[inter_cj])
+                    fc_scale = np.maximum(
+                        np.abs(f_c[inter_ci]) + np.abs(f_c[inter_cj]),
+                        max_fc * 1e-3,
+                    )
+                    prev_cmask: np.ndarray[Any, np.dtype[np.bool_]] | None = None
+                    for c_tol in (1e-12, 1e-9):
+                        cmask = fc_diff <= c_tol * fc_scale
+                        if not bool(np.any(cmask)):
+                            continue
+                        if prev_cmask is not None and bool(np.array_equal(cmask, prev_cmask)):
+                            continue
+                        prev_cmask = cmask
+                        c_par = list(range(m))
+
+                        def _cfind(x: int, pa: list[int] = c_par) -> int:
+                            while pa[x] != x:
+                                pa[x] = pa[pa[x]]
+                                x = pa[x]
+                            return x
+
+                        for cu, cv in zip(
+                            inter_ci[cmask].tolist(), inter_cj[cmask].tolist(), strict=True
+                        ):
+                            ru = _cfind(cu)
+                            rv = _cfind(cv)
+                            if ru != rv:
+                                if ru < rv:
+                                    c_par[rv] = ru
+                                else:
+                                    c_par[ru] = rv
+                        smap: dict[int, int] = {}
+                        snodes: list[list[int]] = []
+                        sid = np.empty(m, dtype=np.intp)
+                        for cu in range(m):
+                            rt = _cfind(cu)
+                            scid = smap.get(rt)
+                            if scid is None:
+                                scid = len(snodes)
+                                smap[rt] = scid
+                                snodes.append([])
+                            snodes[scid].append(cu)
+                            sid[cu] = scid
+                        m2 = len(snodes)
+                        if m2 <= 1 or m2 >= m:
+                            continue
+                        q_sup = np.empty(m2, dtype=np.float64)
+                        f_sup = np.empty(m2, dtype=np.float64)
+                        for scid, c_list in enumerate(snodes):
+                            c_idx = np.asarray(c_list, dtype=np.intp)
+                            q_sub = q_red[c_idx]
+                            max_qs = float(np.max(q_sub))
+                            if max_qs <= 0.0:
+                                q_sup[scid] = 0.0
+                                f_sup[scid] = 0.0
+                            else:
+                                q_u = q_sub / max_qs
+                                q_u_sq = float(np.dot(q_u, q_u))
+                                q_sup[scid] = max_qs * math.sqrt(q_u_sq)
+                                f_sup[scid] = float(np.dot(q_u * q_u, f_c[c_idx])) / q_u_sq
+                        q_sup_n = float(np.linalg.norm(q_sup))
+                        if q_sup_n <= 0.0:
+                            continue
+                        q_sup /= q_sup_n
+                        y_sup = (
+                            np.array([float(q_sup[1]), -float(q_sup[0])], dtype=np.float64)
+                            if m2 == 2
+                            else f_sup * q_sup
+                        )
+                        sup_comp_id = sid[comp_id]
+                        lifted2 = _lift_reduced_vec(y_sup, q_sup, sup_comp_id)
+                        if lifted2 is None:
+                            continue
+                        f_snap2, v_snap2 = lifted2
+                        bv_b2 = _b_matvec(edges, v_snap2)
+                        bv_snap2 = np.where(
+                            db_exact, sqrt_q * (f_snap2[tri_i] - f_snap2[tri_j]), bv_b2
+                        )
+                        if not bool(np.isfinite(bv_snap2).all()):
+                            continue
+                        rq_snap2 = _safe_vec_sq_norm(bv_snap2)
+                        if 0.0 < rq_snap2 < best_rq:
+                            best_v = v_snap2
+                            best_bv = bv_snap2
+                            best_rq = rq_snap2
+                            tol_improved = True
+
+        lifted_sub_basis: list[np.ndarray[Any, np.dtype[np.float64]]] | None = None
+        if sub_null_y is not None and len(sub_null_y) >= 2:
+            lifted_sub: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+            for y_s in sub_null_y:
+                ls = _lift_reduced_vec(y_s)
+                if ls is not None:
+                    lifted_sub.append(ls[1])
+            if len(lifted_sub) >= 2:
+                lifted_sub_basis = lifted_sub
+
+        if lifted_sub_basis is not None:
+            if best_sub_basis is None or tol_improved:
+                best_part_m = m
+                best_sub_basis = lifted_sub_basis
+        elif tol_improved and best_sub_basis is None:
+            best_part_m = m
+
+    return best_v, best_bv, best_rq, best_part_m, best_sub_basis
+
+
+def _flat_component_rr_polish(
+    edges: _IncidenceEdges,
+    v: np.ndarray[Any, np.dtype[np.float64]],
+    bv: np.ndarray[Any, np.dtype[np.float64]],
+    rq: float,
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    null_basis: Sequence[np.ndarray[Any, np.dtype[np.float64]]] | None = None,
+    *,
+    allow_jacobi: bool = True,
+    max_passes: int | None = None,
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]], float]:
+    """Certified hierarchical piecewise-constant subspace Rayleigh-Ritz polish.
+
+    When ``null_basis`` contains multiple near-nullspace vectors, edges are marked flat only when
+    flat across every basis vector (basis-invariant cluster partition), and the reduced component
+    incidence matrix is solved jointly (including scale-free deflated Jacobi on component trees and
+    graded reduced graphs), followed by hierarchical refinement passes collapsing stronger
+    inter-cluster bridges into exact constant super-clusters.
+    """
+    n = int(sqrt_pi.shape[0])
+    tri_i = edges[0]
+    if tri_i.size == 0 or n <= 2 or rq <= 0.0:
+        return v, bv, rq
+
+    best_v = v
+    best_bv = bv
+    best_rq = rq
+    cur_basis: list[np.ndarray[Any, np.dtype[np.float64]]] | None = (
+        list(null_basis) if null_basis is not None and len(null_basis) > 0 else None
+    )
+    prev_m = n + 1
+    pass_limit = min(n, 64) if max_passes is None else max(1, min(max_passes, min(n, 64)))
+    allow_sub_descent = pass_limit > 1
+
+    for pass_idx in range(pass_limit):
+        prev_rq = best_rq
+        used_multi = cur_basis is not None and len(cur_basis) >= 2
+        best_v, best_bv, best_rq, part_m, sub_basis = _flat_component_rr_polish_step(
+            edges,
+            best_v,
+            best_bv,
+            best_rq,
+            sqrt_pi,
+            cur_basis,
+            allow_jacobi=allow_jacobi,
+            allow_sub_descent=allow_sub_descent,
+        )
+        has_sub = allow_sub_descent and sub_basis is not None and len(sub_basis) >= 2
+        if part_m is None:
+            if used_multi:
+                cur_basis = None
+                continue
+            break
+        improved = best_rq < prev_rq
+        if has_sub and part_m < prev_m:
+            prev_m = part_m
+            cur_basis = sub_basis
+            continue
+        if used_multi:
+            if part_m <= 2:
+                break
+            if part_m >= prev_m and pass_idx > 0:
+                cur_basis = None
+                continue
+            prev_m = part_m
+            cur_basis = None
+            continue
+        if not improved or part_m >= prev_m or part_m <= 2:
+            break
+        prev_m = part_m
+        cur_basis = None
+
+    return best_v, best_bv, best_rq
+
+
+def _smooth_fiedler_b_space(
+    edges: _IncidenceEdges,
+    v_init: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    allow_jacobi: bool = True,
+    max_polish_passes: int | None = None,
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], float]:
+    """Refine a Fiedler candidate via monotonic sparse B-space Rayleigh-Ritz conjugate gradient.
+
+    Minimizes the exact Courant-Fischer variational energy ``||B @ v||_2^2`` over unit vectors
+    ``v`` orthogonal to ``sqrt_pi`` using exact sparse edge-list arithmetic, two-pass Modified
+    Gram-Schmidt orthogonalization, strict anti-leakage guards, exact 2x2 Rayleigh-Ritz line
+    searches, and certified flat-component subspace polishing.
+    """
+    n = int(sqrt_pi.shape[0])
+    v = _orth_perron(v_init, sqrt_pi)
+    vn = float(np.linalg.norm(v))
+    if vn == 0.0:
+        return v_init.copy(), _safe_vec_sq_norm(_b_matvec(edges, v_init))
+    v /= vn
+    v = _orth_perron(v, sqrt_pi)
+    vn2 = float(np.linalg.norm(v))
+    if vn2 < 0.5:
+        return v_init.copy(), _safe_vec_sq_norm(_b_matvec(edges, v_init))
+    v /= vn2
+    if abs(float(np.dot(v, sqrt_pi))) > 1e-12:
+        return v, _safe_vec_sq_norm(_b_matvec(edges, v))
+
+    bv = _b_matvec(edges, v)
+    rq = _safe_vec_sq_norm_fast(bv)
+    if bv.size == 0 or rq == 0.0:
+        return v, _safe_vec_sq_norm(bv)
+
+    max_iters = min(max(24, n), 48)
+    d_prev: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    g_prev: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    g_prev_sq = 0.0
+    prev_exps: tuple[int, int] | None = None
+    stall_count = 0
+
+    for _ in range(max_iters):
+        max_bv = float(np.max(np.abs(bv)))
+        if max_bv == 0.0:
+            break
+        _, bv_exp = math.frexp(max_bv)
+        bv_unit = bv / math.ldexp(1.0, bv_exp)
+        g_raw = _bt_matvec(edges, bv_unit, n)
+        max_g_raw = float(np.max(np.abs(g_raw)))
+        if max_g_raw == 0.0:
+            break
+        if max_g_raw < 1e-50 or max_g_raw > 1e50:
+            _, g_exp = math.frexp(max_g_raw)
+            g_raw = g_raw / math.ldexp(1.0, g_exp)
+        else:
+            g_exp = 0
+        g_raw_norm = float(np.linalg.norm(g_raw))
+        if g_raw_norm == 0.0:
+            break
+
+        g = _orth_perron_and_v(g_raw, sqrt_pi, v)
+        g_norm = float(np.linalg.norm(g))
+        if g_norm <= 1e-13 * g_raw_norm:
+            break
+        g_sq = float(np.dot(g, g))
+        if g_sq == 0.0:
+            break
+
+        cur_exps = (bv_exp, g_exp)
+        if d_prev is not None and g_prev is not None and g_prev_sq > 0.0 and prev_exps == cur_exps:
+            beta = max(0.0, float(np.dot(g, g - g_prev)) / g_prev_sq)
+            d_before = g + beta * d_prev
+        else:
+            d_before = g.copy()
+        d_before_norm = float(np.linalg.norm(d_before))
+        if d_before_norm == 0.0:
+            break
+
+        d = _orth_perron_and_v(d_before, sqrt_pi, v)
+        dn = float(np.linalg.norm(d))
+        if dn <= 1e-12 * d_before_norm:
+            if d_prev is not None:
+                d_prev = None
+                g_prev = None
+                g_prev_sq = 0.0
+                prev_exps = None
+                d_before = g.copy()
+                d_before_norm = g_norm
+                d = _orth_perron_and_v(d_before, sqrt_pi, v)
+                dn = float(np.linalg.norm(d))
+                if dn <= 1e-12 * d_before_norm:
+                    break
+            else:
+                break
+
+        d_dir = d / dn
+        if abs(float(np.dot(d_dir, sqrt_pi))) > 1e-12:
+            break
+
+        bd = _b_matvec(edges, d_dir)
+        max_both = max(max_bv, float(np.max(np.abs(bd))))
+        if max_both == 0.0:
+            break
+        _, sc_exp = math.frexp(max_both)
+        sc = math.ldexp(1.0, sc_exp)
+        bv_s = bv / sc
+        bd_s = bd / sc
+        h11 = float(np.dot(bv_s, bv_s))
+        h22 = float(np.dot(bd_s, bd_s))
+        h12 = float(np.dot(bv_s, bd_s))
+        if h12 == 0.0:
+            if h22 < h11:
+                rq_d = _safe_vec_sq_norm_fast(bd)
+                if rq_d < rq:
+                    v = d_dir
+                    bv = bd
+                    rq = rq_d
+            break
+        diff = h22 - h11
+        if diff == 0.0:
+            c = math.sqrt(0.5)
+            s = -c if h12 > 0.0 else c
+        elif abs(h12) < 1e-100 * abs(diff):
+            if diff > 0.0:
+                t = -h12 / diff
+                c = 1.0 / math.hypot(1.0, t)
+                s = c * t
+            else:
+                inv_t = h12 / diff
+                s = 1.0 / math.hypot(1.0, inv_t)
+                c = s * inv_t
+        else:
+            tau = diff / (2.0 * h12)
+            root = math.hypot(1.0, tau)
+            if h12 > 0.0:
+                t = -1.0 / (tau + root) if tau >= 0.0 else tau - root
+            else:
+                t = tau + root if tau >= 0.0 else -1.0 / (tau - root)
+            if abs(t) <= 1.0:
+                c = 1.0 / math.hypot(1.0, t)
+                s = c * t
+            else:
+                inv_t = 1.0 / t
+                s = math.copysign(1.0 / math.hypot(1.0, inv_t), t)
+                c = s * inv_t
+
+        v_cand = _orth_perron(c * v + s * d_dir, sqrt_pi)
+        vn_cand = float(np.linalg.norm(v_cand))
+        if vn_cand < 0.5:
+            break
+        v_cand /= vn_cand
+        if abs(float(np.dot(v_cand, sqrt_pi))) > 1e-12:
+            break
+
+        bv_cand = _b_matvec(edges, v_cand)
+        rq_cand = _safe_vec_sq_norm_fast(bv_cand)
+        if rq_cand < rq:
+            rel_drop = (rq - rq_cand) / rq if rq > 0.0 else 0.0
+            v = v_cand
+            bv = bv_cand
+            rq = rq_cand
+            d_prev = d
+            g_prev = g
+            g_prev_sq = g_sq
+            prev_exps = cur_exps
+            if rel_drop <= 1e-13:
+                stall_count += 1
+                if stall_count >= 2:
+                    break
+            else:
+                stall_count = 0
+        else:
+            if d_prev is not None:
+                d_prev = None
+                g_prev = None
+                g_prev_sq = 0.0
+                prev_exps = None
+            else:
+                break
+
+    exact_rq = _safe_vec_sq_norm(bv)
+    v, _, exact_rq = _flat_component_rr_polish(
+        edges,
+        v,
+        bv,
+        exact_rq,
+        sqrt_pi,
+        allow_jacobi=allow_jacobi,
+        max_passes=max_polish_passes,
+    )
+    return v, exact_rq
+
+
+def _incidence_svd_eigh(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    b_mat: np.ndarray[Any, np.dtype[np.float64]] | None = None,
+    edges: _IncidenceEdges | None = None,
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]]]:
+    """Perron-identified square-root edge-incidence SVD with sparse B-space Fiedler smoothing.
+
+    For a reversible chain ``P``, the incidence matrix ``B`` with one row per unordered edge
+    ``(i, j)`` (``i < j``, ``P[i, j] > 0`` or ``P[j, i] > 0``) having entries
+    ``B[e, i] = +sqrt(P[i, j])`` and ``B[e, j] = -sqrt(P[j, i])`` satisfies ``B^T B == L``
+    and ``B @ sqrt_pi == 0`` identically. Sorting rows and columns by descending Euclidean norm
+    makes the SVD permutation-invariant and preserves graded columns; retaining the full
+    ``n``-dimensional right singular space when ``n_edges < n`` prevents dropping the Fiedler
+    mode on trees and sparse graphs; identifying and removing the true Perron mode by maximum
+    ``|v_j . sqrt_pi|`` overlap prevents numerical noise on the zero Perron mode from masking
+    tiny nonzero eigenvalues; and certified sparse B-space Rayleigh-Ritz smoothing eliminates
+    both high-frequency error and uncertified singular-value backward-error undershoot.
+    """
+    n = int(p.shape[0])
+    if edges is None:
+        edges = _build_incidence_edges(p, sqrt_pi)
+    if b_mat is None:
+        b_mat = _build_incidence_matrix(p, edges=edges)
+    n_edges = int(b_mat.shape[0])
+    if n_edges == 0 or n <= 1:
+        zeros = np.zeros(n, dtype=np.float64)
+        vecs0 = np.eye(n, dtype=np.float64)
+        vecs0[:, 0] = sqrt_pi
+        return zeros, vecs0
+
+    r_max = np.max(np.abs(b_mat), axis=1)
+    r_sc = np.where(r_max > 0.0, r_max, 1.0)
+    row_norms = r_sc * np.linalg.norm(b_mat / r_sc[:, None], axis=1)
+    c_max = np.max(np.abs(b_mat), axis=0)
+    c_sc = np.where(c_max > 0.0, c_max, 1.0)
+    col_norms = c_sc * np.linalg.norm(b_mat / c_sc[None, :], axis=0)
+    r_ord = np.argsort(-row_norms, kind="mergesort")
+    c_ord = np.argsort(-col_norms, kind="mergesort")
+    b_sorted = b_mat[np.ix_(r_ord, c_ord)]
+    sp_sorted = sqrt_pi[c_ord]
+
+    max_b = float(np.max(np.abs(b_sorted)))
+    b_scale = _pow2_scale(max_b) if 0.0 < max_b < 1e-100 else 1.0
+    b_scaled = b_sorted / b_scale if b_scale != 1.0 else b_sorted
+    _, sv_raw, vt_sorted = np.linalg.svd(b_scaled, full_matrices=(n_edges < n))
+    sv = sv_raw * b_scale
+    if int(sv.shape[0]) < n:
+        sv = np.concatenate((sv, np.zeros(n - int(sv.shape[0]), dtype=np.float64)))
+    k = int(sv.shape[0])
+
+    overlaps = np.abs(vt_sorted @ sp_sorted)
+    perron_idx = int(np.argmax(overlaps))
+    keep = [i for i in range(k) if i != perron_idx]
+
+    # Exact Perron-projection correction: since B @ sqrt_pi == 0, any unit vector v with
+    # alpha = v . sqrt_pi has sqrt_pi-orthogonal projection energy ||B @ v||^2 / (1 - alpha^2).
+    # For every non-Perron mode of an orthonormal basis, alpha^2 <= 0.5 so 1 - alpha^2 >= 0.5.
+    ev_corr = np.empty(len(keep), dtype=np.float64)
+    for out_i, src_i in enumerate(keep):
+        sv_i = float(sv[src_i])
+        alpha_i = float(overlaps[src_i])
+        denom_i = max(0.5, 1.0 - alpha_i * alpha_i)
+        ev_corr[out_i] = (sv_i * sv_i) / denom_i
+
+    sort_idx = np.argsort(ev_corr, kind="mergesort")
+    keep_sorted = [keep[int(i)] for i in sort_idx.tolist()]
+    ev_np = ev_corr[sort_idx]
+
+    inv_c = np.empty(n, dtype=np.intp)
+    inv_c[c_ord] = np.arange(n)
+    vecs_np = vt_sorted[keep_sorted][:, inv_c].T
+
+    if ev_np.size > 0:
+        eps_m = float(np.finfo(np.float64).eps)
+        sv_max = float(sv[0]) if sv.size > 0 else 0.0
+        sv_noise_floor = 64.0 * eps_m * sv_max
+        sv_null_thresh = max(256.0 * eps_m * sv_max, 1e-8 * sv_max)
+
+        near_null_indices = [
+            j for j in range(int(ev_np.size)) if float(sv[keep_sorted[j]]) <= sv_null_thresh
+        ]
+        if len(near_null_indices) > 63:
+            near_null_indices = near_null_indices[:63]
+
+        joint_v: np.ndarray[Any, np.dtype[np.float64]] | None = None
+        joint_rq: float | None = None
+        if len(near_null_indices) >= 2:
+            null_basis = [vecs_np[:, j].copy() for j in near_null_indices]
+            for seed_vec in null_basis:
+                v_seed = _orth_perron(seed_vec, sqrt_pi)
+                vsn = float(np.linalg.norm(v_seed))
+                if vsn < 0.5:
+                    continue
+                v_seed /= vsn
+                if abs(float(np.dot(v_seed, sqrt_pi))) > 1e-12:
+                    continue
+                bv_seed = _b_matvec(edges, v_seed)
+                rq_seed = _safe_vec_sq_norm(bv_seed)
+                if rq_seed <= 0.0:
+                    continue
+                v_cand, _, rq_cand = _flat_component_rr_polish(
+                    edges, v_seed, bv_seed, rq_seed, sqrt_pi, null_basis=null_basis
+                )
+                if (
+                    rq_cand > 0.0
+                    and abs(float(np.dot(v_cand, sqrt_pi))) <= 1e-12
+                    and abs(float(np.linalg.norm(v_cand)) - 1.0) <= 1e-9
+                ):
+                    if rq_cand > 1e-20:
+                        v_sm_j, rq_sm_j = _smooth_fiedler_b_space(edges, v_cand, sqrt_pi)
+                        if (
+                            0.0 < rq_sm_j < rq_cand
+                            and abs(float(np.dot(v_sm_j, sqrt_pi))) <= 1e-12
+                            and abs(float(np.linalg.norm(v_sm_j)) - 1.0) <= 1e-9
+                        ):
+                            v_cand, rq_cand = v_sm_j, rq_sm_j
+                    joint_v = v_cand
+                    joint_rq = rq_cand
+                break
+
+        near_null_set = set(near_null_indices)
+
+        def _certify_mode(mode_idx: int) -> bool:
+            already_joint = joint_v is not None and mode_idx in near_null_set
+            v_sm, rq_sm = _smooth_fiedler_b_space(
+                edges,
+                vecs_np[:, mode_idx],
+                sqrt_pi,
+                allow_jacobi=not already_joint,
+                max_polish_passes=1 if already_joint else None,
+            )
+            v_ok = (
+                abs(float(np.dot(v_sm, sqrt_pi))) <= 1e-12
+                and abs(float(np.linalg.norm(v_sm)) - 1.0) <= 1e-9
+            )
+            if not v_ok or rq_sm <= 0.0:
+                return False
+            ev_m = float(ev_np[mode_idx])
+            sv_m_raw = float(sv[keep_sorted[mode_idx]])
+            if ev_m <= 0.0 or sv_m_raw <= sv_noise_floor or rq_sm < ev_m:
+                ev_np[mode_idx] = rq_sm
+                vecs_np[:, mode_idx] = v_sm
+                return True
+            if (math.sqrt(rq_sm) - math.sqrt(ev_m)) <= sv_noise_floor:
+                ev_np[mode_idx] = rq_sm
+                vecs_np[:, mode_idx] = v_sm
+                return True
+            return False
+
+        def _certify_direct(mode_idx: int) -> None:
+            vj = _orth_perron(vecs_np[:, mode_idx], sqrt_pi)
+            vjn = float(np.linalg.norm(vj))
+            if vjn >= 0.5:
+                vj /= vjn
+                if abs(float(np.dot(vj, sqrt_pi))) <= 1e-12:
+                    rq_j = _safe_vec_sq_norm(_b_matvec(edges, vj))
+                    if rq_j > 0.0:
+                        ev_np[mode_idx] = rq_j
+                        vecs_np[:, mode_idx] = vj
+
+        certified: set[int] = set()
+        _certify_mode(0)
+        certified.add(0)
+        for j in near_null_indices:
+            if j in certified:
+                continue
+            if len(certified) < 16:
+                _certify_mode(j)
+            elif float(sv[keep_sorted[j]]) <= sv_noise_floor:
+                _certify_direct(j)
+            certified.add(j)
+
+        best_cert = min(float(ev_np[idx_c]) for idx_c in certified)
+        if joint_rq is not None and joint_rq < best_cert:
+            best_cert = joint_rq
+
+        # Ensure no uncertified singular-value undershoot in higher modes overtakes slot 0
+        smoothed_extra = 0
+        for j in range(1, int(ev_np.size)):
+            if j in certified:
+                continue
+            if float(ev_np[j]) >= best_cert:
+                break
+            if smoothed_extra < 8:
+                _certify_mode(j)
+                smoothed_extra += 1
+            elif float(sv[keep_sorted[j]]) <= sv_noise_floor:
+                _certify_direct(j)
+            if float(ev_np[j]) < best_cert:
+                best_cert = float(ev_np[j])
+
+        re_ord = np.argsort(ev_np, kind="mergesort")
+        ev_np = ev_np[re_ord]
+        vecs_np = vecs_np[:, re_ord]
+
+        if (
+            joint_v is not None
+            and joint_rq is not None
+            and (float(ev_np[0]) <= 0.0 or joint_rq < float(ev_np[0]))
+        ):
+            ev_np[0] = joint_rq
+            vecs_np[:, 0] = joint_v
+
+    pad = (n - 1) - int(ev_np.size)
+    eigvals = np.concatenate((np.zeros(1 + pad, dtype=np.float64), ev_np))
+    eigvecs = np.zeros((n, n), dtype=np.float64)
+    eigvecs[:, 0] = sqrt_pi
+    if ev_np.size > 0:
+        eigvecs[:, 1 + pad :] = vecs_np
+    return eigvals, eigvecs
+
+
+def _deflated_incidence_jacobi(
+    b_mat: np.ndarray[Any, np.dtype[np.float64]],
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]],
+    *,
+    compute_vecs: bool = False,
+    max_sweeps: int = 50,
+) -> tuple[np.ndarray[Any, np.dtype[np.float64]], np.ndarray[Any, np.dtype[np.float64]] | None]:
+    """Perron-deflated one-sided row Jacobi SVD on the square-root edge-incidence matrix.
+
+    Deflates ``sqrt_pi`` directly on the columns of ``B`` via ascending-order Givens rotations,
+    sorts rows by descending norm (applying scale-safe reduced QR only when ``n_edges > n - 1``),
+    and orthogonalizes the rows via scale-free one-sided Givens rotations. Every nonzero
+    Laplacian eigenvalue is recovered directly as ``||row_i||_2^2`` without forming ``B^T B``.
+    """
+    n = int(sqrt_pi.shape[0])
+    n_edges = int(b_mat.shape[0])
+    if n_edges == 0 or n <= 1:
+        zeros = np.zeros(n, dtype=np.float64)
+        return zeros, (np.eye(n, dtype=np.float64) if compute_vecs else None)
+
+    order = np.argsort(sqrt_pi, kind="mergesort")
+    b_ord = b_mat[:, order].copy()
+    v0 = sqrt_pi[order].copy()
+    rotations: list[tuple[int, float, float]] = []
+    for k in range(n - 1):
+        vk = float(v0[k])
+        vn = float(v0[n - 1])
+        if vk == 0.0:
+            continue
+        r = math.hypot(vn, vk)
+        c = vn / r
+        s = vk / r
+        v0[k] = 0.0
+        v0[n - 1] = r
+        rotations.append((k, c, s))
+        ck = b_ord[:, k].copy()
+        cn = b_ord[:, n - 1].copy()
+        b_ord[:, k] = c * ck - s * cn
+        b_ord[:, n - 1] = s * ck + c * cn
+
+    b_red = b_ord[:, : n - 1]
+    row_norms = np.array(
+        [math.sqrt(_safe_vec_sq_norm(b_red[i])) for i in range(n_edges)],
+        dtype=np.float64,
+    )
+    b_red = b_red[np.argsort(-row_norms, kind="mergesort")]
+
+    if n_edges > n - 1:
+        max_b = float(np.max(np.abs(b_red)))
+        b_scale = _pow2_scale(max_b) if 0.0 < max_b < 1e-100 else 1.0
+        _, r_mat = np.linalg.qr(b_red / b_scale if b_scale != 1.0 else b_red, mode="reduced")
+        m_mat = (r_mat * b_scale) if b_scale != 1.0 else r_mat
+    else:
+        m_mat = b_red.copy()
+
+    k_rows = int(m_mat.shape[0])
+    norms = [0.0] * k_rows
+    exps = [0] * k_rows
+    scs = [1.0] * k_rows
+    for i in range(k_rows):
+        norms[i], exps[i], scs[i] = _safe_vec_norm_me(m_mat[i])
+
+    for _ in range(max_sweeps):
+        changed = False
+        for i in range(k_rows - 1):
+            for j in range(i + 1, k_rows):
+                ni = norms[i]
+                nj = norms[j]
+                if ni == 0.0 or nj == 0.0:
+                    continue
+                ri = m_mat[i]
+                rj = m_mat[j]
+                sci = scs[i]
+                scj = scs[j]
+                if sci == 1.0 and scj == 1.0:
+                    dot_s = float(np.dot(ri, rj))
+                else:
+                    dot_s = float(np.dot(ri / sci, rj / scj))
+                cos_ij = dot_s / (ni * nj)
+                if abs(cos_ij) <= 1e-15:
+                    continue
+                de = exps[j] - exps[i]
+                if de < -500:
+                    t = -cos_ij * math.ldexp(nj / ni, de) if de >= -1070 else 0.0
+                elif de > 500:
+                    t = cos_ij * math.ldexp(ni / nj, -de) if -de >= -1070 else 0.0
+                else:
+                    ratio = math.ldexp(nj / ni, de)
+                    if ratio < 1e-150:
+                        t = -cos_ij * ratio
+                    elif ratio > 1e150:
+                        t = cos_ij / ratio
+                    else:
+                        zeta = (ratio - 1.0 / ratio) / (2.0 * cos_ij)
+                        t = math.copysign(1.0 / (abs(zeta) + math.hypot(1.0, zeta)), zeta)
+                if t == 0.0:
+                    continue
+                c = 1.0 / math.hypot(1.0, t)
+                s = c * t
+                if s == 0.0:
+                    continue
+                changed = True
+                ri_copy = ri.copy()
+                rj_copy = rj.copy()
+                m_mat[i] = c * ri_copy - s * rj_copy
+                m_mat[j] = s * ri_copy + c * rj_copy
+                norms[i], exps[i], scs[i] = _safe_vec_norm_me(m_mat[i])
+                norms[j], exps[j], scs[j] = _safe_vec_norm_me(m_mat[j])
+        if not changed:
+            break
+
+    evs = np.array([_safe_vec_sq_norm(m_mat[i]) for i in range(k_rows)], dtype=np.float64)
+    ev_ord = np.argsort(evs, kind="mergesort")
+    pad = (n - 1) - k_rows
+    eigvals = np.concatenate((np.zeros(1 + pad, dtype=np.float64), evs[ev_ord]))
+    if not compute_vecs:
+        return eigvals, None
+
+    m_cols = n - 1
+    v_red = np.zeros((m_cols, m_cols), dtype=np.float64)
+    for out_col, row_i in enumerate(ev_ord.tolist()):
+        row = m_mat[row_i]
+        nr, _, sc = _safe_vec_norm_me(row)
+        if nr > 0.0:
+            v_red[:, pad + out_col] = (row / sc) / nr
+
+    full_v = np.zeros((n, n), dtype=np.float64)
+    full_v[n - 1, 0] = 1.0
+    full_v[:m_cols, 1:] = v_red
+    for k, c, s in reversed(rotations):
+        rk = full_v[k, :].copy()
+        rn = full_v[n - 1, :].copy()
+        full_v[k, :] = c * rk + s * rn
+        full_v[n - 1, :] = -s * rk + c * rn
+    inv_order = np.empty(n, dtype=np.intp)
+    inv_order[order] = np.arange(n)
+    return eigvals, full_v[inv_order, :]
+
+
+def _pair_detailed_balance_ok(
+    pi_i: float,
+    p_ij: float,
+    pi_j: float,
+    p_ji: float,
+    *,
+    rel_tol: float = 1e-8,
+) -> bool:
+    """Underflow-free detailed balance check ``pi_i * p_ij == pi_j * p_ji`` via ``frexp``."""
+    if p_ij == 0.0 and p_ji == 0.0:
+        return True
+    if p_ij == 0.0 or p_ji == 0.0:
+        return False
+    mi, ei = math.frexp(pi_i)
+    mp_ij, ep_ij = math.frexp(p_ij)
+    lhs_m, lhs_e = math.frexp(mi * mp_ij)
+    lhs_e += ei + ep_ij
+
+    mj, ej = math.frexp(pi_j)
+    mp_ji, ep_ji = math.frexp(p_ji)
+    rhs_m, rhs_e = math.frexp(mj * mp_ji)
+    rhs_e += ej + ep_ji
+
+    if abs(lhs_e - rhs_e) > 1:
+        return False
+    max_e = lhs_e if lhs_e >= rhs_e else rhs_e
+    lv = math.ldexp(lhs_m, lhs_e - max_e)
+    rv = math.ldexp(rhs_m, rhs_e - max_e)
+    return abs(lv - rv) <= rel_tol * max(lv, rv)
+
+
+def _solve_stationary_distribution(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    closed_sccs: Sequence[tuple[int, ...]],
+) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """Compute exact stationary distribution (Cesaro uniform-start limit when reducible)."""
+    n = int(p.shape[0])
+    if n == 1:
+        return np.array([1.0], dtype=np.float64)
+
+    comp_pis: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    for comp in closed_sccs:
+        m = len(comp)
+        if m == 1:
+            comp_pis.append(np.array([1.0], dtype=np.float64))
+            continue
+        sub = p[np.ix_(comp, comp)]
+        comp_pis.append(_gth_stationary(sub))
+
+    n_closed = len(closed_sccs)
+    if n_closed == 1:
+        weights = [1.0]
+    else:
+        rec_set: set[int] = {v for comp in closed_sccs for v in comp}
+        trans = [i for i in range(n) if i not in rec_set]
+        if not trans:
+            weights = [len(comp) / float(n) for comp in closed_sccs]
+        else:
+            p_tt = p[np.ix_(trans, trans)]
+            p_tr = np.zeros((len(trans), n_closed), dtype=np.float64)
+            for r_idx, comp in enumerate(closed_sccs):
+                p_tr[:, r_idx] = np.sum(p[np.ix_(trans, comp)], axis=1)
+            # Build I - P_TT with exact off-diagonal sums on the diagonal to avoid cancellation
+            lhs_t = -p_tt.copy()
+            for t_local, t_state in enumerate(trans):
+                row_t = p[t_state].tolist()
+                lhs_t[t_local, t_local] = math.fsum(
+                    val for j, val in enumerate(row_t) if j != t_state
+                )
+            try:
+                absorb = np.linalg.solve(lhs_t, p_tr)
+            except np.linalg.LinAlgError:
+                absorb, _, _, _ = np.linalg.lstsq(lhs_t, p_tr, rcond=None)
+            absorb = np.clip(absorb, 0.0, 1.0)
+            weights = [
+                (len(closed_sccs[r]) + math.fsum(absorb[:, r].tolist())) / float(n)
+                for r in range(n_closed)
+            ]
+
+    pi = np.zeros(n, dtype=np.float64)
+    for comp, c_pi, w in zip(closed_sccs, comp_pis, weights, strict=True):
+        for local_i, state_i in enumerate(comp):
+            pi[state_i] = w * float(c_pi[local_i])
+
+    pi = np.where(pi < 0.0, 0.0, pi)
+    pi_sum = math.fsum(pi.tolist())
+    if not math.isfinite(pi_sum) or pi_sum <= 0.0:
+        raise ArchError("failed to solve valid stationary distribution", code="arch.invalid")
+    if pi_sum != 1.0:
+        pi = pi / pi_sum
+    return pi
+
+
+def _evaluate_cut_conductance(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    pi: np.ndarray[Any, np.dtype[np.float64]],
+    subset: Sequence[int],
+) -> float | None:
+    """Exact ``sum_{i in S} (pi_i / pi(S)) sum_{j in S^c} P[i, j]`` without ``pi * P`` underflow."""
+    pi_s = math.fsum(float(pi[i]) for i in subset)
+    if pi_s <= 0.0 or pi_s > 0.5 + 1e-12:
+        return None
+    in_s = set(subset)
+    n = int(pi.shape[0])
+    comp = [j for j in range(n) if j not in in_s]
+    if not comp:
+        return None
+    phi = math.fsum((float(pi[i]) / pi_s) * math.fsum(float(p[i, j]) for j in comp) for i in subset)
+    return _canonical_zero(min(1.0, max(0.0, phi)))
+
+
+def _exact_cheeger_conductance(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    pi: np.ndarray[Any, np.dtype[np.float64]],
+) -> float | None:
+    """Exact combinatorial Cheeger conductance over all ``2^n - 2`` subsets (for ``n <= 14``)."""
+    n = int(pi.shape[0])
+    total_masks = (1 << n) - 2
+    if total_masks <= 0:
+        return None
+
+    best_phi: float | None = None
+    best_mask: int | None = None
+    bit_shifts = np.arange(n, dtype=np.int64)
+    chunk_size = 2048
+
+    for start in range(1, total_masks + 1, chunk_size):
+        end = min(total_masks + 1, start + chunk_size)
+        masks = np.arange(start, end, dtype=np.int64)
+        # Indicator matrix of shape (chunk, n) with entries 0.0 / 1.0
+        m_mat = ((masks[:, None] >> bit_shifts[None, :]) & 1).astype(np.float64)
+        pi_s = m_mat @ pi
+        valid = (pi_s > 0.0) & (pi_s <= 0.5 + 1e-12)
+        if not bool(np.any(valid)):
+            continue
+        mv = m_mat[valid]
+        pi_v = pi_s[valid]
+        valid_masks = masks[valid]
+        # Conditional weights w_i = pi_i / pi(S) in [0, 1] avoid pi_i * P[i, j] underflow
+        w_v = (mv * pi[None, :]) / pi_v[:, None]
+        phi_v = np.maximum(0.0, np.sum((w_v @ p) * (1.0 - mv), axis=1))
+        min_idx = int(np.argmin(phi_v))
+        local_min = float(phi_v[min_idx])
+        if best_phi is None or local_min < best_phi:
+            best_phi = local_min
+            best_mask = int(valid_masks[min_idx])
+
+    if best_mask is None:
+        return None
+    best_subset = [i for i in range(n) if (best_mask >> i) & 1]
+    exact = _evaluate_cut_conductance(p, pi, best_subset)
+    if exact is not None:
+        return exact
+    return None if best_phi is None else _canonical_zero(min(1.0, best_phi))
+
+
+def _sweep_cheeger_conductance(
+    p: np.ndarray[Any, np.dtype[np.float64]],
+    pi: np.ndarray[Any, np.dtype[np.float64]],
+    candidate_vectors: Sequence[np.ndarray[Any, np.dtype[np.float64]]],
+    closed_sccs: Sequence[tuple[int, ...]],
+) -> float | None:
+    """Fiedler sweep-cut conductance over candidate orderings, singletons, and closed SCCs."""
+    n = int(pi.shape[0])
+    best_phi: float | None = None
+    best_cut: tuple[int, ...] | None = None
+
+    def _consider_cut(cut_nodes: Sequence[int], approx_phi: float) -> None:
+        nonlocal best_phi, best_cut
+        if best_phi is None or approx_phi < best_phi:
+            best_phi = approx_phi
+            best_cut = tuple(cut_nodes)
+
+    # Check closed SCCs (guarantees exact Phi == 0.0 on disconnected graphs for any n)
+    for comp in closed_sccs:
+        val = _evaluate_cut_conductance(p, pi, comp)
+        if val is not None:
+            _consider_cut(comp, val)
+
+    # Check all singletons directly from P (exact conditional weight w_i = 1.0)
+    for i in range(n):
+        pi_i = float(pi[i])
+        if 0.0 < pi_i <= 0.5 + 1e-12:
+            escape_i = math.fsum(float(p[i, j]) for j in range(n) if j != i)
+            _consider_cut((i,), escape_i)
+
+    # Sweep ascending and descending orderings of each candidate Fiedler vector using
+    # subtraction-free reverse suffix sums and conditional weights w_i = pi_i / pi(S).
+    for vec in candidate_vectors:
+        asc = np.argsort(vec, kind="mergesort").tolist()
+        for order in (asc, list(reversed(asc))):
+            ord_idx = np.asarray(order, dtype=np.intp)
+            p_ord = p[np.ix_(ord_idx, ord_idx)]
+            pi_ord = pi[ord_idx]
+            # rev_cs[i, k] = sum_{j = k + 1}^{n - 1} p_ord[i, j] (pure nonnegative sums)
+            rev_cs = np.cumsum(p_ord[:, :0:-1], axis=1)[:, ::-1]
+            pi_s = 0.0
+            for k in range(n - 1):
+                pi_s += float(pi_ord[k])
+                if pi_s > 0.5 + 1e-12:
+                    break
+                if pi_s > 0.0:
+                    w_k = pi_ord[: k + 1] / pi_s
+                    cand_phi = max(0.0, float(np.dot(w_k, rev_cs[: k + 1, k])))
+                    if best_phi is None or cand_phi < best_phi:
+                        _consider_cut(order[: k + 1], cand_phi)
+
+    if best_cut is None:
+        return None
+    exact_best = _evaluate_cut_conductance(p, pi, best_cut)
+    return exact_best
+
+
+def markov_mixing_diagnostic(
+    transition_matrix: Any,
+    *,
+    stationary: Any = None,
+    eps: float = 1e-2,
+    lazy: bool = False,
+) -> MarkovMixingReport:
+    """Analyze Markov chain spectral gap, reversibility, mixing bounds, and Cheeger conductance.
+
+    Validates row-stochastic ``P`` (supports attention matrices, graph random walks, and routing
+    matrices), optionally applies the lazy walk ``P_lazy = 0.5 * (I + P)``, computes exact
+    stationary distribution ``pi`` (via subtraction-free GTH on each closed SCC) and detailed
+    balance residual ``||diag(pi) P - P^T diag(pi)||_F`` (requiring full support ``pi_min > 0`` and
+    underflow-free detailed balance for reversibility), computes exact spectral gap
+    ``gamma = 1 - lambda_*`` and right spectral gap ``1 - lambda_2`` (via symmetric normalized
+    Laplacian ``I - D^{1/2} P D^{-1/2}`` for full-support reversible chains and cancellation-free
+    ``L = I - P`` eigensolve for non-reversible chains), relaxation time ``t_rel = 1 / gamma``,
+    mixing time bounds ``tau_mix(eps)``, and Cheeger conductance ``Phi`` (exact combinatorial
+    search for ``n <= 14``, Fiedler sweep cut for ``n > 14``), verifying the exact two-sided
+    Cheeger theorem ``Phi^2 / 2 <= 1 - lambda_2 <= 2 * Phi`` against ``right_spectral_gap``
+    (which equals ``spectral_gap = 1 / t_rel`` for all lazy / PSD reversible chains).
+    """
+    p_raw = _to_real_ndarray(transition_matrix, "transition_matrix", allowed_ndims=(2,))
+    if p_raw.shape[0] != p_raw.shape[1]:
+        raise ArchError(
+            f"transition_matrix must be square (n, n), got shape {p_raw.shape}",
+            code="arch.dim_mismatch",
+        )
+    eps_f = _req_open_unit_float(eps, "eps")
+    lazy_flag = _req_bool(lazy, "lazy")
+    _validate_row_stochastic(p_raw, "transition_matrix")
+
+    n = int(p_raw.shape[0])
+    # Exact row-sum normalization removes 1e-16 drift from accepted stochastic matrices
+    p = np.empty_like(p_raw, dtype=np.float64)
+    for i in range(n):
+        rs = math.fsum(p_raw[i].tolist())
+        p[i] = p_raw[i] / rs
+
+    if lazy_flag:
+        p = 0.5 * (np.eye(n, dtype=np.float64) + p)
+
+    _, closed_sccs = _tarjan_closed_sccs(p)
+
+    # Resolve or verify stationary distribution pi
+    if stationary is not None:
+        pi_arr = _to_real_ndarray(stationary, "stationary", allowed_ndims=(1,))
+        if pi_arr.shape != (n,):
+            raise ArchError(
+                f"stationary must have length {n}, got shape {pi_arr.shape}",
+                code="arch.dim_mismatch",
+            )
+        if bool(np.any(pi_arr < 0.0)):
+            raise ArchError(
+                "stationary distribution must have nonnegative entries",
+                code="arch.invalid_distribution",
+            )
+        pi_sum = math.fsum(pi_arr.tolist())
+        if not math.isfinite(pi_sum) or abs(pi_sum - 1.0) > _STOCHASTIC_TOL:
+            raise ArchError(
+                f"stationary distribution sums to {pi_sum!r}, expected 1.0 within "
+                f"{_STOCHASTIC_TOL}",
+                code="arch.invalid_distribution",
+            )
+        pi = pi_arr / pi_sum
+        stat_resid = float(np.sum(np.abs(pi @ p - pi)))
+        if not math.isfinite(stat_resid) or stat_resid > 1e-5:
+            raise ArchError(
+                f"supplied stationary distribution violates pi @ P == pi (L1 residual="
+                f"{stat_resid:.3e})",
+                code="arch.invalid_distribution",
+            )
+    else:
+        pi = _solve_stationary_distribution(p, closed_sccs)
+
+    pi_tuple = tuple(_canonical_zero(float(v)) for v in pi.tolist())
+    pi_min = _canonical_zero(float(np.min(pi)))
+
+    # Detailed-balance reversibility check: full support (no transient states), global Frobenius
+    # balance on Q = diag(pi) P, symmetry of S = D^{1/2} P D^{-1/2}, and exact frexp pairwise
+    # check on any sub-underflow entries so tiny asymmetric flows never pass as 0 == 0.
+    full_support = bool(np.all(pi > 0.0))
+    q_mat = pi[:, None] * p
+    _, _, rev_resid = _scaled_l2_norm(q_mat - q_mat.T)
+    q_off = q_mat.copy()
+    np.fill_diagonal(q_off, 0.0)
+    _, _, q_off_norm = _scaled_l2_norm(q_off)
+    rev_tol = 1e-8 * q_off_norm
+    is_reversible = full_support and (rev_resid <= rev_tol)
+
+    sqrt_pi: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    sim_mat: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    row_off_sum: np.ndarray[Any, np.dtype[np.float64]] | None = None
+    if is_reversible:
+        sqrt_pi = np.sqrt(pi)
+        # Ratio sqrt_pi[i] / sqrt_pi[j] stays bounded in [1e-154, 1e154] without intermediate
+        # underflow of sqrt_pi[i] * p[i, j] or overflow of 1 / sqrt_pi[j].
+        sim_mat = (sqrt_pi[:, None] / sqrt_pi[None, :]) * p
+        s_off = sim_mat.copy()
+        np.fill_diagonal(s_off, 0.0)
+        _, _, sym_resid = _scaled_l2_norm(s_off - s_off.T)
+        _, _, s_off_norm = _scaled_l2_norm(s_off)
+        if sym_resid > 1e-8 * s_off_norm:
+            is_reversible = False
+        else:
+            row_off_sum = np.array(
+                [math.fsum(val for j, val in enumerate(p[i].tolist()) if j != i) for i in range(n)],
+                dtype=np.float64,
+            )
+            p_pos = p > 0.0
+            sig_mask = p > (1e-8 * row_off_sum[:, None])
+            under_mask = p_pos & ((q_mat < _MIN_NORMAL_FLOAT64) | (sim_mat < _MIN_NORMAL_FLOAT64))
+            check_pairs = sig_mask | sig_mask.T | under_mask | under_mask.T
+            np.fill_diagonal(check_pairs, False)
+            if bool(np.any(check_pairs)):
+                q_max = np.maximum(q_mat, q_mat.T)
+                q_diff = np.abs(q_mat - q_mat.T)
+                both_normal = (q_mat >= _MIN_NORMAL_FLOAT64) & (q_mat.T >= _MIN_NORMAL_FLOAT64)
+                fast_ok = both_normal & (q_diff <= (0.5e-8 * q_max))
+                suspect_pairs = check_pairs & (~fast_ok)
+                if bool(np.any(suspect_pairs)):
+                    for i_idx, j_idx in np.argwhere(np.triu(suspect_pairs, k=1)).tolist():
+                        if not _pair_detailed_balance_ok(
+                            float(pi[i_idx]),
+                            float(p[i_idx, j_idx]),
+                            float(pi[j_idx]),
+                            float(p[j_idx, i_idx]),
+                        ):
+                            is_reversible = False
+                            break
+
+    # Degenerate 1-state chain
+    if n == 1:
+        return MarkovMixingReport(
+            n_states=1,
+            lazy_applied=lazy_flag,
+            eps=eps_f,
+            stationary=pi_tuple,
+            pi_min=pi_min,
+            is_reversible=True,
+            reversibility_residual=0.0,
+            second_eigenvalue_modulus=0.0,
+            spectral_gap=1.0,
+            right_spectral_gap=1.0,
+            relaxation_time=1.0,
+            mixing_time_lower_bound=0.0,
+            mixing_time_upper_bound=0.0,
+            cheeger_conductance=None,
+            cheeger_exact=True,
+            cheeger_lower_bound=None,
+            cheeger_upper_bound=None,
+            cheeger_sandwich_holds=True,
+        )
+
+    # Spectrum computation
+    candidate_fiedler_vecs: list[np.ndarray[Any, np.dtype[np.float64]]] = []
+    chain_period = 1 if len(closed_sccs) != 1 else _scc_period(p, closed_sccs[0])
+
+    if is_reversible and full_support:
+        assert sqrt_pi is not None
+        assert sim_mat is not None
+        assert row_off_sum is not None
+        # Normalized symmetric Laplacian L = I - D^{1/2} P D^{-1/2} with exact off-diagonal
+        # sums on the diagonal to preserve full precision when 1 - lambda_2 is tiny.
+        lap = -sim_mat
+        lap = 0.5 * (lap + lap.T)
+        np.fill_diagonal(lap, row_off_sum)
+        max_lap = float(np.max(np.abs(lap)))
+        lap_scale = _pow2_scale(max_lap) if 0.0 < max_lap < 1e-100 else 1.0
+        lap_scaled = lap / lap_scale if lap_scale != 1.0 else lap
+        diag_vals = np.diag(lap_scaled)
+        pos_diags = diag_vals[diag_vals > 0.0]
+        is_graded = pos_diags.size >= 2 and float(np.min(pos_diags)) * 1e8 < float(
+            np.max(pos_diags)
+        )
+        used_jacobi = n <= 64 and len(closed_sccs) == 1 and is_graded
+        try:
+            if used_jacobi:
+                eigvals_raw, eigvecs = _deflate_perron_jacobi(
+                    lap_scaled, sqrt_pi, compute_vecs=(n > 14)
+                )
+                eigvals = eigvals_raw * lap_scale
+            elif n <= 14:
+                eigvals = np.linalg.eigvalsh(lap_scaled) * lap_scale
+                eigvecs = None
+            else:
+                eigvals_raw, eigvecs = np.linalg.eigh(lap_scaled)
+                eigvals = eigvals_raw * lap_scale
+        except np.linalg.LinAlgError as exc:
+            raise ArchError(
+                f"symmetric normalized Laplacian eigendecomposition failed: {exc}",
+                code="arch.invalid",
+            ) from exc
+        if len(closed_sccs) == 1 and float(eigvals[-1]) > 0.0:
+            ev_max = float(eigvals[-1])
+            small_gap = float(eigvals[1]) <= 0.0 or float(eigvals[1]) <= 1e-6 * ev_max
+            ran_incidence_solver = False
+            if n <= 128:
+                n_edges = int(np.count_nonzero((np.triu(p, k=1) > 0.0) | (np.triu(p.T, k=1) > 0.0)))
+                if n_edges == n - 1 and (n <= 32 or is_graded or small_gap):
+                    b_mat = _build_incidence_matrix(p)
+                    jac_ev, jac_vecs = _deflated_incidence_jacobi(
+                        b_mat, sqrt_pi, compute_vecs=(n > 14)
+                    )
+                    if float(jac_ev[1]) > 0.0:
+                        eigvals, eigvecs = jac_ev, jac_vecs
+                        ran_incidence_solver = True
+                elif n_edges <= 4096 and (is_graded or small_gap):
+                    edges = _build_incidence_edges(p, sqrt_pi)
+                    b_mat = _build_incidence_matrix(p, edges=edges)
+                    svd_ev, svd_vecs = _incidence_svd_eigh(p, sqrt_pi, b_mat=b_mat, edges=edges)
+                    chosen_ev: np.ndarray[Any, np.dtype[np.float64]] | None = None
+                    chosen_vecs: np.ndarray[Any, np.dtype[np.float64]] | None = None
+                    chosen_rq: float | None = None
+                    if float(svd_ev[1]) > 0.0:
+                        chosen_ev = svd_ev
+                        chosen_vecs = svd_vecs
+                        chosen_rq = float(svd_ev[1])
+                    svd_ev_max = float(svd_ev[-1]) if float(svd_ev[-1]) > 0.0 else ev_max
+                    if n <= 32 and (
+                        float(svd_ev[1]) <= 0.0 or float(svd_ev[1]) <= 1e-20 * svd_ev_max
+                    ):
+                        jac_ev, jac_vecs = _deflated_incidence_jacobi(
+                            b_mat, sqrt_pi, compute_vecs=True
+                        )
+                        if jac_vecs is not None:
+                            v_jac, rq_jac = _smooth_fiedler_b_space(edges, jac_vecs[:, 1], sqrt_pi)
+                            jac_ev_max = (
+                                float(jac_ev[-1]) if float(jac_ev[-1]) > 0.0 else svd_ev_max
+                            )
+                            jac_null_thresh = max(1e-16 * jac_ev_max, 1e-30)
+                            jac_null = [
+                                jac_vecs[:, j].copy()
+                                for j in range(1, n)
+                                if float(jac_ev[j]) <= jac_null_thresh
+                            ]
+                            if len(jac_null) >= 2:
+                                vj_seed = _orth_perron(jac_null[0], sqrt_pi)
+                                vjn = float(np.linalg.norm(vj_seed))
+                                if vjn >= 0.5:
+                                    vj_seed /= vjn
+                                    bvj_seed = _b_matvec(edges, vj_seed)
+                                    rqj_seed = _safe_vec_sq_norm(bvj_seed)
+                                    if rqj_seed > 0.0:
+                                        v_jj, _, rq_jj = _flat_component_rr_polish(
+                                            edges,
+                                            vj_seed,
+                                            bvj_seed,
+                                            rqj_seed,
+                                            sqrt_pi,
+                                            null_basis=jac_null,
+                                        )
+                                        if (
+                                            0.0 < rq_jj < rq_jac
+                                            and abs(float(np.dot(v_jj, sqrt_pi))) <= 1e-12
+                                            and abs(float(np.linalg.norm(v_jj)) - 1.0) <= 1e-9
+                                        ):
+                                            v_jac, rq_jac = v_jj, rq_jj
+                            jac_ok = (
+                                rq_jac > 0.0
+                                and abs(float(np.dot(v_jac, sqrt_pi))) <= 1e-12
+                                and abs(float(np.linalg.norm(v_jac)) - 1.0) <= 1e-9
+                            )
+                            if jac_ok and (chosen_rq is None or rq_jac < chosen_rq):
+                                jac_ev_c = jac_ev.copy()
+                                jac_vecs_c = jac_vecs.copy()
+                                jac_ev_c[1] = rq_jac
+                                jac_vecs_c[:, 1] = v_jac
+                                chosen_ev = jac_ev_c
+                                chosen_vecs = jac_vecs_c
+                                chosen_rq = rq_jac
+                    if chosen_ev is not None:
+                        eigvals, eigvecs = chosen_ev, chosen_vecs
+                        ran_incidence_solver = True
+            if not ran_incidence_solver and eigvecs is not None and small_gap:
+                # Sparse B-space smoothing fallback when dense incidence SVD is skipped
+                edges = _build_incidence_edges(p, sqrt_pi)
+                if edges[0].size > 0:
+                    eps_m = float(np.finfo(np.float64).eps)
+                    nn_thresh = max(1e-6 * ev_max, 256.0 * eps_m * ev_max)
+                    max_nn = min(32, n - 1)
+                    perron_idx = int(np.argmax(np.abs(eigvecs.T @ sqrt_pi)))
+                    near_null_vecs = [
+                        eigvecs[:, j].copy()
+                        for j in range(n)
+                        if j != perron_idx and float(eigvals[j]) <= nn_thresh
+                    ][:max_nn]
+                    best_sp_v: np.ndarray[Any, np.dtype[np.float64]] | None = None
+                    best_sp_rq: float | None = None
+                    if near_null_vecs:
+                        v_sm, rq_sm = _smooth_fiedler_b_space(edges, near_null_vecs[0], sqrt_pi)
+                        if (
+                            rq_sm > 0.0
+                            and abs(float(np.dot(v_sm, sqrt_pi))) <= 1e-12
+                            and abs(float(np.linalg.norm(v_sm)) - 1.0) <= 1e-9
+                        ):
+                            best_sp_v = v_sm
+                            best_sp_rq = rq_sm
+
+                        if len(near_null_vecs) >= 2 or float(eigvals[1]) <= 1e-10 * ev_max:
+                            for seed_raw in near_null_vecs:
+                                v_seed = _orth_perron(seed_raw, sqrt_pi)
+                                vsn = float(np.linalg.norm(v_seed))
+                                if vsn < 0.5:
+                                    continue
+                                v_seed /= vsn
+                                if abs(float(np.dot(v_seed, sqrt_pi))) > 1e-12:
+                                    continue
+                                bv_seed = _b_matvec(edges, v_seed)
+                                rq_seed = _safe_vec_sq_norm(bv_seed)
+                                if rq_seed <= 0.0:
+                                    continue
+                                v_pol, _, rq_pol = _flat_component_rr_polish(
+                                    edges,
+                                    v_seed,
+                                    bv_seed,
+                                    rq_seed,
+                                    sqrt_pi,
+                                    null_basis=near_null_vecs,
+                                )
+                                if (
+                                    rq_pol > 0.0
+                                    and abs(float(np.dot(v_pol, sqrt_pi))) <= 1e-12
+                                    and abs(float(np.linalg.norm(v_pol)) - 1.0) <= 1e-9
+                                ):
+                                    if rq_pol > 1e-20:
+                                        v_ps, rq_ps = _smooth_fiedler_b_space(
+                                            edges, v_pol, sqrt_pi, allow_jacobi=False
+                                        )
+                                        if (
+                                            0.0 < rq_ps < rq_pol
+                                            and abs(float(np.dot(v_ps, sqrt_pi))) <= 1e-12
+                                            and abs(float(np.linalg.norm(v_ps)) - 1.0) <= 1e-9
+                                        ):
+                                            v_pol, rq_pol = v_ps, rq_ps
+                                    if best_sp_rq is None or rq_pol < best_sp_rq:
+                                        best_sp_v = v_pol
+                                        best_sp_rq = rq_pol
+                                break
+
+                    ev1_cur = float(eigvals[1])
+                    ev_noise_floor = 64.0 * eps_m * ev_max
+                    if (
+                        best_sp_v is not None
+                        and best_sp_rq is not None
+                        and best_sp_rq > 0.0
+                        and (ev1_cur <= 0.0 or (best_sp_rq - ev1_cur) <= ev_noise_floor)
+                    ):
+                        eigvals = eigvals.copy()
+                        eigvecs = eigvecs.copy()
+                        eigvals[1] = best_sp_rq
+                        eigvecs[:, 1] = best_sp_v
+        mu_1 = min(2.0, max(0.0, float(eigvals[1])))
+        mu_max = min(2.0, max(0.0, float(eigvals[-1])))
+        right_gap = _canonical_zero(mu_1)
+        spectral_gap = _canonical_zero(max(0.0, min(1.0, min(mu_1, 2.0 - mu_max))))
+        lambda_star = _canonical_zero(max(0.0, min(1.0, 1.0 - spectral_gap)))
+
+        if len(closed_sccs) >= 2:
+            # Multiple closed communicating classes guarantee unit second eigenvalue
+            right_gap = 0.0
+            spectral_gap = 0.0
+            lambda_star = 1.0
+        elif chain_period >= 2:
+            # Periodic irreducible chain has unit-modulus non-Perron eigenvalues (spectral_gap=0)
+            spectral_gap = 0.0
+            lambda_star = 1.0
+
+        # Collect right eigenvectors of P in the lambda2 (= 1 - mu_1) eigenspace for Fiedler sweep
+        if eigvecs is not None:
+            eig_tol = 1e-9 * max(1e-15, mu_1)
+            for idx in range(1, min(n, 5)):
+                if abs(float(eigvals[idx]) - mu_1) <= eig_tol or idx == 1:
+                    candidate_fiedler_vecs.append(eigvecs[:, idx] / sqrt_pi)
+    else:
+        # Cancellation-free Laplacian L = I - P with exact off-diagonal row sums on the diagonal
+        l_mat = -p.copy()
+        for i in range(n):
+            p_row = p[i].tolist()
+            l_mat[i, i] = math.fsum(val for j, val in enumerate(p_row) if j != i)
+        max_l = float(np.max(np.abs(l_mat)))
+        l_scale = _pow2_scale(max_l) if 0.0 < max_l < 1e-100 else 1.0
+        l_scaled = l_mat / l_scale if l_scale != 1.0 else l_mat
+        try:
+            raw_mu = np.linalg.eigvals(l_scaled) * l_scale
+        except np.linalg.LinAlgError as exc:
+            raise ArchError(
+                f"transition_matrix eigendecomposition failed: {exc}",
+                code="arch.invalid",
+            ) from exc
+        # Drop the single Perron-Frobenius eigenvalue closest to 0 + 0j
+        pf_idx = int(np.argmin(np.abs(raw_mu)))
+        rem_mu = np.delete(raw_mu, pf_idx)
+
+        right_gap_raw = min(float(mu.real) for mu in rem_mu.tolist())
+        # Cancellation-free 1 - |1 - mu| = (a * (2 - a) - b^2) / (1 + hypot(1 - a, b))
+        mod_gaps: list[float] = []
+        for mu_c in rem_mu.tolist():
+            a_re = float(mu_c.real)
+            b_im = float(mu_c.imag)
+            denom = 1.0 + math.hypot(1.0 - a_re, b_im)
+            numer = a_re * (2.0 - a_re) - b_im * b_im
+            mod_gaps.append(max(0.0, min(1.0, numer / denom)))
+        spectral_gap = _canonical_zero(min(mod_gaps))
+        right_gap = _canonical_zero(max(0.0, min(2.0, right_gap_raw)))
+        lambda_star = _canonical_zero(max(0.0, min(1.0, 1.0 - spectral_gap)))
+
+        if len(closed_sccs) >= 2:
+            right_gap = 0.0
+            spectral_gap = 0.0
+            lambda_star = 1.0
+        elif chain_period >= 2:
+            spectral_gap = 0.0
+            lambda_star = 1.0
+
+        if n > 14:
+            # Additive reversibilization Fiedler ordering on positive-pi support
+            pos_mask = pi > 0.0
+            if int(np.sum(pos_mask)) >= 2:
+                pos_idx = np.flatnonzero(pos_mask)
+                sub_pi = pi[pos_idx]
+                sub_p = p[np.ix_(pos_idx, pos_idx)]
+                sub_s = np.sqrt(sub_pi)
+                sub_lap = -((sub_s[:, None] / sub_s[None, :]) * sub_p)
+                sub_lap = 0.5 * (sub_lap + sub_lap.T)
+                for loc_i, glob_i in enumerate(pos_idx.tolist()):
+                    p_row = p[glob_i].tolist()
+                    sub_lap[loc_i, loc_i] = math.fsum(
+                        val for j, val in enumerate(p_row) if j != glob_i
+                    )
+                max_sl = float(np.max(np.abs(sub_lap)))
+                sl_scale = _pow2_scale(max_sl) if 0.0 < max_sl < 1e-100 else 1.0
+                sl_scaled = sub_lap / sl_scale if sl_scale != 1.0 else sub_lap
+                with contextlib.suppress(np.linalg.LinAlgError):
+                    _, s_vecs = np.linalg.eigh(sl_scaled)
+                    f_full = np.zeros(n, dtype=np.float64)
+                    f_full[pos_idx] = s_vecs[:, 1] / sub_s
+                    candidate_fiedler_vecs.append(f_full)
+
+    t_rel: float | None
+    if spectral_gap == 0.0:
+        t_rel = None
+    else:
+        inv_gap = 1.0 / spectral_gap
+        t_rel = _canonical_zero(inv_gap) if math.isfinite(inv_gap) else None
+
+    # Cheeger conductance Phi
+    n_supported = int(np.sum(pi > 0.0))
+    if n_supported <= 1:
+        phi: float | None = None
+        cheeger_exact = True
+    elif n <= 14:
+        phi = _exact_cheeger_conductance(p, pi)
+        cheeger_exact = True
+    else:
+        phi = _sweep_cheeger_conductance(p, pi, candidate_fiedler_vecs, closed_sccs)
+        cheeger_exact = (phi == 0.0) and (len(closed_sccs) >= 2)
+
+    cheeger_lb: float | None = None
+    cheeger_ub: float | None = None
+    if phi is not None and phi > 0.0:
+        with np.errstate(over="ignore", under="ignore"):
+            lb_val = 1.0 / (2.0 * phi)
+            phi_sq = phi * phi
+            ub_val = (2.0 / phi_sq) if phi_sq > 0.0 else float("inf")
+        cheeger_lb = _canonical_zero(lb_val) if math.isfinite(lb_val) else None
+        cheeger_ub = _canonical_zero(ub_val) if math.isfinite(ub_val) else None
+
+    # Verify exact two-sided Cheeger theorem against right_spectral_gap = 1 - lambda_2:
+    # Phi^2 / 2 <= 1 - lambda_2 <= 2 * Phi (equivalently Phi <= sqrt(2 * (1 - lambda_2)),
+    # avoiding premature underflow of Phi^2 at extreme scales).
+    if not is_reversible:
+        cheeger_sandwich_holds = False
+    elif phi is None:
+        cheeger_sandwich_holds = True
+    elif phi == 0.0:
+        cheeger_sandwich_holds = right_gap == 0.0
+    else:
+        gap_checked = right_gap
+        tol_lo = 1e-9 * max(gap_checked, 2.0 * phi)
+        lower_ok = gap_checked <= 2.0 * phi + tol_lo
+        if gap_checked <= 0.0:
+            upper_ok = False
+        else:
+            sqrt_2g = math.sqrt(2.0 * gap_checked)
+            tol_hi = 1e-9 * max(phi, sqrt_2g)
+            upper_ok = phi <= sqrt_2g + tol_hi
+        cheeger_sandwich_holds = lower_ok and upper_ok
+
+    # Mixing time bounds (Levin-Peres-Wilmer Theorems 12.4 & 12.5 for reversible chains)
+    mix_lb: float | None = None
+    mix_ub: float | None = None
+    if is_reversible and t_rel is not None and pi_min > 0.0:
+        log_low = math.log(1.0 / (2.0 * eps_f))
+        log_hi = -math.log(eps_f) - math.log(pi_min)
+        lb_cand = max(0.0, (t_rel - 1.0) * log_low)
+        ub_cand = max(0.0, t_rel * log_hi)
+        if math.isfinite(lb_cand):
+            mix_lb = _canonical_zero(lb_cand)
+        if math.isfinite(ub_cand):
+            mix_ub = _canonical_zero(ub_cand)
+
+    return MarkovMixingReport(
+        n_states=n,
+        lazy_applied=lazy_flag,
+        eps=eps_f,
+        stationary=pi_tuple,
+        pi_min=pi_min,
+        is_reversible=is_reversible,
+        reversibility_residual=_canonical_zero(rev_resid),
+        second_eigenvalue_modulus=_canonical_zero(lambda_star),
+        spectral_gap=spectral_gap,
+        right_spectral_gap=right_gap,
+        relaxation_time=t_rel,
+        mixing_time_lower_bound=mix_lb,
+        mixing_time_upper_bound=mix_ub,
+        cheeger_conductance=phi,
+        cheeger_exact=cheeger_exact,
+        cheeger_lower_bound=cheeger_lb,
+        cheeger_upper_bound=cheeger_ub,
+        cheeger_sandwich_holds=cheeger_sandwich_holds,
     )
