@@ -648,3 +648,342 @@ class TestStepAwareMixedPrecision:
             kahn_order=kahn_order,
         )
         assert order.index(7) < order.index(6)
+
+
+class TestRealtimeAnytimeSchedule:
+    def test_lockstep_lag_sandwich_exact_fractional_zero_and_non_dyadic(self) -> None:
+        import json
+        import math
+
+        from arah.tgt.schedule import AnytimeLockstepReport, realtime_anytime_schedule
+
+        # Fractional pipeline (vision + bridge + lqr + pocs) under 10 ms tick
+        rep = realtime_anytime_schedule(
+            10.0,
+            sensor_latency_ms=1.2,
+            actuator_latency_ms=0.8,
+            stage_compute_ms={"vision": 4.2, "bridge": 0.3, "lqr": 0.2, "pocs": 0.5},
+            episode_budget_ms=20.0,
+            score_lipschitz_L=0.5,
+            score_clamp_min=-1.0,
+            score_clamp_max=1.0,
+        )
+        assert isinstance(rep, AnytimeLockstepReport)
+        assert rep.compute_latency_ms == pytest.approx(5.2, abs=1e-12)
+        assert rep.raw_latency_ms == pytest.approx(7.2, abs=1e-12)
+        assert rep.tick_periods_required == 1
+        assert rep.lockstep_latency_ms == pytest.approx(10.0, abs=1e-12)
+        assert rep.tick_quantization_lag_ms == pytest.approx(2.8, abs=1e-12)
+        assert rep.lag_sandwich_holds is True
+        assert (
+            rep.raw_latency_ms <= rep.lockstep_latency_ms < rep.raw_latency_ms + rep.tick_period_ms
+        )
+        assert rep.deadline_met is True
+        assert rep.slack_ms == pytest.approx(2.8, abs=1e-12)
+        assert rep.overrun_ms == 0.0
+        assert rep.available_deliberation_ms == pytest.approx(2.8, abs=1e-12)
+        assert rep.allocation_conservation_error_ms is not None
+        assert rep.allocation_conservation_error_ms <= 1e-14
+        assert math.fsum(rep.stage_time_allocations.values()) == pytest.approx(20.0, abs=1e-12)
+        assert rep.clamped_lipschitz_bound == 0.5
+        assert rep.max_score_oscillation_bound == pytest.approx(2.0, abs=1e-12)
+        assert rep.lipschitz_stability_holds is True
+        assert json.dumps(rep.to_json(), allow_nan=False)
+        assert rep.digest == rep.canonical_digest()
+
+        # Non-dyadic exact multiple: 0.1 + 0.2 == 3 * 0.1 (must NOT overshoot to 4 ticks!)
+        rep_nd = realtime_anytime_schedule(
+            0.1,
+            sensor_latency_ms=0.1,
+            stage_compute_ms={"ctrl": 0.2},
+        )
+        assert rep_nd.tick_periods_required == 3
+        assert rep_nd.tick_quantization_lag_ms == 0.0
+        assert rep_nd.lag_sandwich_holds is True
+        assert rep_nd.deadline_met is False
+        assert rep_nd.overrun_ms == pytest.approx(0.2, abs=1e-15)
+        assert rep_nd.available_deliberation_ms == 0.0
+
+        # Zero latency -> 0 ticks, full tick available for deliberation
+        rep_zero = realtime_anytime_schedule(5.0)
+        assert rep_zero.raw_latency_ms == 0.0
+        assert rep_zero.tick_periods_required == 0
+        assert rep_zero.lockstep_latency_ms == 0.0
+        assert rep_zero.lag_sandwich_holds is True
+        assert rep_zero.available_deliberation_ms == 5.0
+
+    def test_zilberstein_exponential_optimality_matches_dense_grid_search(self) -> None:
+        import math
+
+        from arah.tgt.schedule import realtime_anytime_schedule
+
+        # Interior optimum: t* = (1 / 0.2) * ln(0.2 * 0.8 / 0.02) = 5 * ln(8) ≈ 10.3972 ms
+        rep = realtime_anytime_schedule(
+            20.0,
+            sensor_latency_ms=2.0,
+            quality_asymptote=1.0,
+            quality_floor=0.2,
+            quality_rate_per_ms=0.2,
+            time_cost_per_ms=0.02,
+        )
+        expected_t = (1.0 / 0.2) * math.log((0.2 * 0.8) / 0.02)
+        assert rep.anytime_profile_kind == "exponential"
+        assert rep.unconstrained_optimal_stop_ms == pytest.approx(expected_t, rel=1e-12)
+        assert rep.optimal_stop_ms == pytest.approx(expected_t, rel=1e-12)
+        assert rep.zilberstein_optimality_holds is True
+
+        # Dense 2,000-point grid verification over [0, available_deliberation_ms]
+        t_max = rep.available_deliberation_ms
+        for i in range(2001):
+            t = t_max * (i / 2000.0)
+            q_t = 1.0 - 0.8 * math.exp(-0.2 * t)
+            u_t = q_t - 0.02 * t
+            assert rep.optimal_utility >= u_t - 1e-12
+
+        # Boundary clamp when unconstrained optimum exceeds available deliberation
+        rep_clamped = realtime_anytime_schedule(
+            6.0,
+            sensor_latency_ms=1.0,
+            quality_asymptote=1.0,
+            quality_floor=0.2,
+            quality_rate_per_ms=0.2,
+            time_cost_per_ms=0.02,
+        )
+        assert rep_clamped.optimal_stop_ms == pytest.approx(5.0, rel=1e-12)
+        assert rep_clamped.unconstrained_optimal_stop_ms is not None
+        assert rep_clamped.unconstrained_optimal_stop_ms > 5.0
+
+        # Zero time cost -> spends full available budget
+        rep_free = realtime_anytime_schedule(
+            8.0,
+            sensor_latency_ms=2.0,
+            time_cost_per_ms=0.0,
+        )
+        assert rep_free.unconstrained_optimal_stop_ms is None
+        assert rep_free.optimal_stop_ms == pytest.approx(6.0, abs=1e-12)
+
+        # High time cost (lam * dq <= c) -> stops immediately at t* = 0
+        rep_costly = realtime_anytime_schedule(
+            10.0,
+            quality_asymptote=1.0,
+            quality_floor=0.0,
+            quality_rate_per_ms=0.1,
+            time_cost_per_ms=0.5,
+        )
+        assert rep_costly.unconstrained_optimal_stop_ms == 0.0
+        assert rep_costly.optimal_stop_ms == 0.0
+        assert rep_costly.optimal_utility == 0.0
+
+        # Zero quality span -> t* = 0
+        rep_flat = realtime_anytime_schedule(
+            10.0, quality_asymptote=0.5, quality_floor=0.5, time_cost_per_ms=0.01
+        )
+        assert rep_flat.optimal_stop_ms == 0.0
+        assert rep_flat.optimal_quality == 0.5
+
+    def test_zilberstein_piecewise_linear_curve_and_interpolated_boundary(self) -> None:
+        from arah.tgt.schedule import realtime_anytime_schedule
+
+        curve = [(0.0, 0.1), (2.0, 0.7), (5.0, 0.9), (10.0, 0.95)]
+        # With c = 0.05: U(0)=0.1, U(2)=0.6, U(5)=0.65 (global max!), U(10)=0.45
+        rep = realtime_anytime_schedule(
+            10.0,
+            anytime_quality_curve=curve,
+            time_cost_per_ms=0.05,
+        )
+        assert rep.anytime_profile_kind == "piecewise_linear"
+        assert rep.unconstrained_optimal_stop_ms == pytest.approx(5.0, abs=1e-12)
+        assert rep.optimal_stop_ms == pytest.approx(5.0, abs=1e-12)
+        assert rep.optimal_quality == pytest.approx(0.9, abs=1e-12)
+        assert rep.optimal_utility == pytest.approx(0.65, abs=1e-12)
+        assert rep.zilberstein_optimality_holds is True
+
+        # Cut deadline so available deliberation is 3.5 ms (strictly between 2.0 and 5.0):
+        # Slope on [2, 5] is 0.2/3 ≈ 0.0667 > c = 0.05 -> optimum attained at boundary 3.5!
+        # q(3.5) = 0.7 + 0.5 * (0.9 - 0.7) = 0.8, U(3.5) = 0.8 - 0.05 * 3.5 = 0.625 > U(2)=0.6
+        rep_cut = realtime_anytime_schedule(
+            10.0,
+            deadline_ms=3.5,
+            anytime_quality_curve=curve,
+            time_cost_per_ms=0.05,
+        )
+        assert rep_cut.optimal_stop_ms == pytest.approx(3.5, abs=1e-12)
+        assert rep_cut.optimal_quality == pytest.approx(0.8, abs=1e-12)
+        assert rep_cut.optimal_utility == pytest.approx(0.625, abs=1e-12)
+
+    def test_proportional_allocation_lipschitz_extreme_scales_and_errors(self) -> None:
+        import json
+
+        from arah.tgt.schedule import realtime_anytime_schedule
+
+        # Custom stage weights + constant clamping box (L_clamped == 0)
+        rep_box = realtime_anytime_schedule(
+            10.0,
+            episode_budget_ms=100.0,
+            stage_weights={"a": 0.1, "b": 0.2, "c": 0.3},
+            score_lipschitz_L=2.5,
+            score_clamp_min=1.0,
+            score_clamp_max=1.0,
+        )
+        assert rep_box.stage_time_allocations["a"] == pytest.approx(100.0 / 6.0, rel=1e-14)
+        assert rep_box.stage_time_allocations["b"] == pytest.approx(200.0 / 6.0, rel=1e-14)
+        assert rep_box.stage_time_allocations["c"] == pytest.approx(300.0 / 6.0, rel=1e-14)
+        assert rep_box.allocation_conservation_error_ms is not None
+        assert rep_box.allocation_conservation_error_ms <= 1e-12
+        assert rep_box.clamped_lipschitz_bound == 0.0
+        assert rep_box.max_score_oscillation_bound == 0.0
+
+        # Extreme scales 1e-200 and 1e200 with zero RuntimeWarnings
+        for scale in (1e-200, 1e200):
+            rep_s = realtime_anytime_schedule(
+                scale,
+                sensor_latency_ms=0.25 * scale,
+                stage_compute_ms={"s1": 0.5 * scale},
+                quality_rate_per_ms=1.0 / scale,
+                time_cost_per_ms=0.1 / scale,
+                episode_budget_ms=scale,
+                score_lipschitz_L=1.0,
+                score_clamp_min=-2.0,
+                score_clamp_max=2.0,
+            )
+            assert rep_s.lag_sandwich_holds is True
+            assert rep_s.zilberstein_optimality_holds is True
+            assert rep_s.lipschitz_stability_holds is True
+            assert json.dumps(rep_s.to_json(), allow_nan=False)
+
+        # Clamped box absorbs huge L_raw * L_lockstep = 1e400 cleanly without overflow!
+        rep_clamped_huge = realtime_anytime_schedule(
+            1e200,
+            sensor_latency_ms=0.5e200,
+            score_lipschitz_L=1e200,
+            score_clamp_min=-1.0,
+            score_clamp_max=1.0,
+        )
+        assert rep_clamped_huge.max_score_oscillation_bound == 2.0
+
+        # Unclamped huge L_raw * L_lockstep raises explicit tgt.overflow
+        with pytest.raises(TargetError) as exc_ov:
+            realtime_anytime_schedule(1e200, sensor_latency_ms=0.5e200, score_lipschitz_L=1e200)
+        assert exc_ov.value.code == "tgt.overflow"
+
+        # Invalid arguments rejected cleanly with tgt.invalid
+        for kwargs in (
+            {"tick_period_ms": 0.0},
+            {"tick_period_ms": -1.0},
+            {"tick_period_ms": float("nan")},
+            {"tick_period_ms": 10.0, "sensor_latency_ms": -0.1},
+            {"tick_period_ms": 10.0, "quality_asymptote": 0.2, "quality_floor": 0.5},
+            {"tick_period_ms": 10.0, "quality_rate_per_ms": 0.0},
+            {"tick_period_ms": 10.0, "anytime_quality_curve": [(2.0, 0.5), (1.0, 0.8)]},
+            {"tick_period_ms": 10.0, "anytime_quality_curve": [(1.0, 0.8), (2.0, 0.5)]},
+            {"tick_period_ms": 10.0, "score_clamp_min": 1.0},
+            {"tick_period_ms": 10.0, "score_clamp_min": 2.0, "score_clamp_max": 1.0},
+            {"tick_period_ms": 10.0, "episode_budget_ms": 5.0, "stage_weights": {"a": 0.0}},
+        ):
+            with pytest.raises(TargetError) as exc_inv:
+                realtime_anytime_schedule(**kwargs)  # type: ignore[arg-type]
+            assert exc_inv.value.code == "tgt.invalid"
+
+    def test_underflow_probe_overflow_and_wide_clamp_boundary_cases(self) -> None:
+        import json
+        import math
+
+        from arah.tgt.schedule import realtime_anytime_schedule
+
+        # 1. Underflow-to-zero in proportional stage allocations and tiny subnormal budget
+        rep_w = realtime_anytime_schedule(
+            10.0,
+            episode_budget_ms=10.0,
+            stage_weights={"tiny": 1e-200, "huge": 1e200},
+        )
+        assert rep_w.stage_time_allocations["tiny"] == 0.0
+        assert rep_w.stage_time_allocations["huge"] == 10.0
+        assert json.dumps(rep_w.to_json(), allow_nan=False)
+
+        rep_sub = realtime_anytime_schedule(
+            10.0,
+            episode_budget_ms=5e-324,
+            stage_weights={"a": 1.0, "b": 1.0},
+        )
+        assert rep_sub.stage_time_allocations["a"] == 0.0
+        assert rep_sub.stage_time_allocations["b"] == 0.0
+        assert json.dumps(rep_sub.to_json(), allow_nan=False)
+
+        # 2. Underflow-to-zero in PWL interpolated quality and near-cancellation utility
+        rep_pwl_q = realtime_anytime_schedule(
+            10.0,
+            deadline_ms=1e-200,
+            anytime_quality_curve=[(0.0, 0.0), (1e200, 1e-200)],
+            time_cost_per_ms=0.0,
+        )
+        assert rep_pwl_q.optimal_quality == 0.0
+        assert rep_pwl_q.optimal_utility == 0.0
+        assert json.dumps(rep_pwl_q.to_json(), allow_nan=False)
+
+        rep_pwl_u = realtime_anytime_schedule(
+            10.0,
+            deadline_ms=1e-160,
+            anytime_quality_curve=[(0.0, 0.0), (1e-160, 1e-320)],
+            time_cost_per_ms=1e-160 * (1.0 - 1e-10),
+        )
+        assert rep_pwl_u.optimal_utility == 0.0
+        assert json.dumps(rep_pwl_u.to_json(), allow_nan=False)
+
+        # 3. Tiny positive oscillation product strictly upper-bounded without underflow error
+        rep_osc_tiny = realtime_anytime_schedule(
+            1e-200,
+            sensor_latency_ms=1e-200,
+            score_lipschitz_L=1e-200,
+        )
+        assert rep_osc_tiny.max_score_oscillation_bound is not None
+        assert math.isfinite(rep_osc_tiny.max_score_oscillation_bound)
+        assert rep_osc_tiny.max_score_oscillation_bound > 0.0
+        assert rep_osc_tiny.lipschitz_stability_holds is True
+        assert json.dumps(rep_osc_tiny.to_json(), allow_nan=False)
+
+        # 4. Exponential Zilberstein probe overflow does not fail when optimum is finite
+        rep_probe_zero = realtime_anytime_schedule(
+            1e200,
+            deadline_ms=1e200,
+            quality_rate_per_ms=1.0,
+            time_cost_per_ms=1e200,
+        )
+        assert rep_probe_zero.optimal_stop_ms == 0.0
+        assert rep_probe_zero.optimal_utility == 0.0
+        assert rep_probe_zero.zilberstein_optimality_holds is True
+        assert json.dumps(rep_probe_zero.to_json(), allow_nan=False)
+
+        rep_probe_int = realtime_anytime_schedule(
+            1e200,
+            deadline_ms=1e200,
+            quality_asymptote=1e201,
+            quality_rate_per_ms=1.0,
+            time_cost_per_ms=1e200,
+        )
+        assert rep_probe_int.optimal_stop_ms == pytest.approx(math.log(10.0), rel=1e-12)
+        assert math.isfinite(rep_probe_int.optimal_utility)
+        assert rep_probe_int.zilberstein_optimality_holds is True
+        assert json.dumps(rep_probe_int.to_json(), allow_nan=False)
+
+        # 5. Wide clamp interval [-1e308, 1e308] does not spuriously overflow when L * L_lockstep
+        # is finite, while score_lipschitz_L=None still reports explicit tgt.overflow
+        rep_wide = realtime_anytime_schedule(
+            1.0,
+            sensor_latency_ms=1.0,
+            score_lipschitz_L=1.0,
+            score_clamp_min=-1e308,
+            score_clamp_max=1e308,
+        )
+        assert rep_wide.max_score_oscillation_bound == 1.0
+        assert rep_wide.lipschitz_stability_holds is True
+        assert json.dumps(rep_wide.to_json(), allow_nan=False)
+
+        with pytest.raises(TargetError) as exc_span_ov:
+            realtime_anytime_schedule(
+                1.0,
+                sensor_latency_ms=1.0,
+                score_lipschitz_L=None,
+                score_clamp_min=-1e308,
+                score_clamp_max=1e308,
+            )
+        assert exc_span_ov.value.code == "tgt.overflow"

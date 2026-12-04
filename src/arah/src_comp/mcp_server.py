@@ -11,7 +11,7 @@ Provides:
   with optional training-free certification enforcement when ``model`` is supplied on
   ``"no-training-observed"`` runs.
 * :class:`ArahMCPServer` — zero-dependency, sandboxed JSON-RPC 2.0 / MCP tool server exposing
-  twenty-four real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
+  thirty real ``arah`` scientific tools with default-deny unknown-parameter validation, strict
   UTF-8 and finite-number checks, bounded request/response payloads, zero ``eval``/``exec`` or
   shell execution, and structured JSON-RPC error mapping.
 
@@ -100,6 +100,20 @@ _MCP_ARCH_CONFIG_INT_CAPS: dict[str, int] = {
     "max_steps": _MCP_MAX_ARCH_MAX_STEPS,
     "n_iters": _MCP_MAX_ARCH_MAX_STEPS,
 }
+_MCP_MAX_MODALITY_TENSORS = 50_000
+_MCP_MAX_MODALITY_ROUTER_LAYERS = 256
+_MCP_MAX_MODALITY_EXPERTS = 1024
+_MCP_MAX_MODALITY_NDIM = 16
+_MCP_MAX_PLATONIC_ROWS = 2048
+_MCP_MAX_PLATONIC_DIM = 512
+_MCP_MAX_PLATONIC_FOLDS = 20
+_MCP_MAX_ANYTIME_STAGES = 256
+_MCP_MAX_ANYTIME_CURVE_POINTS = 2048
+_MCP_MAX_ARGMAX_SAMPLES = 4096
+_MCP_MAX_ARGMAX_CLASSES = 1024
+_MCP_MAX_NSP_ROWS = 512
+_MCP_MAX_NSP_COLS = 1024
+_MCP_MAX_NSP_SIGNAL_ROWS = 2048
 
 _MCP_PARAM_ERROR_CODES = frozenset(
     {
@@ -286,6 +300,93 @@ def _check_mcp_2d_dims(
             if isinstance(row, list) and len(row) > max_cols:
                 raise SourceError(
                     f"{name}[{idx}] column count ({len(row)}) exceeds server cap of {max_cols}",
+                    code="src.mcp_invalid_params",
+                )
+
+
+def _check_mcp_1d_or_2d_dims(
+    raw: Any,
+    name: str,
+    *,
+    max_rows: int,
+    max_cols: int,
+    allow_1d: bool = True,
+) -> None:
+    expected_rank = "1-D or 2-D" if allow_1d else "2-D"
+    if not isinstance(raw, list) or len(raw) == 0:
+        raise SourceError(
+            f"{name} must be a non-empty {expected_rank} numeric array",
+            code="src.mcp_invalid_params",
+        )
+    if isinstance(raw[0], list):
+        if len(raw) > max_rows:
+            raise SourceError(
+                f"{name} row count ({len(raw)}) exceeds server cap of {max_rows}",
+                code="src.mcp_invalid_params",
+            )
+        expected_cols = len(raw[0])
+        if expected_cols == 0:
+            raise SourceError(
+                f"{name} rows must be non-empty",
+                code="src.mcp_invalid_params",
+            )
+        if expected_cols > max_cols:
+            raise SourceError(
+                f"{name}[0] column count ({expected_cols}) exceeds server cap of {max_cols}",
+                code="src.mcp_invalid_params",
+            )
+        for idx, row in enumerate(raw):
+            if not isinstance(row, list):
+                raise SourceError(
+                    f"{name}[{idx}] must be a list "
+                    "(ragged mix of scalars and lists is not allowed)",
+                    code="src.mcp_invalid_params",
+                )
+            if len(row) > max_cols:
+                raise SourceError(
+                    f"{name}[{idx}] column count ({len(row)}) exceeds server cap of {max_cols}",
+                    code="src.mcp_invalid_params",
+                )
+            if len(row) != expected_cols:
+                raise SourceError(
+                    f"{name}[{idx}] column count ({len(row)}) must match row 0 ({expected_cols})",
+                    code="src.mcp_invalid_params",
+                )
+            for col_idx, cell in enumerate(row):
+                if isinstance(cell, list):
+                    raise SourceError(
+                        f"{name}[{idx}][{col_idx}] must be a numeric scalar "
+                        "(nested >= 3-D arrays are not allowed)",
+                        code="src.mcp_invalid_params",
+                    )
+                if isinstance(cell, bool) or not isinstance(cell, int | float):
+                    raise SourceError(
+                        f"{name}[{idx}][{col_idx}] must be a finite real number (not bool), "
+                        f"got {type(cell).__name__}",
+                        code="src.mcp_invalid_params",
+                    )
+    else:
+        if not allow_1d:
+            raise SourceError(
+                f"{name} must be a 2-D numeric array",
+                code="src.mcp_invalid_params",
+            )
+        if len(raw) > max_cols:
+            raise SourceError(
+                f"{name} length ({len(raw)}) exceeds server cap of {max_cols}",
+                code="src.mcp_invalid_params",
+            )
+        for idx, elem in enumerate(raw):
+            if isinstance(elem, list):
+                raise SourceError(
+                    f"{name}[{idx}] must be a numeric scalar "
+                    "(ragged mix of scalars and lists is not allowed)",
+                    code="src.mcp_invalid_params",
+                )
+            if isinstance(elem, bool) or not isinstance(elem, int | float):
+                raise SourceError(
+                    f"{name}[{idx}] must be a finite real number (not bool), "
+                    f"got {type(elem).__name__}",
                     code="src.mcp_invalid_params",
                 )
 
@@ -1213,6 +1314,33 @@ class ArahMCPServer:
         """Return deterministic MCP tool descriptors sorted by tool name."""
         return tuple(self._tools[name].to_mcp_descriptor() for name in sorted(self._tools))
 
+    def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Invoke a registered MCP tool directly and return a strict JSON-serializable envelope."""
+        safe_name = (
+            name.encode("utf-8", errors="replace").decode("utf-8")
+            if isinstance(name, str)
+            else repr(name)
+        )
+        resp = self.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": {} if arguments is None else arguments},
+            }
+        )
+        if "error" in resp:
+            return {"error": resp["error"], "ok": False, "tool": safe_name}
+        return {
+            "ok": True,
+            "result": resp["result"]["structuredContent"],
+            "tool": safe_name,
+        }
+
     def handle_json(self, raw_request: str) -> str:
         """Parse a UTF-8 JSON-RPC 2.0 string, handle the request, and return strict JSON."""
         if type(raw_request) is not str:
@@ -1407,7 +1535,7 @@ class ArahMCPServer:
             )
         return resp
 
-    # ------------------------------------------------------------------ Built-in 24 arah tools
+    # ------------------------------------------------------------------ Built-in 30 arah tools
 
     def _register_builtin_tools(self) -> None:
         # 1. arah_ridge_fit
@@ -3154,4 +3282,662 @@ class ArahMCPServer:
                 "additionalProperties": False,
             },
             _tool_propose_architecture_mutations,
+        )
+
+        # 25. arah_identify_modality_components
+        def _tool_identify_modality_components(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            raw_tensors = args["tensors"]
+            if not isinstance(raw_tensors, Mapping):
+                raise SourceError(
+                    "tensors must be a JSON object mapping tensor name to metadata",
+                    code="src.mcp_invalid_params",
+                )
+            if len(raw_tensors) > _MCP_MAX_MODALITY_TENSORS:
+                raise SourceError(
+                    f"tensors count ({len(raw_tensors)}) exceeds server cap of "
+                    f"{_MCP_MAX_MODALITY_TENSORS}",
+                    code="src.mcp_invalid_params",
+                )
+
+            allowed_meta_keys = frozenset({"shape", "nbytes", "numel", "bytes_per_elem"})
+            source_map: dict[str, tuple[tuple[int, ...], int]] = {}
+            for tname, meta in raw_tensors.items():
+                clean_name = _check_utf8_str(tname, "tensors key")
+                if isinstance(meta, Mapping):
+                    unknown_k = sorted(set(meta) - allowed_meta_keys)
+                    if unknown_k:
+                        raise SourceError(
+                            f"tensors[{clean_name!r}] has unknown keys: {unknown_k}",
+                            code="src.mcp_invalid_params",
+                        )
+                    if "shape" not in meta or not isinstance(meta["shape"], list):
+                        raise SourceError(
+                            f"tensors[{clean_name!r}] requires list field 'shape'",
+                            code="src.mcp_invalid_params",
+                        )
+                    raw_shape = meta["shape"]
+                    if len(raw_shape) > _MCP_MAX_MODALITY_NDIM:
+                        raise SourceError(
+                            f"tensors[{clean_name!r}].shape rank ({len(raw_shape)}) exceeds "
+                            f"cap of {_MCP_MAX_MODALITY_NDIM}",
+                            code="src.mcp_invalid_params",
+                        )
+                    dims = tuple(
+                        _check_mcp_int_bound(d, f"tensors[{clean_name!r}].shape[{i}]", min_value=0)
+                        for i, d in enumerate(raw_shape)
+                    )
+                    bpe = _check_mcp_int_bound(
+                        meta.get("bytes_per_elem", 4),
+                        f"tensors[{clean_name!r}].bytes_per_elem",
+                        min_value=1,
+                        max_value=16,
+                    )
+                    if "nbytes" in meta:
+                        nbytes_val = _check_mcp_int_bound(
+                            meta["nbytes"], f"tensors[{clean_name!r}].nbytes", min_value=0
+                        )
+                        if "numel" in meta:
+                            _check_mcp_int_bound(
+                                meta["numel"], f"tensors[{clean_name!r}].numel", min_value=0
+                            )
+                    elif "numel" in meta:
+                        numel_val = _check_mcp_int_bound(
+                            meta["numel"], f"tensors[{clean_name!r}].numel", min_value=0
+                        )
+                        nbytes_val = numel_val * bpe
+                    else:
+                        nbytes_val = int(math.prod(dims)) * bpe
+                elif isinstance(meta, list) and len(meta) == 2:
+                    raw_shape, raw_size = meta
+                    if not isinstance(raw_shape, list):
+                        raise SourceError(
+                            f"tensors[{clean_name!r}][0] must be a shape list",
+                            code="src.mcp_invalid_params",
+                        )
+                    if len(raw_shape) > _MCP_MAX_MODALITY_NDIM:
+                        raise SourceError(
+                            f"tensors[{clean_name!r}] shape rank ({len(raw_shape)}) exceeds "
+                            f"cap of {_MCP_MAX_MODALITY_NDIM}",
+                            code="src.mcp_invalid_params",
+                        )
+                    dims = tuple(
+                        _check_mcp_int_bound(d, f"tensors[{clean_name!r}][0][{i}]", min_value=0)
+                        for i, d in enumerate(raw_shape)
+                    )
+                    nbytes_val = _check_mcp_int_bound(
+                        raw_size, f"tensors[{clean_name!r}][1]", min_value=0
+                    )
+                else:
+                    raise SourceError(
+                        f"tensors[{clean_name!r}] must be {{shape, numel/nbytes}} or [shape, size]",
+                        code="src.mcp_invalid_params",
+                    )
+                source_map[clean_name] = (dims, nbytes_val)
+
+            raw_router = args.get("router_stats")
+            clean_router: dict[str, dict[str, list[float]]] | None = None
+            if raw_router is not None:
+                if not isinstance(raw_router, Mapping):
+                    raise SourceError(
+                        "router_stats must be an object or null", code="src.mcp_invalid_params"
+                    )
+                if len(raw_router) > _MCP_MAX_MODALITY_ROUTER_LAYERS:
+                    raise SourceError(
+                        f"router_stats layer count ({len(raw_router)}) exceeds server cap of "
+                        f"{_MCP_MAX_MODALITY_ROUTER_LAYERS}",
+                        code="src.mcp_invalid_params",
+                    )
+                clean_router = {}
+                for layer_k, mod_map in raw_router.items():
+                    lk = _check_utf8_str(layer_k, "router_stats key")
+                    if not isinstance(mod_map, Mapping) or len(mod_map) > 16:
+                        raise SourceError(
+                            f"router_stats[{lk!r}] must be a mapping with <= 16 modalities",
+                            code="src.mcp_invalid_params",
+                        )
+                    parsed_mods: dict[str, list[float]] = {}
+                    for mod_k, counts in mod_map.items():
+                        mk = _check_utf8_str(mod_k, f"router_stats[{lk!r}] key")
+                        if not isinstance(counts, list) or len(counts) > _MCP_MAX_MODALITY_EXPERTS:
+                            raise SourceError(
+                                f"router_stats[{lk!r}][{mk!r}] must be a list with <= "
+                                f"{_MCP_MAX_MODALITY_EXPERTS} experts",
+                                code="src.mcp_invalid_params",
+                            )
+                        parsed_mods[mk] = [
+                            _to_finite_mcp_float(v, f"router_stats[{lk!r}][{mk!r}][{idx}]")
+                            for idx, v in enumerate(counts)
+                        ]
+                    clean_router[lk] = parsed_mods
+
+            raw_acts = args.get("modality_activations")
+            clean_acts: dict[str, dict[str, float]] | None = None
+            if raw_acts is not None:
+                if not isinstance(raw_acts, Mapping):
+                    raise SourceError(
+                        "modality_activations must be an object or null",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(raw_acts) > _MCP_MAX_MODALITY_TENSORS:
+                    raise SourceError(
+                        f"modality_activations count ({len(raw_acts)}) exceeds server cap of "
+                        f"{_MCP_MAX_MODALITY_TENSORS}",
+                        code="src.mcp_invalid_params",
+                    )
+                clean_acts = {}
+                for comp_k, scores_map in raw_acts.items():
+                    ck = _check_utf8_str(comp_k, "modality_activations key")
+                    if not isinstance(scores_map, Mapping) or len(scores_map) > 16:
+                        raise SourceError(
+                            f"modality_activations[{ck!r}] must be a mapping with <= 16 modalities",
+                            code="src.mcp_invalid_params",
+                        )
+                    clean_acts[ck] = {
+                        _check_utf8_str(mk, f"modality_activations[{ck!r}] key"): (
+                            _to_finite_mcp_float(mv, f"modality_activations[{ck!r}][{mk!r}]")
+                        )
+                        for mk, mv in scores_map.items()
+                    }
+
+            thresh = _to_finite_mcp_float(
+                args.get("expert_text_mass_threshold", 0.05),
+                "expert_text_mass_threshold",
+            )
+            from arah.donor.surgery import identify_modality_components
+
+            inv = identify_modality_components(
+                source_map,
+                target_modality=args.get("target_modality", "text"),
+                router_stats=clean_router,
+                modality_activations=clean_acts,
+                expert_text_mass_threshold=thresh,
+            )
+            return inv.to_json()
+
+        self.register_tool(
+            "arah_identify_modality_components",
+            "Classify tensor metadata by modality and identify excisable foreign-modality "
+            "submodules and MoE experts without loading weights.",
+            {
+                "type": "object",
+                "properties": {
+                    "tensors": {"type": "object"},
+                    "target_modality": {
+                        "type": "string",
+                        "enum": [
+                            "text",
+                            "vision",
+                            "audio",
+                            "multimodal_bridge",
+                            "shared_backbone",
+                            "moe_expert",
+                            "unknown",
+                        ],
+                    },
+                    "router_stats": {"type": ["object", "null"]},
+                    "modality_activations": {"type": ["object", "null"]},
+                    "expert_text_mass_threshold": {"type": "number"},
+                },
+                "required": ["tensors"],
+                "additionalProperties": False,
+            },
+            _tool_identify_modality_components,
+        )
+
+        # 26. arah_fit_platos_key
+        def _tool_fit_platos_key(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_2d_dims(
+                args["donor_keys"],
+                "donor_keys",
+                max_rows=_MCP_MAX_PLATONIC_ROWS,
+                max_cols=_MCP_MAX_PLATONIC_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["target_keys"],
+                "target_keys",
+                max_rows=_MCP_MAX_PLATONIC_ROWS,
+                max_cols=_MCP_MAX_PLATONIC_DIM,
+            )
+            b_dim = args.get("bottleneck_dim")
+            if b_dim is not None:
+                _check_mcp_int_bound(
+                    b_dim,
+                    "bottleneck_dim",
+                    min_value=1,
+                    max_value=_MCP_MAX_PLATONIC_DIM,
+                )
+            ceil_lam = _to_finite_mcp_float(
+                args.get("ceiling_ridge_lam", 1e-4), "ceiling_ridge_lam"
+            )
+            from arah.xfer.platonic import audit_anchor_alignment_ceiling, fit_platos_key
+
+            key_map = fit_platos_key(
+                args["donor_keys"],
+                args["target_keys"],
+                bottleneck_dim=b_dim,
+                proper_rotation=args.get("proper_rotation", False),
+                scale_mode=args.get("scale_mode", "rms_ratio"),
+            )
+            ceiling = audit_anchor_alignment_ceiling(
+                args["donor_keys"],
+                args["target_keys"],
+                ridge_lam=ceil_lam,
+            )
+            full = key_map.to_json()
+            out: dict[str, Any] = {
+                "anchor_ceiling": ceiling.to_json(),
+                "bottleneck_dim": full["bottleneck_dim"],
+                "fit_cosine": full["fit_cosine"],
+                "fit_r2": full["fit_r2"],
+                "global_scale": full["global_scale"],
+                "map_digest": full["map_digest"],
+                "n_samples": full["n_samples"],
+                "orthogonality_defect": full["orthogonality_defect"],
+                "proper_rotation": full["proper_rotation"],
+                "scale_mode": full["scale_mode"],
+                "source_dim": full["source_dim"],
+                "target_dim": full["target_dim"],
+            }
+            if args.get("include_matrices", False):
+                out["rotation"] = full["rotation"]
+                out["source_mean"] = full["source_mean"]
+                out["target_mean"] = full["target_mean"]
+                if "source_basis" in full:
+                    out["source_basis"] = full["source_basis"]
+                    out["target_basis"] = full["target_basis"]
+            return out
+
+        self.register_tool(
+            "arah_fit_platos_key",
+            "Fit a minimal cross-model Plato's Key orthogonal rotation + global scale alignment "
+            "alongside the exact Anchor Alignment Ceiling canonical-correlation audit.",
+            {
+                "type": "object",
+                "properties": {
+                    "donor_keys": {"type": "array"},
+                    "target_keys": {"type": "array"},
+                    "bottleneck_dim": {"type": ["integer", "null"]},
+                    "proper_rotation": {"type": "boolean"},
+                    "scale_mode": {"type": "string", "enum": ["rms_ratio", "optimal"]},
+                    "ceiling_ridge_lam": {"type": "number"},
+                    "include_matrices": {"type": "boolean"},
+                },
+                "required": ["donor_keys", "target_keys"],
+                "additionalProperties": False,
+            },
+            _tool_fit_platos_key,
+        )
+
+        # 27. arah_fit_platonic_bridge
+        def _tool_fit_platonic_bridge(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_2d_dims(
+                args["donor_anchors"],
+                "donor_anchors",
+                max_rows=_MCP_MAX_PLATONIC_ROWS,
+                max_cols=_MCP_MAX_PLATONIC_DIM,
+            )
+            _check_mcp_2d_dims(
+                args["target_anchors"],
+                "target_anchors",
+                max_rows=_MCP_MAX_PLATONIC_ROWS,
+                max_cols=_MCP_MAX_PLATONIC_DIM,
+            )
+            n_folds = _check_mcp_int_bound(
+                args.get("n_folds", 5),
+                "n_folds",
+                min_value=2,
+                max_value=_MCP_MAX_PLATONIC_FOLDS,
+            )
+            raw_lam = args.get("ridge_lam")
+            lam_val = None if raw_lam is None else _to_finite_mcp_float(raw_lam, "ridge_lam")
+            raw_unlabeled = args.get("unlabeled_anchors")
+            if raw_unlabeled is not None:
+                _check_mcp_2d_dims(
+                    raw_unlabeled,
+                    "unlabeled_anchors",
+                    max_rows=_MCP_MAX_PLATONIC_ROWS,
+                    max_cols=_MCP_MAX_PLATONIC_DIM,
+                )
+            active_k = args.get("active_budget_k")
+            if active_k is not None:
+                active_k = _check_mcp_int_bound(
+                    active_k,
+                    "active_budget_k",
+                    min_value=1,
+                    max_value=_MCP_MAX_PLATONIC_ROWS,
+                )
+            elif raw_unlabeled is not None:
+                raise SourceError(
+                    "unlabeled_anchors requires active_budget_k to be provided",
+                    code="src.mcp_invalid_params",
+                )
+            seed_val = _check_mcp_int_bound(
+                args.get("seed", 0),
+                "seed",
+                min_value=0,
+                max_value=(1 << 31) - 1,
+            )
+
+            from arah.xfer.platonic import fit_platonic_bridge, select_anchor_labeling_samples
+
+            bridge = fit_platonic_bridge(
+                args["donor_anchors"],
+                args["target_anchors"],
+                mode=args.get("mode", "auto"),
+                ridge_lam=lam_val,
+                n_folds=n_folds,
+            )
+            active_sel_json: dict[str, Any] | None = None
+            if active_k is not None:
+                pool = raw_unlabeled if raw_unlabeled is not None else args["donor_anchors"]
+                sel = select_anchor_labeling_samples(
+                    pool,
+                    active_k,
+                    strategy=args.get("active_strategy", "farthest_first"),
+                    seed=seed_val,
+                )
+                active_sel_json = sel.to_json()
+
+            full = bridge.to_json()
+            out: dict[str, Any] = {
+                "active_anchor_selection": active_sel_json,
+                "anchor_dim": full["anchor_dim"],
+                "anchor_nuisance_floor": full["anchor_nuisance_floor"],
+                "bridge_digest": full["bridge_digest"],
+                "cv_linear_mrr": full["cv_linear_mrr"],
+                "cv_linear_rel_mse": full["cv_linear_rel_mse"],
+                "cv_orthogonal_mrr": full["cv_orthogonal_mrr"],
+                "cv_orthogonal_rel_mse": full["cv_orthogonal_rel_mse"],
+                "fit_r2": full["fit_r2"],
+                "n_pairs": full["n_pairs"],
+                "requested_mode": full["requested_mode"],
+                "ridge_lam": full["ridge_lam"],
+                "selected_mode": full["selected_mode"],
+                "text_dim": full["text_dim"],
+            }
+            if args.get("include_matrices", False):
+                out["linear_map"] = full["linear_map"]
+                out["source_mean"] = full["source_mean"]
+                out["target_mean"] = full["target_mean"]
+            return out
+
+        self.register_tool(
+            "arah_fit_platonic_bridge",
+            "Fit a few-pair closed-form cross-modal Platonic bridge with leak-free K-fold mode "
+            "selection and optional active anchor labeling recommendations.",
+            {
+                "type": "object",
+                "properties": {
+                    "donor_anchors": {"type": "array"},
+                    "target_anchors": {"type": "array"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "orthogonal", "polar_linear", "ridge"],
+                    },
+                    "ridge_lam": {"type": ["number", "null"]},
+                    "n_folds": {"type": "integer"},
+                    "unlabeled_anchors": {"type": ["array", "null"]},
+                    "active_budget_k": {"type": ["integer", "null"]},
+                    "active_strategy": {
+                        "type": "string",
+                        "enum": ["farthest_first", "leverage_d_opt", "k_medoids"],
+                    },
+                    "seed": {"type": "integer"},
+                    "include_matrices": {"type": "boolean"},
+                },
+                "required": ["donor_anchors", "target_anchors"],
+                "additionalProperties": False,
+            },
+            _tool_fit_platonic_bridge,
+        )
+
+        # 28. arah_realtime_anytime_schedule
+        def _tool_realtime_anytime_schedule(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            dt = _to_finite_mcp_float(args["tick_period_ms"], "tick_period_ms")
+            t_sens = _to_finite_mcp_float(args.get("sensor_latency_ms", 0.0), "sensor_latency_ms")
+            t_act = _to_finite_mcp_float(
+                args.get("actuator_latency_ms", 0.0), "actuator_latency_ms"
+            )
+            raw_stages = args.get("stage_compute_ms")
+            stages_clean: dict[str, float] | None = None
+            if raw_stages is not None:
+                if not isinstance(raw_stages, Mapping):
+                    raise SourceError(
+                        "stage_compute_ms must be an object or null", code="src.mcp_invalid_params"
+                    )
+                if len(raw_stages) > _MCP_MAX_ANYTIME_STAGES:
+                    raise SourceError(
+                        f"stage_compute_ms count ({len(raw_stages)}) exceeds server cap of "
+                        f"{_MCP_MAX_ANYTIME_STAGES}",
+                        code="src.mcp_invalid_params",
+                    )
+                stages_clean = {
+                    _check_utf8_str(k, "stage_compute_ms key"): _to_finite_mcp_float(
+                        v, f"stage_compute_ms[{k!r}]"
+                    )
+                    for k, v in raw_stages.items()
+                }
+
+            raw_curve = args.get("anytime_quality_curve")
+            curve_clean: list[tuple[float, float]] | None = None
+            if raw_curve is not None:
+                if not isinstance(raw_curve, list):
+                    raise SourceError(
+                        "anytime_quality_curve must be an array of [time_ms, quality] pairs",
+                        code="src.mcp_invalid_params",
+                    )
+                if len(raw_curve) > _MCP_MAX_ANYTIME_CURVE_POINTS:
+                    raise SourceError(
+                        f"anytime_quality_curve length ({len(raw_curve)}) exceeds server cap of "
+                        f"{_MCP_MAX_ANYTIME_CURVE_POINTS}",
+                        code="src.mcp_invalid_params",
+                    )
+                curve_clean = []
+                for idx, pt in enumerate(raw_curve):
+                    if not isinstance(pt, list) or len(pt) != 2:
+                        raise SourceError(
+                            f"anytime_quality_curve[{idx}] must be a 2-element "
+                            "[time, quality] list",
+                            code="src.mcp_invalid_params",
+                        )
+                    curve_clean.append(
+                        (
+                            _to_finite_mcp_float(pt[0], f"anytime_quality_curve[{idx}][0]"),
+                            _to_finite_mcp_float(pt[1], f"anytime_quality_curve[{idx}][1]"),
+                        )
+                    )
+
+            raw_weights = args.get("stage_weights")
+            weights_clean: dict[str, float] | None = None
+            if raw_weights is not None:
+                if not isinstance(raw_weights, Mapping):
+                    raise SourceError(
+                        "stage_weights must be an object or null", code="src.mcp_invalid_params"
+                    )
+                if len(raw_weights) > _MCP_MAX_ANYTIME_STAGES:
+                    raise SourceError(
+                        f"stage_weights count ({len(raw_weights)}) exceeds server cap of "
+                        f"{_MCP_MAX_ANYTIME_STAGES}",
+                        code="src.mcp_invalid_params",
+                    )
+                weights_clean = {
+                    _check_utf8_str(k, "stage_weights key"): _to_finite_mcp_float(
+                        v, f"stage_weights[{k!r}]"
+                    )
+                    for k, v in raw_weights.items()
+                }
+
+            def _opt_float(key: str) -> float | None:
+                val = args.get(key)
+                return None if val is None else _to_finite_mcp_float(val, key)
+
+            from arah.tgt.schedule import realtime_anytime_schedule
+
+            rep = realtime_anytime_schedule(
+                dt,
+                sensor_latency_ms=t_sens,
+                actuator_latency_ms=t_act,
+                stage_compute_ms=stages_clean,
+                anytime_quality_curve=curve_clean,
+                quality_asymptote=_to_finite_mcp_float(
+                    args.get("quality_asymptote", 1.0), "quality_asymptote"
+                ),
+                quality_rate_per_ms=_to_finite_mcp_float(
+                    args.get("quality_rate_per_ms", 0.1), "quality_rate_per_ms"
+                ),
+                quality_floor=_to_finite_mcp_float(args.get("quality_floor", 0.0), "quality_floor"),
+                time_cost_per_ms=_to_finite_mcp_float(
+                    args.get("time_cost_per_ms", 0.01), "time_cost_per_ms"
+                ),
+                deadline_ms=_opt_float("deadline_ms"),
+                episode_budget_ms=_opt_float("episode_budget_ms"),
+                stage_weights=weights_clean,
+                score_lipschitz_L=_opt_float("score_lipschitz_L"),
+                score_clamp_min=_opt_float("score_clamp_min"),
+                score_clamp_max=_opt_float("score_clamp_max"),
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_realtime_anytime_schedule",
+            "Certify real-time lockstep quantization lag sandwich, Zilberstein optimal anytime "
+            "stopping time, proportional stage budget allocation, and clamped Lipschitz stability.",
+            {
+                "type": "object",
+                "properties": {
+                    "tick_period_ms": {"type": "number"},
+                    "sensor_latency_ms": {"type": "number"},
+                    "actuator_latency_ms": {"type": "number"},
+                    "stage_compute_ms": {"type": ["object", "null"]},
+                    "anytime_quality_curve": {"type": ["array", "null"]},
+                    "quality_asymptote": {"type": "number"},
+                    "quality_rate_per_ms": {"type": "number"},
+                    "quality_floor": {"type": "number"},
+                    "time_cost_per_ms": {"type": "number"},
+                    "deadline_ms": {"type": ["number", "null"]},
+                    "episode_budget_ms": {"type": ["number", "null"]},
+                    "stage_weights": {"type": ["object", "null"]},
+                    "score_lipschitz_L": {"type": ["number", "null"]},
+                    "score_clamp_min": {"type": ["number", "null"]},
+                    "score_clamp_max": {"type": ["number", "null"]},
+                },
+                "required": ["tick_period_ms"],
+                "additionalProperties": False,
+            },
+            _tool_realtime_anytime_schedule,
+        )
+
+        # 29. arah_quantization_argmax_margin
+        def _tool_quantization_argmax_margin(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_1d_or_2d_dims(
+                args["logits"],
+                "logits",
+                max_rows=_MCP_MAX_ARGMAX_SAMPLES,
+                max_cols=_MCP_MAX_ARGMAX_CLASSES,
+            )
+            raw_ref = args.get("reference_logits")
+            if raw_ref is not None:
+                _check_mcp_1d_or_2d_dims(
+                    raw_ref,
+                    "reference_logits",
+                    max_rows=_MCP_MAX_ARGMAX_SAMPLES,
+                    max_cols=_MCP_MAX_ARGMAX_CLASSES,
+                )
+            raw_err = args.get("max_logit_error_inf")
+            clean_err: float | list[float] | None
+            if raw_err is None:
+                clean_err = None
+            elif isinstance(raw_err, list):
+                if len(raw_err) > _MCP_MAX_ARGMAX_SAMPLES:
+                    raise SourceError(
+                        f"max_logit_error_inf length ({len(raw_err)}) exceeds server cap of "
+                        f"{_MCP_MAX_ARGMAX_SAMPLES}",
+                        code="src.mcp_invalid_params",
+                    )
+                clean_err = [
+                    _to_finite_mcp_float(v, f"max_logit_error_inf[{i}]")
+                    for i, v in enumerate(raw_err)
+                ]
+            else:
+                clean_err = _to_finite_mcp_float(raw_err, "max_logit_error_inf")
+
+            raw_qs = args.get("quant_step")
+            qs_val = None if raw_qs is None else _to_finite_mcp_float(raw_qs, "quant_step")
+
+            from arah.compress.error import quantization_argmax_margin_certificate
+
+            rep = quantization_argmax_margin_certificate(
+                args["logits"],
+                clean_err,
+                quant_step=qs_val,
+                reference_logits=raw_ref,
+            )
+            return rep.to_json()
+
+        self.register_tool(
+            "arah_quantization_argmax_margin",
+            "Certify exact 2*delta top-1 argmax preservation, Sterbenz exact-difference "
+            "coverage, half-ULP rounding ceilings, and cancellation conditioning.",
+            {
+                "type": "object",
+                "properties": {
+                    "logits": {"type": "array"},
+                    "max_logit_error_inf": {"type": ["number", "array", "null"]},
+                    "quant_step": {"type": ["number", "null"]},
+                    "reference_logits": {"type": ["array", "null"]},
+                },
+                "required": ["logits"],
+                "additionalProperties": False,
+            },
+            _tool_quantization_argmax_margin,
+        )
+
+        # 30. arah_audit_compressed_sensing_nsp
+        def _tool_audit_compressed_sensing_nsp(args: Mapping[str, Any]) -> Mapping[str, Any]:
+            _check_mcp_1d_or_2d_dims(
+                args["dictionary"],
+                "dictionary",
+                max_rows=_MCP_MAX_NSP_ROWS,
+                max_cols=_MCP_MAX_NSP_COLS,
+                allow_1d=False,
+            )
+            k_val = _check_mcp_int_bound(
+                args["sparsity_k"],
+                "sparsity_k",
+                min_value=1,
+                max_value=_MCP_MAX_NSP_COLS,
+            )
+            raw_sig = args.get("signal")
+            if raw_sig is not None:
+                _check_mcp_1d_or_2d_dims(
+                    raw_sig,
+                    "signal",
+                    max_rows=_MCP_MAX_NSP_SIGNAL_ROWS,
+                    max_cols=_MCP_MAX_NSP_COLS,
+                )
+
+            from arah.xfer.geometry import audit_compressed_sensing_nsp
+
+            cert = audit_compressed_sensing_nsp(
+                args["dictionary"],
+                sparsity_k=k_val,
+                signal=raw_sig,
+            )
+            return cert.to_json()
+
+        self.register_tool(
+            "arah_audit_compressed_sensing_nsp",
+            "Certify sparse-dictionary mutual coherence, Welch lower bound, Null Space Property "
+            "(NSP) exact k-sparse recovery sufficiency, and top-k tail energy contraction.",
+            {
+                "type": "object",
+                "properties": {
+                    "dictionary": {"type": "array"},
+                    "sparsity_k": {"type": "integer"},
+                    "signal": {"type": ["array", "null"]},
+                },
+                "required": ["dictionary", "sparsity_k"],
+                "additionalProperties": False,
+            },
+            _tool_audit_compressed_sensing_nsp,
         )

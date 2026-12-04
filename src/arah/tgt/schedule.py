@@ -11,6 +11,9 @@
   (:func:`arah.claim.two_layer.hybrid_precision_drift`) with Amdahl speedup bounds
   (:func:`arah.tgt.roofline.amdahl_speedup_bound`) to choose the optimal fast-to-precise
   tail promotion boundary ``k_switch``.
+* :func:`realtime_anytime_schedule`: certifies closed-loop real-time lockstep tick
+  quantization lag bounds, Zilberstein optimal anytime deliberation stopping times,
+  proportional episode stage budget allocation, and clamped score Lipschitz stability.
 
 Off-POSIX safe: pure Python standard library at import time (zero eager ``torch``,
 ``arah.store``, or ``fcntl`` imports).
@@ -18,19 +21,23 @@ Off-POSIX safe: pure Python standard library at import time (zero eager ``torch`
 
 from __future__ import annotations
 
+import bisect
 import heapq
+import math
+import sys
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from arah._canonical import canonical_digest
 from arah.errors import TargetError
 from arah.tgt.profile import (
     TargetProfile,
     _req_bool,
+    _req_finite_float,
     _req_int,
     _req_nonempty_str,
     _req_nonneg_float,
@@ -40,12 +47,14 @@ from arah.tgt.roofline import _fraction_round_up, _fraction_to_float, amdahl_spe
 
 __all__ = [
     "DTYPE_UNIT_ROUNDOFF",
+    "AnytimeLockstepReport",
     "DAGNode",
     "DAGScheduleResult",
     "StepPrecisionSchedule",
     "StepPrecisionSpec",
     "minimum_live_buffer_schedule",
     "plan_step_aware_precision",
+    "realtime_anytime_schedule",
 ]
 
 _INVALID = "tgt.invalid"
@@ -54,6 +63,9 @@ _CYCLE = "tgt.cycle"
 _MISSING_INPUT = "tgt.missing_input"
 
 _DEFAULT_EXACT_THRESHOLD = 18
+_F64_EPS = 2.220446049250313e-16
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+_F64_MAX_FRAC = Fraction(sys.float_info.max)
 
 # Exact dyadic unit roundoffs / quantization half-steps for supported precision levels.
 _DTYPE_ROUNDOFF_TABLE: dict[str, float] = {
@@ -1233,4 +1245,568 @@ def plan_step_aware_precision(
         feasible=feasible,
         estimated_speedup=estimated_speedup + 0.0,
         estimated_vram_ratio=vram_ratio + 0.0,
+    )
+
+
+# ------------------------------------------------------------------ Real-Time Anytime Lockstep
+
+
+def _canon_zero_f(x: float) -> float:
+    return 0.0 if x == 0.0 else x
+
+
+def _fraction_to_float_allow_underflow(frac: Fraction, what: str) -> float:
+    """Convert ``Fraction`` to finite float64, raising ``tgt.overflow`` on overflow
+    and returning ``0.0`` cleanly on float64 underflow-to-zero."""
+    if frac == 0:
+        return 0.0
+    if frac > _F64_MAX_FRAC or frac < -_F64_MAX_FRAC:
+        raise TargetError(f"{what} overflows float64", code=_OVERFLOW)
+    try:
+        approx = float(frac)
+    except OverflowError:
+        raise TargetError(f"{what} overflows float64", code=_OVERFLOW) from None
+    if not math.isfinite(approx):
+        raise TargetError(f"{what} overflows float64", code=_OVERFLOW)
+    return _canon_zero_f(approx)
+
+
+def _ceil_div_fraction(num: Fraction, den: Fraction) -> int:
+    """Exact integer ceiling ``ceil(num / den)`` for ``num >= 0, den > 0``."""
+    ratio = num / den
+    n, d = ratio.numerator, ratio.denominator
+    if n == 0:
+        return 0
+    return (n + d - 1) // d
+
+
+def _parse_stage_mapping(
+    raw: Mapping[str, float] | None,
+    name: str,
+    *,
+    require_nonempty: bool = False,
+    require_positive_sum: bool = False,
+) -> dict[str, float]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise TargetError(f"{name} must be a mapping of str -> float", code=_INVALID)
+    parsed: dict[str, float] = {}
+    for k, v in raw.items():
+        sk = _req_nonempty_str(k, f"{name} key")
+        sv = _req_nonneg_float(v, f"{name}[{sk!r}]")
+        parsed[sk] = sv
+    if require_nonempty and not parsed:
+        raise TargetError(f"{name} must be a non-empty mapping", code=_INVALID)
+    if require_positive_sum and parsed and not any(v > 0.0 for v in parsed.values()):
+        raise TargetError(f"{name} must have a strictly positive sum", code=_INVALID)
+    return {k: parsed[k] for k in sorted(parsed)}
+
+
+def _parse_anytime_curve(
+    curve: Sequence[tuple[float, float]],
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    if isinstance(curve, str | bytes) or not isinstance(curve, Sequence) or len(curve) == 0:
+        raise TargetError(
+            "anytime_quality_curve must be a non-empty sequence of (time_ms, quality) pairs",
+            code=_INVALID,
+        )
+    times: list[float] = []
+    qualities: list[float] = []
+    for idx, pt in enumerate(curve):
+        if isinstance(pt, str | bytes) or not isinstance(pt, Sequence) or len(pt) != 2:
+            raise TargetError(
+                f"anytime_quality_curve[{idx}] must be a 2-element (time_ms, quality) pair",
+                code=_INVALID,
+            )
+        t_val = _req_nonneg_float(pt[0], f"anytime_quality_curve[{idx}][0]")
+        q_val = _req_finite_float(pt[1], f"anytime_quality_curve[{idx}][1]")
+        if idx > 0:
+            if t_val <= times[-1]:
+                raise TargetError(
+                    f"anytime_quality_curve times must be strictly increasing "
+                    f"(got {t_val!r} after {times[-1]!r} at index {idx})",
+                    code=_INVALID,
+                )
+            if q_val < qualities[-1]:
+                raise TargetError(
+                    f"anytime_quality_curve qualities must be monotone non-decreasing "
+                    f"(got {q_val!r} after {qualities[-1]!r} at index {idx})",
+                    code=_INVALID,
+                )
+        times.append(t_val)
+        qualities.append(q_val)
+    return tuple(times), tuple(qualities)
+
+
+def _eval_pwl_quality_frac(
+    t_frac: Fraction,
+    t_fracs: tuple[Fraction, ...],
+    q_fracs: tuple[Fraction, ...],
+) -> Fraction:
+    """Exact rational evaluation of a monotone piecewise-linear quality curve."""
+    if t_frac <= t_fracs[0]:
+        return q_fracs[0]
+    if t_frac >= t_fracs[-1]:
+        return q_fracs[-1]
+    idx = bisect.bisect_right(t_fracs, t_frac) - 1
+    t0, t1 = t_fracs[idx], t_fracs[idx + 1]
+    q0, q1 = q_fracs[idx], q_fracs[idx + 1]
+    alpha = (t_frac - t0) / (t1 - t0)
+    return q0 + alpha * (q1 - q0)
+
+
+def _eval_exp_quality(t_ms: float, q0: float, q_max: float, dq: float, lam: float) -> float:
+    """Scale-safe evaluation of ``q(t) = q0 + dq * (1 - exp(-lam * t))``."""
+    if t_ms <= 0.0 or dq == 0.0:
+        return q0
+    log_lt = math.log(lam) + math.log(t_ms)
+    if log_lt > 6.65:
+        return q_max
+    if log_lt < -745.0:
+        return q0
+    lt = math.exp(log_lt)
+    gain = dq * (-math.expm1(-lt))
+    if not math.isfinite(gain):
+        raise TargetError("exponential anytime quality overflowed float64", code=_OVERFLOW)
+    val = q0 + gain
+    if not math.isfinite(val):
+        raise TargetError("exponential anytime quality overflowed float64", code=_OVERFLOW)
+    if val < q0:
+        val = q0
+    elif val > q_max:
+        val = q_max
+    return _canon_zero_f(val)
+
+
+def _eval_exp_utility(
+    t_ms: float,
+    q0: float,
+    q_max: float,
+    dq: float,
+    lam: float,
+    cost: float,
+    *,
+    allow_neg_inf: bool = False,
+) -> float:
+    """Scale-safe evaluation of Zilberstein utility ``U(t) = q(t) - cost * t``."""
+    q_val = _eval_exp_quality(t_ms, q0, q_max, dq, lam)
+    if cost == 0.0 or t_ms == 0.0:
+        return q_val
+    if math.log(cost) + math.log(t_ms) > _LOG_MAX_F64:
+        if allow_neg_inf:
+            return -math.inf
+        raise TargetError("anytime deliberation time cost overflowed float64", code=_OVERFLOW)
+    c_term = cost * t_ms
+    if not math.isfinite(c_term):
+        if allow_neg_inf:
+            return -math.inf
+        raise TargetError("anytime deliberation time cost overflowed float64", code=_OVERFLOW)
+    u_val = q_val - c_term
+    if not math.isfinite(u_val):
+        if allow_neg_inf and u_val < 0.0:
+            return -math.inf
+        raise TargetError("anytime utility overflowed float64", code=_OVERFLOW)
+    return _canon_zero_f(u_val)
+
+
+@dataclass(frozen=True)
+class AnytimeLockstepReport:
+    """Certified real-time lockstep scheduling, anytime stopping, and stability report."""
+
+    tick_period_ms: float
+    deadline_ms: float
+    sensor_latency_ms: float
+    compute_latency_ms: float
+    actuator_latency_ms: float
+    stage_compute_ms: Mapping[str, float]
+    raw_latency_ms: float
+    lockstep_latency_ms: float
+    tick_quantization_lag_ms: float
+    tick_periods_required: int
+    lag_sandwich_holds: bool
+    slack_ms: float
+    overrun_ms: float
+    deadline_met: bool
+    available_deliberation_ms: float
+    anytime_profile_kind: Literal["exponential", "piecewise_linear"]
+    time_cost_per_ms: float
+    unconstrained_optimal_stop_ms: float | None
+    optimal_stop_ms: float
+    optimal_quality: float
+    optimal_utility: float
+    zilberstein_optimality_holds: bool
+    episode_budget_ms: float | None
+    stage_time_allocations: Mapping[str, float]
+    allocation_conservation_error_ms: float | None
+    score_lipschitz_L: float | None
+    score_clamp_min: float | None
+    score_clamp_max: float | None
+    clamped_lipschitz_bound: float | None
+    max_score_oscillation_bound: float | None
+    lipschitz_stability_holds: bool
+    digest: str = ""
+
+    def __post_init__(self) -> None:
+        stages = MappingProxyType(
+            {str(k): _canon_zero_f(float(v)) for k, v in sorted(self.stage_compute_ms.items())}
+        )
+        allocs = MappingProxyType(
+            {
+                str(k): _canon_zero_f(float(v))
+                for k, v in sorted(self.stage_time_allocations.items())
+            }
+        )
+        object.__setattr__(self, "stage_compute_ms", stages)
+        object.__setattr__(self, "stage_time_allocations", allocs)
+        if not self.digest:
+            object.__setattr__(self, "digest", canonical_digest(self._digest_payload()))
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "actuator_latency_ms": _canon_zero_f(self.actuator_latency_ms),
+            "allocation_conservation_error_ms": (
+                None
+                if self.allocation_conservation_error_ms is None
+                else _canon_zero_f(self.allocation_conservation_error_ms)
+            ),
+            "anytime_profile_kind": self.anytime_profile_kind,
+            "available_deliberation_ms": _canon_zero_f(self.available_deliberation_ms),
+            "clamped_lipschitz_bound": (
+                None
+                if self.clamped_lipschitz_bound is None
+                else _canon_zero_f(self.clamped_lipschitz_bound)
+            ),
+            "compute_latency_ms": _canon_zero_f(self.compute_latency_ms),
+            "deadline_met": self.deadline_met,
+            "deadline_ms": _canon_zero_f(self.deadline_ms),
+            "episode_budget_ms": (
+                None if self.episode_budget_ms is None else _canon_zero_f(self.episode_budget_ms)
+            ),
+            "lag_sandwich_holds": self.lag_sandwich_holds,
+            "lipschitz_stability_holds": self.lipschitz_stability_holds,
+            "lockstep_latency_ms": _canon_zero_f(self.lockstep_latency_ms),
+            "max_score_oscillation_bound": (
+                None
+                if self.max_score_oscillation_bound is None
+                else _canon_zero_f(self.max_score_oscillation_bound)
+            ),
+            "optimal_quality": _canon_zero_f(self.optimal_quality),
+            "optimal_stop_ms": _canon_zero_f(self.optimal_stop_ms),
+            "optimal_utility": _canon_zero_f(self.optimal_utility),
+            "overrun_ms": _canon_zero_f(self.overrun_ms),
+            "raw_latency_ms": _canon_zero_f(self.raw_latency_ms),
+            "score_clamp_max": (
+                None if self.score_clamp_max is None else _canon_zero_f(self.score_clamp_max)
+            ),
+            "score_clamp_min": (
+                None if self.score_clamp_min is None else _canon_zero_f(self.score_clamp_min)
+            ),
+            "score_lipschitz_L": (
+                None if self.score_lipschitz_L is None else _canon_zero_f(self.score_lipschitz_L)
+            ),
+            "sensor_latency_ms": _canon_zero_f(self.sensor_latency_ms),
+            "slack_ms": _canon_zero_f(self.slack_ms),
+            "stage_compute_ms": dict(self.stage_compute_ms),
+            "stage_time_allocations": dict(self.stage_time_allocations),
+            "tick_period_ms": _canon_zero_f(self.tick_period_ms),
+            "tick_periods_required": self.tick_periods_required,
+            "tick_quantization_lag_ms": _canon_zero_f(self.tick_quantization_lag_ms),
+            "time_cost_per_ms": _canon_zero_f(self.time_cost_per_ms),
+            "unconstrained_optimal_stop_ms": (
+                None
+                if self.unconstrained_optimal_stop_ms is None
+                else _canon_zero_f(self.unconstrained_optimal_stop_ms)
+            ),
+            "zilberstein_optimality_holds": self.zilberstein_optimality_holds,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["digest"] = self.digest
+        return out
+
+    def canonical_digest(self) -> str:
+        return self.digest
+
+
+def realtime_anytime_schedule(
+    tick_period_ms: float,
+    *,
+    sensor_latency_ms: float = 0.0,
+    actuator_latency_ms: float = 0.0,
+    stage_compute_ms: Mapping[str, float] | None = None,
+    anytime_quality_curve: Sequence[tuple[float, float]] | None = None,
+    quality_asymptote: float = 1.0,
+    quality_rate_per_ms: float = 0.1,
+    quality_floor: float = 0.0,
+    time_cost_per_ms: float = 0.01,
+    deadline_ms: float | None = None,
+    episode_budget_ms: float | None = None,
+    stage_weights: Mapping[str, float] | None = None,
+    score_lipschitz_L: float | None = None,
+    score_clamp_min: float | None = None,
+    score_clamp_max: float | None = None,
+) -> AnytimeLockstepReport:
+    """Certify real-time lockstep lag, Zilberstein anytime stopping, episode allocation,
+    and clamped score Lipschitz stability for a closed-loop control pipeline.
+
+    Exact theorems certified:
+    1. **Lockstep quantization lag sandwich:**
+       ``L_raw <= L_lockstep = ceil(L_raw / dt) * dt < L_raw + dt`` (evaluated in exact
+       rational arithmetic to eliminate binary-float rounding drift on non-dyadic periods).
+    2. **Zilberstein (1996) optimal anytime stopping time ``t*``:**
+       maximizes ``U(t) = q(t) - c * t`` over ``[0, available_deliberation_ms]`` either in
+       closed form for ``q(t) = q_max - (q_max - q_0) * exp(-lambda * t)`` or globally over
+       breakpoints and the exact interpolated boundary for piecewise-linear curves.
+    3. **Proportional episode time allocation:**
+       exact budget conservation ``sum_i t_i == episode_budget_ms`` across stage weights.
+    4. **Clamped score Lipschitz stability:**
+       1-Lipschitz clamping preserves ``L_clamped <= L_raw`` and bounds one-step score
+       oscillation by ``min(b - a, L_raw * L_lockstep)``.
+    """
+    dt = _req_pos_float(tick_period_ms, "tick_period_ms")
+    t_sensor = _req_nonneg_float(sensor_latency_ms, "sensor_latency_ms")
+    t_actuator = _req_nonneg_float(actuator_latency_ms, "actuator_latency_ms")
+    stages_clean = _parse_stage_mapping(stage_compute_ms, "stage_compute_ms")
+    cost = _req_nonneg_float(time_cost_per_ms, "time_cost_per_ms")
+    deadline = dt if deadline_ms is None else _req_pos_float(deadline_ms, "deadline_ms")
+
+    # 1. Exact rational lockstep quantization lag sandwich
+    dt_frac = Fraction(dt)
+    deadline_frac = Fraction(deadline)
+    compute_frac = sum((Fraction(v) for v in stages_clean.values()), Fraction(0))
+    compute_ms = _fraction_to_float(compute_frac, "compute_latency_ms")
+    raw_frac = Fraction(t_sensor) + compute_frac + Fraction(t_actuator)
+    raw_ms = _fraction_to_float(raw_frac, "raw_latency_ms")
+
+    ticks_req = _req_int(
+        _ceil_div_fraction(raw_frac, dt_frac),
+        "tick_periods_required",
+        min_value=0,
+    )
+    lockstep_frac = Fraction(ticks_req) * dt_frac
+    lag_frac = lockstep_frac - raw_frac
+    lockstep_ms = _fraction_to_float(lockstep_frac, "lockstep_latency_ms")
+    lag_ms = _fraction_to_float(lag_frac, "tick_quantization_lag_ms")
+    lag_sandwich_holds = bool(raw_frac <= lockstep_frac < raw_frac + dt_frac)
+
+    slack_frac = deadline_frac - raw_frac
+    slack_ms = _fraction_to_float(slack_frac, "slack_ms")
+    overrun_frac = max(Fraction(0), raw_frac - deadline_frac)
+    overrun_ms = _fraction_to_float(overrun_frac, "overrun_ms")
+    deadline_met = bool(raw_frac <= deadline_frac)
+    avail_frac = max(Fraction(0), slack_frac)
+    avail_ms = _fraction_to_float(avail_frac, "available_deliberation_ms")
+
+    # 2. Zilberstein (1996) optimal anytime stopping time t*
+    unconstrained_stop: float | None
+    if anytime_quality_curve is None:
+        profile_kind: Literal["exponential", "piecewise_linear"] = "exponential"
+        q_max = _req_finite_float(quality_asymptote, "quality_asymptote")
+        q_0 = _req_finite_float(quality_floor, "quality_floor")
+        lam = _req_pos_float(quality_rate_per_ms, "quality_rate_per_ms")
+        if q_max < q_0:
+            raise TargetError(
+                f"quality_asymptote ({q_max!r}) must be >= quality_floor ({q_0!r})",
+                code=_INVALID,
+            )
+        dq = _fraction_to_float(Fraction(q_max) - Fraction(q_0), "quality_span")
+        if dq == 0.0:
+            unconstrained_stop = 0.0
+            opt_stop = 0.0
+        elif cost == 0.0:
+            unconstrained_stop = None
+            opt_stop = avail_ms
+        else:
+            log_marg = math.log(lam) + math.log(dq) - math.log(cost)
+            if log_marg <= 0.0:
+                unconstrained_stop = 0.0
+                opt_stop = 0.0
+            else:
+                log_t_unc = math.log(log_marg) - math.log(lam)
+                if log_t_unc > _LOG_MAX_F64:
+                    unconstrained_stop = None
+                    opt_stop = avail_ms
+                else:
+                    unconstrained_stop = _canon_zero_f(math.exp(log_t_unc))
+                    opt_stop = min(unconstrained_stop, avail_ms)
+
+        opt_q = _eval_exp_quality(opt_stop, q_0, q_max, dq, lam)
+        opt_u = _eval_exp_utility(opt_stop, q_0, q_max, dq, lam, cost)
+        probe_ts = [0.0, avail_ms]
+        if avail_ms > 0.0:
+            probe_ts.append(0.5 * avail_ms)
+            if 0.0 < opt_stop < avail_ms:
+                probe_ts.append(0.5 * opt_stop)
+                probe_ts.append(0.5 * opt_stop + 0.5 * avail_ms)
+        opt_tol = 64.0 * _F64_EPS * max(1.0, abs(opt_u), abs(opt_q))
+        zilberstein_ok = all(
+            opt_u + opt_tol >= _eval_exp_utility(pt, q_0, q_max, dq, lam, cost, allow_neg_inf=True)
+            for pt in probe_ts
+        )
+    else:
+        profile_kind = "piecewise_linear"
+        ts, qs = _parse_anytime_curve(anytime_quality_curve)
+        t_fracs = tuple(Fraction(t) for t in ts)
+        q_fracs = tuple(Fraction(q) for q in qs)
+        cost_frac = Fraction(cost)
+
+        unc_candidates = sorted({Fraction(0), *t_fracs})
+        best_unc_t = unc_candidates[0]
+        best_unc_u = _eval_pwl_quality_frac(best_unc_t, t_fracs, q_fracs) - cost_frac * best_unc_t
+        for cand_t in unc_candidates[1:]:
+            cand_u = _eval_pwl_quality_frac(cand_t, t_fracs, q_fracs) - cost_frac * cand_t
+            if cand_u > best_unc_u:
+                best_unc_u = cand_u
+                best_unc_t = cand_t
+        unconstrained_stop = _fraction_to_float(best_unc_t, "unconstrained_optimal_stop_ms")
+
+        con_candidates = sorted(
+            {Fraction(0), avail_frac, *(tf for tf in t_fracs if tf <= avail_frac)}
+        )
+        best_t = con_candidates[0]
+        best_q_f = _eval_pwl_quality_frac(best_t, t_fracs, q_fracs)
+        best_u_f = best_q_f - cost_frac * best_t
+        for cand_t in con_candidates[1:]:
+            cand_q = _eval_pwl_quality_frac(cand_t, t_fracs, q_fracs)
+            cand_u = cand_q - cost_frac * cand_t
+            if cand_u > best_u_f:
+                best_u_f = cand_u
+                best_q_f = cand_q
+                best_t = cand_t
+
+        opt_stop = _fraction_to_float(best_t, "optimal_stop_ms")
+        opt_q = _fraction_to_float_allow_underflow(best_q_f, "optimal_quality")
+        opt_u = _fraction_to_float_allow_underflow(best_u_f, "optimal_utility")
+        zilberstein_ok = True
+
+    # 3. Proportional episode time allocation
+    weights_clean = (
+        None
+        if stage_weights is None
+        else _parse_stage_mapping(
+            stage_weights,
+            "stage_weights",
+            require_nonempty=True,
+            require_positive_sum=True,
+        )
+    )
+    ep_budget: float | None = (
+        None
+        if episode_budget_ms is None
+        else _req_nonneg_float(episode_budget_ms, "episode_budget_ms")
+    )
+    alloc_dict: dict[str, float] = {}
+    conservation_err: float | None = None
+    if ep_budget is not None:
+        if weights_clean is not None:
+            weight_source = weights_clean
+        elif stages_clean:
+            if any(v > 0.0 for v in stages_clean.values()):
+                weight_source = stages_clean
+            else:
+                weight_source = {k: 1.0 for k in stages_clean}
+        else:
+            weight_source = {}
+        if weight_source:
+            b_frac = Fraction(ep_budget)
+            w_total = sum((Fraction(w) for w in weight_source.values()), Fraction(0))
+            for k, w in sorted(weight_source.items()):
+                alloc_dict[k] = _fraction_to_float_allow_underflow(
+                    b_frac * Fraction(w) / w_total,
+                    f"stage_time_allocations[{k!r}]",
+                )
+            alloc_sum = sum((Fraction(v) for v in alloc_dict.values()), Fraction(0))
+            conservation_err = _fraction_to_float_allow_underflow(
+                abs(alloc_sum - b_frac),
+                "allocation_conservation_error_ms",
+            )
+
+    # 4. Clamped score Lipschitz stability guarantee
+    lip_raw: float | None = (
+        None
+        if score_lipschitz_L is None
+        else _req_nonneg_float(score_lipschitz_L, "score_lipschitz_L")
+    )
+    if (score_clamp_min is None) != (score_clamp_max is None):
+        raise TargetError(
+            "score_clamp_min and score_clamp_max must either both be set or both be None",
+            code=_INVALID,
+        )
+    c_min: float | None = None
+    c_max: float | None = None
+    clamp_span_frac: Fraction | None = None
+    if score_clamp_min is not None and score_clamp_max is not None:
+        c_min = _req_finite_float(score_clamp_min, "score_clamp_min")
+        c_max = _req_finite_float(score_clamp_max, "score_clamp_max")
+        if c_min > c_max:
+            raise TargetError(
+                f"score_clamp_min ({c_min!r}) must be <= score_clamp_max ({c_max!r})",
+                code=_INVALID,
+            )
+        clamp_span_frac = Fraction(c_max) - Fraction(c_min)
+
+    clamped_lip: float | None
+    if lip_raw is None:
+        clamped_lip = None
+    elif clamp_span_frac is not None and clamp_span_frac == 0:
+        clamped_lip = 0.0
+    else:
+        clamped_lip = lip_raw
+
+    osc_bound: float | None = None
+    osc_frac: Fraction | None = None
+    if lip_raw is not None:
+        raw_osc_frac = Fraction(lip_raw) * lockstep_frac
+        osc_frac = raw_osc_frac if clamp_span_frac is None else min(clamp_span_frac, raw_osc_frac)
+        osc_bound = _fraction_round_up(osc_frac, "max_score_oscillation_bound")
+    elif clamp_span_frac is not None:
+        osc_frac = clamp_span_frac
+        osc_bound = _fraction_round_up(osc_frac, "max_score_oscillation_bound")
+
+    lip_ok = True
+    if lip_raw is not None and clamped_lip is not None and clamped_lip > lip_raw:
+        lip_ok = False
+    if clamp_span_frac is not None and osc_frac is not None and osc_frac > clamp_span_frac:
+        lip_ok = False
+    if (
+        lip_raw is not None
+        and osc_frac is not None
+        and osc_frac > Fraction(lip_raw) * lockstep_frac
+    ):
+        lip_ok = False
+
+    return AnytimeLockstepReport(
+        tick_period_ms=dt,
+        deadline_ms=deadline,
+        sensor_latency_ms=t_sensor,
+        compute_latency_ms=compute_ms,
+        actuator_latency_ms=t_actuator,
+        stage_compute_ms=stages_clean,
+        raw_latency_ms=raw_ms,
+        lockstep_latency_ms=lockstep_ms,
+        tick_quantization_lag_ms=lag_ms,
+        tick_periods_required=ticks_req,
+        lag_sandwich_holds=lag_sandwich_holds,
+        slack_ms=slack_ms,
+        overrun_ms=overrun_ms,
+        deadline_met=deadline_met,
+        available_deliberation_ms=avail_ms,
+        anytime_profile_kind=profile_kind,
+        time_cost_per_ms=cost,
+        unconstrained_optimal_stop_ms=unconstrained_stop,
+        optimal_stop_ms=opt_stop,
+        optimal_quality=opt_q,
+        optimal_utility=opt_u,
+        zilberstein_optimality_holds=zilberstein_ok,
+        episode_budget_ms=ep_budget,
+        stage_time_allocations=alloc_dict,
+        allocation_conservation_error_ms=conservation_err,
+        score_lipschitz_L=lip_raw,
+        score_clamp_min=c_min,
+        score_clamp_max=c_max,
+        clamped_lipschitz_bound=clamped_lip,
+        max_score_oscillation_bound=osc_bound,
+        lipschitz_stability_holds=lip_ok,
     )

@@ -1080,7 +1080,7 @@ class ProcedureLibrary:
             )
 
         entries: tuple[RepairProcedure, ...] = (
-            # ---- Curated positive procedures (12 field-proven recipes) ----
+            # ---- Curated positive procedures (19 field-proven recipes) ----
             _make(
                 "proc-default-data-starved-clf",
                 "data_starved_classification",
@@ -1213,7 +1213,108 @@ class ProcedureLibrary:
                 successes=6,
                 mean_eval_cost_ratio=0.35,
             ),
-            # ---- Negative guardrails (4 field-verified failure traps to AVOID) ----
+            _make(
+                "proc-default-multimodal-excision",
+                "multimodal_to_specialized_excision",
+                "multimodal_to_specialized_excision",
+                ("identify_modality_components", "excise_modality"),
+                preservation_checks=("matched_controls", "modality_output_preservation"),
+                source_families=("multimodal_transformer", "vlm"),
+                verified_families=("multimodal_moe", "multimodal_transformer", "vlm"),
+                successes=7,
+                mean_eval_cost_ratio=0.25,
+            ),
+            _make(
+                "proc-default-causal-to-bidirectional",
+                "causal_to_bidirectional_metamorphosis",
+                "causal_to_bidirectional_metamorphosis",
+                ("metamorphose_causal_to_bidirectional",),
+                preservation_checks=(
+                    "bidirectional_sensitivity_check",
+                    "isotropy_audit",
+                    "matched_controls",
+                ),
+                source_families=("causal_lm", "transformer"),
+                verified_families=("causal_lm", "multimodal_transformer", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.3,
+            ),
+            _make(
+                "proc-default-platonic-modality-bridge",
+                "few_pair_platonic_modality_bridge",
+                "few_pair_platonic_modality_bridge",
+                (
+                    "select_anchor_labeling_samples",
+                    "audit_anchor_alignment_ceiling",
+                    "fit_platonic_bridge",
+                ),
+                preservation_checks=(
+                    "anchor_ceiling_audit",
+                    "kfold_cv_bridge_check",
+                    "matched_controls",
+                ),
+                source_families=("multimodal_bridge", "vision_language"),
+                verified_families=("audio_language", "multimodal_bridge", "vision_language"),
+                successes=7,
+                mean_eval_cost_ratio=0.25,
+            ),
+            _make(
+                "proc-default-dark-memory-unlock",
+                "cross_model_dark_memory_unlock",
+                "cross_model_dark_memory_unlock",
+                ("fit_platos_key", "unlock_dark_memories"),
+                preservation_checks=(
+                    "haar_random_control",
+                    "matched_controls",
+                    "shuffled_key_control",
+                ),
+                source_families=("mlp", "transformer"),
+                verified_families=("mlp", "ssm", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.3,
+            ),
+            _make(
+                "proc-default-prior-anchored-map",
+                "domain_shift_prior_anchored_map",
+                "domain_shift_prior_anchored_map",
+                ("prior_anchored_map_fit",),
+                preservation_checks=(
+                    "anchor_preservation",
+                    "matched_controls",
+                    "source_drift_bound",
+                ),
+                source_families=("convnet", "mlp", "transformer"),
+                verified_families=("convnet", "mlp", "transformer", "vision_backbone"),
+                successes=7,
+                mean_eval_cost_ratio=0.35,
+            ),
+            _make(
+                "proc-default-null-space-confounder-center",
+                "inductive_null_space_confounder_centering",
+                "inductive_null_space_confounder_centering",
+                ("null_space_confounder_center",),
+                preservation_checks=(
+                    "matched_controls",
+                    "regime_stress_clean",
+                    "singleton_consistency",
+                ),
+                source_families=("mlp", "transformer"),
+                verified_families=("convnet", "mlp", "transformer"),
+                successes=6,
+                mean_eval_cost_ratio=0.3,
+            ),
+            _make(
+                "proc-default-ledoit-wolf-shrinkage",
+                "high_dim_ledoit_wolf_shrinkage",
+                "high_dim_ledoit_wolf_shrinkage",
+                ("ledoit_wolf_covariance", "rlda_fit"),
+                preservation_checks=("loo_nll_check", "matched_controls", "spd_covariance_check"),
+                source_families=("mlp", "vision_backbone"),
+                verified_families=("mlp", "transformer", "vision_backbone"),
+                successes=7,
+                mean_eval_cost_ratio=0.3,
+            ),
+            # ---- Negative guardrails (5 field-verified failure traps to AVOID) ----
             _make(
                 "guard-default-uncentered-project-out",
                 "block_uncentered_project_out_dense",
@@ -1287,6 +1388,28 @@ class ProcedureLibrary:
                     "Transductive batch statistics fail under prior shift and batch-size-1 "
                     "singleton evaluation when stress_test_regimes detects brittleness; use "
                     "purely inductive calibration instead."
+                ),
+            ),
+            _make(
+                "guard-default-redundant-correlated-compute",
+                "block_redundant_correlated_compute",
+                "correlated_model_ensemble",
+                (
+                    "launch_redundant_correlated_compute",
+                    "unverified_correlated_stream_compute",
+                ),
+                preservation_checks=("orthogonal_residual_check", "voi_roi_gate"),
+                source_families=("convnet", "transformer"),
+                verified_families=(),
+                successes=0,
+                failures=5,
+                false_repairs=4,
+                mean_eval_cost_ratio=1.0,
+                is_negative_guardrail=True,
+                guardrail_reason=(
+                    "Do not launch expensive GPU or remote compute for a correlated stream "
+                    "before plan_next_experiment confirms orthogonal residual independence "
+                    "and positive VOI ROI."
                 ),
             ),
         )

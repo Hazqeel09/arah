@@ -34,6 +34,8 @@ from arah.errors import XferError
 
 __all__ = [
     "GeometricCleanlinessReport",
+    "NSPCertificate",
+    "audit_compressed_sensing_nsp",
     "audit_geometric_cleanliness",
 ]
 
@@ -899,4 +901,242 @@ def audit_geometric_cleanliness(
         welch_excess=welch_exc,
         donoho_elad_max_sparsity=donoho_elad,
         overcomplete_ratio=overcomplete,
+    )
+
+
+# --------------------------------------------------------------------------- Compressed-Sensing NSP
+
+
+def _column_mutual_coherence_and_pair(
+    arr: NDArray[np.float64],
+    *,
+    block_size: int = 512,
+) -> tuple[float, tuple[int, int] | None, int]:
+    """Scale-safe column-normalized mutual coherence ``(mu, (i, j), zero_column_count)``.
+
+    Normalizes every nonzero column via power-of-2 exponent rescaling (safe across
+    ``1e-323..1e308`` without overflow/underflow warnings) and returns the maximum
+    off-diagonal absolute inner product ``mu in [0, 1]`` together with its column pair
+    ``(i, j)`` (``i < j``) and the count of all-zero columns.
+    """
+    n = int(arr.shape[1])
+    col_max = np.max(np.abs(arr), axis=0)
+    nz_idx = np.flatnonzero(col_max > 0.0)
+    zero_col_count = n - int(nz_idx.size)
+    k = int(nz_idx.size)
+    if k < 2:
+        return 0.0, None, zero_col_count
+
+    _, exp_raw = np.frexp(col_max[nz_idx])
+    e_col = np.clip(exp_raw.astype(np.int64) - 1, -1022, 1023)
+    s_col = np.ldexp(np.ones(k, dtype=np.float64), e_col.astype(np.int32))
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        scaled = arr[:, nz_idx] / s_col[None, :]
+        norms = np.sqrt(np.sum(scaled * scaled, axis=0))
+        unit_cols = np.ascontiguousarray(scaled / norms[None, :], dtype=np.float64)
+
+        if k <= 1024:
+            gram = np.abs(unit_cols.T @ unit_cols)
+            np.fill_diagonal(gram, -1.0)
+            flat_idx = int(np.argmax(gram))
+            r_loc, c_loc = divmod(flat_idx, k)
+            mu = float(gram[r_loc, c_loc])
+            orig_i, orig_j = int(nz_idx[r_loc]), int(nz_idx[c_loc])
+            best_pair: tuple[int, int] | None = (
+                (orig_i, orig_j) if orig_i < orig_j else (orig_j, orig_i)
+            )
+        else:
+            mu = -1.0
+            best_pair = None
+            for i0 in range(0, k, block_size):
+                i1 = min(i0 + block_size, k)
+                ui = unit_cols[:, i0:i1]
+                for j0 in range(i0, k, block_size):
+                    j1 = min(j0 + block_size, k)
+                    uj = unit_cols[:, j0:j1]
+                    blk = np.abs(ui.T @ uj)
+                    if i0 == j0:
+                        blk[np.tril_indices(i1 - i0)] = -1.0
+                    flat_idx = int(np.argmax(blk))
+                    rl, cl = divmod(flat_idx, j1 - j0)
+                    val = float(blk[rl, cl])
+                    if val > mu:
+                        mu = val
+                        best_pair = (int(nz_idx[i0 + rl]), int(nz_idx[j0 + cl]))
+
+    return _canonical_zero(min(1.0, max(0.0, mu))), best_pair, zero_col_count
+
+
+@dataclass(frozen=True)
+class NSPCertificate:
+    """Compressed-sensing mutual coherence, Welch bound, NSP sufficiency, and tail contraction."""
+
+    n_measurements: int
+    n_atoms: int
+    sparsity_k: int
+    zero_column_count: int
+    mutual_coherence: float
+    max_coherence_pair: tuple[int, int] | None
+    welch_bound: float
+    welch_bound_holds: bool
+    welch_ratio: float | None
+    nsp_lhs: float
+    nsp_margin: float
+    nsp_certified: bool
+    max_certified_sparsity_k: int
+    theoretical_tail_contraction: float
+    empirical_tail_ratio: float | None
+    tail_contraction_verified: bool | None
+    digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.digest:
+            object.__setattr__(self, "digest", canonical_digest(self._digest_payload()))
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "empirical_tail_ratio": (
+                None
+                if self.empirical_tail_ratio is None
+                else _canonical_zero(self.empirical_tail_ratio)
+            ),
+            "max_certified_sparsity_k": self.max_certified_sparsity_k,
+            "max_coherence_pair": (
+                None if self.max_coherence_pair is None else list(self.max_coherence_pair)
+            ),
+            "mutual_coherence": _canonical_zero(self.mutual_coherence),
+            "n_atoms": self.n_atoms,
+            "n_measurements": self.n_measurements,
+            "nsp_certified": self.nsp_certified,
+            "nsp_lhs": _canonical_zero(self.nsp_lhs),
+            "nsp_margin": _canonical_zero(self.nsp_margin),
+            "sparsity_k": self.sparsity_k,
+            "tail_contraction_verified": self.tail_contraction_verified,
+            "theoretical_tail_contraction": _canonical_zero(self.theoretical_tail_contraction),
+            "welch_bound": _canonical_zero(self.welch_bound),
+            "welch_bound_holds": self.welch_bound_holds,
+            "welch_ratio": (
+                None if self.welch_ratio is None else _canonical_zero(self.welch_ratio)
+            ),
+            "zero_column_count": self.zero_column_count,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["digest"] = self.digest
+        return out
+
+    def canonical_digest(self) -> str:
+        return self.digest
+
+
+def audit_compressed_sensing_nsp(
+    dictionary: Any,
+    *,
+    sparsity_k: int,
+    signal: Any | None = None,
+) -> NSPCertificate:
+    """Certify sparse-dictionary mutual coherence, Welch bound, Null Space Property (NSP),
+    and top-``k`` discarded tail energy contraction.
+
+    Parameters
+    ----------
+    dictionary:
+        2-D measurement/dictionary matrix ``A`` of shape ``(m, n)`` with ``m >= 1, n >= 2``.
+    sparsity_k:
+        Target sparsity order ``k`` (``1 <= k <= n``).
+    signal:
+        Optional 1-D ``(n,)`` or 2-D ``(b, n)`` signal(s) to empirically verify the universal
+        top-``k`` discarded tail energy contraction ``||x - H_k(x)||_2^2 <= (1 - k/n)||x||_2^2``.
+    """
+    a_arr = _as_2d_matrix(dictionary, "dictionary", min_rows=1, min_cols=2)
+    m, n = int(a_arr.shape[0]), int(a_arr.shape[1])
+    k = _check_int(sparsity_k, "sparsity_k", min_value=1, max_value=n)
+
+    mu, max_pair, zero_col_count = _column_mutual_coherence_and_pair(a_arr)
+    welch_bound = _welch_coherence_bound(n, m)
+    welch_bound_holds = bool(zero_col_count == 0 and mu >= welch_bound - 1e-12)
+    welch_ratio: float | None = _canonical_zero(mu / welch_bound) if welch_bound > 0.0 else None
+
+    nsp_lhs = _canonical_zero(mu * float(2 * k - 1))
+    nsp_margin = _canonical_zero(1.0 - nsp_lhs)
+    strict_tol = 64.0 * _F64_EPS
+    nsp_certified = bool(zero_col_count == 0 and nsp_lhs < 1.0 - strict_tol)
+
+    if zero_col_count > 0:
+        max_k = 0
+    elif mu == 0.0 or mu * float(2 * n - 1) < 1.0 - strict_tol:
+        max_k = n
+    else:
+        raw_k = min(n, math.floor(0.5 * (1.0 / mu + 1.0)) + 1)
+        max_k = max(0, raw_k)
+        while max_k > 0 and mu * float(2 * max_k - 1) >= 1.0 - strict_tol:
+            max_k -= 1
+
+    tail_bound = _canonical_zero(1.0 - float(k) / float(n))
+    emp_tail_ratio: float | None = None
+    tail_verified: bool | None = None
+
+    if signal is not None:
+        sig_arr = _to_f64_array(signal, "signal")
+        if sig_arr.ndim == 1:
+            if int(sig_arr.shape[0]) != n:
+                raise XferError(
+                    f"signal length ({sig_arr.shape[0]}) must match dictionary atoms ({n})",
+                    code="xfer.shape_mismatch",
+                )
+            sig_2d = sig_arr.reshape(1, n)
+        elif sig_arr.ndim == 2:
+            if int(sig_arr.shape[1]) != n:
+                raise XferError(
+                    f"signal trailing dim ({sig_arr.shape[1]}) must match dictionary atoms ({n})",
+                    code="xfer.shape_mismatch",
+                )
+            sig_2d = sig_arr
+        else:
+            raise XferError(
+                f"signal must be 1-D (n,) or 2-D (b, n), got shape {sig_arr.shape}",
+                code="xfer.invalid",
+            )
+
+        worst_ratio = 0.0
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            for r_idx in range(int(sig_2d.shape[0])):
+                row = sig_2d[r_idx]
+                rmax = float(np.max(np.abs(row)))
+                if rmax == 0.0 or k == n:
+                    row_ratio = 0.0
+                else:
+                    sc = _pow2_scale(rmax)
+                    row_u = row / sc
+                    sq_sorted = np.sort(row_u * row_u)
+                    total_e = math.fsum(sq_sorted.tolist())
+                    tail_e = math.fsum(sq_sorted[: n - k].tolist())
+                    row_ratio = (
+                        _canonical_zero(min(1.0, max(0.0, tail_e / total_e)))
+                        if total_e > 0.0
+                        else 0.0
+                    )
+                if row_ratio > worst_ratio:
+                    worst_ratio = row_ratio
+        emp_tail_ratio = _canonical_zero(worst_ratio)
+        tail_verified = bool(emp_tail_ratio <= tail_bound + 1e-12)
+
+    return NSPCertificate(
+        n_measurements=m,
+        n_atoms=n,
+        sparsity_k=k,
+        zero_column_count=zero_col_count,
+        mutual_coherence=mu,
+        max_coherence_pair=max_pair,
+        welch_bound=welch_bound,
+        welch_bound_holds=welch_bound_holds,
+        welch_ratio=welch_ratio,
+        nsp_lhs=nsp_lhs,
+        nsp_margin=nsp_margin,
+        nsp_certified=nsp_certified,
+        max_certified_sparsity_k=max_k,
+        theoretical_tail_contraction=tail_bound,
+        empirical_tail_ratio=emp_tail_ratio,
+        tail_contraction_verified=tail_verified,
     )

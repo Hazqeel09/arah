@@ -517,8 +517,9 @@ def test_default_library_and_negative_guardrails_backwards_compat() -> None:
 
     positives = [p for p in lib.procedures if not p.is_negative_guardrail]
     guardrails = [p for p in lib.procedures if p.is_negative_guardrail]
-    assert len(positives) >= 10
-    assert len(guardrails) == 4
+    assert len(positives) == 19
+    assert len(guardrails) == 5
+    assert len(lib) == 24
 
     expected_positive_pipelines = {
         "data_starved_classification": ("rlda_fit",),
@@ -546,6 +547,7 @@ def test_default_library_and_negative_guardrails_backwards_compat() -> None:
         "block_unprotected_multi_donor_imprint",
         "block_raw_mse_ridge_data_starved_clf",
         "block_transductive_batch_norm_under_shift",
+        "block_redundant_correlated_compute",
     }
     assert {g.name for g in guardrails} == expected_guardrail_names
     assert all(g.guardrail_reason for g in guardrails)
