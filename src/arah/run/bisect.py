@@ -16,11 +16,13 @@ import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from arah._canonical import canonical_digest
 from arah.errors import ArahError, EvalError, RunnerError
 from arah.eval.sequential import grapa_eprocess, paired_eb_eprocess
 
@@ -30,8 +32,10 @@ if TYPE_CHECKING:
 __all__ = [
     "BisectResult",
     "BisectStep",
+    "NoisyBisectBudgetReport",
     "bisect_regression",
     "bisect_store_commits",
+    "noisy_bisect_budget",
 ]
 
 _MEAN_DOWNSCALE_THRESHOLD = math.ldexp(1.0, 512)
@@ -432,4 +436,188 @@ def bisect_store_commits(
         min_degradation=min_degradation,
         method=method,
         higher_is_better=higher_is_better,
+    )
+
+
+# --------------------------------------------------------------------------- Noisy bisect budget
+
+
+_NOISY_BISECT_VERSION = "arah-noisy-bisect-budget-v1"
+
+
+def _safe_ceil_samples(inv_snr: float, log_factor: float) -> int:
+    """Compute ``max(1, ceil(2 * inv_snr^2 * log_factor))`` without float64 overflow."""
+    if log_factor <= 0.0:
+        return 1
+    log_m = math.log(2.0) + 2.0 * math.log(inv_snr) + math.log(log_factor)
+    if log_m < 700.0:
+        val = 2.0 * (inv_snr * inv_snr) * log_factor
+        if math.isfinite(val):
+            return max(1, math.ceil(val))
+    exact = Fraction(2) * (Fraction(inv_snr) ** 2) * Fraction(log_factor)
+    return max(1, math.ceil(exact))
+
+
+@dataclass(frozen=True)
+class NoisyBisectBudgetReport:
+    """Exact query and sample budget for noisy binary search over ``N`` ordered candidates."""
+
+    num_candidates: int
+    bisect_depth: int
+    alpha: float
+    per_step_alpha: float
+    effect_size: float
+    noise_std: float
+    two_sided: bool
+    eprocess_anytime: bool
+    samples_per_step: int
+    total_samples_budget: int
+    snr_per_sample: float
+    quadratic_log_u: float
+    quadratic_log_lower_bound: float
+    naive_linear_scan_samples: int
+    speedup_vs_linear_scan: float
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha,
+            "bisect_depth": self.bisect_depth,
+            "digest": self.digest,
+            "effect_size": self.effect_size,
+            "eprocess_anytime": self.eprocess_anytime,
+            "naive_linear_scan_samples": self.naive_linear_scan_samples,
+            "noise_std": self.noise_std,
+            "num_candidates": self.num_candidates,
+            "per_step_alpha": self.per_step_alpha,
+            "quadratic_log_lower_bound": self.quadratic_log_lower_bound,
+            "quadratic_log_u": self.quadratic_log_u,
+            "samples_per_step": self.samples_per_step,
+            "snr_per_sample": self.snr_per_sample,
+            "speedup_vs_linear_scan": self.speedup_vs_linear_scan,
+            "total_samples_budget": self.total_samples_budget,
+            "two_sided": self.two_sided,
+        }
+
+
+def noisy_bisect_budget(
+    num_candidates: int,
+    effect_size: float,
+    noise_std: float,
+    *,
+    alpha: float = 0.05,
+    two_sided: bool = True,
+    eprocess_anytime: bool = False,
+) -> NoisyBisectBudgetReport:
+    """Compute exact sample complexity for noisy binary search over ``N >= 2`` ordered commits.
+
+    * Exact depth ``k = ceil(log2(N))`` via integer bit length ``(N - 1).bit_length()``.
+    * Union-bound per-step error ``delta_step = alpha / k``.
+    * Verifies the sub-Gaussian / e-process quadratic log lower bound ``ln(1 + u) >= u - u^2``
+      at normalized fraction ``u = min(0.5, 0.5 * min(1, effect_size / noise_std)) in (0, 0.5]``.
+    * Sizes per-step samples via ``ceil(2 * (noise_std / effect_size)^2 * log_factor)`` with
+      optional anytime-valid e-process iterated-log surcharge when ``eprocess_anytime=True``,
+      and compares against a union-bounded naive linear scan over all ``N - 1`` candidates.
+    """
+    n = _int_value(num_candidates, "num_candidates", min_value=2)
+    delta_eff = _finite_float(effect_size, "effect_size")
+    if delta_eff <= 0.0:
+        raise _invalid(f"effect_size must be > 0, got {delta_eff!r}")
+    sigma = _finite_float(noise_std, "noise_std")
+    if sigma <= 0.0:
+        raise _invalid(f"noise_std must be > 0, got {sigma!r}")
+    a = _open_unit_float(alpha, "alpha")
+    if not isinstance(two_sided, bool):
+        raise _invalid(f"two_sided must be a bool, got {type(two_sided).__name__}")
+    if not isinstance(eprocess_anytime, bool):
+        raise _invalid(f"eprocess_anytime must be a bool, got {type(eprocess_anytime).__name__}")
+
+    depth = (n - 1).bit_length()
+    try:
+        depth_f = float(depth)
+    except OverflowError as exc:
+        raise _invalid(f"bisect_depth overflows float64 for num_candidates={n}") from exc
+    per_step_alpha = _canon_zero(a / depth_f)
+    if not (0.0 < per_step_alpha < 1.0):
+        raise _invalid(f"per_step_alpha underflowed for alpha={a!r}, bisect_depth={depth}")
+
+    snr = _canon_zero(delta_eff / sigma)
+    inv_snr = sigma / delta_eff
+    if not (math.isfinite(snr) and snr > 0.0 and math.isfinite(inv_snr) and inv_snr > 0.0):
+        raise _invalid(
+            f"effect_size / noise_std exceeds float64 dynamic range "
+            f"(effect_size={delta_eff!r}, noise_std={sigma!r})"
+        )
+
+    # Exact quadratic log lower bound on u in (0, 0.5]: ln(1 + u) >= u - u^2
+    u = _canon_zero(min(0.5, 0.5 * min(1.0, snr)))
+    quad_lb = _canon_zero(u - u * u)
+
+    log_two_side = math.log(2.0) if two_sided else 0.0
+    log_k_over_a = math.log(depth) - math.log(a)
+    log_factor = log_two_side + log_k_over_a
+    if eprocess_anytime:
+        log_factor += 2.0 * math.log1p(max(0.0, log_k_over_a))
+
+    samples_per_step = _safe_ceil_samples(inv_snr, log_factor)
+    total_budget = depth * samples_per_step
+
+    n_linear = n - 1
+    log_lin_over_a = math.log(n_linear) - math.log(a)
+    lin_log_factor = log_two_side + log_lin_over_a
+    if eprocess_anytime:
+        lin_log_factor += 2.0 * math.log1p(max(0.0, log_lin_over_a))
+    linear_per_step = _safe_ceil_samples(inv_snr, lin_log_factor)
+    naive_linear_samples = n_linear * linear_per_step
+
+    log_speedup = math.log(naive_linear_samples) - math.log(total_budget)
+    if log_speedup > 709.0:
+        speedup = sys.float_info.max
+    else:
+        try:
+            speedup_raw = float(Fraction(naive_linear_samples, total_budget))
+            speedup = _canon_zero(speedup_raw) if math.isfinite(speedup_raw) else sys.float_info.max
+        except OverflowError:
+            speedup = sys.float_info.max
+
+    payload: dict[str, Any] = {
+        "alpha": a,
+        "bisect_depth": depth,
+        "effect_size": delta_eff,
+        "eprocess_anytime": eprocess_anytime,
+        "naive_linear_scan_samples": naive_linear_samples,
+        "noise_std": sigma,
+        "num_candidates": n,
+        "per_step_alpha": per_step_alpha,
+        "quadratic_log_lower_bound": quad_lb,
+        "quadratic_log_u": u,
+        "samples_per_step": samples_per_step,
+        "snr_per_sample": snr,
+        "speedup_vs_linear_scan": speedup,
+        "total_samples_budget": total_budget,
+        "two_sided": two_sided,
+        "version": _NOISY_BISECT_VERSION,
+    }
+    try:
+        digest = canonical_digest(payload)
+    except ValueError as exc:
+        raise _invalid(f"noisy bisect budget integer exceeds JSON digit limit: {exc}") from exc
+
+    return NoisyBisectBudgetReport(
+        num_candidates=n,
+        bisect_depth=depth,
+        alpha=a,
+        per_step_alpha=per_step_alpha,
+        effect_size=delta_eff,
+        noise_std=sigma,
+        two_sided=two_sided,
+        eprocess_anytime=eprocess_anytime,
+        samples_per_step=samples_per_step,
+        total_samples_budget=total_budget,
+        snr_per_sample=snr,
+        quadratic_log_u=u,
+        quadratic_log_lower_bound=quad_lb,
+        naive_linear_scan_samples=naive_linear_samples,
+        speedup_vs_linear_scan=speedup,
+        digest=digest,
     )

@@ -21,12 +21,14 @@ from arah.cap.noise_scaling import (
     PowerLawLossFit,
     StochasticSamplingDiagnosis,
     ThreeAxisDiagnosis,
+    ThreeAxisMallowsReport,
     compare_architecture_noise_robustness,
     compute_multiplier_report,
     diagnose_stochastic_sampling,
     diagnose_three_axis_bottleneck,
     fit_noise_scaling_law,
     probe_noise_scaling,
+    three_axis_mallows_audit,
 )
 from arah.cap.scaling import ScalingPoint, analyze_scaling
 from arah.errors import CapacityError
@@ -1360,3 +1362,216 @@ class TestComputeMultiplierReport:
         # Strict RFC-8259 JSON serialization
         json.dumps(rep_llm.to_json(), allow_nan=False)
         json.dumps(rep_unit.to_json(), allow_nan=False)
+
+
+class TestThreeAxisMallowsAudit:
+    def test_ridge_df_rank_cap_mallows_cp_and_extreme_scales(self) -> None:
+        sv = np.array([10.0, 4.0, 2.0, 0.5, 0.0], dtype=np.float64)
+        lam = 4.0
+        rss = 12.5
+        sigma2 = 0.25
+        n = 50
+
+        rep = three_axis_mallows_audit(sv, rss, sigma2, n, ridge_lam=lam)
+        assert isinstance(rep, ThreeAxisMallowsReport)
+        expected_h = [s * s / (s * s + lam) if s > 0 else 0.0 for s in sv]
+        expected_df = sum(expected_h)
+        expected_df_sq = sum(h * h for h in expected_h)
+
+        assert rep.effective_df == pytest.approx(expected_df, rel=1e-12)
+        assert rep.effective_df_sq == pytest.approx(expected_df_sq, rel=1e-12)
+        assert rep.rank_cap == min(n, len(sv))
+        assert rep.rank_cap_satisfied is True
+        assert rep.effective_df <= rep.rank_cap
+        assert rep.mallows_cp == pytest.approx(rss + 2.0 * sigma2 * expected_df, rel=1e-12)
+        assert rep.mallows_cp_standardized == pytest.approx(
+            rss / sigma2 + 2.0 * expected_df - n, rel=1e-12
+        )
+        assert rep.noise_overfitting_variance_risk == pytest.approx(
+            sigma2 * expected_df_sq / n, rel=1e-12
+        )
+        assert rep.overfitting_alarm is False
+        assert rep.compute_flops is None
+        json.dumps(rep.to_json(), allow_nan=False)
+
+        # OLS limit (ridge_lam == 0) with high df triggers overfitting_alarm
+        rep_ols = three_axis_mallows_audit(
+            [3.0, 2.0, 1.0, 0.5], rss=1.0, noise_variance=0.1, n_samples=6, ridge_lam=0.0
+        )
+        assert rep_ols.effective_df == pytest.approx(4.0, abs=1e-12)
+        assert rep_ols.effective_df_sq == pytest.approx(4.0, abs=1e-12)
+        assert rep_ols.overfitting_alarm is True
+
+        # Extreme singular-value scales (1e-200 and 1e200) with matching ridge_lam
+        rep_tiny = three_axis_mallows_audit(
+            [1e-150, 2e-150], rss=1.0, noise_variance=0.5, n_samples=10, ridge_lam=1e-300
+        )
+        rep_huge = three_axis_mallows_audit(
+            [1e150, 2e150], rss=1.0, noise_variance=0.5, n_samples=10, ridge_lam=1e300
+        )
+        assert rep_tiny.effective_df == pytest.approx(rep_huge.effective_df, rel=1e-12)
+        assert rep_tiny.effective_df == pytest.approx(0.5 + 0.8, rel=1e-12)
+        json.dumps(rep_tiny.to_json(), allow_nan=False)
+        json.dumps(rep_huge.to_json(), allow_nan=False)
+
+    def test_chinchilla_am_gm_global_optimality_and_inefficiency_multiplier(self) -> None:
+        compute = 5.76e23
+        a_c, b_c, alpha, beta, e_c = 406.4, 410.7, 0.34, 0.28, 1.69
+        rep_opt = three_axis_mallows_audit(
+            [5.0, 2.0],
+            rss=2.0,
+            noise_variance=0.1,
+            n_samples=100,
+            ridge_lam=0.5,
+            compute_flops=compute,
+            chinchilla_a=a_c,
+            chinchilla_b=b_c,
+            chinchilla_alpha=alpha,
+            chinchilla_beta=beta,
+            irreducible_loss=e_c,
+        )
+        assert rep_opt.optimal_params is not None
+        assert rep_opt.optimal_tokens is not None
+        assert rep_opt.optimal_min_loss is not None
+        n_star = rep_opt.optimal_params
+        d_star = rep_opt.optimal_tokens
+
+        # Exact compute constraint 6*N*D = C and AM-GM equality alpha*A*N^-alpha = beta*B*D^-beta
+        assert 6.0 * n_star * d_star == pytest.approx(compute, rel=1e-12)
+        lhs = alpha * a_c * (n_star ** (-alpha))
+        rhs = beta * b_c * (d_star ** (-beta))
+        assert lhs == pytest.approx(rhs, rel=1e-12)
+        assert rep_opt.optimal_tokens_per_param == pytest.approx(d_star / n_star, rel=1e-12)
+
+        # Exact frontier allocation gives excess_loss == 0 and inefficiency == 1.0
+        rep_exact = three_axis_mallows_audit(
+            [5.0, 2.0],
+            rss=2.0,
+            noise_variance=0.1,
+            n_samples=100,
+            compute_flops=compute,
+            actual_params=n_star,
+            actual_tokens=d_star,
+        )
+        assert rep_exact.excess_loss_over_frontier == pytest.approx(0.0, abs=1e-12)
+        assert rep_exact.compute_inefficiency_multiplier == pytest.approx(1.0, rel=1e-12)
+        json.dumps(rep_exact.to_json(), allow_nan=False)
+
+        # Any iso-FLOP perturbation (k * N*, D* / k) for k != 1 strictly increases loss
+        for k in (0.1, 0.5, 0.9, 1.1, 2.0, 10.0):
+            rep_pert = three_axis_mallows_audit(
+                [5.0, 2.0],
+                rss=2.0,
+                noise_variance=0.1,
+                n_samples=100,
+                compute_flops=compute,
+                actual_params=k * n_star,
+                actual_tokens=d_star / k,
+            )
+            assert rep_pert.actual_predicted_loss is not None
+            assert rep_pert.excess_loss_over_frontier is not None
+            assert rep_pert.compute_inefficiency_multiplier is not None
+            assert rep_pert.actual_predicted_loss > rep_opt.optimal_min_loss
+            assert rep_pert.excess_loss_over_frontier > 0.0
+            assert rep_pert.compute_inefficiency_multiplier > 1.0
+            json.dumps(rep_pert.to_json(), allow_nan=False)
+
+        # Inferred compute when only actual_params & actual_tokens are given
+        rep_inf = three_axis_mallows_audit(
+            [1.0],
+            rss=0.5,
+            noise_variance=0.1,
+            n_samples=10,
+            actual_params=n_star,
+            actual_tokens=d_star,
+        )
+        assert rep_inf.compute_flops == pytest.approx(compute, rel=1e-12)
+        assert rep_inf.compute_inefficiency_multiplier == pytest.approx(1.0, rel=1e-12)
+
+    def test_mallows_audit_strict_validation(self) -> None:
+        with pytest.raises(CapacityError):
+            three_axis_mallows_audit([-1.0, 2.0], 1.0, 0.5, 10)
+        with pytest.raises(CapacityError):
+            three_axis_mallows_audit([1.0, 2.0, 3.0], 1.0, 0.5, 2)  # rank > n_samples
+        with pytest.raises(CapacityError):
+            three_axis_mallows_audit([1.0], 1.0, 0.0, 10)
+        with pytest.raises(CapacityError):
+            three_axis_mallows_audit([1.0], 1.0, 0.5, 10, actual_params=1e9)  # missing tokens
+
+    def test_mallows_audit_inferred_compute_underflow_and_extreme_exponents(self) -> None:
+        # Inferred 6 * N * D underflow and overflow must raise typed CapacityError
+        with pytest.raises(CapacityError) as exc_under:
+            three_axis_mallows_audit(
+                [2.0, 1.0], 1.0, 0.25, 10, actual_params=1e-165, actual_tokens=1e-165
+            )
+        assert exc_under.value.code == "cap.noise_overflow"
+
+        with pytest.raises(CapacityError) as exc_over:
+            three_axis_mallows_audit(
+                [2.0, 1.0], 1.0, 0.25, 10, actual_params=1e165, actual_tokens=1e165
+            )
+        assert exc_over.value.code == "cap.noise_overflow"
+
+        # Tiny exponents (1e-200) where naive alpha*beta underflows to 0 must not ZeroDivisionError
+        rep_tiny_eq = three_axis_mallows_audit(
+            [2.0, 1.0],
+            1.0,
+            0.25,
+            10,
+            compute_flops=6e20,
+            actual_params=1e10,
+            actual_tokens=1e10,
+            chinchilla_a=400.0,
+            chinchilla_b=400.0,
+            chinchilla_alpha=1e-200,
+            chinchilla_beta=1e-200,
+        )
+        assert rep_tiny_eq.compute_inefficiency_multiplier == pytest.approx(1.0, rel=1e-12)
+        json.dumps(rep_tiny_eq.to_json(), allow_nan=False)
+
+        with pytest.raises(CapacityError) as exc_tiny_diff:
+            three_axis_mallows_audit(
+                [2.0, 1.0],
+                1.0,
+                0.25,
+                10,
+                compute_flops=6e20,
+                actual_params=1e10,
+                actual_tokens=1e10,
+                chinchilla_alpha=1e-200,
+                chinchilla_beta=1e-200,
+            )
+        assert exc_tiny_diff.value.code == "cap.noise_overflow"
+
+        # Subnormal exponents whose harmonic gamma underflows float64 raise typed CapacityError
+        with pytest.raises(CapacityError) as exc_sub:
+            three_axis_mallows_audit(
+                [2.0, 1.0],
+                1.0,
+                0.25,
+                10,
+                compute_flops=6e20,
+                actual_params=1e10,
+                actual_tokens=1e10,
+                chinchilla_a=400.0,
+                chinchilla_b=400.0,
+                chinchilla_alpha=5e-324,
+                chinchilla_beta=5e-324,
+            )
+        assert exc_sub.value.code == "cap.noise_overflow"
+
+        # Huge exponents (1e200 and 1e308) must return finite JSON without overflow/NaN
+        for exp_val in (1e200, 1e308):
+            rep_huge = three_axis_mallows_audit(
+                [2.0, 1.0],
+                1.0,
+                0.25,
+                10,
+                compute_flops=6e20,
+                actual_params=1e10,
+                actual_tokens=1e10,
+                chinchilla_alpha=exp_val,
+                chinchilla_beta=exp_val,
+            )
+            assert rep_huge.compute_inefficiency_multiplier == pytest.approx(1.0, rel=1e-12)
+            json.dumps(rep_huge.to_json(), allow_nan=False)

@@ -27,7 +27,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypeGuard, get_args
 
 from arah._canonical import canonical_digest, canonical_dumps
-from arah._io import fsync_dir, write_bytes
 from arah.errors import HoldoutError, RoleError, UnsupportedPlatformError
 from arah.meter import (
     DatasetRef,
@@ -57,6 +56,7 @@ __all__ = [
     "LadderDiagnostics",
     "LadderGate",
     "LadderStepResult",
+    "RenyiDPAuditResult",
     "TierItem",
     "TierName",
     "TierSplit",
@@ -67,6 +67,7 @@ __all__ = [
     "gate_feedback",
     "lofo_splits",
     "logo_splits",
+    "renyi_dp_composition_audit",
     "split_tiers",
 ]
 
@@ -278,6 +279,8 @@ def _load_reservations_file(res_path: Path) -> dict[str, dict[str, Any]]:
 
 
 def _save_reservations_file(res_path: Path, entries: Mapping[str, Mapping[str, Any]]) -> None:
+    from arah._io import fsync_dir, write_bytes
+
     payload = {
         "version": "arah-holdout-reservations-v1",
         "reservations": {k: dict(v) for k, v in sorted(entries.items())},
@@ -2698,3 +2701,508 @@ class LadderGate:
                 shakeup_std_floor=self._shakeup_std,
                 adaptive_budget_exceeded=exceeded,
             )
+
+
+# --- Renyi Differential Privacy Composition Audit ----------------------------------------
+
+
+_RDP_VERSION = "arah-renyi-dp-audit-v1"
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+_MIN_RENYI_ALPHA = math.nextafter(1.0, math.inf)
+_RDP_SUBSAMPLED_ALPHAS: tuple[int, ...] = (
+    *range(2, 65),
+    *range(66, 129, 2),
+    *range(132, 257, 4),
+    *range(272, 513, 16),
+    *range(544, 1025, 32),
+)
+
+
+def _log1p_exp(t: float) -> float:
+    """Compute ``ln(1 + exp(t))`` overflow- and underflow-safely."""
+    if t > 35.0:
+        return t
+    if t < -745.0:
+        return 0.0
+    return math.log1p(math.exp(t))
+
+
+def _rdp_gaussian_full_bbg(b_coeff: float, log_inv_delta: float) -> tuple[float, float]:
+    """Return exact ``(optimal_alpha_bbg, epsilon_bbg)`` for full-batch Gaussian RDP ``B * alpha``.
+
+    Uses exact first-order optimality ``g'(alpha) = B - (L - ln(alpha)) / (alpha - 1)^2 = 0``
+    solved via strictly monotone bisection in ``t = ln(alpha - 1)``.
+    """
+    log_b = math.log(b_coeff)
+    log_l = math.log(log_inv_delta)
+    t_mironov = 0.5 * (log_l - log_b)
+    # Upper bound where L - ln(1 + exp(t)) == 0 is t_cap = ln(exp(L) - 1)
+    t_cap = log_inv_delta if log_inv_delta > 40.0 else math.log(math.expm1(log_inv_delta))
+    t_hi = min(t_mironov, t_cap)
+
+    def _deriv(t: float) -> float:
+        numer = log_inv_delta - _log1p_exp(t)
+        if numer <= 0.0:
+            return b_coeff
+        log_frac = math.log(numer) - 2.0 * t
+        if log_frac > 709.0:
+            return -math.inf
+        return b_coeff - math.exp(log_frac)
+
+    t_lo = t_hi - 1.0
+    step = 1.0
+    while _deriv(t_lo) > 0.0 and t_lo > -700.0:
+        step *= 2.0
+        t_lo = max(-700.0, t_lo - step)
+
+    lo, hi = t_lo, t_hi
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if mid in (lo, hi):
+            break
+        if _deriv(mid) <= 0.0:
+            lo = mid
+        else:
+            hi = mid
+
+    t_opt = 0.5 * (lo + hi)
+    # alpha = 1 + exp(t_opt)
+    exp_t = math.exp(t_opt) if t_opt < 709.0 else math.inf
+    alpha_bbg = 1.0 + exp_t if math.isfinite(exp_t) else math.inf
+    log_alpha = _log1p_exp(t_opt)
+    # g(alpha) = B * alpha + (L - ln(alpha)) / (alpha - 1) + (t_opt - ln(alpha))
+    if math.isfinite(exp_t) and exp_t > 0.0:
+        term_b = b_coeff * alpha_bbg
+        term_l = (log_inv_delta - log_alpha) * math.exp(-t_opt)
+        term_log = t_opt - log_alpha
+        eps_bbg = term_b + term_l + term_log
+    else:
+        eps_bbg = b_coeff + 2.0 * math.sqrt(b_coeff * log_inv_delta)
+
+    if not math.isfinite(alpha_bbg):
+        alpha_bbg = 1.0 + math.sqrt(log_inv_delta / b_coeff)
+    alpha_bbg = max(_MIN_RENYI_ALPHA, alpha_bbg)
+    return alpha_bbg, max(0.0, eps_bbg)
+
+
+def _poisson_subsampled_gaussian_log_rdp_step(alpha_int: int, q: float, sigma_eff: float) -> float:
+    """Exact log single-step Poisson-subsampled Gaussian RDP at integer order ``alpha_int >= 2``.
+
+    Uses the all-positive binomial-excess identity:
+    ``M(a) = 1 + sum_{k=2}^{a} C(a, k) (1 - q)^{a - k} q^k expm1(k(k-1)/(2*sigma^2))``
+    to eliminate catastrophic cancellation and float64 underflow across extreme ``q`` and ``sigma``.
+    """
+    if sigma_eff <= 0.0 or not math.isfinite(sigma_eff):
+        return math.inf
+    log_sigma_eff = math.log(sigma_eff)
+    log_2 = math.log(2.0)
+    log_full_step = math.log(float(alpha_int)) - log_2 - 2.0 * log_sigma_eff
+    if q >= 1.0:
+        return log_full_step
+
+    log_q = math.log(q)
+    log_1mq = math.log1p(-q)
+    lg_a = math.lgamma(float(alpha_int + 1))
+
+    log_terms: list[float] = []
+    for k in range(2, alpha_int + 1):
+        log_binom = lg_a - math.lgamma(float(k + 1)) - math.lgamma(float(alpha_int - k + 1))
+        log_prob = (
+            log_binom
+            + float(k) * log_q
+            + (0.0 if k == alpha_int else float(alpha_int - k) * log_1mq)
+        )
+        log_quad = math.log(float(k * (k - 1))) - log_2 - 2.0 * log_sigma_eff
+        if log_quad > _LOG_MAX_F64:
+            return math.inf
+        if log_quad > 3.6:
+            try:
+                q_val = math.exp(log_quad)
+            except OverflowError:
+                return math.inf
+            if not math.isfinite(q_val):
+                return math.inf
+            log_expm1_q = q_val
+        elif log_quad < -36.0:
+            log_expm1_q = log_quad
+        else:
+            log_expm1_q = math.log(math.expm1(math.exp(log_quad)))
+        log_terms.append(log_prob + log_expm1_q)
+
+    m_log = max(log_terms)
+    if not math.isfinite(m_log):
+        return math.inf
+    sum_exp = math.fsum(math.exp(t - m_log) for t in log_terms if (t - m_log) > -745.0)
+    log_excess = m_log + math.log(sum_exp)
+    if not math.isfinite(log_excess):
+        return math.inf
+
+    log_am1 = math.log(float(alpha_int - 1))
+    if log_excess > 36.0:
+        log_rdp_1 = math.log(log_excess) - log_am1
+    elif log_excess < -36.0:
+        log_rdp_1 = log_excess - log_am1
+    else:
+        log_mgf = math.log1p(math.exp(log_excess))
+        log_rdp_1 = math.log(log_mgf) - log_am1
+
+    return min(log_rdp_1, log_full_step)
+
+
+def _poisson_subsampled_gaussian_rdp_step(alpha_int: int, q: float, sigma_eff: float) -> float:
+    """Exact single-step Poisson-subsampled Gaussian RDP at integer order ``alpha_int >= 2``."""
+    log_rdp_1 = _poisson_subsampled_gaussian_log_rdp_step(alpha_int, q, sigma_eff)
+    if not math.isfinite(log_rdp_1):
+        return math.inf if log_rdp_1 > 0.0 else 0.0
+    if log_rdp_1 > _LOG_MAX_F64:
+        return math.inf
+    if log_rdp_1 < -745.0:
+        return 0.0
+    try:
+        return math.exp(log_rdp_1)
+    except OverflowError:
+        return math.inf
+
+
+def _eval_subsampled_dp(
+    sigma_eff: float,
+    num_steps: int,
+    q: float,
+    log_inv_delta: float,
+) -> tuple[float, float, float, float]:
+    """Return ``(opt_alpha_mironov, eps_mironov, opt_alpha_bbg, eps_bbg)`` for ``q < 1``."""
+    if sigma_eff <= 0.0 or not math.isfinite(sigma_eff):
+        return 1.5, math.inf, 1.5, math.inf
+
+    log_t = math.log(num_steps)
+    # Start from exact continuous full-batch ceiling (covers alpha in (1, 2) cleanly)
+    log_b_full = log_t - math.log(2.0) - 2.0 * math.log(sigma_eff)
+    if log_b_full > 709.0:
+        best_a_mir = 1.5
+        best_eps_mir = math.inf
+        best_a_bbg = 1.5
+        best_eps_bbg = math.inf
+    elif log_b_full < -745.0:
+        half_log_bl = 0.5 * (log_b_full + math.log(log_inv_delta))
+        if half_log_bl < -745.0:
+            best_a_mir = 2.0
+            best_eps_mir = 0.0
+            best_a_bbg = 2.0
+            best_eps_bbg = 0.0
+        else:
+            half_log_ratio = 0.5 * (math.log(log_inv_delta) - log_b_full)
+            best_a_mir = (
+                sys.float_info.max
+                if half_log_ratio > 709.0
+                else max(_MIN_RENYI_ALPHA, 1.0 + math.exp(half_log_ratio))
+            )
+            best_eps_mir = 2.0 * math.exp(half_log_bl)
+            best_a_bbg = best_a_mir
+            best_eps_bbg = best_eps_mir
+    else:
+        b_full = math.exp(log_b_full)
+        if b_full <= 0.0:
+            best_a_mir = 2.0
+            best_eps_mir = 0.0
+            best_a_bbg = 2.0
+            best_eps_bbg = 0.0
+        else:
+            log_ratio_f = math.log(log_inv_delta) - log_b_full
+            if log_ratio_f > 2.0 * 709.0:
+                best_a_mir = sys.float_info.max
+            else:
+                best_a_mir = max(_MIN_RENYI_ALPHA, 1.0 + math.exp(0.5 * log_ratio_f))
+            sqrt_bl = math.exp(0.5 * (log_b_full + math.log(log_inv_delta)))
+            best_eps_mir = b_full + 2.0 * sqrt_bl
+            best_a_bbg, best_eps_bbg = _rdp_gaussian_full_bbg(b_full, log_inv_delta)
+
+    for a_int in _RDP_SUBSAMPLED_ALPHAS:
+        log_rdp_1 = _poisson_subsampled_gaussian_log_rdp_step(a_int, q, sigma_eff)
+        if not math.isfinite(log_rdp_1):
+            if log_rdp_1 < 0.0:
+                rdp_t = 0.0
+            else:
+                continue
+        else:
+            log_rdp_t = log_t + log_rdp_1
+            if log_rdp_t > _LOG_MAX_F64:
+                continue
+            if log_rdp_t < -745.0:
+                rdp_t = 0.0
+            else:
+                try:
+                    rdp_t = math.exp(log_rdp_t)
+                except OverflowError:
+                    continue
+        am1 = float(a_int - 1)
+        a_f = float(a_int)
+        eps_m = rdp_t + log_inv_delta / am1
+        if eps_m < best_eps_mir:
+            best_eps_mir = eps_m
+            best_a_mir = a_f
+        eps_b = max(
+            0.0,
+            rdp_t + (log_inv_delta - math.log(a_f)) / am1 + math.log1p(-1.0 / a_f),
+        )
+        if eps_b < best_eps_bbg:
+            best_eps_bbg = eps_b
+            best_a_bbg = a_f
+
+    best_eps_bbg = max(0.0, min(best_eps_mir, best_eps_bbg))
+    best_a_mir = max(_MIN_RENYI_ALPHA, best_a_mir)
+    best_a_bbg = max(_MIN_RENYI_ALPHA, best_a_bbg)
+    return best_a_mir, best_eps_mir, best_a_bbg, best_eps_bbg
+
+
+@dataclass(frozen=True)
+class RenyiDPAuditResult:
+    """Exact Gaussian-mechanism Renyi Differential Privacy (RDP) T-fold composition audit."""
+
+    noise_multiplier: float
+    num_steps: int
+    target_delta: float
+    target_epsilon: float | None
+    sampling_rate: float
+    sensitivity: float
+    rdp_coefficient_b: float
+    optimal_alpha: float
+    optimal_alpha_bbg: float
+    epsilon_mironov: float
+    epsilon_tight_bbg: float
+    privacy_budget_satisfied: bool | None
+    min_variance_floor: float
+    min_noise_multiplier_floor: float
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "digest": self.digest,
+            "epsilon_mironov": self.epsilon_mironov,
+            "epsilon_tight_bbg": self.epsilon_tight_bbg,
+            "min_noise_multiplier_floor": self.min_noise_multiplier_floor,
+            "min_variance_floor": self.min_variance_floor,
+            "noise_multiplier": self.noise_multiplier,
+            "num_steps": self.num_steps,
+            "optimal_alpha": self.optimal_alpha,
+            "optimal_alpha_bbg": self.optimal_alpha_bbg,
+            "privacy_budget_satisfied": self.privacy_budget_satisfied,
+            "rdp_coefficient_b": self.rdp_coefficient_b,
+            "sampling_rate": self.sampling_rate,
+            "sensitivity": self.sensitivity,
+            "target_delta": self.target_delta,
+            "target_epsilon": self.target_epsilon,
+        }
+
+
+def renyi_dp_composition_audit(
+    noise_multiplier: float,
+    num_steps: int,
+    target_delta: float,
+    *,
+    target_epsilon: float | None = None,
+    sampling_rate: float = 1.0,
+    sensitivity: float = 1.0,
+) -> RenyiDPAuditResult:
+    """Audit T-fold adaptive composition of the Gaussian mechanism via Renyi Differential Privacy.
+
+    Computes:
+    * Full-batch RDP coefficient ``B = T * sensitivity^2 / (2 * noise_multiplier^2)``,
+      analytical optimal Renyi order ``alpha* = 1 + sqrt(ln(1 / delta) / B)``, exact Mironov
+      (2017) conversion ``eps_Mironov = B + 2 * sqrt(B * ln(1 / delta))``, and strictly tighter
+      Balle-Barthe-Gaboardi (2020) conversion ``eps_BBG <= eps_Mironov``.
+    * When ``sampling_rate < 1.0``, evaluates exact log-MGF Poisson-subsampled Gaussian RDP
+      across integer Renyi orders and reports effective subsampled scale ``q^2 * B``.
+    * Exact privacy-utility noise variance floor ``sigma_min^2`` required to satisfy
+      ``target_epsilon`` (or the achieved ``eps_Mironov`` when ``target_epsilon`` is omitted).
+    """
+    sigma = _check_finite_float(noise_multiplier, "noise_multiplier")
+    if sigma <= 0.0:
+        raise HoldoutError(
+            f"noise_multiplier must be > 0, got {sigma!r}", code="eval.holdout_invalid"
+        )
+    steps = _check_int(num_steps, "num_steps")
+    if steps < 1:
+        raise HoldoutError(f"num_steps must be >= 1, got {steps!r}", code="eval.holdout_invalid")
+    steps_f = _int_to_finite_float(steps, "num_steps")
+
+    delta = _check_finite_float(target_delta, "target_delta")
+    if not (0.0 < delta < 1.0):
+        raise HoldoutError(
+            f"target_delta must lie strictly in (0, 1), got {delta!r}",
+            code="eval.holdout_invalid",
+        )
+
+    eps_target: float | None = None
+    if target_epsilon is not None:
+        eps_target = _check_finite_float(target_epsilon, "target_epsilon")
+        if eps_target <= 0.0:
+            raise HoldoutError(
+                f"target_epsilon must be > 0 when provided, got {eps_target!r}",
+                code="eval.holdout_invalid",
+            )
+
+    q = _check_finite_float(sampling_rate, "sampling_rate")
+    if not (0.0 < q <= 1.0):
+        raise HoldoutError(
+            f"sampling_rate must lie in (0, 1], got {q!r}", code="eval.holdout_invalid"
+        )
+
+    sens = _check_finite_float(sensitivity, "sensitivity")
+    if sens <= 0.0:
+        raise HoldoutError(f"sensitivity must be > 0, got {sens!r}", code="eval.holdout_invalid")
+
+    log_inv_delta = -math.log1p(delta - 1.0) if delta > 0.5 else -math.log(delta)
+    log_sigma_eff = math.log(sigma) - math.log(sens)
+    if log_sigma_eff > 709.0 or log_sigma_eff < -709.0:
+        raise HoldoutError(
+            "noise_multiplier / sensitivity exceeds float64 dynamic range",
+            code="eval.holdout_invalid",
+        )
+    sigma_eff = math.exp(log_sigma_eff)
+
+    log_b_raw = math.log(steps_f) + 2.0 * (math.log(q) - log_sigma_eff) - math.log(2.0)
+    if log_b_raw > 709.0:
+        raise HoldoutError("RDP coefficient B overflows float64", code="eval.holdout_invalid")
+    b_coeff = 0.0 if log_b_raw < -745.0 else math.exp(log_b_raw)
+
+    if q == 1.0:
+        if b_coeff <= 0.0:
+            raise HoldoutError(
+                "RDP coefficient B underflowed to 0 in float64", code="eval.holdout_invalid"
+            )
+        log_ratio = math.log(log_inv_delta) - log_b_raw
+        sqrt_l_over_b = math.exp(0.5 * log_ratio)
+        opt_alpha = max(_MIN_RENYI_ALPHA, 1.0 + sqrt_l_over_b)
+        sqrt_b_l = math.exp(0.5 * (log_b_raw + math.log(log_inv_delta)))
+        eps_mironov = b_coeff + 2.0 * sqrt_b_l
+        opt_alpha_bbg, eps_bbg = _rdp_gaussian_full_bbg(b_coeff, log_inv_delta)
+        opt_alpha_bbg = max(_MIN_RENYI_ALPHA, opt_alpha_bbg)
+        eps_bbg = max(0.0, min(eps_mironov, eps_bbg))
+
+        # Exact closed-form privacy-utility floor inversion:
+        # B + 2*sqrt(B*L) = eps_ref -> sqrt(B_max) = eps_ref / (sqrt(eps_ref + L) + sqrt(L))
+        eps_ref = eps_mironov if eps_target is None else eps_target
+        if eps_ref > 1e150:
+            sqrt_b_max = math.sqrt(eps_ref)
+        else:
+            sqrt_b_max = eps_ref / (math.sqrt(eps_ref + log_inv_delta) + math.sqrt(log_inv_delta))
+        if not (math.isfinite(sqrt_b_max) and sqrt_b_max > 0.0):
+            raise HoldoutError(
+                "privacy-utility noise floor overflowed float64", code="eval.holdout_invalid"
+            )
+        log_sigma_min = (
+            math.log(sens) + 0.5 * (math.log(steps_f) - math.log(2.0)) - math.log(sqrt_b_max)
+        )
+        if log_sigma_min > 354.0:
+            raise HoldoutError("min_variance_floor overflows float64", code="eval.holdout_invalid")
+        sigma_min = math.exp(log_sigma_min)
+        var_min = sigma_min * sigma_min
+    else:
+        opt_alpha, eps_mironov, opt_alpha_bbg, eps_bbg = _eval_subsampled_dp(
+            sigma_eff, steps, q, log_inv_delta
+        )
+        if not (math.isfinite(eps_mironov) and math.isfinite(eps_bbg)):
+            raise HoldoutError(
+                "subsampled RDP bound overflowed float64", code="eval.holdout_invalid"
+            )
+        eps_ref = eps_mironov if eps_target is None else eps_target
+        if eps_target is None:
+            sigma_min = sigma
+        else:
+            # Monotone bisection in log(sigma_eff) for exact subsampled Mironov floor
+            lo_ls = log_sigma_eff
+            hi_ls = log_sigma_eff
+            if eps_mironov > eps_ref:
+                step_ls = 1.0
+                while _eval_subsampled_dp(math.exp(hi_ls), steps, q, log_inv_delta)[1] > eps_ref:
+                    if hi_ls >= 700.0:
+                        raise HoldoutError(
+                            "subsampled min_variance_floor overflows float64",
+                            code="eval.holdout_invalid",
+                        )
+                    lo_ls = hi_ls
+                    hi_ls = min(700.0, hi_ls + step_ls)
+                    step_ls *= 2.0
+            else:
+                step_ls = 1.0
+                while _eval_subsampled_dp(math.exp(lo_ls), steps, q, log_inv_delta)[1] < eps_ref:
+                    hi_ls = lo_ls
+                    lo_ls = max(-360.0, lo_ls - step_ls)
+                    step_ls *= 2.0
+                    if lo_ls <= -360.0:
+                        break
+            for _ in range(70):
+                mid_ls = 0.5 * (lo_ls + hi_ls)
+                if mid_ls in (lo_ls, hi_ls):
+                    break
+                mid_eps = _eval_subsampled_dp(math.exp(mid_ls), steps, q, log_inv_delta)[1]
+                if mid_eps > eps_ref:
+                    lo_ls = mid_ls
+                else:
+                    hi_ls = mid_ls
+            log_sigma_min = math.log(sens) + 0.5 * (lo_ls + hi_ls)
+            if log_sigma_min > 354.0:
+                raise HoldoutError(
+                    "subsampled min_variance_floor overflows float64",
+                    code="eval.holdout_invalid",
+                )
+            sigma_min = 0.0 if log_sigma_min < -745.0 else math.exp(log_sigma_min)
+        var_min = sigma_min * sigma_min
+
+    opt_alpha = max(_MIN_RENYI_ALPHA, opt_alpha)
+    opt_alpha_bbg = max(_MIN_RENYI_ALPHA, opt_alpha_bbg)
+
+    if not all(
+        math.isfinite(x)
+        for x in (b_coeff, opt_alpha, opt_alpha_bbg, eps_mironov, eps_bbg, sigma_min, var_min)
+    ):
+        raise HoldoutError("Renyi DP audit results overflowed float64", code="eval.holdout_invalid")
+
+    satisfied: bool | None = (
+        None if eps_target is None else (eps_mironov <= eps_target + 1e-12 * max(1.0, eps_target))
+    )
+
+    clean_b = 0.0 if b_coeff == 0.0 else b_coeff
+    clean_oa = 0.0 if opt_alpha == 0.0 else opt_alpha
+    clean_ob = 0.0 if opt_alpha_bbg == 0.0 else opt_alpha_bbg
+    clean_em = 0.0 if eps_mironov == 0.0 else eps_mironov
+    clean_eb = 0.0 if eps_bbg == 0.0 else eps_bbg
+    clean_sm = 0.0 if sigma_min == 0.0 else sigma_min
+    clean_vm = 0.0 if var_min == 0.0 else var_min
+
+    payload: dict[str, Any] = {
+        "epsilon_mironov": clean_em,
+        "epsilon_tight_bbg": clean_eb,
+        "min_noise_multiplier_floor": clean_sm,
+        "min_variance_floor": clean_vm,
+        "noise_multiplier": sigma,
+        "num_steps": steps,
+        "optimal_alpha": clean_oa,
+        "optimal_alpha_bbg": clean_ob,
+        "privacy_budget_satisfied": satisfied,
+        "rdp_coefficient_b": clean_b,
+        "sampling_rate": q,
+        "sensitivity": sens,
+        "target_delta": delta,
+        "target_epsilon": eps_target,
+        "version": _RDP_VERSION,
+    }
+    digest = canonical_digest(payload)
+
+    return RenyiDPAuditResult(
+        noise_multiplier=sigma,
+        num_steps=steps,
+        target_delta=delta,
+        target_epsilon=eps_target,
+        sampling_rate=q,
+        sensitivity=sens,
+        rdp_coefficient_b=clean_b,
+        optimal_alpha=clean_oa,
+        optimal_alpha_bbg=clean_ob,
+        epsilon_mironov=clean_em,
+        epsilon_tight_bbg=clean_eb,
+        privacy_budget_satisfied=satisfied,
+        min_variance_floor=clean_vm,
+        min_noise_multiplier_floor=clean_sm,
+        digest=digest,
+    )

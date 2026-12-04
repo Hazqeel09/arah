@@ -10,7 +10,14 @@ import torch
 
 from arah._canonical import canonical_dumps, canonical_loads
 from arah.errors import RunnerError
-from arah.run.bisect import BisectResult, BisectStep, bisect_regression, bisect_store_commits
+from arah.run.bisect import (
+    BisectResult,
+    BisectStep,
+    NoisyBisectBudgetReport,
+    bisect_regression,
+    bisect_store_commits,
+    noisy_bisect_budget,
+)
 from arah.store.objects import CheckResults, Commit, GradientInfo, Harness, TreeObject
 from arah.store.repo import Store
 
@@ -234,3 +241,98 @@ def test_bisect_regression_rejects_nonfinite_bonferroni_threshold() -> None:
     with pytest.raises(RunnerError):
         bisect_regression(["c0", "c1", "c2", "c3"], _eval, alpha=1e-315)
     assert called is False
+
+
+# --------------------------------------------------------------------------- Noisy bisect budget
+
+
+@pytest.mark.parametrize(
+    ("n_cand", "expected_depth"),
+    [
+        (2, 1),
+        (3, 2),
+        (4, 2),
+        (5, 3),
+        (16, 4),
+        (17, 5),
+        (1024, 10),
+        (1025, 11),
+        ((1 << 60) + 1, 61),
+    ],
+)
+def test_noisy_bisect_budget_exact_depth_quadratic_log_and_speedup(
+    n_cand: int,
+    expected_depth: int,
+) -> None:
+    import json
+
+    rep = noisy_bisect_budget(n_cand, effect_size=0.4, noise_std=1.0, alpha=0.05)
+    assert isinstance(rep, NoisyBisectBudgetReport)
+    assert rep.bisect_depth == expected_depth
+    assert rep.per_step_alpha == pytest.approx(0.05 / expected_depth, rel=1e-12)
+    assert rep.total_samples_budget == rep.bisect_depth * rep.samples_per_step
+
+    # Exact quadratic log lower bound ln(1 + u) >= u - u^2 for u in (0, 0.5]
+    assert 0.0 < rep.quadratic_log_u <= 0.5
+    assert rep.quadratic_log_lower_bound == pytest.approx(
+        rep.quadratic_log_u - rep.quadratic_log_u**2, abs=1e-15
+    )
+    assert rep.quadratic_log_lower_bound <= math.log1p(rep.quadratic_log_u) + 1e-15
+
+    # Speedup over union-bounded linear scan is >= 1 and grows rapidly with N
+    assert rep.speedup_vs_linear_scan >= 1.0
+    if n_cand >= 1024:
+        assert rep.speedup_vs_linear_scan > 100.0
+
+    # Strict finite JSON round-trip
+    json.dumps(rep.to_json(), allow_nan=False)
+    decoded = canonical_loads(canonical_dumps(rep.to_json()))
+    assert decoded["bisect_depth"] == expected_depth
+
+
+def test_noisy_bisect_budget_one_sided_anytime_and_validation() -> None:
+    fixed_two = noisy_bisect_budget(
+        64, 0.3, 1.0, alpha=0.05, two_sided=True, eprocess_anytime=False
+    )
+    fixed_one = noisy_bisect_budget(
+        64, 0.3, 1.0, alpha=0.05, two_sided=False, eprocess_anytime=False
+    )
+    anytime_two = noisy_bisect_budget(
+        64, 0.3, 1.0, alpha=0.05, two_sided=True, eprocess_anytime=True
+    )
+
+    assert fixed_one.samples_per_step <= fixed_two.samples_per_step
+    assert anytime_two.samples_per_step > fixed_two.samples_per_step
+
+    # Extreme scales (both tiny and huge, matching SNR) yield identical sample budgets
+    r_small = noisy_bisect_budget(32, 0.3e-100, 1.0e-100, alpha=0.05)
+    r_large = noisy_bisect_budget(32, 0.3e100, 1.0e100, alpha=0.05)
+    assert r_small.samples_per_step == r_large.samples_per_step
+
+    for bad_args in (
+        (1, 0.5, 1.0, {}),
+        (4, 0.0, 1.0, {}),
+        (4, 0.5, 0.0, {}),
+        (4, 0.5, 1.0, {"alpha": 0.0}),
+        (4, 0.5, 1.0, {"alpha": 1.0}),
+        (4, 0.5, 1.0, {"two_sided": 1}),
+        (4, 0.5, 1.0, {"eprocess_anytime": "yes"}),
+    ):
+        with pytest.raises(RunnerError):
+            noisy_bisect_budget(bad_args[0], bad_args[1], bad_args[2], **bad_args[3])  # type: ignore[arg-type]
+
+
+def test_noisy_bisect_budget_huge_candidate_count_no_overflow() -> None:
+    import json
+    import sys
+
+    n_huge = 10**400
+    rep = noisy_bisect_budget(n_huge, 0.5, 1.0, alpha=0.05)
+    assert rep.bisect_depth == (n_huge - 1).bit_length()
+    assert rep.total_samples_budget == rep.bisect_depth * rep.samples_per_step
+    assert rep.naive_linear_scan_samples > n_huge
+    assert rep.speedup_vs_linear_scan == sys.float_info.max
+    json.dumps(rep.to_json(), allow_nan=False)
+
+    with pytest.raises(RunnerError):
+        noisy_bisect_budget(10**5000, 0.5, 1.0)
