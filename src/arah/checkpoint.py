@@ -406,11 +406,12 @@ def _as_path(path: object) -> Path:
 
 
 def _looks_like_checkpoint(p: Path) -> bool:
-    for entry in os.scandir(p):
-        if entry.name not in (MANIFEST_FILE, WEIGHTS_FILE) or not entry.is_file(
-            follow_symlinks=False
-        ):
-            return False
+    with os.scandir(p) as it:
+        for entry in it:
+            if entry.name not in (MANIFEST_FILE, WEIGHTS_FILE) or not entry.is_file(
+                follow_symlinks=False
+            ):
+                return False
     return True
 
 
