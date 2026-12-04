@@ -230,9 +230,15 @@ def test_mcp_server_initialize_list_and_all_nine_builtin_tools() -> None:
             "arah_compile_lqr_circuit",
             "arah_diagnose_architecture",
             "arah_propose_architecture_mutations",
+            "arah_identify_modality_components",
+            "arah_fit_platos_key",
+            "arah_fit_platonic_bridge",
+            "arah_realtime_anytime_schedule",
+            "arah_quantization_argmax_margin",
+            "arah_audit_compressed_sensing_nsp",
         ]
     )
-    assert len(expected_tools) == 24
+    assert len(expected_tools) == 30
     assert tool_names == expected_tools
 
     def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
@@ -514,7 +520,7 @@ def test_src_comp_off_posix_and_lazy_import_isolation() -> None:
         "assert 'arah.store' not in sys.modules\n"
         "assert sys.modules.get('fcntl') is None\n"
         "srv = ArahMCPServer(procedure_library=ProcedureLibrary())\n"
-        "assert len(srv.list_tools()) == 24\n"
+        "assert len(srv.list_tools()) == 30\n"
     )
     proc = subprocess.run(
         [sys.executable, "-I", "-c", code],
@@ -943,7 +949,7 @@ def test_run_authoring_loop_autonomous_autopilot_with_guardrails_and_ucb1() -> N
 
 def test_mcp_server_all_ten_new_v11_tools_end_to_end() -> None:
     server = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())
-    assert len(server.list_tools()) == 24
+    assert len(server.list_tools()) == 30
 
     def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
         resp = server.handle_request(
@@ -1448,7 +1454,7 @@ def test_mcp_architecture_copilot_tools_and_dos_caps() -> None:
     from arah.errors import RunnerError
 
     server = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())
-    assert len(server.list_tools()) == 24
+    assert len(server.list_tools()) == 30
 
     def _call(name: str, arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
         resp = server.handle_request(

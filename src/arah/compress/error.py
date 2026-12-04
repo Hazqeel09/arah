@@ -15,12 +15,17 @@ bf16 factors) with zero intermediate float64 rounding.
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any
 
+import numpy as np
 import torch
+from numpy.typing import NDArray
 
+from arah._canonical import canonical_digest
 from arah._exact import (
     _PRODUCT_EXP,
     _PRODUCT_POSITIONS,
@@ -75,6 +80,7 @@ from arah.errors import CanonicalFormError, CompressionError
 from arah.tensor_id import TensorSpec, dtype_from_name, dtype_name
 
 __all__ = [
+    "ArgmaxMarginReport",
     "DiagonalHessianQuantBound",
     "ExactError",
     "HalfStepViolation",
@@ -84,6 +90,7 @@ __all__ = [
     "exact_error",
     "half_step_violations",
     "outlier_mse_inflation_wall",
+    "quantization_argmax_margin_certificate",
 ]
 
 _ZERO = Dyadic(0, 0)
@@ -1108,3 +1115,503 @@ def codebook_pigeonhole_floor(
     if n_codewords >= n_points:
         return 0.0
     return _canon_zero(sep / 2.0)
+
+
+# --------------------------------------------------------------------------------------
+# Exact 2*delta top-1 argmax preservation, Sterbenz exactness, and cancellation audit
+
+_F64_EPS = 2.220446049250313e-16
+_HALF_MAX_F64 = 0.5 * sys.float_info.max
+_LOG_MAX_F64 = math.log(sys.float_info.max)
+_MAX_AT_RISK_INDICES = 256
+_CANCELLATION_RISK_THRESHOLD = 1e6
+
+
+def _pow2_scale_f64(max_abs: float) -> float:
+    _, exp = math.frexp(max_abs)
+    clamped = max(-1022, min(1023, exp - 1))
+    return math.ldexp(1.0, clamped)
+
+
+def _contains_bool_compress(obj: object) -> bool:
+    if isinstance(obj, bool | np.bool_):
+        return True
+    if isinstance(obj, np.ndarray):
+        return obj.dtype == np.bool_ or (
+            obj.dtype == object and any(_contains_bool_compress(x) for x in obj.ravel().tolist())
+        )
+    if isinstance(obj, torch.Tensor):
+        return bool(obj.dtype == torch.bool)
+    if isinstance(obj, str | bytes | bytearray):
+        return False
+    if isinstance(obj, Sequence):
+        return any(_contains_bool_compress(x) for x in obj)
+    return False
+
+
+def _to_f64_numpy_array(values: object, what: str) -> NDArray[np.float64]:
+    if isinstance(values, str | bytes | bytearray):
+        raise _err(
+            f"{what} must be a numeric array, sequence, or tensor, got {type(values).__name__}",
+            "compress.invalid",
+        )
+    if _contains_bool_compress(values):
+        raise _err(f"{what} must not contain bool values", "compress.invalid")
+    if isinstance(values, torch.Tensor):
+        t = values.detach().cpu()
+        if t.dtype == torch.bool or t.is_complex():
+            raise _err(
+                f"{what} must be real numeric (not bool/complex), got {t.dtype}",
+                "compress.invalid",
+            )
+        if t.ndim == 0:
+            raise _err(f"{what} must not be a 0-D scalar tensor", "compress.invalid")
+        arr = t.to(torch.float64).numpy().copy()
+    else:
+        try:
+            raw = np.asarray(values)
+        except (TypeError, ValueError) as exc:
+            raise _err(
+                f"{what} could not be converted to a numeric array: {exc}",
+                "compress.invalid",
+            ) from exc
+        if raw.ndim == 0:
+            raise _err(f"{what} must not be a 0-D scalar", "compress.invalid")
+        if raw.dtype.kind not in {"i", "u", "f"}:
+            raise _err(
+                f"{what} must contain finite real numeric values, got dtype {raw.dtype}",
+                "compress.invalid",
+            )
+        try:
+            arr = raw.astype(np.float64, copy=True)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise _err(
+                f"{what} overflows or cannot convert to float64: {exc}",
+                "compress.overflow",
+            ) from exc
+    if arr.size == 0:
+        raise _err(f"{what} must be non-empty", "compress.invalid")
+    if not bool(np.all(np.isfinite(arr))):
+        raise _err(f"{what} contains non-finite values (NaN or Inf)", "compress.invalid")
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _req_nonneg_scalar_compress(value: object, what: str, *, strict_pos: bool = False) -> float:
+    if isinstance(value, bool | np.bool_ | complex | np.complexfloating) or not isinstance(
+        value, int | float | np.integer | np.floating
+    ):
+        raise _err(
+            f"{what} must be a finite real number (not bool), got {type(value).__name__}",
+            "compress.invalid",
+        )
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise _err(f"{what} overflowed float64", "compress.overflow") from exc
+    if not math.isfinite(out):
+        raise _err(f"{what} must be finite, got {value!r}", "compress.invalid")
+    if strict_pos and out <= 0.0:
+        raise _err(f"{what} must be strictly > 0, got {out!r}", "compress.invalid")
+    if not strict_pos and out < 0.0:
+        raise _err(f"{what} must be >= 0, got {out!r}", "compress.invalid")
+    return _canon_zero(out)
+
+
+def _is_sterbenz_exact(z1: float, z2: float) -> bool:
+    """Bit-exact scale-invariant Sterbenz Lemma check: same sign and ``0.5 <= |z2|/|z1| <= 2``."""
+    if not ((z1 > 0.0 and z2 > 0.0) or (z1 < 0.0 and z2 < 0.0)):
+        return False
+    a = abs(z1)
+    b = abs(z2)
+    ma, ea = math.frexp(a)
+    mb, eb = math.frexp(b)
+    if abs(ea - eb) > 2:
+        return False
+    e_min = ea if ea < eb else eb
+    a_s = math.ldexp(ma, ea - e_min)
+    b_s = math.ldexp(mb, eb - e_min)
+    return (a_s <= 2.0 * b_s) and (b_s <= 2.0 * a_s)
+
+
+@dataclass(frozen=True, slots=True)
+class ArgmaxMarginReport:
+    """Exact ``2*delta`` top-1 argmax preservation, Sterbenz exactness, and cancellation report."""
+
+    n_samples: int
+    n_classes: int
+    max_logit_error_inf: float
+    min_margin: float
+    median_margin: float
+    certified_fraction: float
+    all_certified: bool
+    min_safety_ratio: float | None
+    critical_flip_budget: float
+    n_certified: int
+    n_at_risk: int
+    at_risk_indices: tuple[int, ...]
+    at_risk_indices_truncated: bool
+    sterbenz_exact_fraction: float
+    fp_half_ulp_ceiling: float
+    quant_step: float | None
+    quant_half_step_ceiling: float | None
+    half_ulp_rounding_ceiling: float
+    max_cancellation_cond: float | None
+    cancellation_risk_fraction: float
+    empirical_flip_count: int | None
+    empirical_flip_rate: float | None
+    empirical_max_error_inf: float | None
+    bound_respected: bool | None
+    digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.digest:
+            object.__setattr__(self, "digest", canonical_digest(self._digest_payload()))
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "all_certified": self.all_certified,
+            "at_risk_indices": list(self.at_risk_indices),
+            "at_risk_indices_truncated": self.at_risk_indices_truncated,
+            "bound_respected": self.bound_respected,
+            "cancellation_risk_fraction": _canon_zero(self.cancellation_risk_fraction),
+            "certified_fraction": _canon_zero(self.certified_fraction),
+            "critical_flip_budget": _canon_zero(self.critical_flip_budget),
+            "empirical_flip_count": self.empirical_flip_count,
+            "empirical_flip_rate": (
+                None if self.empirical_flip_rate is None else _canon_zero(self.empirical_flip_rate)
+            ),
+            "empirical_max_error_inf": (
+                None
+                if self.empirical_max_error_inf is None
+                else _canon_zero(self.empirical_max_error_inf)
+            ),
+            "fp_half_ulp_ceiling": _canon_zero(self.fp_half_ulp_ceiling),
+            "half_ulp_rounding_ceiling": _canon_zero(self.half_ulp_rounding_ceiling),
+            "max_cancellation_cond": (
+                None
+                if self.max_cancellation_cond is None
+                else _canon_zero(self.max_cancellation_cond)
+            ),
+            "max_logit_error_inf": _canon_zero(self.max_logit_error_inf),
+            "median_margin": _canon_zero(self.median_margin),
+            "min_margin": _canon_zero(self.min_margin),
+            "min_safety_ratio": (
+                None if self.min_safety_ratio is None else _canon_zero(self.min_safety_ratio)
+            ),
+            "n_at_risk": self.n_at_risk,
+            "n_certified": self.n_certified,
+            "n_classes": self.n_classes,
+            "n_samples": self.n_samples,
+            "quant_half_step_ceiling": (
+                None
+                if self.quant_half_step_ceiling is None
+                else _canon_zero(self.quant_half_step_ceiling)
+            ),
+            "quant_step": None if self.quant_step is None else _canon_zero(self.quant_step),
+            "sterbenz_exact_fraction": _canon_zero(self.sterbenz_exact_fraction),
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["digest"] = self.digest
+        return out
+
+    def canonical_digest(self) -> str:
+        return self.digest
+
+
+def quantization_argmax_margin_certificate(
+    logits: Any,
+    max_logit_error_inf: Any = None,
+    *,
+    quant_step: float | None = None,
+    reference_logits: Any | None = None,
+) -> ArgmaxMarginReport:
+    """Certify exact top-1 argmax preservation under bounded ``l_inf`` logit quantization error.
+
+    Pure-NumPy + stdlib certificate verifying:
+    1. **Exact ``2*delta`` top-1 argmax preservation:**
+       sample ``i`` preserves ``argmax`` for every perturbation ``||z_hat_i - z_i||_inf <= delta_i``
+       whenever top-2 margin ``m_i = z_{i,(1)} - z_{i,(2)} > 2 * delta_i``.
+    2. **Sterbenz Lemma exact-difference check:**
+       fraction of samples whose top-2 logits share the same sign and satisfy
+       ``0.5 <= |z_{i,(2)}| / |z_{i,(1)}| <= 2``, guaranteeing zero rounding error in
+       ``fl(z_{i,(1)} - z_{i,(2)})``.
+    3. **Half-ULP rounding ceiling & catastrophic cancellation condition floor:**
+       exact ``0.5 * max_i ulp(|z_{i,(1)}|)`` (plus ``quant_step / 2`` if given) and
+       scale-invariant subtraction condition ``kappa_sub = (|z_(1)| + |z_(2)|) / |z_(1) - z_(2)|``.
+    4. **Empirical verification** (when ``reference_logits`` is supplied):
+       exact flip count, flip rate, empirical ``l_inf`` error, and bound adherence.
+    """
+    z_raw = _to_f64_numpy_array(logits, "logits")
+    if z_raw.ndim == 1:
+        z_2d = z_raw.reshape(1, -1)
+    elif z_raw.ndim == 2:
+        z_2d = z_raw
+    else:
+        raise _err(
+            f"logits must be 1-D (C,) or 2-D (N, C), got shape {z_raw.shape}",
+            "compress.invalid",
+        )
+    n_samples, n_classes = int(z_2d.shape[0]), int(z_2d.shape[1])
+    if n_classes < 2:
+        raise _err(
+            f"logits must have at least 2 classes (C >= 2), got C={n_classes}",
+            "compress.invalid",
+        )
+
+    q_step_val: float | None = None
+    q_half_step: float | None = None
+    if quant_step is not None:
+        q_step_val = _req_nonneg_scalar_compress(quant_step, "quant_step", strict_pos=True)
+        q_half_step = _canon_zero(0.5 * q_step_val)
+
+    if max_logit_error_inf is None:
+        if q_half_step is None:
+            raise _err(
+                "must provide max_logit_error_inf or quant_step",
+                "compress.invalid",
+            )
+        delta_vec = np.full(n_samples, q_half_step, dtype=np.float64)
+    elif isinstance(
+        max_logit_error_inf,
+        int | float | np.integer | np.floating | bool | np.bool_ | complex | np.complexfloating,
+    ):
+        d_scalar = _req_nonneg_scalar_compress(max_logit_error_inf, "max_logit_error_inf")
+        delta_vec = np.full(n_samples, d_scalar, dtype=np.float64)
+    else:
+        d_arr = _to_f64_numpy_array(max_logit_error_inf, "max_logit_error_inf")
+        if d_arr.ndim != 1 or int(d_arr.shape[0]) != n_samples:
+            raise _err(
+                f"max_logit_error_inf vector must have shape ({n_samples},), got {d_arr.shape}",
+                "compress.invalid",
+            )
+        if bool(np.any(d_arr < 0.0)):
+            raise _err("max_logit_error_inf entries must be >= 0", "compress.invalid")
+        delta_vec = np.where(d_arr == 0.0, 0.0, d_arr)
+
+    # Extract top-2 logits per sample in O(N * C)
+    if n_classes == 2:
+        z1_arr = np.maximum(z_2d[:, 0], z_2d[:, 1])
+        z2_arr = np.minimum(z_2d[:, 0], z_2d[:, 1])
+    else:
+        top2 = np.partition(z_2d, -2, axis=1)[:, -2:]
+        z1_arr = np.maximum(top2[:, 0], top2[:, 1])
+        z2_arr = np.minimum(top2[:, 0], top2[:, 1])
+
+    margins = np.empty(n_samples, dtype=np.float64)
+    certified_count = 0
+    at_risk_list: list[int] = []
+    sterbenz_count = 0
+    fp_half_ulp_max = 0.0
+    min_safety: float | None = None
+    any_zero_margin_cancel = False
+    max_cancel_cond: float | None = 0.0
+    cancel_risk_count = 0
+
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        for i in range(n_samples):
+            z1 = float(z1_arr[i])
+            z2 = float(z2_arr[i])
+            delta_i = float(delta_vec[i])
+
+            # Exact power-of-2 scaled margin to avoid spurious overflow/warnings
+            s_max = max(abs(z1), abs(z2))
+            if s_max == 0.0:
+                margin_i = 0.0
+                z1_u = 0.0
+                z2_u = 0.0
+                diff_u = 0.0
+            else:
+                sc = _pow2_scale_f64(s_max)
+                z1_u = z1 / sc
+                z2_u = z2 / sc
+                diff_u = z1_u - z2_u
+                if diff_u < 0.0:
+                    diff_u = 0.0
+                if diff_u == 0.0:
+                    margin_i = 0.0
+                else:
+                    log_m = math.log(diff_u) + math.log(sc)
+                    if log_m > _LOG_MAX_F64:
+                        raise _err(
+                            f"top-2 logit margin at sample {i} overflowed float64",
+                            "compress.overflow",
+                        )
+                    margin_i = diff_u * sc
+                    if not math.isfinite(margin_i):
+                        raise _err(
+                            f"top-2 logit margin at sample {i} overflowed float64",
+                            "compress.overflow",
+                        )
+            margin_i = _canon_zero(margin_i)
+            margins[i] = margin_i
+
+            # Exact 2*delta check without overflow on 2 * delta_i
+            if delta_i == 0.0:
+                is_cert = margin_i > 0.0
+            elif delta_i <= _HALF_MAX_F64:
+                is_cert = margin_i > 2.0 * delta_i
+            else:
+                is_cert = False
+
+            if is_cert:
+                certified_count += 1
+            else:
+                if len(at_risk_list) < _MAX_AT_RISK_INDICES:
+                    at_risk_list.append(i)
+
+            # Scale-safe safety ratio m_i / (2 * delta_i) when delta_i > 0
+            if delta_i > 0.0:
+                if margin_i == 0.0:
+                    ratio_i: float | None = 0.0
+                else:
+                    mm, em = math.frexp(margin_i)
+                    md, ed = math.frexp(delta_i)
+                    try:
+                        raw_ratio = math.ldexp(mm / md, em - ed - 1)
+                    except OverflowError:
+                        ratio_i = None
+                    else:
+                        ratio_i = _canon_zero(raw_ratio) if math.isfinite(raw_ratio) else None
+                if ratio_i is not None and (min_safety is None or ratio_i < min_safety):
+                    min_safety = ratio_i
+
+            # Bit-exact Sterbenz Lemma check
+            if _is_sterbenz_exact(z1, z2):
+                sterbenz_count += 1
+
+            # Exact floating-point half-ULP at top logit
+            half_ulp_i = 0.5 * math.ulp(abs(z1))
+            if half_ulp_i > fp_half_ulp_max:
+                fp_half_ulp_max = half_ulp_i
+
+            # Scale-invariant subtraction condition number kappa_sub = (|z1| + |z2|) / |z1 - z2|
+            if diff_u == 0.0:
+                any_zero_margin_cancel = True
+                if s_max > 0.0:
+                    cancel_risk_count += 1
+            else:
+                kappa_i = (abs(z1_u) + abs(z2_u)) / diff_u
+                if not math.isfinite(kappa_i):
+                    any_zero_margin_cancel = True
+                    cancel_risk_count += 1
+                else:
+                    if kappa_i > _CANCELLATION_RISK_THRESHOLD:
+                        cancel_risk_count += 1
+                    if max_cancel_cond is not None and kappa_i > max_cancel_cond:
+                        max_cancel_cond = kappa_i
+
+    sorted_margins = np.sort(margins)
+    min_margin = _canon_zero(float(sorted_margins[0]))
+    mid = n_samples // 2
+    if n_samples % 2 == 1:
+        median_margin = _canon_zero(float(sorted_margins[mid]))
+    else:
+        median_margin = _canon_zero(
+            0.5 * float(sorted_margins[mid - 1]) + 0.5 * float(sorted_margins[mid])
+        )
+
+    n_at_risk = n_samples - certified_count
+    cert_frac = _canon_zero(float(certified_count) / float(n_samples))
+    all_cert = certified_count == n_samples
+    crit_budget = _canon_zero(0.5 * min_margin)
+    sterbenz_frac = _canon_zero(float(sterbenz_count) / float(n_samples))
+    fp_half_ulp = _canon_zero(fp_half_ulp_max)
+
+    if q_half_step is None:
+        half_ulp_total = fp_half_ulp
+    else:
+        half_ulp_total = fp_half_ulp + q_half_step
+        if not math.isfinite(half_ulp_total):
+            raise _err("half_ulp_rounding_ceiling overflowed float64", "compress.overflow")
+        half_ulp_total = _canon_zero(half_ulp_total)
+
+    final_max_cancel: float | None = (
+        None if any_zero_margin_cancel else _canon_zero(float(max_cancel_cond or 0.0))
+    )
+    cancel_risk_frac = _canon_zero(float(cancel_risk_count) / float(n_samples))
+
+    # Optional empirical check against reference quantized logits
+    emp_flip_count: int | None = None
+    emp_flip_rate: float | None = None
+    emp_max_err: float | None = None
+    bound_ok: bool | None = None
+    if reference_logits is not None:
+        ref_raw = _to_f64_numpy_array(reference_logits, "reference_logits")
+        if ref_raw.shape != z_raw.shape:
+            raise _err(
+                f"reference_logits shape {ref_raw.shape} must match logits shape {z_raw.shape}",
+                "compress.invalid",
+            )
+        ref_2d = ref_raw.reshape(n_samples, n_classes)
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            diff = np.abs(ref_2d - z_2d)
+        if not bool(np.all(np.isfinite(diff))):
+            raise _err(
+                "empirical difference |reference_logits - logits| overflowed float64",
+                "compress.overflow",
+            )
+        emp_per_sample = np.max(diff, axis=1)
+        emp_max_err = _canon_zero(float(np.max(emp_per_sample)))
+        orig_pred = np.argmax(z_2d, axis=1)
+        ref_pred = np.argmax(ref_2d, axis=1)
+        emp_flip_count = int(np.sum(orig_pred != ref_pred))
+        emp_flip_rate = _canon_zero(float(emp_flip_count) / float(n_samples))
+
+        if bool(np.any(emp_per_sample > delta_vec)):
+            bound_ok = False
+        else:
+            bound_ok = True
+            zero_delta = delta_vec == 0.0
+            if bool(np.any(zero_delta)) and not bool(
+                np.all(ref_2d[zero_delta] == z_2d[zero_delta])
+            ):
+                bound_ok = False
+            if bound_ok:
+                pos_mask = ~zero_delta
+                if bool(np.any(pos_mask)):
+                    with np.errstate(over="ignore", under="ignore"):
+                        thresh = delta_vec[:, None] * (1.0 - 4.0 * _F64_EPS)
+                    near_i, near_j = np.nonzero(pos_mask[:, None] & (diff >= thresh))
+                    last_i = -1
+                    delta_frac = Fraction(0)
+                    for idx_k in range(int(near_i.size)):
+                        ii = int(near_i[idx_k])
+                        jj = int(near_j[idx_k])
+                        if ii != last_i:
+                            delta_frac = Fraction(float(delta_vec[ii]))
+                            last_i = ii
+                        if (
+                            abs(Fraction(float(ref_2d[ii, jj])) - Fraction(float(z_2d[ii, jj])))
+                            > delta_frac
+                        ):
+                            bound_ok = False
+                            break
+
+    return ArgmaxMarginReport(
+        n_samples=n_samples,
+        n_classes=n_classes,
+        max_logit_error_inf=_canon_zero(float(np.max(delta_vec))),
+        min_margin=min_margin,
+        median_margin=median_margin,
+        certified_fraction=cert_frac,
+        all_certified=all_cert,
+        min_safety_ratio=min_safety,
+        critical_flip_budget=crit_budget,
+        n_certified=certified_count,
+        n_at_risk=n_at_risk,
+        at_risk_indices=tuple(at_risk_list),
+        at_risk_indices_truncated=n_at_risk > _MAX_AT_RISK_INDICES,
+        sterbenz_exact_fraction=sterbenz_frac,
+        fp_half_ulp_ceiling=fp_half_ulp,
+        quant_step=q_step_val,
+        quant_half_step_ceiling=q_half_step,
+        half_ulp_rounding_ceiling=half_ulp_total,
+        max_cancellation_cond=final_max_cancel,
+        cancellation_risk_fraction=cancel_risk_frac,
+        empirical_flip_count=emp_flip_count,
+        empirical_flip_rate=emp_flip_rate,
+        empirical_max_error_inf=emp_max_err,
+        bound_respected=bound_ok,
+    )

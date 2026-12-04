@@ -514,3 +514,185 @@ def test_safe_matmul_and_canonical_probe_subnormal_large_log_rest() -> None:
     assert float(logits[0, 1]) == 0.0
     assert int(probe.predict_canonical(a)[0]) == 0
     assert json.dumps(probe.to_json(), allow_nan=False)
+
+
+def test_audit_compressed_sensing_nsp_orthogonal_etf_and_boundaries() -> None:
+    """Verify exact Welch bound, Donoho-Elad NSP sufficiency, and tight boundaries."""
+    from arah.xfer.geometry import NSPCertificate, audit_compressed_sensing_nsp
+
+    # 1. Orthogonal dictionary I_6: mu == 0, welch == 0, NSP certified for every k=1..6
+    eye = np.eye(6, dtype=np.float64)
+    cert_orth = audit_compressed_sensing_nsp(eye, sparsity_k=6)
+    assert isinstance(cert_orth, NSPCertificate)
+    assert cert_orth.mutual_coherence == 0.0
+    assert cert_orth.welch_bound == 0.0
+    assert cert_orth.welch_bound_holds is True
+    assert cert_orth.welch_ratio is None
+    assert cert_orth.nsp_lhs == 0.0
+    assert cert_orth.nsp_margin == 1.0
+    assert cert_orth.nsp_certified is True
+    assert cert_orth.max_certified_sparsity_k == 6
+    assert cert_orth.zero_column_count == 0
+    assert cert_orth.theoretical_tail_contraction == 0.0
+    assert json.dumps(cert_orth.to_json(), allow_nan=False)
+    assert cert_orth.digest == cert_orth.canonical_digest()
+
+    # 2. Exact Mercedes-Benz 2x3 Welch ETF: mu == 0.5 == sqrt((3-2)/(2*2))
+    angles = np.array([0.0, 2.0 * math.pi / 3.0, 4.0 * math.pi / 3.0])
+    etf_2x3 = np.vstack([np.cos(angles), np.sin(angles)])
+    c1 = audit_compressed_sensing_nsp(etf_2x3, sparsity_k=1)
+    assert c1.mutual_coherence == pytest.approx(0.5, abs=1e-12)
+    assert c1.welch_bound == pytest.approx(0.5, abs=1e-12)
+    assert c1.welch_bound_holds is True
+    assert c1.welch_ratio == pytest.approx(1.0, abs=1e-12)
+    assert c1.nsp_certified is True
+    assert c1.max_certified_sparsity_k == 1
+
+    c2 = audit_compressed_sensing_nsp(etf_2x3, sparsity_k=2)
+    assert c2.nsp_lhs == pytest.approx(1.5, abs=1e-12)
+    assert c2.nsp_certified is False
+    assert c2.max_certified_sparsity_k == 1
+
+    # 3. Exact 3x4 regular simplex ETF: mu == 1/3 == sqrt((4-3)/(3*3))
+    # At k = 2, mu * (2k - 1) = (1/3) * 3 = 1.0 (tight boundary: NOT strictly < 1!)
+    etf_3x4 = np.array(
+        [
+            [1.0, -1.0, -1.0, 1.0],
+            [1.0, 1.0, -1.0, -1.0],
+            [1.0, -1.0, 1.0, -1.0],
+        ],
+        dtype=np.float64,
+    )
+    c_etf_k1 = audit_compressed_sensing_nsp(etf_3x4, sparsity_k=1)
+    c_etf_k2 = audit_compressed_sensing_nsp(etf_3x4, sparsity_k=2)
+    assert c_etf_k1.mutual_coherence == pytest.approx(1.0 / 3.0, abs=1e-12)
+    assert c_etf_k1.welch_bound == pytest.approx(1.0 / 3.0, abs=1e-12)
+    assert c_etf_k1.welch_ratio == pytest.approx(1.0, abs=1e-12)
+    assert c_etf_k1.nsp_certified is True
+    assert c_etf_k2.nsp_certified is False
+    assert c_etf_k2.max_certified_sparsity_k == 1
+
+    # 4. Tight NSP boundary: two vectors in R^2 with inner product 1/3 - 1e-6 vs 1/3 + 1e-6
+    for eps_sign, expect_cert, expect_max_k in ((-1e-6, True, 2), (1e-6, False, 1)):
+        mu_t = 1.0 / 3.0 + eps_sign
+        d_mat = np.array([[1.0, mu_t], [0.0, math.sqrt(1.0 - mu_t * mu_t)]], dtype=np.float64)
+        c_b = audit_compressed_sensing_nsp(d_mat, sparsity_k=2)
+        assert c_b.nsp_certified is expect_cert
+        assert c_b.max_certified_sparsity_k == expect_max_k
+
+    # 5. Near-threshold coherence consistency: nsp_certified == (zero_cols == 0 and k <= max_k)
+    # 3-column dictionary with exact mutual coherence mu_t forces the max_k floor/decrement path
+    for mu_t, k_check, expect_max_k, expect_cert in (
+        (1.0 / 3.0 - 1e-13, 2, 2, True),
+        (1.0 / 3.0 - 1e-13, 3, 2, False),
+        (1.0 - 1e-13, 1, 1, True),
+        (1.0 - 1e-13, 2, 1, False),
+        (1.0 / 3.0, 2, 1, False),
+        (1.0 / 3.0, 1, 1, True),
+    ):
+        d3 = np.array(
+            [
+                [1.0, mu_t, 0.0],
+                [0.0, math.sqrt(1.0 - mu_t * mu_t), 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        c_near = audit_compressed_sensing_nsp(d3, sparsity_k=k_check)
+        assert c_near.max_certified_sparsity_k == expect_max_k
+        assert c_near.nsp_certified is expect_cert
+        assert c_near.nsp_certified == (
+            c_near.zero_column_count == 0 and k_check <= c_near.max_certified_sparsity_k
+        )
+
+
+def test_audit_compressed_sensing_nsp_scales_zero_cols_tail_and_errors() -> None:
+    """Verify extreme scales, zero columns, non-dyadic 0.1, tail contraction, and errors."""
+    from arah.xfer.geometry import audit_compressed_sensing_nsp
+
+    # Extreme mixed column scales including subnormals and 1e250 (zero RuntimeWarnings)
+    etf_3x4 = np.array(
+        [
+            [1.0, -1.0, -1.0, 1.0],
+            [1.0, 1.0, -1.0, -1.0],
+            [1.0, -1.0, 1.0, -1.0],
+        ],
+        dtype=np.float64,
+    )
+    scales = np.array([1e-250, 1e250, 5e-324, 1e200], dtype=np.float64)
+    # Use a normal scale for column 2 alongside 1e-250 and 1e250 so direction is preserved
+    scales[2] = 1e-300
+    scaled_etf = etf_3x4 * scales[None, :]
+    c_sc = audit_compressed_sensing_nsp(scaled_etf, sparsity_k=1)
+    assert c_sc.mutual_coherence == pytest.approx(1.0 / 3.0, abs=1e-12)
+    assert c_sc.nsp_certified is True
+    assert c_sc.zero_column_count == 0
+    assert json.dumps(c_sc.to_json(), allow_nan=False)
+
+    # Subnormal-only orthogonal columns (smallest float64 subnormal 5e-324)
+    sub_eye = np.eye(3, dtype=np.float64) * 5e-324
+    c_sub = audit_compressed_sensing_nsp(sub_eye, sparsity_k=2)
+    assert c_sub.mutual_coherence == 0.0
+    assert c_sub.nsp_certified is True
+    assert c_sub.max_certified_sparsity_k == 3
+
+    # Zero column -> nsp_certified=False, welch_bound_holds=False, max_certified_sparsity_k=0
+    with_zero = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    c_z = audit_compressed_sensing_nsp(with_zero, sparsity_k=1)
+    assert c_z.zero_column_count == 1
+    assert c_z.nsp_certified is False
+    assert c_z.welch_bound_holds is False
+    assert c_z.max_certified_sparsity_k == 0
+
+    # Constant non-dyadic 0.1 matrix -> identical columns -> mu == 1.0, not certified
+    const_01 = np.full((4, 5), 0.1, dtype=np.float64)
+    c_const = audit_compressed_sensing_nsp(const_01, sparsity_k=1)
+    assert c_const.mutual_coherence == pytest.approx(1.0, abs=1e-12)
+    assert c_const.nsp_certified is False
+    assert c_const.max_certified_sparsity_k == 0
+
+    # Top-k discarded tail contraction (1 - k/n) on uniform, sparse, zero, and extreme-scale batches
+    eye8 = np.eye(8, dtype=np.float64)
+    # Uniform energy achieves exact upper bound 1 - 2/8 = 0.75
+    c_unif = audit_compressed_sensing_nsp(eye8, sparsity_k=2, signal=np.ones(8) * 1e200)
+    assert c_unif.theoretical_tail_contraction == pytest.approx(0.75, abs=1e-12)
+    assert c_unif.empirical_tail_ratio == pytest.approx(0.75, abs=1e-12)
+    assert c_unif.tail_contraction_verified is True
+
+    # 2-sparse signal has 0 discarded tail energy
+    sparse_sig = np.array([1e-200, 0.0, -3e-200, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    c_sp = audit_compressed_sensing_nsp(eye8, sparsity_k=2, signal=sparse_sig)
+    assert c_sp.empirical_tail_ratio == 0.0
+    assert c_sp.tail_contraction_verified is True
+
+    # Batch 2-D signal + zero row
+    rng = np.random.default_rng(7)
+    batch = np.vstack([np.zeros((1, 8)), rng.normal(size=(16, 8)) * 1e-200])
+    c_batch = audit_compressed_sensing_nsp(eye8, sparsity_k=3, signal=batch)
+    assert c_batch.theoretical_tail_contraction == pytest.approx(5.0 / 8.0, abs=1e-12)
+    assert c_batch.empirical_tail_ratio is not None
+    assert c_batch.empirical_tail_ratio <= 5.0 / 8.0 + 1e-12
+    assert c_batch.tail_contraction_verified is True
+
+    # Blockwise coherence path (n > 1024) matches exact direct coherence & Welch bound
+    rng_blk = np.random.default_rng(19)
+    wide = rng_blk.normal(size=(4, 1050))
+    wide[:, 777] = wide[:, 13] * 1e200  # planted exact duplicate pair (13, 777) at huge scale
+    c_wide = audit_compressed_sensing_nsp(wide, sparsity_k=1)
+    assert c_wide.mutual_coherence == pytest.approx(1.0, abs=1e-12)
+    assert c_wide.max_coherence_pair == (13, 777)
+    assert c_wide.welch_bound_holds is True
+    assert c_wide.nsp_certified is False
+
+    # Invalid inputs rejected with XferError
+    with pytest.raises(XferError):
+        audit_compressed_sensing_nsp(np.ones((3, 1)), sparsity_k=1)
+    with pytest.raises(XferError):
+        audit_compressed_sensing_nsp(eye8, sparsity_k=0)
+    with pytest.raises(XferError):
+        audit_compressed_sensing_nsp(eye8, sparsity_k=9)
+    with pytest.raises(XferError):
+        audit_compressed_sensing_nsp(np.array([[1.0, float("nan")], [0.0, 1.0]]), sparsity_k=1)
+    with pytest.raises(XferError) as exc_sm:
+        audit_compressed_sensing_nsp(eye8, sparsity_k=2, signal=np.ones(5))
+    assert exc_sm.value.code == "xfer.shape_mismatch"
