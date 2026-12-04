@@ -11,19 +11,26 @@ together with primary sequential-inference results
 from __future__ import annotations
 
 import bisect
+import hashlib
 import heapq
 import math
 import sys
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from fractions import Fraction
+from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import NDArray
 
+from arah._canonical import canonical_digest
 from arah.errors import EvalError
+from arah.eval.cache import HARDWARE_TIERS, CachedPredictionEntry, HardwareTier, PredictionCache
 
 __all__ = [
     "BootstrapCIResult",
+    "CandidateStreamSpec",
     "CascadePlan",
     "CascadeStage",
     "CensoringDiagnostic",
@@ -34,22 +41,30 @@ __all__ = [
     "EProcess",
     "EProcessResult",
     "EProcessState",
+    "ExperimentPlanReport",
+    "ExperimentPreRegistration",
+    "MinimaxFloorReport",
     "MultiFidelityPlan",
     "OnlineEController",
     "OnlineStepResult",
+    "SampleFloorReport",
     "StabilityVerdict",
+    "StreamOrthogonalityAudit",
     "VoIStoppingResult",
     "YieldBounds",
     "certification_sample_size",
+    "chernoff_stein_sample_floor",
     "combine_evalues_mixture",
     "combine_evalues_product",
     "e_bh",
     "e_bonferroni",
     "e_closure",
+    "fano_lecam_minimax_floor",
     "fixed_horizon_bootstrap_ci",
     "grapa_eprocess",
     "multifidelity_cv_gate",
     "paired_eb_eprocess",
+    "plan_next_experiment",
     "right_censoring_diagnostic",
     "self_normalized_eprocess",
     "smith_cascade_order",
@@ -74,7 +89,10 @@ def _finite_float(value: object, name: str) -> float:
         value, int | float | np.integer | np.floating
     ):
         raise _invalid(f"{name} must be a finite real number, got {type(value).__name__}")
-    x = float(value)
+    try:
+        x = float(value)
+    except OverflowError as exc:
+        raise _invalid(f"{name} overflows float64, got {value!r}") from exc
     if not math.isfinite(x):
         raise _invalid(f"{name} must be finite, got {x!r}")
     return x + 0.0
@@ -2139,4 +2157,1649 @@ def stability_gate(
         n_samples=n_obs,
         power_statement=resolved_statement,
         reason=reason,
+    )
+
+
+# -------------------------------------------- Section 5: Information-Theoretic Sample Floors
+
+
+_SAMPLE_FLOOR_VERSION = "arah-sample-floor-v1"
+_MINIMAX_FLOOR_VERSION = "arah-minimax-floor-v1"
+_PREREG_VERSION = "arah-experiment-preregistration-v1"
+_PLAN_VERSION = "arah-experiment-plan-v1"
+
+ExperimentVerdict = Literal[
+    "skip_correlated",
+    "stop_voi_saturated",
+    "underpowered_panel",
+    "exceeds_budget",
+    "run_local_cpu",
+    "escalate_local_gpu",
+    "launch_remote_pod",
+    "acquire_active_labels",
+    "metamorphose_or_carve_architecture",
+]
+
+_TIER_TO_VERDICT: Mapping[HardwareTier, ExperimentVerdict] = MappingProxyType(
+    {
+        "cpu": "run_local_cpu",
+        "local_gpu": "escalate_local_gpu",
+        "remote_pod": "launch_remote_pod",
+        "active_labeling": "acquire_active_labels",
+        "architecture_surgery": "metamorphose_or_carve_architecture",
+    }
+)
+
+
+def _canon_zero(x: float) -> float:
+    return 0.0 if x == 0.0 else x
+
+
+def _check_nonempty_text(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid(f"{name} must be a non-empty str, got {value!r}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(f"{name} contains invalid UTF-8 surrogate code points") from exc
+    return value
+
+
+def _int_mul_float(n: int, x: float) -> float:
+    """Compute ``n * x`` for ``n >= 1``, ``x >= 0`` without int-to-float ``OverflowError``."""
+    if x == 0.0:
+        return 0.0
+    try:
+        n_f = float(n)
+    except OverflowError:
+        log_p = math.log(n) + math.log(x)
+        if log_p > _LOG_OVERFLOW:
+            return math.inf
+        return math.exp(log_p) if log_p >= -745.0 else 0.0
+    prod = n_f * x
+    if math.isfinite(prod):
+        return prod
+    log_p = math.log(n) + math.log(x)
+    return math.inf if log_p > _LOG_OVERFLOW else math.exp(log_p)
+
+
+def _safe_ceil_ratio(num: float, den: float, *, min_result: int = 1) -> int:
+    """Compute ``max(min_result, ceil(num / den))`` without float64 overflow."""
+    if num <= 0.0:
+        return min_result
+    ratio = num / den
+    if math.isfinite(ratio):
+        return max(min_result, math.ceil(ratio))
+    # Fallback to exact rational division when ratio overflows float64 (e.g. den ~ 1e-320)
+    exact = Fraction(num) / Fraction(den)
+    return max(min_result, math.ceil(exact))
+
+
+@dataclass(frozen=True)
+class SampleFloorReport:
+    """Chernoff-Stein asymmetric and symmetric information-theoretic sample-size floors."""
+
+    kl_divergence: float
+    chernoff_information: float | None
+    alpha: float
+    beta: float
+    reachable: bool
+    stein_min_samples: int | None
+    beta_stein_min_samples: int | None
+    chernoff_min_samples: int | None
+    asymmetric_exponent_nats: float
+    symmetric_exponent_nats: float | None
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha,
+            "asymmetric_exponent_nats": self.asymmetric_exponent_nats,
+            "beta": self.beta,
+            "beta_stein_min_samples": self.beta_stein_min_samples,
+            "chernoff_information": self.chernoff_information,
+            "chernoff_min_samples": self.chernoff_min_samples,
+            "digest": self.digest,
+            "kl_divergence": self.kl_divergence,
+            "reachable": self.reachable,
+            "stein_min_samples": self.stein_min_samples,
+            "symmetric_exponent_nats": self.symmetric_exponent_nats,
+        }
+
+
+def chernoff_stein_sample_floor(
+    kl_divergence: float,
+    *,
+    alpha: float = 0.05,
+    beta: float = 0.05,
+    chernoff_information: float | None = None,
+) -> SampleFloorReport:
+    """Compute Chernoff-Stein asymmetric and Chernoff symmetric minimum sample floors.
+
+    * Asymmetric Stein lemma floor: ``n_Stein = ceil(ln(1 / alpha) / D_KL(P || Q))``
+      (plus ``beta_stein_min_samples = ceil(ln(1 / beta) / D_KL(P || Q))``).
+    * Symmetric Chernoff bound (when ``chernoff_information`` is provided):
+      ``n_Chernoff = ceil(max(0, ln(1 / (2 * min(alpha, beta)))) / C(P, Q))``.
+    * When ``kl_divergence == 0.0``, returns ``reachable=False`` and ``None`` sample floors
+      so serialization under ``json.dumps(..., allow_nan=False)`` always succeeds.
+    """
+    kl = _nonneg_float(kl_divergence, "kl_divergence")
+    a = _open_unit_float(alpha, "alpha")
+    b = _open_unit_float(beta, "beta")
+    ci = (
+        None
+        if chernoff_information is None
+        else _nonneg_float(chernoff_information, "chernoff_information")
+    )
+    if ci is not None and ((kl == 0.0 and ci > 0.0) or (ci > kl and (ci - kl) > 1e-12 * kl)):
+        raise _invalid(
+            f"chernoff_information ({ci!r}) cannot exceed kl_divergence ({kl!r}) "
+            "(by convexity C(P, Q) <= D_KL(P || Q))"
+        )
+
+    stein_n: int | None
+    beta_stein_n: int | None
+    chernoff_n: int | None
+    reachable: bool
+
+    if kl == 0.0:
+        reachable = False
+        stein_n = None
+        beta_stein_n = None
+        chernoff_n = None
+    else:
+        reachable = True
+        log_inv_a = -math.log(a)
+        log_inv_b = -math.log(b)
+        stein_n = _safe_ceil_ratio(log_inv_a, kl, min_result=1)
+        beta_stein_n = _safe_ceil_ratio(log_inv_b, kl, min_result=1)
+        if ci is None or ci == 0.0:
+            chernoff_n = None
+        else:
+            min_err = min(a, b)
+            log_sym = max(0.0, -math.log(2.0 * min_err))
+            chernoff_n = 1 if log_sym == 0.0 else _safe_ceil_ratio(log_sym, ci, min_result=1)
+
+    payload: dict[str, Any] = {
+        "alpha": _canon_zero(a),
+        "asymmetric_exponent_nats": _canon_zero(kl),
+        "beta": _canon_zero(b),
+        "beta_stein_min_samples": beta_stein_n,
+        "chernoff_information": None if ci is None else _canon_zero(ci),
+        "chernoff_min_samples": chernoff_n,
+        "kl_divergence": _canon_zero(kl),
+        "reachable": reachable,
+        "stein_min_samples": stein_n,
+        "symmetric_exponent_nats": None if ci is None else _canon_zero(ci),
+        "version": _SAMPLE_FLOOR_VERSION,
+    }
+    try:
+        digest = canonical_digest(payload)
+    except ValueError as exc:
+        raise _invalid(f"sample floor integer exceeds JSON digit limit: {exc}") from exc
+
+    return SampleFloorReport(
+        kl_divergence=_canon_zero(kl),
+        chernoff_information=None if ci is None else _canon_zero(ci),
+        alpha=_canon_zero(a),
+        beta=_canon_zero(b),
+        reachable=reachable,
+        stein_min_samples=stein_n,
+        beta_stein_min_samples=beta_stein_n,
+        chernoff_min_samples=chernoff_n,
+        asymmetric_exponent_nats=_canon_zero(kl),
+        symmetric_exponent_nats=None if ci is None else _canon_zero(ci),
+        digest=digest,
+    )
+
+
+@dataclass(frozen=True)
+class MinimaxFloorReport:
+    """Fano multi-hypothesis and Le Cam two-point minimax sample & error lower bounds."""
+
+    num_hypotheses: int
+    target_error: float
+    n_samples: int | None
+    effective_mi_per_sample: float | None
+    kl_diameter_per_sample: float | None
+    tv_per_sample: float | None
+    hellinger_sq_per_sample: float | None
+    reachable: bool
+    fano_min_samples: int | None
+    lecam_min_samples: int | None
+    minimax_min_samples: int | None
+    fano_error_lower_bound: float | None
+    lecam_error_lower_bound: float | None
+    minimax_error_lower_bound: float | None
+    panel_powered: bool | None
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "digest": self.digest,
+            "effective_mi_per_sample": self.effective_mi_per_sample,
+            "fano_error_lower_bound": self.fano_error_lower_bound,
+            "fano_min_samples": self.fano_min_samples,
+            "hellinger_sq_per_sample": self.hellinger_sq_per_sample,
+            "kl_diameter_per_sample": self.kl_diameter_per_sample,
+            "lecam_error_lower_bound": self.lecam_error_lower_bound,
+            "lecam_min_samples": self.lecam_min_samples,
+            "minimax_error_lower_bound": self.minimax_error_lower_bound,
+            "minimax_min_samples": self.minimax_min_samples,
+            "n_samples": self.n_samples,
+            "num_hypotheses": self.num_hypotheses,
+            "panel_powered": self.panel_powered,
+            "reachable": self.reachable,
+            "target_error": self.target_error,
+            "tv_per_sample": self.tv_per_sample,
+        }
+
+
+def fano_lecam_minimax_floor(
+    *,
+    num_hypotheses: int,
+    mutual_information_per_sample: float | None = None,
+    kl_diameter_per_sample: float | None = None,
+    tv_per_sample: float | None = None,
+    hellinger_sq_per_sample: float | None = None,
+    target_error: float = 0.1,
+    n_samples: int | None = None,
+) -> MinimaxFloorReport:
+    """Compute Fano and Le Cam information-theoretic minimax sample and error lower bounds.
+
+    * **Fano's inequality** across ``M = num_hypotheses >= 2`` hypotheses:
+      ``n_Fano = ceil(max(0, (1 - delta) * ln(M) - ln(2)) / I_eff)``,
+      where ``I_eff`` is ``mutual_information_per_sample`` (or ``kl_diameter_per_sample`` via
+      ``I <= D_KL`` when MI is omitted).
+    * **Le Cam two-point minimax lower bound** combining exact Hellinger tensorization
+      ``1 - TV(P^n, Q^n) >= 1 - sqrt(1 - (1 - H^2(P, Q))^{2n})``, Pinsker
+      ``TV(P^n, Q^n) <= sqrt(min(1, n * D_KL / 2))``, Bretagnolle-Huber
+      ``1 - TV(P^n, Q^n) >= 1 - sqrt(1 - exp(-n * D_KL))``, and TV subadditivity
+      ``TV(P^n, Q^n) <= min(1, n * TV(P, Q))``.
+    """
+    m = _int_value(num_hypotheses, "num_hypotheses", min_value=2)
+    delta = _open_unit_float(target_error, "target_error")
+    n_obs = None if n_samples is None else _int_value(n_samples, "n_samples", min_value=1)
+
+    mi = (
+        None
+        if mutual_information_per_sample is None
+        else _nonneg_float(mutual_information_per_sample, "mutual_information_per_sample")
+    )
+    kl = (
+        None
+        if kl_diameter_per_sample is None
+        else _nonneg_float(kl_diameter_per_sample, "kl_diameter_per_sample")
+    )
+    tv = None if tv_per_sample is None else _nonneg_float(tv_per_sample, "tv_per_sample")
+    if tv is not None and tv > 1.0:
+        raise _invalid(f"tv_per_sample must lie in [0, 1], got {tv!r}")
+    h2 = (
+        None
+        if hellinger_sq_per_sample is None
+        else _nonneg_float(hellinger_sq_per_sample, "hellinger_sq_per_sample")
+    )
+    if h2 is not None and h2 > 1.0:
+        raise _invalid(f"hellinger_sq_per_sample must lie in [0, 1], got {h2!r}")
+
+    if mi is None and kl is None and tv is None and h2 is None:
+        raise _invalid(
+            "at least one of mutual_information_per_sample, kl_diameter_per_sample, "
+            "tv_per_sample, or hellinger_sq_per_sample must be provided"
+        )
+
+    # Reject mathematically inconsistent divergence combinations
+    if (
+        mi is not None
+        and kl is not None
+        and ((kl == 0.0 and mi > 0.0) or mi > kl + 1e-12 * max(1.0, kl))
+    ):
+        raise _invalid(
+            f"mutual_information_per_sample ({mi!r}) cannot exceed kl_diameter_per_sample ({kl!r})"
+        )
+    if kl == 0.0 and tv is not None and tv > 0.0:
+        raise _invalid(f"kl_diameter_per_sample=0.0 is inconsistent with tv_per_sample={tv!r} > 0")
+    if kl == 0.0 and h2 is not None and h2 > 0.0:
+        raise _invalid(
+            f"kl_diameter_per_sample=0.0 is inconsistent with hellinger_sq_per_sample={h2!r} > 0"
+        )
+    if (tv == 0.0 and h2 is not None and h2 > 0.0) or (h2 == 0.0 and tv is not None and tv > 0.0):
+        raise _invalid(
+            f"inconsistent zero/nonzero total variation ({tv!r}) and squared Hellinger ({h2!r})"
+        )
+
+    i_eff: float | None = mi if mi is not None else kl
+    log_m = math.log(m)
+    log_2 = math.log(2.0)
+
+    # Fano floor
+    fano_num = max(0.0, (1.0 - delta) * log_m - log_2)
+    fano_reachable = True
+    fano_n: int | None = None
+    if i_eff is not None:
+        if fano_num <= 0.0:
+            fano_n = 0
+        elif i_eff == 0.0:
+            fano_reachable = False
+            fano_n = None
+        else:
+            fano_n = _safe_ceil_ratio(fano_num, i_eff, min_result=1)
+
+    fano_err: float | None = None
+    if n_obs is not None and i_eff is not None:
+        # From Fano: P_err >= 1 - (n * I_eff + ln 2) / ln M
+        prod_ni = _int_mul_float(n_obs, i_eff)
+        raw_fano_err = 1.0 - (prod_ni + log_2) / log_m if math.isfinite(prod_ni) else 0.0
+        fano_err = _canon_zero(max(0.0, min(1.0, raw_fano_err)))
+
+    # Le Cam two-point floors & error bounds
+    lecam_reachable = True
+    lecam_candidates: list[int] = []
+    lecam_errs: list[float] = []
+
+    need_lecam_separation = delta < 0.5
+    one_minus_2d = max(0.0, 1.0 - 2.0 * delta)
+    # Exact cancellation-free threshold -ln(4 * delta * (1 - delta)) > 0 for delta < 0.5:
+    # near 0.5 use -ln(1 - (1 - 2*delta)^2); near 0 use -ln(4) - ln(delta) - ln(1 - delta)
+    if not need_lecam_separation:
+        neg_log_4d1md = 0.0
+    elif delta >= 0.25:
+        neg_log_4d1md = -math.log1p(-(one_minus_2d * one_minus_2d))
+    else:
+        neg_log_4d1md = -math.log(4.0) - math.log(delta) - math.log1p(-delta)
+
+    if kl is not None:
+        if not need_lecam_separation:
+            lecam_candidates.append(0)
+        elif kl == 0.0:
+            lecam_reachable = False
+        else:
+            # Pinsker: n >= 2 * (1 - 2 * delta)^2 / kl
+            n_pinsker = _safe_ceil_ratio(2.0 * one_minus_2d * one_minus_2d, kl, min_result=1)
+            # Symmetric Bretagnolle-Huber: n >= -ln(4 * delta * (1 - delta)) / kl
+            n_bh = _safe_ceil_ratio(neg_log_4d1md, kl, min_result=1)
+            lecam_candidates.append(max(n_pinsker, n_bh))
+
+        if n_obs is not None:
+            n_kl = _int_mul_float(n_obs, kl)
+            if not math.isfinite(n_kl):
+                err_pinsker = 0.0
+                err_bh = 0.0
+            else:
+                tv_pinsker = math.sqrt(min(1.0, 0.5 * n_kl))
+                err_pinsker = 0.5 * max(0.0, 1.0 - tv_pinsker)
+                # Rationalized 0.5 * (1 - sqrt(1 - exp(-n_kl))) = 0.5 * exp(-n_kl) / (1 + sqrt(...))
+                if n_kl > _LOG_OVERFLOW:
+                    err_bh = 0.0
+                else:
+                    exp_neg = math.exp(-n_kl)
+                    root = math.sqrt(max(0.0, -math.expm1(-n_kl)))
+                    err_bh = 0.5 * exp_neg / (1.0 + root)
+            lecam_errs.append(max(err_pinsker, err_bh))
+
+    if tv is not None:
+        if not need_lecam_separation:
+            lecam_candidates.append(0)
+        elif tv == 0.0:
+            lecam_reachable = False
+        else:
+            lecam_candidates.append(_safe_ceil_ratio(one_minus_2d, tv, min_result=1))
+
+        if n_obs is not None:
+            tv_n = min(1.0, _int_mul_float(n_obs, tv))
+            lecam_errs.append(0.5 * max(0.0, 1.0 - tv_n))
+
+    if h2 is not None:
+        if not need_lecam_separation:
+            lecam_candidates.append(0)
+        elif h2 == 0.0:
+            lecam_reachable = False
+        elif h2 == 1.0:
+            lecam_candidates.append(1)
+        else:
+            # Exact Hellinger tensorization: 2 * n * (-ln(1 - H^2)) >= -ln(4 * delta * (1 - delta))
+            denom_h = -2.0 * math.log1p(-h2)
+            lecam_candidates.append(_safe_ceil_ratio(neg_log_4d1md, denom_h, min_result=1))
+
+        if n_obs is not None:
+            if h2 == 0.0:
+                lecam_errs.append(0.5)
+            elif h2 == 1.0:
+                lecam_errs.append(0.0)
+            else:
+                log_b2n = -_int_mul_float(2 * n_obs, -math.log1p(-h2))
+                if log_b2n < -745.0:
+                    err_h = 0.0
+                else:
+                    b2n = math.exp(log_b2n)
+                    root_h = math.sqrt(max(0.0, -math.expm1(log_b2n)))
+                    err_h = 0.5 * b2n / (1.0 + root_h)
+                lecam_errs.append(err_h)
+
+    reachable = fano_reachable and lecam_reachable
+    lecam_n: int | None = (
+        None if not lecam_reachable or not lecam_candidates else max(lecam_candidates)
+    )
+
+    lecam_err: float | None = (
+        _canon_zero(max(0.0, min(0.5, max(lecam_errs)))) if lecam_errs else None
+    )
+
+    minimax_n: int | None
+    if not reachable:
+        minimax_n = None
+    else:
+        avail_ns = [val for val in (fano_n, lecam_n) if val is not None]
+        minimax_n = max(avail_ns) if avail_ns else None
+
+    avail_errs = [val for val in (fano_err, lecam_err) if val is not None]
+    minimax_err: float | None = _canon_zero(max(avail_errs)) if avail_errs else None
+
+    panel_powered: bool | None = None
+    if n_obs is not None:
+        panel_powered = (
+            reachable
+            and minimax_n is not None
+            and n_obs >= minimax_n
+            and (minimax_err is None or minimax_err <= delta + 1e-12)
+        )
+
+    payload: dict[str, Any] = {
+        "effective_mi_per_sample": None if i_eff is None else _canon_zero(i_eff),
+        "fano_error_lower_bound": fano_err,
+        "fano_min_samples": fano_n,
+        "hellinger_sq_per_sample": None if h2 is None else _canon_zero(h2),
+        "kl_diameter_per_sample": None if kl is None else _canon_zero(kl),
+        "lecam_error_lower_bound": lecam_err,
+        "lecam_min_samples": lecam_n,
+        "minimax_error_lower_bound": minimax_err,
+        "minimax_min_samples": minimax_n,
+        "n_samples": n_obs,
+        "num_hypotheses": m,
+        "panel_powered": panel_powered,
+        "reachable": reachable,
+        "target_error": _canon_zero(delta),
+        "tv_per_sample": None if tv is None else _canon_zero(tv),
+        "version": _MINIMAX_FLOOR_VERSION,
+    }
+    try:
+        digest = canonical_digest(payload)
+    except ValueError as exc:
+        raise _invalid(f"minimax floor integer exceeds JSON digit limit: {exc}") from exc
+
+    return MinimaxFloorReport(
+        num_hypotheses=m,
+        target_error=_canon_zero(delta),
+        n_samples=n_obs,
+        effective_mi_per_sample=None if i_eff is None else _canon_zero(i_eff),
+        kl_diameter_per_sample=None if kl is None else _canon_zero(kl),
+        tv_per_sample=None if tv is None else _canon_zero(tv),
+        hellinger_sq_per_sample=None if h2 is None else _canon_zero(h2),
+        reachable=reachable,
+        fano_min_samples=fano_n,
+        lecam_min_samples=lecam_n,
+        minimax_min_samples=minimax_n,
+        fano_error_lower_bound=fano_err,
+        lecam_error_lower_bound=lecam_err,
+        minimax_error_lower_bound=minimax_err,
+        panel_powered=panel_powered,
+        digest=digest,
+    )
+
+
+# ------------------------------------ Section 6: Hardware-Agnostic Experiment & Portfolio Planner
+
+
+def _coerce_1d_f64(values: object, name: str, *, min_len: int = 2) -> NDArray[np.float64]:
+    if isinstance(values, str | bytes | bytearray):
+        raise _invalid(f"{name} must be a 1-D numeric sequence/array, got {type(values).__name__}")
+    if isinstance(values, bool | np.bool_):
+        raise _invalid(f"{name} must not be bool")
+    if isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or (
+            values.dtype == object
+            and any(isinstance(x, bool | np.bool_) for x in values.ravel().tolist())
+        ):
+            raise _invalid(f"{name} must not contain bool values")
+        if values.ndim != 1:
+            raise _invalid(f"{name} must be 1-D, got shape {values.shape}")
+        if values.dtype.kind not in {"i", "u", "f"}:
+            raise _invalid(f"{name} must contain finite real numeric values, got {values.dtype}")
+        try:
+            arr = np.array(values, dtype=np.float64, copy=True, order="C")
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise _invalid(f"{name} cannot convert to float64: {exc}") from exc
+    elif isinstance(values, Sequence):
+        items = [_finite_float(v, f"{name}[{i}]") for i, v in enumerate(values)]
+        arr = np.array(items, dtype=np.float64, order="C")
+    else:
+        raise _invalid(f"{name} must be a 1-D numeric sequence/array, got {type(values).__name__}")
+
+    if arr.size < min_len:
+        raise _invalid(f"{name} must have length >= {min_len}, got {arr.size}")
+    if not bool(np.all(np.isfinite(arr))):
+        raise _invalid(f"{name} contains non-finite values (NaN or Inf)")
+    with np.errstate(all="ignore"):
+        arr = np.ascontiguousarray(arr + 0.0, dtype=np.float64)
+    return arr
+
+
+def _array_content_digest(arr: NDArray[np.float64]) -> str:
+    le = np.ascontiguousarray(arr, dtype="<f8")
+    h = hashlib.sha256()
+    h.update(f"arah-vec-f64:{le.size}:".encode())
+    h.update(le.tobytes(order="C"))
+    return h.hexdigest()
+
+
+def _center_and_norm_scale_safe(
+    arr: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, float]:
+    """Return ``(centered, unit_vec, l2_norm, sample_std)`` immune to constant-value ULP dust
+    and extreme scales (``1e-200 .. 1e200``)."""
+    n = int(arr.size)
+    a_min = float(np.min(arr))
+    a_max = float(np.max(arr))
+    if a_min == a_max:
+        zeros = np.zeros(n, dtype=np.float64)
+        return zeros, zeros, 0.0, 0.0
+
+    # Shift by arr[0] in scaled space to prevent cancellation on near-constant inputs (e.g. 0.1)
+    max_abs = max(abs(a_min), abs(a_max))
+    p_shift = _pow2_scale(max_abs)
+    with np.errstate(all="ignore"):
+        scaled = arr / p_shift
+        shifted = scaled - scaled[0]
+        mean_shifted = math.fsum(shifted.tolist()) / float(n)
+        c_scaled = shifted - mean_shifted
+
+    max_c_s = float(np.max(np.abs(c_scaled)))
+    if max_c_s <= 64.0 * float(np.finfo(np.float64).eps):
+        zeros = np.zeros(n, dtype=np.float64)
+        return zeros, zeros, 0.0, 0.0
+
+    p_c = _pow2_scale(max_c_s)
+    with np.errstate(all="ignore"):
+        c_unit_s = c_scaled / p_c
+        ss_u = math.fsum((c_unit_s * c_unit_s).tolist())
+    norm_u = math.sqrt(max(0.0, ss_u))
+    if norm_u == 0.0:
+        zeros = np.zeros(n, dtype=np.float64)
+        return zeros, zeros, 0.0, 0.0
+
+    unit_vec = np.ascontiguousarray(c_unit_s / norm_u, dtype=np.float64)
+    total_scale = p_shift * p_c
+    l2_norm = norm_u * total_scale
+    sample_std = (norm_u / math.sqrt(float(n - 1))) * total_scale
+    if not (math.isfinite(l2_norm) and math.isfinite(sample_std)):
+        raise _invalid("centered error norm overflowed float64")
+    with np.errstate(all="ignore"):
+        centered = np.ascontiguousarray(c_scaled * p_shift, dtype=np.float64)
+    return centered, unit_vec, _canon_zero(l2_norm), _canon_zero(sample_std)
+
+
+def _gls_portfolio_variance_and_weights(
+    unit_vecs: Sequence[NDArray[np.float64]],
+    stds: Sequence[float],
+    n_samples: int,
+    *,
+    exact_zero_mask: Sequence[bool] | None = None,
+) -> tuple[float, NDArray[np.float64]]:
+    """Compute exact minimum-variance affine GLS ``min_{1^T w = 1} w^T Sigma w`` and weights
+    in equilibrated correlation coordinates, preserving precision across mixed scales while
+    preventing nonzero constant-bias streams from collapsing portfolio variance to zero."""
+    k = len(unit_vecs)
+    if k == 0:
+        raise _invalid("GLS portfolio requires at least one stream")
+    if exact_zero_mask is not None and len(exact_zero_mask) != k:
+        raise _invalid("exact_zero_mask length must match stream count")
+
+    # An identically zero-error stream genuinely achieves zero error variance
+    if exact_zero_mask is not None:
+        for idx, (s, is_zero) in enumerate(zip(stds, exact_zero_mask, strict=True)):
+            if s == 0.0 and is_zero:
+                w_zero = np.zeros(k, dtype=np.float64)
+                w_zero[idx] = 1.0
+                return 0.0, w_zero
+
+    # Exclude nonzero constant-bias streams (std == 0, nonzero bias) when active streams exist
+    pos_idx = [i for i, s in enumerate(stds) if s > 0.0]
+    if not pos_idx:
+        w_const = np.zeros(k, dtype=np.float64)
+        w_const[0] = 1.0
+        return 0.0, w_const
+
+    if len(pos_idx) == 1:
+        i0 = pos_idx[0]
+        s0 = stds[i0]
+        var0 = s0 * s0
+        if not math.isfinite(var0):
+            raise _invalid("stream variance overflowed float64")
+        w_single = np.zeros(k, dtype=np.float64)
+        w_single[i0] = 1.0
+        return _canon_zero(var0), w_single
+
+    m = len(pos_idx)
+    sub_units = [unit_vecs[i] for i in pos_idx]
+    sub_stds = np.array([stds[i] for i in pos_idx], dtype=np.float64)
+    u_mat = np.column_stack(sub_units)  # (N, m), each column has L2 norm 1
+    with np.errstate(all="ignore"):
+        corr = u_mat.T @ u_mat
+        corr = 0.5 * (corr + corr.T)
+        np.fill_diagonal(corr, 1.0)
+        corr = np.clip(corr, -1.0, 1.0)
+
+    try:
+        evals, evecs = np.linalg.eigh(corr)
+    except np.linalg.LinAlgError as exc:
+        raise _invalid(f"GLS correlation eigendecomposition failed: {exc}") from exc
+
+    ev_max = float(evals[-1])
+    if ev_max <= 0.0:
+        w_eq = np.zeros(k, dtype=np.float64)
+        w_eq[pos_idx] = 1.0 / float(m)
+        return 0.0, w_eq
+
+    min_std = float(np.min(sub_stds))
+    with np.errstate(all="ignore"):
+        c_tilde = min_std / sub_stds  # entries in [0, 1], at least one entry == 1.0
+    c_norm = math.sqrt(max(0.0, math.fsum((c_tilde * c_tilde).tolist())))
+
+    tol = max(m, n_samples) * 1e-12 * ev_max
+    pos = evals > tol
+    null = ~pos
+
+    # Genuine collinearity null-space check in equilibrated coordinates:
+    # 1^T w = c_tilde^T z = 1 admits zero variance iff c_tilde projects onto ker(R)
+    if bool(np.any(null)):
+        v_null = evecs[:, null]
+        null_proj = v_null.T @ c_tilde
+        null_norm = math.sqrt(max(0.0, math.fsum((null_proj * null_proj).tolist())))
+        if null_norm > 1e-9 * c_norm:
+            z_null = v_null @ null_proj
+            w_null_raw = z_null * c_tilde
+            w_null_sum = math.fsum(w_null_raw.tolist())
+            if abs(w_null_sum) > 0.0 and math.isfinite(w_null_sum):
+                w_out = np.zeros(k, dtype=np.float64)
+                w_out[pos_idx] = w_null_raw / w_null_sum
+                return 0.0, np.ascontiguousarray(w_out, dtype=np.float64)
+
+        # Per-null-vector support check catches collinear pairs obscured by a tiny-scale stream
+        for j in range(v_null.shape[1]):
+            v_j = v_null[:, j]
+            v_clean = np.where(np.abs(v_j) > 1e-12, v_j, 0.0)
+            v_clean_norm_sq = math.fsum((v_clean * v_clean).tolist())
+            use_clean = False
+            if v_clean_norm_sq > 0.0:
+                with np.errstate(all="ignore"):
+                    rq_clean = float(v_clean @ (corr @ v_clean))
+                if math.isfinite(rq_clean) and abs(rq_clean) <= tol * v_clean_norm_sq:
+                    use_clean = True
+            v_use = v_clean if use_clean else v_j
+            proj_j = math.fsum((v_use * c_tilde).tolist())
+            support_j = math.fsum((np.abs(v_use) * np.abs(c_tilde)).tolist())
+            if support_j > 0.0 and abs(proj_j) > 1e-10 * support_j:
+                if not use_clean and abs(proj_j) <= 1e-12 * c_norm:
+                    continue
+                w_raw_j = v_use * c_tilde
+                w_sum_j = math.fsum(w_raw_j.tolist())
+                if abs(w_sum_j) > 0.0 and math.isfinite(w_sum_j):
+                    w_cand = w_raw_j / w_sum_j
+                    if bool(np.all(np.isfinite(w_cand))):
+                        w_out = np.zeros(k, dtype=np.float64)
+                        w_out[pos_idx] = w_cand + 0.0
+                        return 0.0, np.ascontiguousarray(w_out + 0.0, dtype=np.float64)
+
+    v_pos = evecs[:, pos]
+    evals_pos = evals[pos]
+    proj_pos = v_pos.T @ c_tilde
+    denom = math.fsum(((proj_pos * proj_pos) / evals_pos).tolist())
+    if not (math.isfinite(denom) and denom > 0.0):
+        best_sub = int(np.argmin(sub_stds))
+        best_i = pos_idx[best_sub]
+        w_best = np.zeros(k, dtype=np.float64)
+        w_best[best_i] = 1.0
+        s_b = stds[best_i]
+        var_b = s_b * s_b
+        if not math.isfinite(var_b):
+            raise _invalid("GLS variance overflowed float64")
+        return _canon_zero(var_b), w_best
+
+    z_pos = v_pos @ (proj_pos / evals_pos)
+    w_raw = z_pos * c_tilde
+    w_sum = math.fsum(w_raw.tolist())
+    if not (math.isfinite(w_sum) and abs(w_sum) > 0.0):
+        best_sub = int(np.argmin(sub_stds))
+        best_i = pos_idx[best_sub]
+        w_best = np.zeros(k, dtype=np.float64)
+        w_best[best_i] = 1.0
+        s_b = stds[best_i]
+        var_b = s_b * s_b
+        if not math.isfinite(var_b):
+            raise _invalid("GLS variance overflowed float64")
+        return _canon_zero(var_b), w_best
+
+    w_out = np.zeros(k, dtype=np.float64)
+    w_out[pos_idx] = w_raw / w_sum
+
+    gls_std = min_std / math.sqrt(denom)
+    if 1e-150 <= gls_std <= 1e150:
+        gls_var = gls_std * gls_std
+    else:
+        log_gls_var = 2.0 * math.log(min_std) - math.log(denom)
+        if log_gls_var > _LOG_OVERFLOW:
+            raise _invalid("GLS portfolio variance overflowed float64")
+        gls_var = math.exp(log_gls_var) if log_gls_var >= -745.0 else 0.0
+    if not math.isfinite(gls_var):
+        raise _invalid("GLS portfolio variance overflowed float64")
+    return _canon_zero(gls_var), np.ascontiguousarray(w_out, dtype=np.float64)
+
+
+def _two_stream_correlated_fusion_var(var_a: float, var_b: float, rho: float) -> float:
+    """Exact 2-stream minimum-variance fusion matching ``optimal_correlated_fusion``."""
+    scale = max(var_a, var_b)
+    if scale == 0.0:
+        return 0.0
+    u0 = var_a / scale
+    ur = var_b / scale
+    su0 = math.sqrt(u0)
+    sur = math.sqrt(ur)
+    geom = math.sqrt(u0 * ur)
+    denom = (su0 - sur) ** 2 + 2.0 * (1.0 - rho) * geom
+    if denom <= 0.0:
+        return _canon_zero(min(var_a, var_b))
+    one_minus_rho_sq = max(0.0, (1.0 - rho) * (1.0 + rho))
+    v_star = scale * ((u0 * ur * one_minus_rho_sq) / denom)
+    if not math.isfinite(v_star):
+        raise _invalid("correlated fusion variance overflowed float64")
+    return _canon_zero(max(0.0, v_star))
+
+
+def _freeze_meta_map(raw: object, name: str) -> Mapping[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise _invalid(f"{name} must be a mapping, got {type(raw).__name__}")
+    out: dict[str, Any] = {}
+    for k in sorted(_check_nonempty_text(key, f"{name} key") for key in raw):
+        v = raw[k]
+        if v is None or isinstance(v, bool | str):
+            out[k] = v
+        elif isinstance(v, int | np.integer):
+            out[k] = int(v)
+        elif isinstance(v, float | np.floating):
+            out[k] = _finite_float(v, f"{name}[{k!r}]")
+        else:
+            raise _invalid(
+                f"{name}[{k!r}] must be a scalar JSON value (None/bool/int/float/str), "
+                f"got {type(v).__name__}"
+            )
+    return MappingProxyType(out)
+
+
+@dataclass(frozen=True)
+class CandidateStreamSpec:
+    """Hardware-agnostic specification of one candidate experiment or information stream."""
+
+    name: str
+    hardware_tier: HardwareTier
+    estimated_cost_usd: float
+    estimated_wall_seconds: float
+    pilot_errors: NDArray[np.float64] | None = field(default=None, compare=False)
+    prior_correlation_with_baseline: float | None = None
+    expected_error_std: float | None = None
+    stream_family: str = "general"
+    recommended_lever: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        cname = _check_nonempty_text(self.name, "CandidateStreamSpec.name")
+        if not isinstance(self.hardware_tier, str) or self.hardware_tier not in HARDWARE_TIERS:
+            raise _invalid(
+                f"CandidateStreamSpec.hardware_tier must be one of {', '.join(HARDWARE_TIERS)}, "
+                f"got {self.hardware_tier!r}"
+            )
+        cost = _nonneg_float(self.estimated_cost_usd, "CandidateStreamSpec.estimated_cost_usd")
+        wall = _nonneg_float(
+            self.estimated_wall_seconds, "CandidateStreamSpec.estimated_wall_seconds"
+        )
+        pilot_arr: NDArray[np.float64] | None = None
+        if self.pilot_errors is not None:
+            pilot_arr = _coerce_1d_f64(
+                self.pilot_errors, f"CandidateStreamSpec({cname!r}).pilot_errors", min_len=2
+            )
+            pilot_arr.setflags(write=False)
+
+        prior_rho: float | None = None
+        if self.prior_correlation_with_baseline is not None:
+            prior_rho = _finite_float(
+                self.prior_correlation_with_baseline,
+                f"CandidateStreamSpec({cname!r}).prior_correlation_with_baseline",
+            )
+            if not (-1.0 <= prior_rho <= 1.0):
+                raise _invalid(
+                    f"prior_correlation_with_baseline must lie in [-1, 1], got {prior_rho!r}"
+                )
+
+        exp_std: float | None = None
+        if self.expected_error_std is not None:
+            exp_std = _nonneg_float(
+                self.expected_error_std,
+                f"CandidateStreamSpec({cname!r}).expected_error_std",
+            )
+
+        family = _check_nonempty_text(self.stream_family, "CandidateStreamSpec.stream_family")
+        lever = (
+            None
+            if self.recommended_lever is None
+            else _check_nonempty_text(
+                self.recommended_lever, "CandidateStreamSpec.recommended_lever"
+            )
+        )
+        frozen_meta = _freeze_meta_map(self.metadata, "CandidateStreamSpec.metadata")
+
+        object.__setattr__(self, "name", cname)
+        object.__setattr__(self, "estimated_cost_usd", cost)
+        object.__setattr__(self, "estimated_wall_seconds", wall)
+        object.__setattr__(self, "pilot_errors", pilot_arr)
+        object.__setattr__(self, "prior_correlation_with_baseline", prior_rho)
+        object.__setattr__(self, "expected_error_std", exp_std)
+        object.__setattr__(self, "stream_family", family)
+        object.__setattr__(self, "recommended_lever", lever)
+        object.__setattr__(self, "metadata", frozen_meta)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "estimated_wall_seconds": self.estimated_wall_seconds,
+            "expected_error_std": self.expected_error_std,
+            "hardware_tier": self.hardware_tier,
+            "has_pilot_errors": self.pilot_errors is not None,
+            "metadata": dict(self.metadata),
+            "name": self.name,
+            "pilot_errors_digest": (
+                None if self.pilot_errors is None else _array_content_digest(self.pilot_errors)
+            ),
+            "prior_correlation_with_baseline": self.prior_correlation_with_baseline,
+            "recommended_lever": self.recommended_lever,
+            "stream_family": self.stream_family,
+        }
+
+
+@dataclass(frozen=True)
+class StreamOrthogonalityAudit:
+    """Multi-stream orthogonality, GLS gain, VoI gate, and power audit for one candidate."""
+
+    candidate_name: str
+    hardware_tier: HardwareTier
+    stream_family: str
+    has_pilot_errors: bool
+    candidate_error_std: float
+    r2_multi_baseline: float
+    independence_ratio: float
+    max_pairwise_abs_corr: float
+    most_correlated_baseline: str | None
+    baseline_gls_variance: float
+    projected_gls_variance: float
+    gls_variance_reduction: float
+    relative_variance_reduction: float
+    projected_k_eff: float
+    expected_metric_gain: float
+    expected_voi_value: float
+    voi_result: VoIStoppingResult
+    cost_roi: float
+    time_roi: float
+    estimated_cost_usd: float
+    estimated_wall_seconds: float
+    panel_min_samples_required: int | None
+    stein_min_samples_required: int | None
+    panel_powered: bool
+    verdict: ExperimentVerdict
+    viable: bool
+    next_lever: str
+    rationale: str
+
+    def to_json(self) -> dict[str, Any]:
+        voi_json = {
+            k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+            for k, v in self.voi_result.to_json().items()
+        }
+        return {
+            "baseline_gls_variance": self.baseline_gls_variance,
+            "candidate_error_std": self.candidate_error_std,
+            "candidate_name": self.candidate_name,
+            "cost_roi": self.cost_roi,
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "estimated_wall_seconds": self.estimated_wall_seconds,
+            "expected_metric_gain": self.expected_metric_gain,
+            "expected_voi_value": self.expected_voi_value,
+            "gls_variance_reduction": self.gls_variance_reduction,
+            "hardware_tier": self.hardware_tier,
+            "has_pilot_errors": self.has_pilot_errors,
+            "independence_ratio": self.independence_ratio,
+            "max_pairwise_abs_corr": self.max_pairwise_abs_corr,
+            "most_correlated_baseline": self.most_correlated_baseline,
+            "next_lever": self.next_lever,
+            "panel_min_samples_required": self.panel_min_samples_required,
+            "panel_powered": self.panel_powered,
+            "projected_gls_variance": self.projected_gls_variance,
+            "projected_k_eff": self.projected_k_eff,
+            "r2_multi_baseline": self.r2_multi_baseline,
+            "rationale": self.rationale,
+            "relative_variance_reduction": self.relative_variance_reduction,
+            "stein_min_samples_required": self.stein_min_samples_required,
+            "stream_family": self.stream_family,
+            "time_roi": self.time_roi,
+            "verdict": self.verdict,
+            "viable": self.viable,
+            "voi_result": voi_json,
+        }
+
+
+@dataclass(frozen=True)
+class ExperimentPreRegistration:
+    """Cryptographically locked experiment pre-registration created before compute spend."""
+
+    preregistration_digest: str
+    dataset_digest: str
+    baseline_stream_names: tuple[str, ...]
+    baseline_digests: Mapping[str, str]
+    candidate_names: tuple[str, ...]
+    primary_metric: str
+    alpha: float
+    min_independence_ratio: float
+    min_voi_roi: float
+    hardware_gate_rule: str
+    stopping_rule: str
+    notes: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha,
+            "baseline_digests": dict(self.baseline_digests),
+            "baseline_stream_names": list(self.baseline_stream_names),
+            "candidate_names": list(self.candidate_names),
+            "dataset_digest": self.dataset_digest,
+            "hardware_gate_rule": self.hardware_gate_rule,
+            "min_independence_ratio": self.min_independence_ratio,
+            "min_voi_roi": self.min_voi_roi,
+            "notes": self.notes,
+            "preregistration_digest": self.preregistration_digest,
+            "primary_metric": self.primary_metric,
+            "stopping_rule": self.stopping_rule,
+        }
+
+
+@dataclass(frozen=True)
+class ExperimentPlanReport:
+    """Cross-tier experiment & information-portfolio decision report."""
+
+    selected_candidate: str | None
+    selected_verdict: str
+    should_escalate_compute: bool
+    cached_streams_preserved: tuple[str, ...]
+    baseline_k_eff: float
+    baseline_gls_variance: float
+    panel_size: int
+    audits: tuple[StreamOrthogonalityAudit, ...]
+    ranked_execution_order: tuple[str, ...]
+    cascade_plan: CascadePlan | None
+    preregistration: ExperimentPreRegistration
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "audits": [a.to_json() for a in self.audits],
+            "baseline_gls_variance": self.baseline_gls_variance,
+            "baseline_k_eff": self.baseline_k_eff,
+            "cached_streams_preserved": list(self.cached_streams_preserved),
+            "cascade_plan": None if self.cascade_plan is None else self.cascade_plan.to_json(),
+            "digest": self.digest,
+            "panel_size": self.panel_size,
+            "preregistration": self.preregistration.to_json(),
+            "ranked_execution_order": list(self.ranked_execution_order),
+            "selected_candidate": self.selected_candidate,
+            "selected_verdict": self.selected_verdict,
+            "should_escalate_compute": self.should_escalate_compute,
+        }
+
+
+def _recommend_next_lever(
+    *,
+    spec: CandidateStreamSpec,
+    verdict: ExperimentVerdict,
+) -> str:
+    if spec.recommended_lever is not None:
+        return spec.recommended_lever
+    if verdict == "skip_correlated":
+        return "reuse_cached_baseline_and_seek_orthogonal_stream"
+    if verdict == "underpowered_panel":
+        if spec.hardware_tier == "active_labeling":
+            return "select_anchor_labeling_samples"
+        return "select_active_probes_d_optimal"
+    if verdict == "stop_voi_saturated":
+        return "prior_anchored_map_fit"
+    if verdict == "exceeds_budget":
+        return "multifidelity_cv_gate"
+    if spec.hardware_tier == "architecture_surgery":
+        if spec.stream_family == "modality_excision":
+            return "excise_modality"
+        return "propose_architecture_mutations"
+    if spec.hardware_tier == "active_labeling":
+        return "select_anchor_labeling_samples"
+    if spec.stream_family == "sensor_modality":
+        return "fit_platonic_bridge"
+    if spec.stream_family == "latent_transfer":
+        return "unlock_dark_memories"
+    if spec.stream_family == "calibration":
+        return "ledoit_wolf_covariance"
+    if spec.stream_family in ("retrieval", "physics_prior"):
+        return "optimal_correlated_fusion"
+    if spec.hardware_tier == "cpu":
+        return "prior_anchored_map_fit"
+    if spec.hardware_tier == "local_gpu":
+        return "fit_platonic_bridge"
+    return "unlock_dark_memories"
+
+
+def plan_next_experiment(
+    baseline_errors: Mapping[str, Any] | Sequence[tuple[str, CachedPredictionEntry, Any]] | None,
+    candidates: Sequence[CandidateStreamSpec],
+    *,
+    dataset_digest: str,
+    prediction_cache: PredictionCache | None = None,
+    baseline_cache_keys: Sequence[str] | None = None,
+    ground_truth: Any = None,
+    primary_metric: str = "mse",
+    value_per_unit_gain: float = 1.0,
+    min_independence_ratio: float = 0.15,
+    min_voi_roi: float = 1.0,
+    max_budget_usd: float | None = None,
+    alpha: float = 0.05,
+    min_detectable_effect: float | None = None,
+    preregistration_notes: str = "",
+) -> ExperimentPlanReport:
+    """Plan the highest-ROI cross-tier experiment while preserving cached baseline streams.
+
+    Projects each candidate error vector orthogonal to the entire cached baseline error span
+    via column-equilibrated SVD + Classical Gram-Schmidt twice (CGS2), computes exact
+    multi-stream GLS variance reduction, composes
+    :func:`arah.fb.epistasis.correlated_portfolio_bounds`, :func:`voi_stopping_bound`,
+    :func:`smith_cascade_order`, :func:`chernoff_stein_sample_floor`, and
+    :func:`fano_lecam_minimax_floor`, and emits a cryptographically fingerprinted
+    :class:`ExperimentPreRegistration` prior to spending compute.
+    """
+    ddig = _check_nonempty_text(dataset_digest, "dataset_digest")
+    metric_name = _check_nonempty_text(primary_metric, "primary_metric")
+    val_per_gain = _positive_float(value_per_unit_gain, "value_per_unit_gain")
+    min_indep = _finite_float(min_independence_ratio, "min_independence_ratio")
+    if not (0.0 <= min_indep <= 1.0):
+        raise _invalid(f"min_independence_ratio must lie in [0, 1], got {min_indep!r}")
+    min_roi = _nonneg_float(min_voi_roi, "min_voi_roi")
+    budget_cap = None if max_budget_usd is None else _nonneg_float(max_budget_usd, "max_budget_usd")
+    a = _open_unit_float(alpha, "alpha")
+    mde = (
+        None
+        if min_detectable_effect is None
+        else _positive_float(min_detectable_effect, "min_detectable_effect")
+    )
+    if not isinstance(preregistration_notes, str):
+        raise _invalid(
+            f"preregistration_notes must be a str, got {type(preregistration_notes).__name__}"
+        )
+    try:
+        preregistration_notes.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid("preregistration_notes contains invalid UTF-8 surrogates") from exc
+
+    if isinstance(candidates, str | bytes) or not isinstance(candidates, Sequence):
+        raise _invalid(
+            f"candidates must be a non-empty sequence of CandidateStreamSpec, "
+            f"got {type(candidates).__name__}"
+        )
+    cand_list = list(candidates)
+    if not cand_list:
+        raise _invalid("candidates must be non-empty")
+    seen_cands: set[str] = set()
+    for idx, c in enumerate(cand_list):
+        if not isinstance(c, CandidateStreamSpec):
+            raise _invalid(
+                f"candidates[{idx}] must be a CandidateStreamSpec, got {type(c).__name__}"
+            )
+        if c.name in seen_cands:
+            raise _invalid(f"duplicate candidate name {c.name!r}")
+        seen_cands.add(c.name)
+
+    # Resolve baseline error streams from mapping, cached-entry tuples, and/or PredictionCache
+    gt_arr: NDArray[np.float64] | None = (
+        None if ground_truth is None else _coerce_1d_f64(ground_truth, "ground_truth", min_len=2)
+    )
+    base_names: list[str] = []
+    base_arrays: list[NDArray[np.float64]] = []
+    base_digests: dict[str, str] = {}
+    seen_base: set[str] = set()
+
+    def _add_baseline(name: str, arr: NDArray[np.float64], digest_str: str) -> None:
+        clean_name = _check_nonempty_text(name, "baseline stream name")
+        if clean_name in seen_base:
+            raise _invalid(f"duplicate baseline stream name {clean_name!r}")
+        seen_base.add(clean_name)
+        base_names.append(clean_name)
+        base_arrays.append(arr)
+        base_digests[clean_name] = digest_str
+
+    if baseline_errors is not None:
+        if isinstance(baseline_errors, Mapping):
+            for raw_k in sorted(
+                _check_nonempty_text(k, "baseline_errors key") for k in baseline_errors
+            ):
+                arr_k = _coerce_1d_f64(
+                    baseline_errors[raw_k], f"baseline_errors[{raw_k!r}]", min_len=2
+                )
+                _add_baseline(raw_k, arr_k, _array_content_digest(arr_k))
+        elif not isinstance(baseline_errors, str | bytes) and isinstance(baseline_errors, Sequence):
+            seq_resolved: list[tuple[str, CachedPredictionEntry, NDArray[np.float64]]] = []
+            for idx, item in enumerate(baseline_errors):
+                if not isinstance(item, tuple) or len(item) != 3:
+                    raise _invalid(
+                        f"baseline_errors[{idx}] must be (name, CachedPredictionEntry, errors)"
+                    )
+                raw_name, raw_entry, raw_err = item
+                clean_name = _check_nonempty_text(raw_name, f"baseline_errors[{idx}][0]")
+                if not isinstance(raw_entry, CachedPredictionEntry):
+                    raise _invalid(
+                        f"baseline_errors[{idx}][1] must be a CachedPredictionEntry, "
+                        f"got {type(raw_entry).__name__}"
+                    )
+                arr_i = _coerce_1d_f64(raw_err, f"baseline_errors[{idx}][2]", min_len=2)
+                seq_resolved.append((clean_name, raw_entry, arr_i))
+            seq_resolved.sort(key=lambda triple: (triple[0], triple[1].cache_key))
+            for clean_name, raw_entry, arr_i in seq_resolved:
+                _add_baseline(clean_name, arr_i, raw_entry.cache_key)
+        else:
+            raise _invalid(
+                "baseline_errors must be a mapping, sequence of "
+                "(name, CachedPredictionEntry, errors), or None"
+            )
+
+    if baseline_cache_keys is not None:
+        if prediction_cache is None or not isinstance(prediction_cache, PredictionCache):
+            raise _invalid(
+                "prediction_cache must be a PredictionCache when baseline_cache_keys is provided"
+            )
+        if isinstance(baseline_cache_keys, str | bytes) or not isinstance(
+            baseline_cache_keys, Sequence
+        ):
+            raise _invalid("baseline_cache_keys must be a sequence of cache key strings")
+        cached_resolved: list[tuple[CachedPredictionEntry, NDArray[np.float64]]] = []
+        for key in baseline_cache_keys:
+            vals, entry = prediction_cache.get(key, verify_digest=True)
+            flat = np.ascontiguousarray(vals.reshape(-1), dtype=np.float64)
+            if gt_arr is not None:
+                if flat.size != gt_arr.size:
+                    raise _invalid(
+                        f"cached stream {entry.stream_name!r} length ({flat.size}) does not match "
+                        f"ground_truth length ({gt_arr.size})"
+                    )
+                with np.errstate(all="ignore"):
+                    err_vec = np.ascontiguousarray(flat - gt_arr, dtype=np.float64)
+                if not bool(np.all(np.isfinite(err_vec))):
+                    raise _invalid(
+                        f"residuals for cached stream {entry.stream_name!r} overflowed float64"
+                    )
+            else:
+                err_vec = flat
+            err_checked = _coerce_1d_f64(err_vec, f"cached stream {entry.stream_name!r}", min_len=2)
+            cached_resolved.append((entry, err_checked))
+        cached_resolved.sort(key=lambda pair: (pair[0].stream_name, pair[0].cache_key))
+        for entry, err_checked in cached_resolved:
+            _add_baseline(entry.stream_name, err_checked, entry.cache_key)
+
+    if not base_names:
+        raise _invalid(
+            "at least one baseline error stream must be supplied via baseline_errors or "
+            "prediction_cache + baseline_cache_keys"
+        )
+
+    panel_n = int(base_arrays[0].size)
+    for b_name, b_arr in zip(base_names, base_arrays, strict=True):
+        if int(b_arr.size) != panel_n:
+            raise _invalid(
+                f"baseline stream {b_name!r} length ({b_arr.size}) != panel_size ({panel_n})"
+            )
+
+    # Center baseline streams and build column-equilibrated orthonormal basis Q0 via thin SVD
+    base_centered: list[NDArray[np.float64]] = []
+    base_units: list[NDArray[np.float64]] = []
+    base_stds: list[float] = []
+    base_exact_zero: list[bool] = []
+    nonzero_units: list[NDArray[np.float64]] = []
+    for b_arr in base_arrays:
+        c_vec, u_vec, _norm_v, std_v = _center_and_norm_scale_safe(b_arr)
+        base_centered.append(c_vec)
+        base_units.append(u_vec)
+        base_stds.append(std_v)
+        base_exact_zero.append(bool(np.all(b_arr == 0.0)))
+        if std_v > 0.0:
+            nonzero_units.append(u_vec)
+
+    if nonzero_units:
+        u_stack = np.column_stack(nonzero_units)
+        u_svd, sv, _ = np.linalg.svd(u_stack, full_matrices=False)
+        sv_max = float(sv[0]) if sv.size > 0 else 0.0
+        rank_tol = max(panel_n, len(nonzero_units)) * np.finfo(np.float64).eps * sv_max
+        q0 = np.ascontiguousarray(u_svd[:, sv > rank_tol], dtype=np.float64)
+    else:
+        q0 = np.zeros((panel_n, 0), dtype=np.float64)
+
+    # Baseline GLS variance, composite error vector, and k_eff via correlated_portfolio_bounds
+    k0 = len(base_names)
+    base_gls_var, base_gls_w = _gls_portfolio_variance_and_weights(
+        base_units, base_stds, panel_n, exact_zero_mask=base_exact_zero
+    )
+    base_mat = np.column_stack(base_centered)
+    with np.errstate(all="ignore"):
+        base_comp_err = np.ascontiguousarray(base_mat @ base_gls_w, dtype=np.float64)
+
+    # Lazy import from arah.fb.epistasis (pure NumPy + stdlib, zero torch/fcntl/arah.store)
+    from arah.fb.epistasis import correlated_portfolio_bounds
+
+    def _compute_portfolio_k_eff(
+        units: Sequence[NDArray[np.float64]], stds_seq: Sequence[float]
+    ) -> float:
+        m_s = len(units)
+        if m_s <= 1:
+            return 1.0
+        off_corrs: list[float] = []
+        for i in range(m_s):
+            for j in range(i + 1, m_s):
+                if stds_seq[i] == 0.0 or stds_seq[j] == 0.0:
+                    rho_ij = 1.0
+                else:
+                    rho_ij = max(-1.0, min(1.0, float(np.dot(units[i], units[j]))))
+                off_corrs.append(max(0.0, rho_ij))
+        rho_bar = math.fsum(off_corrs) / float(len(off_corrs)) if off_corrs else 0.0
+        pb = correlated_portfolio_bounds(
+            [0.5] * m_s, min(1.0, max(0.0, rho_bar)), total_budget_k=m_s
+        )
+        return _canon_zero(pb.k_eff)
+
+    baseline_k_eff = _compute_portfolio_k_eff(base_units, base_stds)
+
+    # Evaluate every candidate stream
+    metric_is_linear = metric_name.strip().lower() in {"rmse", "mae", "std"}
+    audits: list[StreamOrthogonalityAudit] = []
+
+    for spec in cand_list:
+        has_pilot = spec.pilot_errors is not None
+        if spec.pilot_errors is not None:
+            if int(spec.pilot_errors.size) != panel_n:
+                raise _invalid(
+                    f"candidate {spec.name!r} pilot_errors length ({spec.pilot_errors.size}) "
+                    f"must equal panel_size ({panel_n})"
+                )
+            c_cand, u_cand, _norm_c, cand_std = _center_and_norm_scale_safe(spec.pilot_errors)
+
+            if cand_std == 0.0:
+                r2_multi = 1.0
+                indep_ratio = 0.0
+                max_abs_corr = 0.0
+                most_corr_name: str | None = base_names[0]
+                proj_gls_var = base_gls_var
+                gls_red = 0.0
+                proj_k_eff = baseline_k_eff
+                new_comp_err: NDArray[np.float64] | None = base_comp_err
+            else:
+                # Classical Gram-Schmidt twice (CGS2) against entire baseline span Q0
+                if q0.shape[1] > 0:
+                    resid = u_cand - q0 @ (q0.T @ u_cand)
+                    resid = resid - q0 @ (q0.T @ resid)
+                    orth_sq = float(np.dot(resid, resid))
+                    indep_ratio = _canon_zero(max(0.0, min(1.0, orth_sq)))
+                    r2_multi = _canon_zero(max(0.0, min(1.0, 1.0 - indep_ratio)))
+                else:
+                    indep_ratio = 1.0
+                    r2_multi = 0.0
+
+                pair_abs: list[tuple[float, str]] = []
+                for b_name, b_u, b_s in zip(base_names, base_units, base_stds, strict=True):
+                    rho_k = 0.0 if b_s == 0.0 else max(-1.0, min(1.0, float(np.dot(u_cand, b_u))))
+                    pair_abs.append((abs(rho_k), b_name))
+                max_abs_corr, most_corr_name = max(pair_abs, key=lambda pair: (pair[0], pair[1]))
+                max_abs_corr = _canon_zero(max_abs_corr)
+
+                aug_units = [*base_units, u_cand]
+                aug_stds = [*base_stds, cand_std]
+                aug_exact_zero = [*base_exact_zero, bool(np.all(spec.pilot_errors == 0.0))]
+                if indep_ratio <= 1e-12:
+                    # Collinear candidate in baseline span: prevent affine extrapolation artifact
+                    proj_gls_var = base_gls_var
+                    gls_red = 0.0
+                    new_comp_err = base_comp_err
+                else:
+                    raw_proj_var, aug_w = _gls_portfolio_variance_and_weights(
+                        aug_units, aug_stds, panel_n, exact_zero_mask=aug_exact_zero
+                    )
+                    proj_gls_var = min(base_gls_var, raw_proj_var)
+                    gls_red = _canon_zero(max(0.0, base_gls_var - proj_gls_var))
+                    aug_mat = np.column_stack([*base_centered, c_cand])
+                    with np.errstate(all="ignore"):
+                        new_comp_err = np.ascontiguousarray(aug_mat @ aug_w, dtype=np.float64)
+                proj_k_eff = _compute_portfolio_k_eff(aug_units, aug_stds)
+        else:
+            rho_prior = (
+                0.0
+                if spec.prior_correlation_with_baseline is None
+                else spec.prior_correlation_with_baseline
+            )
+            cand_std = (
+                math.sqrt(base_gls_var)
+                if spec.expected_error_std is None
+                else spec.expected_error_std
+            )
+            r2_multi = _canon_zero(min(1.0, max(0.0, rho_prior * rho_prior)))
+            indep_ratio = _canon_zero(max(0.0, 1.0 - r2_multi))
+            max_abs_corr = _canon_zero(abs(rho_prior))
+            most_corr_name = None
+            cand_var = cand_std * cand_std
+            if not math.isfinite(cand_var):
+                raise _invalid(f"candidate {spec.name!r} expected_error_std^2 overflowed float64")
+            if cand_std == 0.0:
+                proj_gls_var = base_gls_var
+                gls_red = 0.0
+            else:
+                raw_proj_var = _two_stream_correlated_fusion_var(base_gls_var, cand_var, rho_prior)
+                proj_gls_var = min(base_gls_var, raw_proj_var)
+                gls_red = _canon_zero(max(0.0, base_gls_var - proj_gls_var))
+            # Portfolio k_eff with 1 additional stream correlated at max(0, rho_prior)
+            pb_new = correlated_portfolio_bounds(
+                [0.5] * (k0 + 1),
+                min(1.0, max(0.0, rho_prior)),
+                total_budget_k=k0 + 1,
+            )
+            proj_k_eff = _canon_zero(pb_new.k_eff)
+            new_comp_err = None
+
+        rel_var_red = (
+            _canon_zero(min(1.0, max(0.0, gls_red / base_gls_var))) if base_gls_var > 0.0 else 0.0
+        )
+        if metric_is_linear:
+            expected_gain = _canon_zero(max(0.0, math.sqrt(base_gls_var) - math.sqrt(proj_gls_var)))
+        else:
+            expected_gain = gls_red
+
+        # Marginal Value of Information via existing voi_stopping_bound
+        value_gain = val_per_gain * expected_gain
+        if not math.isfinite(value_gain):
+            raise _invalid(f"candidate {spec.name!r} value_gain overflowed float64")
+        if value_gain > 0.0:
+            prior_sigma = 2.0 * value_gain
+            obs_tau = prior_sigma / math.sqrt(float(panel_n))
+            if not (math.isfinite(prior_sigma) and math.isfinite(obs_tau)):
+                raise _invalid(f"candidate {spec.name!r} VoI scale overflowed float64")
+            voi_res = voi_stopping_bound(
+                prior_sigma=prior_sigma,
+                obs_noise_tau=obs_tau,
+                gap_delta=0.0,
+                eval_cost=spec.estimated_cost_usd,
+            )
+            exp_voi = _canon_zero(voi_res.voi_upper)
+        else:
+            voi_res = voi_stopping_bound(
+                prior_sigma=1e-15,
+                obs_noise_tau=1.0,
+                gap_delta=1.0,
+                eval_cost=max(spec.estimated_cost_usd, 1e-12),
+            )
+            exp_voi = 0.0
+
+        cost_denom = max(spec.estimated_cost_usd, 1e-9)
+        wall_denom = max(spec.estimated_wall_seconds, 1e-9)
+        cost_roi = _canon_zero(exp_voi / cost_denom)
+        time_roi = _canon_zero(exp_voi / wall_denom)
+        if not (math.isfinite(cost_roi) and math.isfinite(time_roi)):
+            raise _invalid(f"candidate {spec.name!r} ROI overflowed float64")
+
+        # Panel statistical power check via fano_lecam_minimax_floor & chernoff_stein_sample_floor
+        target_eff = expected_gain if mde is None else mde
+        kl_per_sample = 0.0
+        if target_eff > 0.0 and base_gls_var > 0.0 and gls_red > 0.0:
+            if new_comp_err is not None and has_pilot:
+                with np.errstate(all="ignore"):
+                    if metric_is_linear:
+                        pair_diff = np.abs(base_comp_err) - np.abs(new_comp_err)
+                    else:
+                        # Scale-safe squared error difference
+                        s_comp = _pow2_scale(
+                            max(
+                                float(np.max(np.abs(base_comp_err))),
+                                float(np.max(np.abs(new_comp_err))),
+                                1e-300,
+                            )
+                        )
+                        base_s = base_comp_err / s_comp
+                        new_s = new_comp_err / s_comp
+                        pair_diff_s = (base_s * base_s) - (new_s * new_s)
+                        _, _, _, diff_std_s = _center_and_norm_scale_safe(pair_diff_s)
+                        diff_std = (diff_std_s * s_comp) * s_comp
+                        pair_diff = None
+                if pair_diff is not None:
+                    _, _, _, diff_std = _center_and_norm_scale_safe(pair_diff)
+                if math.isfinite(diff_std) and diff_std > 0.0:
+                    ratio_d = target_eff / diff_std
+                    kl_per_sample = 0.5 * ratio_d * ratio_d
+                else:
+                    kl_per_sample = 0.25 * rel_var_red
+            else:
+                if metric_is_linear:
+                    ratio_lin = target_eff / math.sqrt(base_gls_var)
+                    kl_per_sample = 0.5 * ratio_lin * ratio_lin
+                else:
+                    # Gaussian squared-error paired difference SNR:
+                    # Var(e_0^2 - e_1^2) ~= 2 * v0 * delta_v
+                    # => D_KL = target_eff^2 / (4 * v0 * delta_v)
+                    ratio_sq = target_eff / math.sqrt(2.0 * base_gls_var * gls_red)
+                    kl_per_sample = 0.5 * ratio_sq * ratio_sq
+
+        if not math.isfinite(kl_per_sample):
+            kl_per_sample = 1e6
+        stein_rep = chernoff_stein_sample_floor(kl_per_sample, alpha=a, beta=a)
+        minimax_rep = fano_lecam_minimax_floor(
+            num_hypotheses=2,
+            kl_diameter_per_sample=kl_per_sample,
+            target_error=a,
+            n_samples=panel_n,
+        )
+        panel_min_n = minimax_rep.minimax_min_samples
+        stein_min_n = stein_rep.stein_min_samples
+        is_powered = bool(minimax_rep.panel_powered) if kl_per_sample > 0.0 else False
+
+        # Verdict routing
+        verdict: ExperimentVerdict
+        if indep_ratio < min_indep or gls_red <= 0.0:
+            verdict = "skip_correlated"
+            rationale = (
+                f"Rejected: multi-stream independence ratio {indep_ratio:.4f} "
+                f"(R^2_multi={r2_multi:.4f}, max |rho|={max_abs_corr:.4f}) is below "
+                f"threshold {min_indep:.4f} or yields zero GLS variance reduction."
+            )
+        elif budget_cap is not None and spec.estimated_cost_usd > budget_cap:
+            verdict = "exceeds_budget"
+            rationale = (
+                f"Deferred: estimated cost ${spec.estimated_cost_usd:.4g} exceeds "
+                f"max_budget_usd=${budget_cap:.4g}."
+            )
+        elif not is_powered:
+            verdict = "underpowered_panel"
+            rationale = (
+                f"Blocked: panel_size={panel_n} is below Le Cam minimax power floor "
+                f"n_min={panel_min_n} (Stein floor={stein_min_n}) at alpha={a:g}."
+            )
+        elif voi_res.should_stop or cost_roi < min_roi:
+            verdict = "stop_voi_saturated"
+            rationale = (
+                f"Stopped: VoI upper bound {exp_voi:.4g} vs cost {spec.estimated_cost_usd:.4g} "
+                f"(ROI={cost_roi:.4g} < min_voi_roi={min_roi:.4g}); marginal value is saturated."
+            )
+        else:
+            verdict = _TIER_TO_VERDICT[spec.hardware_tier]
+            rationale = (
+                f"Approved ({verdict}): independence={indep_ratio:.4f}, "
+                f"GLS variance reduction={rel_var_red:.2%}, VoI={exp_voi:.4g}, "
+                f"cost ROI={cost_roi:.4g}, powered on N={panel_n} >= {panel_min_n}."
+            )
+
+        viable = verdict in (
+            "run_local_cpu",
+            "escalate_local_gpu",
+            "launch_remote_pod",
+            "acquire_active_labels",
+            "metamorphose_or_carve_architecture",
+        )
+        lever = _recommend_next_lever(spec=spec, verdict=verdict)
+
+        audits.append(
+            StreamOrthogonalityAudit(
+                candidate_name=spec.name,
+                hardware_tier=spec.hardware_tier,
+                stream_family=spec.stream_family,
+                has_pilot_errors=has_pilot,
+                candidate_error_std=_canon_zero(cand_std),
+                r2_multi_baseline=r2_multi,
+                independence_ratio=indep_ratio,
+                max_pairwise_abs_corr=max_abs_corr,
+                most_correlated_baseline=most_corr_name,
+                baseline_gls_variance=base_gls_var,
+                projected_gls_variance=_canon_zero(proj_gls_var),
+                gls_variance_reduction=gls_red,
+                relative_variance_reduction=rel_var_red,
+                projected_k_eff=proj_k_eff,
+                expected_metric_gain=expected_gain,
+                expected_voi_value=exp_voi,
+                voi_result=voi_res,
+                cost_roi=cost_roi,
+                time_roi=time_roi,
+                estimated_cost_usd=spec.estimated_cost_usd,
+                estimated_wall_seconds=spec.estimated_wall_seconds,
+                panel_min_samples_required=panel_min_n,
+                stein_min_samples_required=stein_min_n,
+                panel_powered=is_powered,
+                verdict=verdict,
+                viable=viable,
+                next_lever=lever,
+                rationale=rationale,
+            )
+        )
+
+    # Optimal cross-tier execution order via existing smith_cascade_order
+    viable_audits = [au for au in audits if au.viable]
+    cascade_plan: CascadePlan | None = None
+    if viable_audits:
+        # Map each viable candidate to a screening stage whose elimination probability is
+        # proportional to expected VoI value (so Smith's ratio cost / (1 - pass_rate) ranks by
+        # descending cross-tier ROI).
+        max_voi = max(au.expected_voi_value for au in viable_audits)
+        stage_lookup = {au.candidate_name: au for au in viable_audits}
+        stages: list[CascadeStage] = []
+        for au in viable_audits:
+            eff_cost = max(au.estimated_cost_usd, 1e-9)
+            elim_prob = 0.5 * (au.expected_voi_value / max_voi) if max_voi > 0.0 else 0.5
+            elim_prob = min(1.0 - 1e-6, max(1e-6, elim_prob))
+            stages.append(
+                CascadeStage(name=au.candidate_name, cost=eff_cost, pass_rate=1.0 - elim_prob)
+            )
+        cascade_plan = smith_cascade_order(stages)
+        ranked_viable = sorted(
+            viable_audits,
+            key=lambda au: (
+                -au.cost_roi,
+                -au.time_roi,
+                [st.name for st in cascade_plan.stages].index(au.candidate_name),
+                au.candidate_name,
+            ),
+        )
+        ranked_order = tuple(au.candidate_name for au in ranked_viable)
+        selected_audit = ranked_viable[0]
+        selected_candidate: str | None = selected_audit.candidate_name
+        selected_verdict = selected_audit.verdict
+        should_escalate = selected_audit.hardware_tier != "cpu"
+        # Ensure cascade_plan reflects same candidate ordering when ROI ratios match
+        _ = stage_lookup
+    else:
+        ranked_order = ()
+        selected_candidate = None
+        top_rejected = max(
+            audits,
+            key=lambda au: (au.expected_voi_value, au.independence_ratio, au.candidate_name),
+        )
+        selected_verdict = top_rejected.verdict
+        should_escalate = False
+
+    hardware_gate_rule = (
+        f"Require independence_ratio >= {min_indep:g}, panel_powered at alpha={a:g}, "
+        f"VoI > cost with cost_roi >= {min_roi:g}"
+        + (f", estimated_cost_usd <= {budget_cap:g}" if budget_cap is not None else "")
+        + "."
+    )
+    stopping_rule = (
+        f"Stop compute escalation when VoI upper bound <= cost, ROI < {min_roi:g}, "
+        f"or independence_ratio < {min_indep:g}."
+    )
+    prereg_payload = {
+        "alpha": _canon_zero(a),
+        "baseline_digests": {k: base_digests[k] for k in base_names},
+        "baseline_stream_names": list(base_names),
+        "candidate_names": [c.name for c in cand_list],
+        "dataset_digest": ddig,
+        "hardware_gate_rule": hardware_gate_rule,
+        "min_independence_ratio": _canon_zero(min_indep),
+        "min_voi_roi": _canon_zero(min_roi),
+        "notes": preregistration_notes,
+        "primary_metric": metric_name,
+        "stopping_rule": stopping_rule,
+        "version": _PREREG_VERSION,
+    }
+    prereg_digest = canonical_digest(prereg_payload)
+    prereg = ExperimentPreRegistration(
+        preregistration_digest=prereg_digest,
+        dataset_digest=ddig,
+        baseline_stream_names=tuple(base_names),
+        baseline_digests=MappingProxyType({k: base_digests[k] for k in base_names}),
+        candidate_names=tuple(c.name for c in cand_list),
+        primary_metric=metric_name,
+        alpha=_canon_zero(a),
+        min_independence_ratio=_canon_zero(min_indep),
+        min_voi_roi=_canon_zero(min_roi),
+        hardware_gate_rule=hardware_gate_rule,
+        stopping_rule=stopping_rule,
+        notes=preregistration_notes,
+    )
+
+    report_payload = {
+        "audits": [au.to_json() for au in audits],
+        "baseline_gls_variance": base_gls_var,
+        "baseline_k_eff": baseline_k_eff,
+        "cached_streams_preserved": list(base_names),
+        "cascade_plan": None if cascade_plan is None else cascade_plan.to_json(),
+        "panel_size": panel_n,
+        "preregistration": prereg.to_json(),
+        "ranked_execution_order": list(ranked_order),
+        "selected_candidate": selected_candidate,
+        "selected_verdict": selected_verdict,
+        "should_escalate_compute": should_escalate,
+        "version": _PLAN_VERSION,
+    }
+    report_digest = canonical_digest(report_payload)
+
+    return ExperimentPlanReport(
+        selected_candidate=selected_candidate,
+        selected_verdict=selected_verdict,
+        should_escalate_compute=should_escalate,
+        cached_streams_preserved=tuple(base_names),
+        baseline_k_eff=baseline_k_eff,
+        baseline_gls_variance=base_gls_var,
+        panel_size=panel_n,
+        audits=tuple(audits),
+        ranked_execution_order=ranked_order,
+        cascade_plan=cascade_plan,
+        preregistration=prereg,
+        digest=report_digest,
     )

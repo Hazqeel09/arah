@@ -16,12 +16,13 @@ import re
 import statistics
 import types
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np
+from numpy.typing import NDArray
 
 from arah._canonical import canonical_digest, canonical_dumps
 from arah.errors import CanonicalFormError, CanonicalTypeError, ComparisonError
@@ -31,15 +32,19 @@ __all__ = [
     "ArmRecord",
     "BenchmarkFreeze",
     "BradleyTerryResult",
+    "CRNVarianceAudit",
     "CalibrationPostProcessor",
     "ComparisonResult",
     "PayoffMatrixComparison",
     "PipelineRoles",
     "ProtectedMetricRegistry",
     "SeedRecord",
+    "ZeroSumNashResult",
+    "audit_crn_variance_reduction",
     "compare_arms",
     "compare_payoff_matrix",
     "fit_bradley_terry",
+    "solve_zero_sum_nash_equilibrium",
 ]
 
 PROTECTED_METRIC_NAMES: tuple[str, ...] = (
@@ -1888,4 +1893,909 @@ def compare_payoff_matrix(
         column_best_coverage=MappingProxyType(col_cov),
         best_mean_is_nondominated=(best_mean_c in frontier_tuple),
         higher_is_better=higher_is_better,
+    )
+
+
+# ------------------------------------------- Section 5: CRN Variance Audit & Zero-Sum Nash
+
+
+_CRN_VERSION = "arah-crn-variance-audit-v1"
+_NASH_VERSION = "arah-zero-sum-nash-v1"
+_SIMPLEX_MAX_DIM = 64
+
+
+def _pow2_scale(max_abs: float) -> float:
+    _, exp = math.frexp(max_abs)
+    return math.ldexp(1.0, max(-1022, min(1023, exp - 1)))
+
+
+def _coerce_real_1d(values: object, name: str) -> NDArray[np.float64]:
+    if isinstance(values, str | bytes | bytearray):
+        raise ComparisonError(
+            f"{name} must be a 1-D sequence of finite real numbers, got {type(values).__name__}",
+            code="eval.compare_invalid",
+        )
+    if isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or (
+            values.dtype == object
+            and any(isinstance(x, bool | np.bool_) for x in values.ravel().tolist())
+        ):
+            raise ComparisonError(
+                f"{name} must not contain bool values", code="eval.compare_invalid"
+            )
+        if values.ndim != 1:
+            raise ComparisonError(
+                f"{name} must be 1-D, got shape {values.shape}", code="eval.compare_invalid"
+            )
+        if values.dtype.kind not in {"i", "u", "f"}:
+            raise ComparisonError(
+                f"{name} must contain finite real numeric values, got dtype {values.dtype}",
+                code="eval.compare_invalid",
+            )
+        try:
+            arr = np.array(values, dtype=np.float64, copy=True, order="C")
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ComparisonError(
+                f"{name} cannot convert to float64: {exc}", code="eval.compare_invalid"
+            ) from exc
+    elif isinstance(values, Sequence):
+        arr = np.array(
+            [_check_finite_float(v, f"{name}[{i}]") for i, v in enumerate(values)],
+            dtype=np.float64,
+            order="C",
+        )
+    else:
+        raise ComparisonError(
+            f"{name} must be a 1-D numeric sequence/array, got {type(values).__name__}",
+            code="eval.compare_invalid",
+        )
+    if not bool(np.all(np.isfinite(arr))):
+        raise ComparisonError(f"{name} contains non-finite values", code="eval.compare_invalid")
+    with np.errstate(all="ignore"):
+        arr = np.ascontiguousarray(arr + 0.0, dtype=np.float64)
+    return arr
+
+
+def _center_unit_and_std(arr: NDArray[np.float64]) -> tuple[NDArray[np.float64], float]:
+    """Return ``(unit_centered_vec, sample_std)`` immune to constant-value ULP dust & scaling."""
+    n = int(arr.size)
+    a_min = float(np.min(arr))
+    a_max = float(np.max(arr))
+    if a_min == a_max:
+        return np.zeros(n, dtype=np.float64), 0.0
+    max_abs = max(abs(a_min), abs(a_max))
+    p_shift = _pow2_scale(max_abs)
+    with np.errstate(all="ignore"):
+        scaled = arr / p_shift
+        shifted = scaled - scaled[0]
+        c_s = shifted - (math.fsum(shifted.tolist()) / float(n))
+    max_cs = float(np.max(np.abs(c_s)))
+    if max_cs <= 64.0 * float(np.finfo(np.float64).eps):
+        return np.zeros(n, dtype=np.float64), 0.0
+    p_c = _pow2_scale(max_cs)
+    with np.errstate(all="ignore"):
+        cu = c_s / p_c
+        ss = math.fsum((cu * cu).tolist())
+    norm_u = math.sqrt(max(0.0, ss))
+    if norm_u == 0.0:
+        return np.zeros(n, dtype=np.float64), 0.0
+    unit = np.ascontiguousarray(cu / norm_u, dtype=np.float64)
+    std = (norm_u / math.sqrt(float(n - 1))) * (p_shift * p_c)
+    if not math.isfinite(std):
+        raise ComparisonError(
+            "sample standard deviation overflowed float64", code="eval.compare_invalid"
+        )
+    return unit, _canonical_zero(std)
+
+
+@dataclass(frozen=True)
+class CRNVarianceAudit:
+    """Exact paired Common Random Numbers (CRN) variance-reduction audit."""
+
+    n_pairs: int
+    seed_ids: tuple[str, ...] | None
+    mean_a: float
+    mean_b: float
+    mean_diff: float
+    var_a: float
+    var_b: float
+    cov_ab: float
+    unpaired_diff_variance: float
+    paired_diff_variance: float
+    identity_residual: float
+    pearson_corr: float
+    variance_reduction_ratio: float
+    effective_sample_multiplier: float | None
+    exact_cancellation: bool
+    crn_beneficial: bool
+    crn_harmful_anticorrelation: bool
+    paired_se: float
+    unpaired_se: float
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "cov_ab": self.cov_ab,
+            "crn_beneficial": self.crn_beneficial,
+            "crn_harmful_anticorrelation": self.crn_harmful_anticorrelation,
+            "digest": self.digest,
+            "effective_sample_multiplier": self.effective_sample_multiplier,
+            "exact_cancellation": self.exact_cancellation,
+            "identity_residual": self.identity_residual,
+            "mean_a": self.mean_a,
+            "mean_b": self.mean_b,
+            "mean_diff": self.mean_diff,
+            "n_pairs": self.n_pairs,
+            "paired_diff_variance": self.paired_diff_variance,
+            "paired_se": self.paired_se,
+            "pearson_corr": self.pearson_corr,
+            "seed_ids": None if self.seed_ids is None else list(self.seed_ids),
+            "unpaired_diff_variance": self.unpaired_diff_variance,
+            "unpaired_se": self.unpaired_se,
+            "var_a": self.var_a,
+            "var_b": self.var_b,
+            "variance_reduction_ratio": self.variance_reduction_ratio,
+        }
+
+
+def audit_crn_variance_reduction(
+    scores_a: Sequence[float] | NDArray[np.floating[Any]],
+    scores_b: Sequence[float] | NDArray[np.floating[Any]],
+    *,
+    seed_ids: Sequence[str | int] | None = None,
+) -> CRNVarianceAudit:
+    """Audit paired Common Random Numbers (CRN) variance reduction between ``scores_a`` and
+    ``scores_b`` across matched stochastic seeds.
+
+    Verifies the exact identity ``Var(A - B) = Var(A) + Var(B) - 2 Cov(A, B)``, flags
+    beneficial positive correlation (``rho > 0``) versus harmful anti-correlation
+    (``rho < 0``), and reports the variance-reduction ratio and effective sample multiplier.
+    """
+    arr_a = _coerce_real_1d(scores_a, "scores_a")
+    arr_b = _coerce_real_1d(scores_b, "scores_b")
+    n = int(arr_a.size)
+    if n < 2:
+        raise ComparisonError(
+            f"audit_crn_variance_reduction requires at least 2 paired scores, got {n}",
+            code="eval.compare_invalid",
+        )
+    if int(arr_b.size) != n:
+        raise ComparisonError(
+            f"scores_a length ({n}) must equal scores_b length ({arr_b.size})",
+            code="eval.compare_invalid",
+        )
+
+    clean_seeds: tuple[str, ...] | None = None
+    if seed_ids is not None:
+        if isinstance(seed_ids, str | bytes | bytearray) or not isinstance(seed_ids, Sequence):
+            raise ComparisonError(
+                f"seed_ids must be a sequence of length {n}, got {type(seed_ids).__name__}",
+                code="eval.compare_invalid",
+            )
+        if len(seed_ids) != n:
+            raise ComparisonError(
+                f"seed_ids length ({len(seed_ids)}) must equal scores length ({n})",
+                code="eval.compare_invalid",
+            )
+        parsed_seeds: list[str] = []
+        seen_seeds: set[str] = set()
+        for idx, sid in enumerate(seed_ids):
+            if isinstance(sid, bool | np.bool_):
+                raise ComparisonError(
+                    f"seed_ids[{idx}] must be a str or int, not bool",
+                    code="eval.compare_invalid",
+                )
+            if isinstance(sid, int | np.integer):
+                s_str = str(int(sid))
+            else:
+                s_str = _check_nonempty_str(sid, f"seed_ids[{idx}]")
+            if s_str in seen_seeds:
+                raise ComparisonError(
+                    f"duplicate seed_id {s_str!r} in seed_ids",
+                    code="eval.compare_invalid",
+                )
+            seen_seeds.add(s_str)
+            parsed_seeds.append(s_str)
+        clean_seeds = tuple(parsed_seeds)
+
+    with np.errstate(all="ignore"):
+        diff = np.ascontiguousarray(arr_a - arr_b, dtype=np.float64)
+    if not bool(np.all(np.isfinite(diff))):
+        raise ComparisonError(
+            "paired difference scores_a - scores_b overflowed float64",
+            code="eval.compare_invalid",
+        )
+
+    mean_a = _exact_mean(arr_a.tolist())
+    mean_b = _exact_mean(arr_b.tolist())
+    mean_diff = _exact_mean(diff.tolist())
+
+    unit_a, std_a = _center_unit_and_std(arr_a)
+    unit_b, std_b = _center_unit_and_std(arr_b)
+    _, std_diff = _center_unit_and_std(diff)
+
+    if std_a == 0.0 or std_b == 0.0:
+        rho = 0.0
+    else:
+        rho = _canonical_zero(max(-1.0, min(1.0, float(np.dot(unit_a, unit_b)))))
+
+    # Compute variances and covariance in scaled space to avoid overflow
+    var_a = _canonical_zero(std_a * std_a)
+    var_b = _canonical_zero(std_b * std_b)
+    cov_ab = _canonical_zero(rho * std_a * std_b)
+    var_paired = _canonical_zero(std_diff * std_diff)
+    var_unpaired = _canonical_zero(var_a + var_b)
+
+    if not all(math.isfinite(v) for v in (var_a, var_b, cov_ab, var_paired, var_unpaired)):
+        raise ComparisonError(
+            "CRN variance or covariance overflowed float64",
+            code="eval.compare_invalid",
+        )
+
+    alg_paired = max(0.0, var_unpaired - 2.0 * cov_ab)
+    identity_residual = _canonical_zero(abs(var_paired - alg_paired))
+
+    # Scale-invariant variance reduction ratio and effective sample multiplier
+    unpaired_std = math.hypot(std_a, std_b)
+    sqrt_n = math.sqrt(float(n))
+    paired_se = _canonical_zero(std_diff / sqrt_n)
+    unpaired_se = _canonical_zero(unpaired_std / sqrt_n)
+
+    exact_cancellation = False
+    eff_mult: float | None
+    if unpaired_std == 0.0:
+        var_red_ratio = 0.0
+        eff_mult = None
+    elif std_diff == 0.0:
+        var_red_ratio = 1.0
+        eff_mult = None
+        exact_cancellation = True
+    else:
+        ratio_std = std_diff / unpaired_std
+        ratio_var = ratio_std * ratio_std
+        var_red_ratio = _canonical_zero(1.0 - ratio_var)
+        inv_ratio_std = unpaired_std / std_diff
+        mult_cand = inv_ratio_std * inv_ratio_std
+        eff_mult = _canonical_zero(mult_cand) if math.isfinite(mult_cand) else None
+
+    crn_beneficial = rho > 0.0
+    crn_harmful = rho < 0.0
+
+    payload: dict[str, Any] = {
+        "cov_ab": cov_ab,
+        "crn_beneficial": crn_beneficial,
+        "crn_harmful_anticorrelation": crn_harmful,
+        "effective_sample_multiplier": eff_mult,
+        "exact_cancellation": exact_cancellation,
+        "identity_residual": identity_residual,
+        "mean_a": mean_a,
+        "mean_b": mean_b,
+        "mean_diff": mean_diff,
+        "n_pairs": n,
+        "paired_diff_variance": var_paired,
+        "paired_se": paired_se,
+        "pearson_corr": rho,
+        "seed_ids": None if clean_seeds is None else list(clean_seeds),
+        "unpaired_diff_variance": var_unpaired,
+        "unpaired_se": unpaired_se,
+        "var_a": var_a,
+        "var_b": var_b,
+        "variance_reduction_ratio": var_red_ratio,
+        "version": _CRN_VERSION,
+    }
+    digest = canonical_digest(payload)
+
+    return CRNVarianceAudit(
+        n_pairs=n,
+        seed_ids=clean_seeds,
+        mean_a=mean_a,
+        mean_b=mean_b,
+        mean_diff=mean_diff,
+        var_a=var_a,
+        var_b=var_b,
+        cov_ab=cov_ab,
+        unpaired_diff_variance=var_unpaired,
+        paired_diff_variance=var_paired,
+        identity_residual=identity_residual,
+        pearson_corr=rho,
+        variance_reduction_ratio=var_red_ratio,
+        effective_sample_multiplier=eff_mult,
+        exact_cancellation=exact_cancellation,
+        crn_beneficial=crn_beneficial,
+        crn_harmful_anticorrelation=crn_harmful,
+        paired_se=paired_se,
+        unpaired_se=unpaired_se,
+        digest=digest,
+    )
+
+
+def _coerce_payoff_matrix(payoff_matrix: object) -> NDArray[np.float64]:
+    if isinstance(payoff_matrix, str | bytes | bytearray):
+        raise ComparisonError(
+            f"payoff_matrix must be a 2-D numeric array/sequence, "
+            f"got {type(payoff_matrix).__name__}",
+            code="eval.compare_invalid",
+        )
+    if isinstance(payoff_matrix, np.ndarray):
+        if payoff_matrix.dtype == np.bool_ or (
+            payoff_matrix.dtype == object
+            and any(isinstance(x, bool | np.bool_) for x in payoff_matrix.ravel().tolist())
+        ):
+            raise ComparisonError(
+                "payoff_matrix must not contain bool values", code="eval.compare_invalid"
+            )
+        if payoff_matrix.ndim != 2:
+            raise ComparisonError(
+                f"payoff_matrix must be 2-D, got shape {payoff_matrix.shape}",
+                code="eval.compare_invalid",
+            )
+        if payoff_matrix.dtype.kind not in {"i", "u", "f"}:
+            raise ComparisonError(
+                f"payoff_matrix must contain finite real numbers, got dtype {payoff_matrix.dtype}",
+                code="eval.compare_invalid",
+            )
+        try:
+            mat = np.array(payoff_matrix, dtype=np.float64, copy=True, order="C")
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ComparisonError(
+                f"payoff_matrix cannot convert to float64: {exc}", code="eval.compare_invalid"
+            ) from exc
+    elif isinstance(payoff_matrix, Sequence):
+        if not payoff_matrix:
+            raise ComparisonError("payoff_matrix must be non-empty", code="eval.compare_invalid")
+        parsed_rows: list[list[float]] = []
+        n_cols: int | None = None
+        for r_idx, row in enumerate(payoff_matrix):
+            if isinstance(row, str | bytes | bytearray) or not isinstance(
+                row, Sequence | np.ndarray
+            ):
+                raise ComparisonError(
+                    f"payoff_matrix[{r_idx}] must be a 1-D sequence of finite numbers",
+                    code="eval.compare_invalid",
+                )
+            if isinstance(row, np.ndarray) and row.ndim != 1:
+                raise ComparisonError(
+                    f"payoff_matrix[{r_idx}] must be 1-D, got shape {row.shape}",
+                    code="eval.compare_invalid",
+                )
+            vals = [
+                _check_finite_float(v, f"payoff_matrix[{r_idx}][{j}]") for j, v in enumerate(row)
+            ]
+            if not vals:
+                raise ComparisonError(
+                    f"payoff_matrix[{r_idx}] must be non-empty", code="eval.compare_invalid"
+                )
+            if n_cols is None:
+                n_cols = len(vals)
+            elif len(vals) != n_cols:
+                raise ComparisonError(
+                    f"payoff_matrix[{r_idx}] has length {len(vals)}, expected {n_cols}",
+                    code="eval.compare_invalid",
+                )
+            parsed_rows.append(vals)
+        mat = np.array(parsed_rows, dtype=np.float64, order="C")
+    else:
+        raise ComparisonError(
+            f"payoff_matrix must be a 2-D numeric array/sequence, "
+            f"got {type(payoff_matrix).__name__}",
+            code="eval.compare_invalid",
+        )
+
+    if mat.shape[0] < 1 or mat.shape[1] < 1:
+        raise ComparisonError(
+            f"payoff_matrix must have shape (m >= 1, n >= 1), got {mat.shape}",
+            code="eval.compare_invalid",
+        )
+    if not bool(np.all(np.isfinite(mat))):
+        raise ComparisonError(
+            "payoff_matrix contains non-finite values (NaN or Inf)",
+            code="eval.compare_invalid",
+        )
+    with np.errstate(all="ignore"):
+        mat = np.ascontiguousarray(mat + 0.0, dtype=np.float64)
+    return mat
+
+
+def _normalize_prob_vec(vec: NDArray[np.float64]) -> NDArray[np.float64]:
+    cleaned = np.where(vec > 0.0, vec, 0.0)
+    total = float(math.fsum(cleaned.tolist()))
+    if not (math.isfinite(total) and total > 0.0):
+        out = np.full(vec.size, 1.0 / float(vec.size), dtype=np.float64)
+    else:
+        out = np.ascontiguousarray(cleaned / total, dtype=np.float64)
+    out = np.where(out == 0.0, 0.0, out)
+    return out
+
+
+def _kkt_refine_active_support(
+    a_norm: NDArray[np.float64],
+    a_scaled: NDArray[np.float64],
+    p_star: NDArray[np.float64],
+    q_star: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Refine simplex active-support strategies via exact linear KKT solve when it improves
+    or preserves normalized duality gap (breaking ties on scaled payoff gap)."""
+    m, n = int(a_norm.shape[0]), int(a_norm.shape[1])
+    rows_act = np.flatnonzero(p_star > 1e-12)
+    cols_act = np.flatnonzero(q_star > 1e-12)
+    k = int(rows_act.size)
+    if k < 2 or k != int(cols_act.size):
+        return p_star, q_star
+
+    def _gaps(pv: NDArray[np.float64], qv: NDArray[np.float64]) -> tuple[float, float]:
+        with np.errstate(all="ignore"):
+            gn = max(0.0, float(np.max(a_norm @ qv)) - float(np.min(pv @ a_norm)))
+            gs = max(0.0, float(np.max(a_scaled @ qv)) - float(np.min(pv @ a_scaled)))
+        return gn, gs
+
+    best_p, best_q = p_star, q_star
+    best_gn, best_gs = _gaps(best_p, best_q)
+    rhs = np.zeros(k + 1, dtype=np.float64)
+    rhs[k] = 1.0
+
+    for ref_mat in (a_norm, a_scaled):
+        sub = ref_mat[np.ix_(rows_act, cols_act)]
+        kkt_q = np.zeros((k + 1, k + 1), dtype=np.float64)
+        kkt_q[:k, :k] = sub
+        kkt_q[:k, k] = -1.0
+        kkt_q[k, :k] = 1.0
+
+        kkt_p = np.zeros((k + 1, k + 1), dtype=np.float64)
+        kkt_p[:k, :k] = sub.T
+        kkt_p[:k, k] = -1.0
+        kkt_p[k, :k] = 1.0
+
+        try:
+            sol_q = np.linalg.solve(kkt_q, rhs)
+            sol_p = np.linalg.solve(kkt_p, rhs)
+        except np.linalg.LinAlgError:
+            continue
+        q_sub = sol_q[:k]
+        p_sub = sol_p[:k]
+        if not (
+            bool(np.all(np.isfinite(q_sub)))
+            and bool(np.all(np.isfinite(p_sub)))
+            and bool(np.all(q_sub >= -1e-14))
+            and bool(np.all(p_sub >= -1e-14))
+        ):
+            continue
+        p_cand = np.zeros(m, dtype=np.float64)
+        q_cand = np.zeros(n, dtype=np.float64)
+        p_cand[rows_act] = np.maximum(0.0, p_sub)
+        q_cand[cols_act] = np.maximum(0.0, q_sub)
+        if float(np.sum(p_cand)) <= 0.0 or float(np.sum(q_cand)) <= 0.0:
+            continue
+        p_cand = _normalize_prob_vec(p_cand)
+        q_cand = _normalize_prob_vec(q_cand)
+        cand_gn, cand_gs = _gaps(p_cand, q_cand)
+        if (cand_gn < best_gn) or (cand_gn == best_gn and cand_gs < best_gs):
+            best_p, best_q = p_cand, q_cand
+            best_gn, best_gs = cand_gn, cand_gs
+
+    return best_p, best_q
+
+
+def _simplex_solve_zero_sum(
+    a_norm: NDArray[np.float64],
+    a_scaled: NDArray[np.float64] | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], bool]:
+    """Exact one-phase primal-dual simplex LP solver on shifted ``M = a_norm + 1 > 0`` with
+    Dantzig -> Bland anti-cycling pivot selection."""
+    m, n = int(a_norm.shape[0]), int(a_norm.shape[1])
+    mat = a_norm + 1.0  # Strictly in [1, 2], so v_M >= 1 > 0 and y=0, s=1 is basic feasible
+
+    # Tableau T: rows 0..m-1 are [M | I_m | 1_m], row m is [-1_n | 0_m | 0]
+    n_vars = n + m
+    tab = np.zeros((m + 1, n_vars + 1), dtype=np.float64)
+    tab[:m, :n] = mat
+    tab[:m, n:n_vars] = np.eye(m, dtype=np.float64)
+    tab[:m, n_vars] = 1.0
+    tab[m, :n] = -1.0
+
+    basis = list(range(n, n_vars))
+    piv_tol = 1e-14
+    ratio_tol = 1e-15
+    max_pivots = max(5000, 40 * (m + n))
+    use_bland = False
+    bland_switch = 2 * (m + n)
+
+    optimal = False
+    for step in range(max_pivots):
+        if step >= bland_switch:
+            use_bland = True
+        obj_row = tab[m, :n_vars]
+        if use_bland:
+            enter = -1
+            for col in range(n_vars):
+                if float(obj_row[col]) < -piv_tol:
+                    enter = col
+                    break
+        else:
+            min_col = int(np.argmin(obj_row))
+            enter = min_col if float(obj_row[min_col]) < -piv_tol else -1
+
+        if enter == -1:
+            optimal = True
+            break
+
+        col_vals = tab[:m, enter]
+        rhs = tab[:m, n_vars]
+        leave = -1
+        best_ratio = math.inf
+        best_bvar = n_vars + 1
+        for row in range(m):
+            a_ij = float(col_vals[row])
+            if a_ij > piv_tol:
+                ratio = max(0.0, float(rhs[row])) / a_ij
+                if ratio < best_ratio - ratio_tol or (
+                    abs(ratio - best_ratio) <= ratio_tol and basis[row] < best_bvar
+                ):
+                    best_ratio = ratio
+                    leave = row
+                    best_bvar = basis[row]
+
+        if leave == -1:
+            break
+        if best_ratio <= 1e-14:
+            use_bland = True
+
+        piv = float(tab[leave, enter])
+        tab[leave, :] /= piv
+        factors = tab[:, enter].copy()
+        factors[leave] = 0.0
+        tab -= np.outer(factors, tab[leave, :])
+        tab[leave, enter] = 1.0
+        basis[leave] = enter
+
+    if not optimal:
+        return (
+            np.full(m, 1.0 / float(m), dtype=np.float64),
+            np.full(n, 1.0 / float(n), dtype=np.float64),
+            False,
+        )
+
+    y = np.zeros(n, dtype=np.float64)
+    for row, var_idx in enumerate(basis):
+        if var_idx < n:
+            val = float(tab[row, n_vars])
+            if val > 0.0:
+                y[var_idx] = val
+
+    x = np.maximum(0.0, tab[m, n:n_vars].copy())
+    if float(np.sum(y)) <= 0.0 or float(np.sum(x)) <= 0.0:
+        return (
+            np.full(m, 1.0 / float(m), dtype=np.float64),
+            np.full(n, 1.0 / float(n), dtype=np.float64),
+            False,
+        )
+    p_star = _normalize_prob_vec(x)
+    q_star = _normalize_prob_vec(y)
+    if a_scaled is not None:
+        p_star, q_star = _kkt_refine_active_support(a_norm, a_scaled, p_star, q_star)
+    return p_star, q_star, True
+
+
+def _softmax_log_update(log_w: NDArray[np.float64]) -> NDArray[np.float64]:
+    m_val = float(np.max(log_w))
+    shifted = np.maximum(log_w - m_val, -745.0)
+    probs = np.exp(shifted)
+    return _normalize_prob_vec(probs)
+
+
+def _kl_divergence_simplex(p_star: NDArray[np.float64], p_cur: NDArray[np.float64]) -> float:
+    terms: list[float] = []
+    for ps, pc in zip(p_star.tolist(), p_cur.tolist(), strict=True):
+        if ps > 1e-15:
+            pc_safe = max(pc, 1e-300)
+            terms.append(ps * math.log(ps / pc_safe))
+    return _canonical_zero(max(0.0, math.fsum(terms)))
+
+
+def _omwu_solve_zero_sum(
+    a_norm: NDArray[np.float64],
+    *,
+    max_iter: int,
+    tol: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], float, bool]:
+    """Entropic Mirror-Prox / Optimistic Multiplicative Weights Update on centered payoffs."""
+    m, n = int(a_norm.shape[0]), int(a_norm.shape[1])
+    b_mat = a_norm - 0.5  # ||B||_{1 -> inf} <= 0.5, so eta = 1.0 satisfies eta <= 1 / (2 L)
+    eta = 1.0
+
+    p = np.full(m, 1.0 / float(m), dtype=np.float64)
+    q = np.full(n, 1.0 / float(n), dtype=np.float64)
+    p_sum = np.zeros(m, dtype=np.float64)
+    q_sum = np.zeros(n, dtype=np.float64)
+
+    best_gap = math.inf
+    best_p = p.copy()
+    best_q = q.copy()
+    converged = False
+
+    def _norm_gap(pv: NDArray[np.float64], qv: NDArray[np.float64]) -> float:
+        return max(0.0, float(np.max(a_norm @ qv)) - float(np.min(pv @ a_norm)))
+
+    for it in range(1, max_iter + 1):
+        with np.errstate(all="ignore"):
+            log_p = np.log(np.maximum(p, 1e-300))
+            log_q = np.log(np.maximum(q, 1e-300))
+
+            # Optimistic / extragradient predictor step
+            g_p0 = b_mat @ q
+            g_q0 = b_mat.T @ p
+            p_mid = _softmax_log_update(log_p + eta * g_p0)
+            q_mid = _softmax_log_update(log_q - eta * g_q0)
+
+            # Corrector step
+            g_p1 = b_mat @ q_mid
+            g_q1 = b_mat.T @ p_mid
+            p = _softmax_log_update(log_p + eta * g_p1)
+            q = _softmax_log_update(log_q - eta * g_q1)
+
+            p_sum += p_mid
+            q_sum += q_mid
+
+        if it == 1 or (it % 25 == 0) or it == max_iter:
+            p_avg = _normalize_prob_vec(p_sum)
+            q_avg = _normalize_prob_vec(q_sum)
+            gap_avg = _norm_gap(p_avg, q_avg)
+            gap_last = _norm_gap(p, q)
+            if gap_last < gap_avg:
+                cand_gap, cand_p, cand_q = gap_last, p, q
+            else:
+                cand_gap, cand_p, cand_q = gap_avg, p_avg, q_avg
+            if cand_gap < best_gap:
+                best_gap = cand_gap
+                best_p = cand_p.copy()
+                best_q = cand_q.copy()
+            if best_gap <= tol:
+                converged = True
+                break
+
+    kl_lyap = _canonical_zero(_kl_divergence_simplex(best_p, p) + _kl_divergence_simplex(best_q, q))
+    return best_p, best_q, kl_lyap, converged
+
+
+@dataclass(frozen=True)
+class ZeroSumNashResult:
+    """Exact or convergent mixed-strategy Nash equilibrium for a 2-player zero-sum game."""
+
+    row_strategy: NDArray[np.float64] = field(compare=False)
+    col_strategy: NDArray[np.float64] = field(compare=False)
+    game_value: float
+    row_best_response_value: float
+    col_best_response_value: float
+    exploitability: float
+    duality_gap: float
+    is_pure_saddle: bool
+    solver_used: Literal["pure_saddle", "closed_form_2x2", "simplex_lp", "omwu"]
+    support_sizes: tuple[int, int]
+    kl_lyapunov_final: float | None
+    converged: bool
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "col_best_response_value": self.col_best_response_value,
+            "col_strategy": [_canonical_zero(float(v)) for v in self.col_strategy.tolist()],
+            "converged": self.converged,
+            "digest": self.digest,
+            "duality_gap": self.duality_gap,
+            "exploitability": self.exploitability,
+            "game_value": self.game_value,
+            "is_pure_saddle": self.is_pure_saddle,
+            "kl_lyapunov_final": self.kl_lyapunov_final,
+            "row_best_response_value": self.row_best_response_value,
+            "row_strategy": [_canonical_zero(float(v)) for v in self.row_strategy.tolist()],
+            "solver_used": self.solver_used,
+            "support_sizes": list(self.support_sizes),
+        }
+
+
+def solve_zero_sum_nash_equilibrium(
+    payoff_matrix: Sequence[Sequence[float]] | NDArray[np.floating[Any]],
+    *,
+    max_iter: int = 5000,
+    tol: float = 1e-9,
+) -> ZeroSumNashResult:
+    """Solve any finite 2-player zero-sum matrix game ``A in R^{m x n}`` in pure NumPy.
+
+    1. Checks for an exact pure-strategy saddle point in ``O(m n)``.
+    2. Solves non-saddle ``2 x 2`` games in exact closed form.
+    3. Solves general games with ``m, n <= 64`` via exact one-phase primal-dual simplex LP with
+       Bland anti-cycling (``duality_gap < 1e-12`` in normalized coordinates).
+    4. Solves larger games (``m > 64`` or ``n > 64``) via Entropic Mirror-Prox / Optimistic
+       Multiplicative Weights Update (OMWU) tracking the final KL-Lyapunov energy.
+    """
+    a_mat = _coerce_payoff_matrix(payoff_matrix)
+    n_iter = _check_int(max_iter, "max_iter", min_value=1)
+    t_val = _check_finite_float(tol, "tol")
+    if t_val <= 0.0:
+        raise ComparisonError(f"tol must be > 0, got {t_val!r}", code="eval.compare_invalid")
+
+    m, n = int(a_mat.shape[0]), int(a_mat.shape[1])
+
+    # Power-of-2 pre-scaling ensures a_max - a_min never overflows on +-1e308 matrices
+    max_abs = float(np.max(np.abs(a_mat)))
+    if max_abs == 0.0:
+        p_star = np.zeros(m, dtype=np.float64)
+        q_star = np.zeros(n, dtype=np.float64)
+        p_star[0] = 1.0
+        q_star[0] = 1.0
+        p_star.setflags(write=False)
+        q_star.setflags(write=False)
+        payload = {
+            "col_best_response_value": 0.0,
+            "col_strategy": q_star.tolist(),
+            "converged": True,
+            "duality_gap": 0.0,
+            "exploitability": 0.0,
+            "game_value": 0.0,
+            "is_pure_saddle": True,
+            "kl_lyapunov_final": None,
+            "row_best_response_value": 0.0,
+            "row_strategy": p_star.tolist(),
+            "solver_used": "pure_saddle",
+            "support_sizes": [1, 1],
+            "version": _NASH_VERSION,
+        }
+        return ZeroSumNashResult(
+            row_strategy=p_star,
+            col_strategy=q_star,
+            game_value=0.0,
+            row_best_response_value=0.0,
+            col_best_response_value=0.0,
+            exploitability=0.0,
+            duality_gap=0.0,
+            is_pure_saddle=True,
+            solver_used="pure_saddle",
+            support_sizes=(1, 1),
+            kl_lyapunov_final=None,
+            converged=True,
+            digest=canonical_digest(payload),
+        )
+
+    p2_scale = _pow2_scale(max_abs)
+    with np.errstate(all="ignore"):
+        a_scaled = a_mat / p2_scale
+    s_min = float(np.min(a_scaled))
+    s_max = float(np.max(a_scaled))
+    s_span = s_max - s_min
+
+    solver_used: Literal["pure_saddle", "closed_form_2x2", "simplex_lp", "omwu"]
+    kl_lyap: float | None = None
+    is_pure = False
+    converged = True
+
+    a_norm: NDArray[np.float64] | None = None
+    if s_span == 0.0:
+        p_star = np.zeros(m, dtype=np.float64)
+        q_star = np.zeros(n, dtype=np.float64)
+        p_star[0] = 1.0
+        q_star[0] = 1.0
+        solver_used = "pure_saddle"
+        is_pure = True
+    else:
+        a_norm = np.ascontiguousarray((a_scaled - s_min) / s_span, dtype=np.float64)
+        # Exact zero-tolerance saddle check on power-of-2 scaled entries (zero mantissa rounding)
+        row_mins = np.min(a_scaled, axis=1)
+        col_maxs = np.max(a_scaled, axis=0)
+        i_star = int(np.argmax(row_mins))
+        j_star = int(np.argmin(col_maxs))
+        maximin = float(row_mins[i_star])
+        minimax = float(col_maxs[j_star])
+
+        if minimax <= maximin:
+            p_star = np.zeros(m, dtype=np.float64)
+            q_star = np.zeros(n, dtype=np.float64)
+            p_star[i_star] = 1.0
+            q_star[j_star] = 1.0
+            solver_used = "pure_saddle"
+            is_pure = True
+        elif m == 2 and n == 2:
+            a00, a01 = float(a_norm[0, 0]), float(a_norm[0, 1])
+            a10, a11 = float(a_norm[1, 0]), float(a_norm[1, 1])
+            denom = (a00 - a01) - (a10 - a11)
+            if denom == 0.0:
+                a00, a01 = float(a_scaled[0, 0]), float(a_scaled[0, 1])
+                a10, a11 = float(a_scaled[1, 0]), float(a_scaled[1, 1])
+                denom = (a00 - a01) - (a10 - a11)
+            if denom == 0.0:
+                p_star = np.zeros(m, dtype=np.float64)
+                q_star = np.zeros(n, dtype=np.float64)
+                p_star[i_star] = 1.0
+                q_star[j_star] = 1.0
+                solver_used = "pure_saddle"
+                is_pure = True
+            else:
+                p_star = _normalize_prob_vec(np.array([(a11 - a10) / denom, (a00 - a01) / denom]))
+                q_star = _normalize_prob_vec(np.array([(a11 - a01) / denom, (a00 - a10) / denom]))
+                solver_used = "closed_form_2x2"
+        elif m <= _SIMPLEX_MAX_DIM and n <= _SIMPLEX_MAX_DIM:
+            p_cand, q_cand, ok = _simplex_solve_zero_sum(a_norm, a_scaled)
+            gap_cand = (
+                max(0.0, float(np.max(a_norm @ q_cand)) - float(np.min(p_cand @ a_norm)))
+                if ok
+                else math.inf
+            )
+            if ok and gap_cand <= max(t_val, 1e-10):
+                p_star, q_star = p_cand, q_cand
+                solver_used = "simplex_lp"
+                converged = gap_cand <= max(t_val, 1e-12)
+            else:
+                p_star, q_star, kl_lyap, converged = _omwu_solve_zero_sum(
+                    a_norm, max_iter=n_iter, tol=t_val
+                )
+                solver_used = "omwu"
+        else:
+            p_star, q_star, kl_lyap, converged = _omwu_solve_zero_sum(
+                a_norm, max_iter=n_iter, tol=t_val
+            )
+            solver_used = "omwu"
+
+    # Evaluate post-solve payoffs and duality gap in shifted normalized coordinates to prevent
+    # catastrophic cancellation on large-offset payoff matrices (e.g. 1e16 + 2*A)
+    if s_span == 0.0 or a_norm is None:
+        const_val = _canonical_zero(s_min * p2_scale)
+        game_val = const_val
+        row_br = const_val
+        col_br = const_val
+        gap = 0.0
+    else:
+        with np.errstate(all="ignore"):
+            row_n = a_norm @ q_star
+            col_n = p_star @ a_norm
+            v_n = float(np.dot(p_star, row_n))
+            row_br_n = float(np.max(row_n))
+            col_br_n = float(np.min(col_n))
+            gap_n = max(0.0, row_br_n - col_br_n)
+
+        game_val = _canonical_zero((s_min + v_n * s_span) * p2_scale)
+        row_br = _canonical_zero((s_min + row_br_n * s_span) * p2_scale)
+        col_br = _canonical_zero((s_min + col_br_n * s_span) * p2_scale)
+        gap = _canonical_zero((gap_n * s_span) * p2_scale)
+    if not all(math.isfinite(x) for x in (game_val, row_br, col_br, gap)):
+        raise ComparisonError(
+            "zero-sum Nash payoff evaluation overflowed float64",
+            code="eval.compare_invalid",
+        )
+
+    supp_row = int(np.sum(p_star > 1e-9))
+    supp_col = int(np.sum(q_star > 1e-9))
+    p_star = np.ascontiguousarray(p_star, dtype=np.float64)
+    q_star = np.ascontiguousarray(q_star, dtype=np.float64)
+    p_star.setflags(write=False)
+    q_star.setflags(write=False)
+
+    payload_final: dict[str, Any] = {
+        "col_best_response_value": col_br,
+        "col_strategy": [_canonical_zero(float(v)) for v in q_star.tolist()],
+        "converged": converged,
+        "duality_gap": gap,
+        "exploitability": gap,
+        "game_value": game_val,
+        "is_pure_saddle": is_pure,
+        "kl_lyapunov_final": kl_lyap,
+        "row_best_response_value": row_br,
+        "row_strategy": [_canonical_zero(float(v)) for v in p_star.tolist()],
+        "solver_used": solver_used,
+        "support_sizes": [supp_row, supp_col],
+        "version": _NASH_VERSION,
+    }
+    digest = canonical_digest(payload_final)
+
+    return ZeroSumNashResult(
+        row_strategy=p_star,
+        col_strategy=q_star,
+        game_value=game_val,
+        row_best_response_value=row_br,
+        col_best_response_value=col_br,
+        exploitability=gap,
+        duality_gap=gap,
+        is_pure_saddle=is_pure,
+        solver_used=solver_used,
+        support_sizes=(supp_row, supp_col),
+        kl_lyapunov_final=kl_lyap,
+        converged=converged,
+        digest=digest,
     )

@@ -57,12 +57,14 @@ __all__ = [
     "ThreeAxisAction",
     "ThreeAxisBottleneck",
     "ThreeAxisDiagnosis",
+    "ThreeAxisMallowsReport",
     "compare_architecture_noise_robustness",
     "compute_multiplier_report",
     "diagnose_stochastic_sampling",
     "diagnose_three_axis_bottleneck",
     "fit_noise_scaling_law",
     "probe_noise_scaling",
+    "three_axis_mallows_audit",
 ]
 
 NoiseKind = Literal["gaussian", "multiplicative", "feature_dropout"]
@@ -2030,8 +2032,12 @@ _POWER_LAW_R2_WARN = 0.7
 
 
 def _logaddexp(a: float, b: float) -> float:
+    if math.isnan(a) or math.isnan(b):
+        return math.nan
     if a < b:
         a, b = b, a
+    if math.isinf(a):
+        return a
     diff = b - a
     if diff < -745.0:
         return a
@@ -2499,4 +2505,366 @@ def compute_multiplier_report(
         net_compute_saved=net_saved,
         is_extrapolated=is_extrap,
         warning=warning,
+    )
+
+
+# --- Three-Axis Mallows Cp & Chinchilla AM-GM compute-optimal audit ----------------------
+
+
+_MALLOWS_VERSION = "arah-three-axis-mallows-v1"
+
+
+@dataclass(frozen=True)
+class ThreeAxisMallowsReport:
+    """Ridge effective-df rank cap, Mallows Cp, noise-overfitting variance risk, and
+    generalized Chinchilla AM-GM compute-optimal frontier audit."""
+
+    n_samples: int
+    n_features: int
+    ridge_lam: float
+    rss: float
+    noise_variance: float
+    effective_df: float
+    effective_df_sq: float
+    rank_cap: int
+    rank_cap_satisfied: bool
+    mallows_cp: float
+    mallows_cp_standardized: float
+    noise_overfitting_variance_risk: float
+    overfitting_ratio: float
+    overfitting_alarm: bool
+    compute_flops: float | None
+    optimal_params: float | None
+    optimal_tokens: float | None
+    optimal_tokens_per_param: float | None
+    optimal_min_loss: float | None
+    actual_params: float | None
+    actual_tokens: float | None
+    actual_predicted_loss: float | None
+    excess_loss_over_frontier: float | None
+    compute_inefficiency_multiplier: float | None
+    digest: str
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "actual_params": self.actual_params,
+            "actual_predicted_loss": self.actual_predicted_loss,
+            "actual_tokens": self.actual_tokens,
+            "compute_flops": self.compute_flops,
+            "compute_inefficiency_multiplier": self.compute_inefficiency_multiplier,
+            "digest": self.digest,
+            "effective_df": self.effective_df,
+            "effective_df_sq": self.effective_df_sq,
+            "excess_loss_over_frontier": self.excess_loss_over_frontier,
+            "mallows_cp": self.mallows_cp,
+            "mallows_cp_standardized": self.mallows_cp_standardized,
+            "n_features": self.n_features,
+            "n_samples": self.n_samples,
+            "noise_overfitting_variance_risk": self.noise_overfitting_variance_risk,
+            "noise_variance": self.noise_variance,
+            "optimal_min_loss": self.optimal_min_loss,
+            "optimal_params": self.optimal_params,
+            "optimal_tokens": self.optimal_tokens,
+            "optimal_tokens_per_param": self.optimal_tokens_per_param,
+            "overfitting_alarm": self.overfitting_alarm,
+            "overfitting_ratio": self.overfitting_ratio,
+            "rank_cap": self.rank_cap,
+            "rank_cap_satisfied": self.rank_cap_satisfied,
+            "ridge_lam": self.ridge_lam,
+            "rss": self.rss,
+        }
+
+    def canonical_json(self) -> str:
+        return canonical_dumps(self.to_json())
+
+
+def _chinchilla_am_gm_optimum(
+    log_c: float,
+    *,
+    log_a: float,
+    log_b: float,
+    alpha: float,
+    beta: float,
+) -> tuple[float, float, float, float]:
+    """Return ``(log_n_star, log_d_star, log_u_star, log_v_star)`` minimizing
+    ``A N^{-alpha} + B D^{-beta}`` subject to ``6 N D = exp(log_c)`` via weighted AM-GM."""
+    log_c_div_6 = log_c - math.log(6.0)
+    log_alpha_a = math.log(alpha) + log_a
+    log_beta_b = math.log(beta) + log_b
+    # Scale by max(alpha, beta) so alpha + beta never overflows or underflows
+    m_ab = max(alpha, beta)
+    a_s = alpha / m_ab
+    b_s = beta / m_ab
+    ab_s = a_s + b_s
+    diff_ab = (log_alpha_a - log_beta_b) / m_ab
+    log_n_star = (diff_ab + b_s * log_c_div_6) / ab_s
+    log_d_star = (-diff_ab + a_s * log_c_div_6) / ab_s
+    log_u_star = log_a - alpha * log_n_star
+    log_v_star = log_b - beta * log_d_star
+    return log_n_star, log_d_star, log_u_star, log_v_star
+
+
+def three_axis_mallows_audit(
+    singular_values: Any,
+    rss: float,
+    noise_variance: float,
+    n_samples: int,
+    *,
+    ridge_lam: float = 0.0,
+    compute_flops: float | None = None,
+    actual_params: float | None = None,
+    actual_tokens: float | None = None,
+    chinchilla_a: float = 406.4,
+    chinchilla_b: float = 410.7,
+    chinchilla_alpha: float = 0.34,
+    chinchilla_beta: float = 0.28,
+    irreducible_loss: float = 1.69,
+) -> ThreeAxisMallowsReport:
+    """Audit ridge degrees-of-freedom rank cap, Mallows Cp, noise-overfitting variance risk,
+    and generalized Chinchilla AM-GM compute-optimal allocation.
+
+    Composes cleanly alongside :func:`diagnose_three_axis_bottleneck` with overflow-safe
+    log-space leverage ``h_i = s_i^2 / (s_i^2 + lam)`` across extreme scales ``1e-200 .. 1e200``.
+    """
+    sv_arr, _ = _to_f64_array(singular_values, "singular_values")
+    if sv_arr.ndim != 1:
+        raise _invalid(f"singular_values must be 1-D, got shape {sv_arr.shape}")
+    if bool(np.any(sv_arr < 0.0)):
+        raise _invalid("singular_values must be non-negative")
+
+    rss_v = _nonneg_float(rss, "rss")
+    sigma2 = _positive_float(noise_variance, "noise_variance")
+    n = _pos_int(n_samples, "n_samples")
+    lam = _nonneg_float(ridge_lam, "ridge_lam")
+
+    p = int(sv_arr.size)
+    n_pos_sv = int(np.sum(sv_arr > 0.0))
+    if n_pos_sv > n:
+        raise _invalid(
+            f"number of positive singular values ({n_pos_sv}) cannot exceed n_samples ({n})"
+        )
+
+    # Overflow/underflow-safe ridge hat eigenvalues h_i = s_i^2 / (s_i^2 + lam) in [0, 1]
+    log_lam = math.log(lam) if lam > 0.0 else -math.inf
+    hs: list[float] = []
+    for s_raw in sv_arr.tolist():
+        s_val = float(s_raw)
+        if s_val == 0.0:
+            hs.append(0.0)
+        elif lam == 0.0:
+            hs.append(1.0)
+        else:
+            log_ratio = log_lam - 2.0 * math.log(s_val)
+            if log_ratio > 709.0:
+                hs.append(0.0)
+            elif log_ratio < -745.0:
+                hs.append(1.0)
+            else:
+                hs.append(1.0 / (1.0 + math.exp(log_ratio)))
+
+    rank_cap = min(n, p)
+    eff_df = min(float(rank_cap), max(0.0, math.fsum(hs))) + 0.0
+    eff_df_sq = min(eff_df, max(0.0, math.fsum(h * h for h in hs))) + 0.0
+    rank_cap_ok = eff_df <= float(rank_cap) + 1e-12
+
+    mallows_cp = (rss_v + 2.0 * sigma2 * eff_df) + 0.0
+    mallows_cp_std = ((rss_v / sigma2) + 2.0 * eff_df - float(n)) + 0.0
+    overfit_risk = (sigma2 * (eff_df_sq / float(n))) + 0.0
+    overfit_ratio = (eff_df / float(n)) + 0.0
+    overfit_alarm = overfit_ratio >= 0.5
+    if not all(math.isfinite(x) for x in (mallows_cp, mallows_cp_std, overfit_risk, overfit_ratio)):
+        raise _invalid("Mallows Cp or noise-overfitting risk overflowed float64", code=_OVERFLOW)
+
+    # Validate optional Chinchilla AM-GM parameters
+    if (actual_params is None) != (actual_tokens is None):
+        raise _invalid("actual_params and actual_tokens must either both be provided or both None")
+
+    act_n = None if actual_params is None else _positive_float(actual_params, "actual_params")
+    act_d = None if actual_tokens is None else _positive_float(actual_tokens, "actual_tokens")
+
+    c_flops: float | None
+    if compute_flops is not None:
+        c_flops = _positive_float(compute_flops, "compute_flops")
+    elif act_n is not None and act_d is not None:
+        log_c_inferred = math.log(6.0) + math.log(act_n) + math.log(act_d)
+        if log_c_inferred > _LOG_MAX_F64:
+            raise _invalid(
+                "inferred compute 6 * actual_params * actual_tokens overflows float64",
+                code=_OVERFLOW,
+            )
+        if log_c_inferred < -745.0:
+            raise _invalid(
+                "inferred compute 6 * actual_params * actual_tokens underflows float64",
+                code=_OVERFLOW,
+            )
+        try:
+            c_flops = math.exp(log_c_inferred) + 0.0
+        except OverflowError as exc:
+            raise _invalid(
+                "inferred compute 6 * actual_params * actual_tokens overflows float64",
+                code=_OVERFLOW,
+            ) from exc
+        if not (math.isfinite(c_flops) and c_flops > 0.0):
+            raise _invalid(
+                "inferred compute 6 * actual_params * actual_tokens exceeds float64 range",
+                code=_OVERFLOW,
+            )
+    else:
+        c_flops = None
+
+    opt_n: float | None = None
+    opt_d: float | None = None
+    opt_ratio: float | None = None
+    opt_loss: float | None = None
+    act_loss: float | None = None
+    excess_loss: float | None = None
+    ineff_mult: float | None = None
+
+    if c_flops is not None:
+        a_c = _positive_float(chinchilla_a, "chinchilla_a")
+        b_c = _positive_float(chinchilla_b, "chinchilla_b")
+        al_c = _positive_float(chinchilla_alpha, "chinchilla_alpha")
+        be_c = _positive_float(chinchilla_beta, "chinchilla_beta")
+        e_c = _nonneg_float(irreducible_loss, "irreducible_loss")
+
+        log_a = math.log(a_c)
+        log_b = math.log(b_c)
+        log_c = math.log(c_flops)
+
+        log_n_star, log_d_star, log_u_star, log_v_star = _chinchilla_am_gm_optimum(
+            log_c, log_a=log_a, log_b=log_b, alpha=al_c, beta=be_c
+        )
+        log_ratio_dn = log_d_star - log_n_star
+        log_excess_opt = _logaddexp(log_u_star, log_v_star)
+
+        if any(
+            math.isnan(v) or v > _LOG_MAX_F64
+            for v in (log_n_star, log_d_star, log_ratio_dn, log_excess_opt)
+        ):
+            raise _invalid("Chinchilla AM-GM optimal allocation overflows float64", code=_OVERFLOW)
+
+        try:
+            opt_n = (0.0 if log_n_star < -745.0 else math.exp(log_n_star)) + 0.0
+            opt_d = (0.0 if log_d_star < -745.0 else math.exp(log_d_star)) + 0.0
+            opt_ratio = (0.0 if log_ratio_dn < -745.0 else math.exp(log_ratio_dn)) + 0.0
+            opt_excess = 0.0 if log_excess_opt < -745.0 else math.exp(log_excess_opt)
+        except OverflowError as exc:
+            raise _invalid(
+                "Chinchilla AM-GM optimal allocation overflows float64", code=_OVERFLOW
+            ) from exc
+        opt_loss = (e_c + opt_excess) + 0.0
+        if not all(math.isfinite(x) for x in (opt_n, opt_d, opt_ratio, opt_loss)):
+            raise _invalid("Chinchilla AM-GM optimal loss overflows float64", code=_OVERFLOW)
+
+        if act_n is not None and act_d is not None:
+            log_u_act = log_a - al_c * math.log(act_n)
+            log_v_act = log_b - be_c * math.log(act_d)
+            log_excess_act = _logaddexp(log_u_act, log_v_act)
+            if math.isnan(log_excess_act) or log_excess_act > _LOG_MAX_F64:
+                raise _invalid("actual_predicted_loss overflows float64", code=_OVERFLOW)
+            try:
+                act_excess = 0.0 if log_excess_act < -745.0 else math.exp(log_excess_act)
+            except OverflowError as exc:
+                raise _invalid("actual_predicted_loss overflows float64", code=_OVERFLOW) from exc
+            act_loss = (e_c + act_excess) + 0.0
+            if not math.isfinite(act_loss):
+                raise _invalid("actual_predicted_loss overflows float64", code=_OVERFLOW)
+
+            log_c_act = math.log(6.0) + math.log(act_n) + math.log(act_d)
+            if abs(log_c_act - log_c) <= 1e-9:
+                excess_loss = max(0.0, act_loss - opt_loss) + 0.0
+            else:
+                excess_loss = (act_loss - opt_loss) + 0.0
+
+            # Exact allocation inefficiency multiplier at the actual compute C_act = 6 * N_a * D_a:
+            # C_act / C_opt(L_act) = (Delta_L_act / Delta_L*(C_act))^(1 / gamma) >= 1.0
+            log_n_fa, _, log_u_fa, log_v_fa = _chinchilla_am_gm_optimum(
+                log_c_act, log_a=log_a, log_b=log_b, alpha=al_c, beta=be_c
+            )
+            log_excess_fa = _logaddexp(log_u_fa, log_v_fa)
+            if math.isnan(log_excess_fa):
+                raise _invalid(
+                    "Chinchilla AM-GM frontier excess loss overflowed float64", code=_OVERFLOW
+                )
+            lo_ab, hi_ab = (al_c, be_c) if al_c <= be_c else (be_c, al_c)
+            gamma = lo_ab / (1.0 + lo_ab / hi_ab)
+            if not (math.isfinite(gamma) and gamma > 0.0):
+                raise _invalid(
+                    "Chinchilla effective scaling exponent underflowed or overflowed float64",
+                    code=_OVERFLOW,
+                )
+            if math.isfinite(log_excess_act) and math.isfinite(log_excess_fa):
+                log_mult = max(0.0, (log_excess_act - log_excess_fa) / gamma)
+                if math.isfinite(log_mult) and log_mult <= _LOG_MAX_F64:
+                    try:
+                        ineff_mult = max(1.0, math.exp(log_mult)) + 0.0
+                    except OverflowError:
+                        ineff_mult = None
+                else:
+                    ineff_mult = None
+            elif (
+                log_excess_act == -math.inf
+                and log_excess_fa == -math.inf
+                and math.isfinite(log_n_fa)
+                and abs(math.log(act_n) - log_n_fa) <= 1e-12
+            ):
+                ineff_mult = 1.0
+            else:
+                ineff_mult = None
+
+    payload: dict[str, Any] = {
+        "actual_params": act_n,
+        "actual_predicted_loss": act_loss,
+        "actual_tokens": act_d,
+        "compute_flops": c_flops,
+        "compute_inefficiency_multiplier": ineff_mult,
+        "effective_df": eff_df,
+        "effective_df_sq": eff_df_sq,
+        "excess_loss_over_frontier": excess_loss,
+        "mallows_cp": mallows_cp,
+        "mallows_cp_standardized": mallows_cp_std,
+        "n_features": p,
+        "n_samples": n,
+        "noise_overfitting_variance_risk": overfit_risk,
+        "noise_variance": sigma2,
+        "optimal_min_loss": opt_loss,
+        "optimal_params": opt_n,
+        "optimal_tokens": opt_d,
+        "optimal_tokens_per_param": opt_ratio,
+        "overfitting_alarm": overfit_alarm,
+        "overfitting_ratio": overfit_ratio,
+        "rank_cap": rank_cap,
+        "rank_cap_satisfied": rank_cap_ok,
+        "ridge_lam": lam,
+        "rss": rss_v,
+        "version": _MALLOWS_VERSION,
+    }
+    digest = canonical_digest(payload)
+
+    return ThreeAxisMallowsReport(
+        n_samples=n,
+        n_features=p,
+        ridge_lam=lam,
+        rss=rss_v,
+        noise_variance=sigma2,
+        effective_df=eff_df,
+        effective_df_sq=eff_df_sq,
+        rank_cap=rank_cap,
+        rank_cap_satisfied=rank_cap_ok,
+        mallows_cp=mallows_cp,
+        mallows_cp_standardized=mallows_cp_std,
+        noise_overfitting_variance_risk=overfit_risk,
+        overfitting_ratio=overfit_ratio,
+        overfitting_alarm=overfit_alarm,
+        compute_flops=c_flops,
+        optimal_params=opt_n,
+        optimal_tokens=opt_d,
+        optimal_tokens_per_param=opt_ratio,
+        optimal_min_loss=opt_loss,
+        actual_params=act_n,
+        actual_tokens=act_d,
+        actual_predicted_loss=act_loss,
+        excess_loss_over_frontier=excess_loss,
+        compute_inefficiency_multiplier=ineff_mult,
+        digest=digest,
     )
