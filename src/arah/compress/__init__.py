@@ -6,6 +6,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 from arah.compress.error import (
+    ArgmaxMarginReport,
     DiagonalHessianQuantBound,
     ExactError,
     HalfStepViolation,
@@ -15,6 +16,7 @@ from arah.compress.error import (
     exact_error,
     half_step_violations,
     outlier_mse_inflation_wall,
+    quantization_argmax_margin_certificate,
 )
 from arah.compress.formats import (
     AliasOf,
@@ -132,6 +134,7 @@ __all__ = [
     "WEIGHTS_FILE",
     "AliasOf",
     "Allocation",
+    "ArgmaxMarginReport",
     "ArmOutcome",
     "ArtifactWeightsHandle",
     "BF16Linear",
@@ -200,6 +203,7 @@ __all__ = [
     "module_sensitivity",
     "outlier_mse_inflation_wall",
     "pack",
+    "quantization_argmax_margin_certificate",
     "random_allocation",
     "read_compiled",
     "read_composite",

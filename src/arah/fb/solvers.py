@@ -6587,6 +6587,8 @@ def _project_row_zero_sum(mat: NDArray[np.float64]) -> NDArray[np.float64]:
     if mat.size == 0:
         return mat.copy()
     max_abs = float(np.max(np.abs(mat)))
+    if not math.isfinite(max_abs):
+        return np.full_like(mat, math.nan)
     if max_abs == 0.0:
         return np.zeros_like(mat)
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -6610,6 +6612,42 @@ def _project_row_zero_sum(mat: NDArray[np.float64]) -> NDArray[np.float64]:
                 m1 = float(math.fsum(r0_j.tolist())) * inv_k
                 out[j] = np.ldexp(r0_j - m1, e_r)
     return out
+
+
+def _center_1d_zero_sum(vec: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Subtract the exact mean from a 1-D vector without float64 fsum overflow/ValueError."""
+    if vec.size == 0:
+        return vec.copy()
+    max_abs = float(np.max(np.abs(vec)))
+    if not math.isfinite(max_abs):
+        return np.full_like(vec, math.nan)
+    if max_abs == 0.0:
+        return np.zeros_like(vec)
+    inv_k = 1.0 / float(vec.size)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if max_abs <= _MEAN_DOWNSCALE_THRESHOLD:
+            m0 = float(math.fsum(vec.tolist())) * inv_k
+            r0 = vec - m0
+            m1 = float(math.fsum(r0.tolist())) * inv_k
+            return r0 - m1
+        _, e_v = math.frexp(max_abs)
+        vec_s = np.ldexp(vec, -e_v)
+        m0 = float(math.fsum(vec_s.tolist())) * inv_k
+        r0 = vec_s - m0
+        m1 = float(math.fsum(r0.tolist())) * inv_k
+        return np.ldexp(r0 - m1, e_v)
+
+
+def _safe_fsum_array(arr: NDArray[np.float64]) -> float:
+    """Compute ``math.fsum`` over an array, returning ``nan`` on non-finite or overflow."""
+    if arr.size == 0:
+        return 0.0
+    if not bool(np.all(np.isfinite(arr))):
+        return math.nan
+    try:
+        return float(math.fsum(arr.ravel().tolist()))
+    except (OverflowError, ValueError):
+        return math.nan
 
 
 def _decompose_multiclass_prior(
@@ -7164,15 +7202,19 @@ def prior_anchored_map_fit(
                         dtype=np.float64,
                     )
                     if not is_binary:
-                        g_b = g_b - float(math.fsum(g_b.tolist())) / float(m_cols)
+                        g_b = _center_1d_zero_sum(g_b)
                 else:
                     g_b = np.zeros(m_cols, dtype=np.float64)
-        except OverflowError as exc:
+        except (OverflowError, ValueError) as exc:
             raise FeedbackError(
                 "prior_anchored_map_fit objective or gradient overflowed float64",
                 code="fb.overflow",
             ) from exc
-        if not math.isfinite(obj) or not bool(np.all(np.isfinite(g_phi))):
+        if (
+            not math.isfinite(obj)
+            or not bool(np.all(np.isfinite(g_phi)))
+            or not bool(np.all(np.isfinite(g_b)))
+        ):
             raise FeedbackError(
                 "prior_anchored_map_fit objective or gradient overflowed float64",
                 code="fb.overflow",
@@ -7306,7 +7348,7 @@ def prior_anchored_map_fit(
                         row_breg[large] = np.maximum(0.0, b_lg)
                     breg = float(math.fsum((w_norm * row_breg).tolist()))
                 reg_q = 0.5 * float(math.fsum((d_phi * (lambda_phi @ d_phi)).ravel().tolist()))
-            except OverflowError:
+            except (OverflowError, ValueError):
                 return math.inf
         if not (math.isfinite(lin) and math.isfinite(breg) and math.isfinite(reg_q)):
             return math.inf
@@ -7318,13 +7360,13 @@ def prior_anchored_map_fit(
                 float(np.max(np.abs(d_phi))) if d_phi.size > 0 else 0.0,
                 float(np.max(np.abs(d_b))) if (fit_intercept and d_b.size > 0) else 0.0,
             )
-            if d_max > 0.0 and float(np.max(np.abs(dz))) <= 1e-8:
+            if d_max > 0.0 and math.isfinite(d_max) and float(np.max(np.abs(dz))) <= 1e-8:
                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                     u_phi = d_phi / d_max
                     u_b = d_b / d_max if fit_intercept else d_b
-                    lin_s = float(math.fsum((g_phi_c * u_phi).ravel().tolist()))
+                    lin_s = _safe_fsum_array(g_phi_c * u_phi)
                     if fit_intercept:
-                        lin_s += float(math.fsum((g_b_c * u_b).tolist()))
+                        lin_s += _safe_fsum_array(g_b_c * u_b)
                     curv_s = _directional_curvature(u_phi, u_b, logits_c, p_state_c)
                     quad_s = 0.5 * d_max * curv_s
                     net_s = lin_s + quad_s
@@ -7344,7 +7386,7 @@ def prior_anchored_map_fit(
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 b_alt = _safe_matmul(x_mean.reshape(1, p), theta0_opt).reshape(m_cols)
                 if not is_binary:
-                    b_alt = b_alt - float(math.fsum(b_alt.tolist())) / float(m_cols)
+                    b_alt = _center_1d_zero_sum(b_alt)
             if bool(np.all(np.isfinite(b_alt))) and float(np.max(np.abs(b_alt))) > 0.0:
                 init_candidates.append((phi0.copy(), b_alt))
     if (not all_phi0_finite) or float(np.max(np.abs(phi0))) > 0.0:
@@ -7399,7 +7441,7 @@ def prior_anchored_map_fit(
         if fit_intercept:
             b_part = vec[p].copy()
             if not is_binary:
-                b_part = b_part - float(math.fsum(b_part.tolist())) / float(m_cols)
+                b_part = _center_1d_zero_sum(b_part)
             return phi_part, b_part
         return phi_part, np.zeros(m_cols, dtype=np.float64)
 
@@ -7409,9 +7451,10 @@ def prior_anchored_map_fit(
         if not is_binary:
             out_phi = _project_row_zero_sum(out_phi)
         if fit_intercept:
-            out_b = v_b / c_b
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                out_b = v_b / c_b
             if not is_binary:
-                out_b = out_b - float(math.fsum(out_b.tolist())) / float(m_cols)
+                out_b = _center_1d_zero_sum(out_b)
             return np.vstack([out_phi, out_b[None, :]])
         return out_phi
 
@@ -7574,7 +7617,10 @@ def prior_anchored_map_fit(
                     curv_data = 0.0
                 else:
                     curv_data = math.exp(log_cd)
-            curv_reg = max(0.0, float(math.fsum((u_phi * (lambda_phi @ u_phi)).ravel().tolist())))
+            curv_reg_raw = _safe_fsum_array(u_phi * (lambda_phi @ u_phi))
+            if not math.isfinite(curv_reg_raw):
+                return math.inf
+            curv_reg = max(0.0, curv_reg_raw)
             return curv_data + curv_reg
 
     def _eval_trial_step(
@@ -7606,7 +7652,7 @@ def prior_anchored_map_fit(
                 phi_t = _project_row_zero_sum(phi_t)
             b_t = b_c + db
             if fit_intercept and not is_binary:
-                b_t = b_t - float(math.fsum(b_t.tolist())) / float(m_cols)
+                b_t = _center_1d_zero_sum(b_t)
         if not (bool(np.all(np.isfinite(phi_t))) and bool(np.all(np.isfinite(b_t)))):
             return None
         if bool(np.array_equal(phi_t, phi_c)) and bool(np.array_equal(b_t, b_c)):
@@ -7657,77 +7703,94 @@ def prior_anchored_map_fit(
 
             # L-BFGS direction (H_MM-preconditioned using the SINGLE Cholesky factor, switching
             # to identity-scaled L-BFGS if the majorizer preconditioner stalls on saturated rows)
-            q_vec = g_pack.copy()
-            alphas_l: list[float] = []
-            for si, yi, rhoi in zip(
-                reversed(s_hist), reversed(y_hist), reversed(rho_hist), strict=True
-            ):
-                ai = rhoi * float(math.fsum((si * q_vec).ravel().tolist()))
-                alphas_l.append(ai)
-                q_vec = q_vec - ai * yi
-            if lbfgs_precond:
-                r_vec = _apply_h_inv(q_vec)
-                if s_hist:
-                    si_l, yi_l = s_hist[-1], y_hist[-1]
-                    hy_l = _apply_h_inv(yi_l)
-                    yhy = float(math.fsum((yi_l * hy_l).ravel().tolist()))
-                    sy_l = float(math.fsum((si_l * yi_l).ravel().tolist()))
-                    if math.isfinite(yhy) and yhy > 0.0 and sy_l > 0.0:
-                        r_vec = min(1e12, max(1.0, sy_l / yhy)) * r_vec
-            else:
-                r_vec = q_vec.copy()
-                if s_hist:
-                    si_l, yi_l = s_hist[-1], y_hist[-1]
-                    s_max_l = float(np.max(np.abs(si_l)))
-                    y_max_l = float(np.max(np.abs(yi_l)))
-                    if s_max_l > 0.0 and y_max_l > 0.0:
-                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                q_vec = g_pack.copy()
+                alphas_l: list[float] = []
+                for si, yi, rhoi in zip(
+                    reversed(s_hist), reversed(y_hist), reversed(rho_hist), strict=True
+                ):
+                    ai = rhoi * _safe_fsum_array(si * q_vec)
+                    alphas_l.append(ai)
+                    q_vec = q_vec - ai * yi
+                if lbfgs_precond:
+                    r_vec = _apply_h_inv(q_vec)
+                    if s_hist:
+                        si_l, yi_l = s_hist[-1], y_hist[-1]
+                        hy_l = _apply_h_inv(yi_l)
+                        yhy = _safe_fsum_array(yi_l * hy_l)
+                        sy_l = _safe_fsum_array(si_l * yi_l)
+                        if math.isfinite(yhy) and math.isfinite(sy_l) and yhy > 0.0 and sy_l > 0.0:
+                            r_vec = min(1e12, max(1.0, sy_l / yhy)) * r_vec
+                else:
+                    r_vec = q_vec.copy()
+                    if s_hist:
+                        si_l, yi_l = s_hist[-1], y_hist[-1]
+                        s_max_l = float(np.max(np.abs(si_l)))
+                        y_max_l = float(np.max(np.abs(yi_l)))
+                        if (
+                            math.isfinite(s_max_l)
+                            and math.isfinite(y_max_l)
+                            and s_max_l > 0.0
+                            and y_max_l > 0.0
+                        ):
                             si_u = si_l / s_max_l
                             yi_u = yi_l / y_max_l
-                            sy_u = float(math.fsum((si_u * yi_u).ravel().tolist()))
-                            yy_u = float(math.fsum((yi_u * yi_u).ravel().tolist()))
-                        if (
-                            math.isfinite(sy_u)
-                            and math.isfinite(yy_u)
-                            and sy_u > 0.0
-                            and yy_u > 0.0
-                        ):
-                            log_gam = (
-                                math.log(s_max_l)
-                                + math.log(sy_u)
-                                - math.log(y_max_l)
-                                - math.log(yy_u)
-                            )
-                            r_vec = math.exp(max(-700.0, min(700.0, log_gam))) * r_vec
-            for si, yi, rhoi, ai in zip(s_hist, y_hist, rho_hist, reversed(alphas_l), strict=True):
-                bi = rhoi * float(math.fsum((yi * r_vec).ravel().tolist()))
-                r_vec = r_vec + si * (ai - bi)
-            search_dir = -r_vec
-            if not is_binary:
-                if fit_intercept:
-                    search_dir[:p] = _project_row_zero_sum(search_dir[:p])
-                    search_dir[p] -= float(math.fsum(search_dir[p].tolist())) / float(m_cols)
-                else:
-                    search_dir = _project_row_zero_sum(search_dir)
+                            sy_u = _safe_fsum_array(si_u * yi_u)
+                            yy_u = _safe_fsum_array(yi_u * yi_u)
+                            if (
+                                math.isfinite(sy_u)
+                                and math.isfinite(yy_u)
+                                and sy_u > 0.0
+                                and yy_u > 0.0
+                            ):
+                                log_gam = (
+                                    math.log(s_max_l)
+                                    + math.log(sy_u)
+                                    - math.log(y_max_l)
+                                    - math.log(yy_u)
+                                )
+                                r_vec = math.exp(max(-700.0, min(700.0, log_gam))) * r_vec
+                for si, yi, rhoi, ai in zip(
+                    s_hist, y_hist, rho_hist, reversed(alphas_l), strict=True
+                ):
+                    bi = rhoi * _safe_fsum_array(yi * r_vec)
+                    r_vec = r_vec + si * (ai - bi)
+                search_dir = -r_vec
+                if not is_binary:
+                    if fit_intercept:
+                        search_dir[:p] = _project_row_zero_sum(search_dir[:p])
+                        search_dir[p] = _center_1d_zero_sum(search_dir[p])
+                    else:
+                        search_dir = _project_row_zero_sum(search_dir)
 
             g_max_p = float(np.max(np.abs(g_pack)))
             d_max_p = float(np.max(np.abs(search_dir)))
-            if g_max_p > 0.0 and d_max_p > 0.0:
+            if (
+                math.isfinite(g_max_p)
+                and math.isfinite(d_max_p)
+                and g_max_p > 0.0
+                and d_max_p > 0.0
+            ):
                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                    g_dot_d_unit = float(
-                        -math.fsum(((g_pack / g_max_p) * (search_dir / d_max_p)).ravel().tolist())
-                    )
+                    g_dot_d_unit = -_safe_fsum_array((g_pack / g_max_p) * (search_dir / d_max_p))
             else:
                 g_dot_d_unit = 0.0
-            if not bool(np.all(np.isfinite(search_dir))) or g_dot_d_unit <= 0.0:
+            if (
+                not bool(np.all(np.isfinite(search_dir)))
+                or not math.isfinite(g_dot_d_unit)
+                or g_dot_d_unit <= 0.0
+            ):
                 search_dir = s_mm if lbfgs_precond else -g_pack
                 d_max_p = float(np.max(np.abs(search_dir)))
-                if g_max_p > 0.0 and d_max_p > 0.0:
+                if (
+                    math.isfinite(g_max_p)
+                    and math.isfinite(d_max_p)
+                    and g_max_p > 0.0
+                    and d_max_p > 0.0
+                ):
                     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                        g_dot_d_unit = float(
-                            -math.fsum(
-                                ((g_pack / g_max_p) * (search_dir / d_max_p)).ravel().tolist()
-                            )
+                        g_dot_d_unit = -_safe_fsum_array(
+                            (g_pack / g_max_p) * (search_dir / d_max_p)
                         )
                 else:
                     g_dot_d_unit = 0.0
@@ -7738,12 +7801,15 @@ def prior_anchored_map_fit(
             if (
                 d_max_p > 0.0
                 and g_max_p > 0.0
+                and math.isfinite(d_max_p)
+                and math.isfinite(g_max_p)
                 and math.isfinite(g_dot_d_unit)
                 and g_dot_d_unit > 0.0
             ):
-                curv_u = _directional_curvature(
-                    d_phi_s / d_max_p, d_b_s / d_max_p, logits_cur, p_state_cur
-                )
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    d_phi_u = d_phi_s / d_max_p
+                    d_b_u = d_b_s / d_max_p
+                curv_u = _directional_curvature(d_phi_u, d_b_u, logits_cur, p_state_cur)
                 if math.isfinite(curv_u) and curv_u > 0.0:
                     log_eta = (
                         math.log(g_max_p)
@@ -7788,7 +7854,9 @@ def prior_anchored_map_fit(
             cands = []
             dir_dropped = False
             for sc in dir_scales:
-                dp_s, db_s = _unpack(sc * search_dir)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    scaled_dir = sc * search_dir
+                dp_s, db_s = _unpack(scaled_dir)
                 cand_s = _eval_trial_step(phi_cur, b_cur, dp_s, db_s)
                 if cand_s is not None:
                     cands.append(cand_s)
@@ -7799,7 +7867,9 @@ def prior_anchored_map_fit(
                 for step_i in range(20):
                     if sc_bt < 1e-12:
                         break
-                    dp_s, db_s = _unpack(sc_bt * search_dir)
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        scaled_bt = sc_bt * search_dir
+                    dp_s, db_s = _unpack(scaled_bt)
                     cand_s = _eval_trial_step(phi_cur, b_cur, dp_s, db_s)
                     if cand_s is not None:
                         cands.append(cand_s)
@@ -7836,9 +7906,10 @@ def prior_anchored_map_fit(
                 if not valid_plat:
                     alpha_bt = 0.5
                     while alpha_bt >= 1e-6:
-                        cand_bt = _eval_trial_step(
-                            phi_cur, b_cur, alpha_bt * dp_mm, alpha_bt * db_mm
-                        )
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            dp_bt = alpha_bt * dp_mm
+                            db_bt = alpha_bt * db_mm
+                        cand_bt = _eval_trial_step(phi_cur, b_cur, dp_bt, db_bt)
                         if cand_bt is not None:
                             if cand_bt[2] < obj_cur - obj_ulp:
                                 best_cand = cand_bt[:11]
@@ -7865,8 +7936,14 @@ def prior_anchored_map_fit(
                     u_phi_sd, u_b_sd = _unpack(u_sd)
                     u_sd = _pack(u_phi_sd, u_b_sd)
                     curv_sd = _directional_curvature(u_phi_sd, u_b_sd, logits_cur, p_state_cur)
-                    u_sq = float(math.fsum((u_sd * u_sd).ravel().tolist()))
-                    if math.isfinite(curv_sd) and curv_sd > 0.0 and u_sq > 0.0:
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        u_sq = _safe_fsum_array(u_sd * u_sd)
+                    if (
+                        math.isfinite(curv_sd)
+                        and curv_sd > 0.0
+                        and math.isfinite(u_sq)
+                        and u_sq > 0.0
+                    ):
                         log_eta_sd = math.log(g_max_p) + math.log(u_sq) - math.log(curv_sd)
                         eta_u_sd = math.exp(max(-700.0, min(700.0, log_eta_sd)))
                     else:
@@ -7879,9 +7956,10 @@ def prior_anchored_map_fit(
                         lbfgs_precond = False
                         sc_sd = eta_u_sd
                         for step_i in range(60):
-                            cand_sd = _eval_trial_step(
-                                phi_cur, b_cur, sc_sd * u_phi_sd, sc_sd * u_b_sd
-                            )
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                dp_sd = sc_sd * u_phi_sd
+                                db_sd = sc_sd * u_b_sd
+                            cand_sd = _eval_trial_step(phi_cur, b_cur, dp_sd, db_sd)
                             if cand_sd is not None:
                                 if cand_sd[2] < obj_cur - obj_ulp:
                                     best_cand = cand_sd[:11]
@@ -7911,9 +7989,10 @@ def prior_anchored_map_fit(
                         sd_plat: list[tuple[Any, float, bool]] = []
                         for mult_sd in (1.0, 0.5):
                             sc_sd = mult_sd * eta_u_sd
-                            cand_sd = _eval_trial_step(
-                                phi_cur, b_cur, sc_sd * u_phi_sd, sc_sd * u_b_sd
-                            )
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                dp_sd = sc_sd * u_phi_sd
+                                db_sd = sc_sd * u_b_sd
+                            cand_sd = _eval_trial_step(phi_cur, b_cur, dp_sd, db_sd)
                             if cand_sd is None:
                                 continue
                             if cand_sd[2] < obj_cur - obj_ulp:
@@ -7993,7 +8072,7 @@ def prior_anchored_map_fit(
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 sk = _pack(phi_next - phi_cur, b_next - b_cur)
                 yk = _pack(g_phi_next - g_phi_cur, g_b_next - g_b_cur)
-                sy = float(math.fsum((sk * yk).ravel().tolist()))
+                sy = _safe_fsum_array(sk * yk)
             sk_n = _safe_fro_norm(sk)
             yk_n = _safe_fro_norm(yk)
             if math.isfinite(sy) and sy > 1e-24 * sk_n * yk_n:
@@ -8052,7 +8131,7 @@ def prior_anchored_map_fit(
             shift_b = _safe_matmul(x_mean.reshape(1, p), shift_target).reshape(m_cols)
             b_orig = b_cur - shift_b
             if not is_binary:
-                b_orig = b_orig - float(math.fsum(b_orig.tolist())) / float(m_cols)
+                b_orig = _center_1d_zero_sum(b_orig)
         if not bool(np.all(np.isfinite(b_orig))):
             raise FeedbackError(
                 "prior_anchored_map_fit intercept overflowed float64",
@@ -8063,6 +8142,31 @@ def prior_anchored_map_fit(
         b_orig = np.zeros(m_cols, dtype=np.float64)
 
     # Effective degrees of freedom at converged Fisher weights (no extra Cholesky call)
+    def _fisher_trace_dof(f_data_m: NDArray[np.float64], f_tot_m: NDArray[np.float64]) -> float:
+        dim = int(f_tot_m.shape[0])
+        if dim == 0:
+            return 0.0
+        f_max = max(float(np.max(np.abs(f_tot_m))), float(np.max(np.abs(f_data_m))))
+        if not math.isfinite(f_max) or f_max == 0.0:
+            return 0.0
+        _, e_sc = math.frexp(f_max)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            f_tot_s = np.ldexp(f_tot_m, -e_sc)
+            f_tot_s = 0.5 * (f_tot_s + f_tot_s.T)
+            f_data_s = np.ldexp(f_data_m, -e_sc)
+        if not (bool(np.all(np.isfinite(f_tot_s))) and bool(np.all(np.isfinite(f_data_s)))):
+            return 0.0
+        eigs_t, vecs_t = np.linalg.eigh(f_tot_s)
+        e_max_t = float(np.max(eigs_t))
+        if not math.isfinite(e_max_t) or e_max_t <= 0.0:
+            return 0.0
+        tol_t = max(dim, 1) * _F64_EPS * e_max_t
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
+            quad_f = np.sum(vecs_t * (f_data_s @ vecs_t), axis=0)
+            val = _safe_fsum_array(inv_t * np.maximum(quad_f, 0.0))
+        return val if math.isfinite(val) else 0.0
+
     eff_dof_acc = 0.0
     if is_binary:
         p_c = p_state_cur[:, 0]
@@ -8076,15 +8180,7 @@ def prior_anchored_map_fit(
                 f_data += xb.T @ xb
             f_data = 0.5 * (f_data + f_data.T)
             f_tot = 0.5 * ((f_data + lambda_phi) + (f_data + lambda_phi).T)
-        eigs_t, vecs_t = np.linalg.eigh(f_tot)
-        e_max_t = float(np.max(eigs_t)) if p > 0 else 0.0
-        tol_t = max(p, 1) * _F64_EPS * max(e_max_t, 0.0)
-        inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            quad_f = np.sum(vecs_t * (f_data @ vecs_t), axis=0)
-            eff_dof_acc = float(math.fsum((inv_t * np.maximum(quad_f, 0.0)).tolist())) + (
-                1.0 if fit_intercept else 0.0
-            )
+        eff_dof_acc = _fisher_trace_dof(f_data, f_tot) + (1.0 if fit_intercept else 0.0)
         max_dof = float(p + (1 if fit_intercept else 0))
     else:
         kp = k_cls * p
@@ -8123,13 +8219,7 @@ def prior_anchored_map_fit(
                     r0, r1 = c_i * p, (c_i + 1) * p
                     f_tot[r0:r1, r0:r1] += lambda_phi
                 f_tot = 0.5 * (f_tot + f_tot.T)
-            eigs_t, vecs_t = np.linalg.eigh(f_tot)
-            e_max_t = float(np.max(eigs_t)) if kp > 0 else 0.0
-            tol_t = max(kp, 1) * _F64_EPS * max(e_max_t, 0.0)
-            inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
-            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                quad_f = np.sum(vecs_t * (f_coupled @ vecs_t), axis=0)
-                eff_dof_acc = float(math.fsum((inv_t * np.maximum(quad_f, 0.0)).tolist()))
+            eff_dof_acc = _fisher_trace_dof(f_coupled, f_tot)
         else:
             for c_i in range(k_cls):
                 pc = p_state_cur[:, c_i]
@@ -8143,13 +8233,7 @@ def prior_anchored_map_fit(
                         f_data += xb.T @ xb
                     f_data = 0.5 * (f_data + f_data.T)
                     f_tot = 0.5 * ((f_data + lambda_phi) + (f_data + lambda_phi).T)
-                eigs_t, vecs_t = np.linalg.eigh(f_tot)
-                e_max_t = float(np.max(eigs_t)) if p > 0 else 0.0
-                tol_t = max(p, 1) * _F64_EPS * max(e_max_t, 0.0)
-                inv_t = np.where(eigs_t > tol_t, 1.0 / np.where(eigs_t > tol_t, eigs_t, 1.0), 0.0)
-                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                    quad_f = np.sum(vecs_t * (f_data @ vecs_t), axis=0)
-                    eff_dof_acc += float(math.fsum((inv_t * np.maximum(quad_f, 0.0)).tolist()))
+                eff_dof_acc += _fisher_trace_dof(f_data, f_tot)
             eff_dof_acc *= float(k_cls - 1) / float(k_cls)
         if fit_intercept:
             eff_dof_acc += float(k_cls - 1)

@@ -701,17 +701,17 @@ def test_v11_symphony_6_copilot_autopilot_pareto_24_mcp_trace_and_off_posix(
     # 4. 24-tool sandboxed ArahMCPServer + package metadata / uv.lock version consistency (H1)
     import importlib.metadata
 
-    assert importlib.metadata.version("arah") == arah.__version__ == "1.1.0"
+    assert importlib.metadata.version("arah") == arah.__version__ == "1.2.0"
     lock_file = Path(__file__).resolve().parents[1] / "uv.lock"
     if lock_file.exists():
         lock_text = lock_file.read_text(encoding="utf-8")
-        assert 'name = "arah"\nversion = "1.1.0"' in lock_text
+        assert 'name = "arah"\nversion = "1.2.0"' in lock_text
 
     mcp = arah.ArahMCPServer(procedure_library=arah.ProcedureLibrary.default_library())
     init_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-    assert init_resp["result"]["serverInfo"]["version"] == "1.1.0"
+    assert init_resp["result"]["serverInfo"]["version"] == "1.2.0"
     tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len(tools_resp["result"]["tools"]) == 24
+    assert len(tools_resp["result"]["tools"]) == 36
 
     arch_resp = mcp.handle_request(
         {
@@ -746,7 +746,7 @@ sys.modules["fcntl"] = None
 
 import arah
 
-assert arah.__version__ == "1.1.0"
+assert arah.__version__ == "1.2.0"
 for pkg_name in (
     "donor", "fb", "eval", "claim", "bench", "tgt", "cap", "run",
     "arch", "xfer", "src_comp", "trace",

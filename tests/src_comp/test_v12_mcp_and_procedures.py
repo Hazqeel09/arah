@@ -72,7 +72,7 @@ def test_default_library_contains_all_v12_procedures_and_correlated_compute_guar
 def test_mcp_six_new_sandboxed_tools_end_to_end_via_call_tool() -> None:
     server = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())
     tool_names = [t["name"] for t in server.list_tools()]
-    assert len(tool_names) == 30
+    assert len(tool_names) == 36
     for expected in (
         "arah_identify_modality_components",
         "arah_fit_platos_key",
@@ -80,6 +80,12 @@ def test_mcp_six_new_sandboxed_tools_end_to_end_via_call_tool() -> None:
         "arah_realtime_anytime_schedule",
         "arah_quantization_argmax_margin",
         "arah_audit_compressed_sensing_nsp",
+        "arah_pebble_memory_schedule",
+        "arah_markov_mixing_diagnostic",
+        "arah_plan_next_experiment",
+        "arah_ledoit_wolf_covariance",
+        "arah_prior_anchored_map_fit",
+        "arah_audit_arch_kernel_readiness",
     ):
         assert expected in tool_names
 
@@ -456,7 +462,7 @@ def test_off_posix_and_pure_numpy_isolation_for_new_modules() -> None:
         "cert = audit_compressed_sensing_nsp([[1.0, 0.0], [0.0, 1.0]], sparsity_k=2)\n"
         "assert json.dumps(cert.to_json(), allow_nan=False)\n"
         "srv = ArahMCPServer(procedure_library=ProcedureLibrary.default_library())\n"
-        "assert len(srv.list_tools()) == 30\n"
+        "assert len(srv.list_tools()) == 36\n"
         "r = srv.call_tool('arah_realtime_anytime_schedule', {'tick_period_ms': 5.0})\n"
         "assert r['ok'] is True\n"
         "r2 = srv.call_tool('arah_audit_compressed_sensing_nsp', "
@@ -475,6 +481,28 @@ def test_off_posix_and_pure_numpy_isolation_for_new_modules() -> None:
         "r6 = srv.call_tool('arah_quantization_argmax_margin', "
         "{'logits': [[3.0, 1.0], [2.0, 0.5]], 'max_logit_error_inf': 0.2})\n"
         "assert r6['ok'] is True\n"
+        "r7 = srv.call_tool('arah_markov_mixing_diagnostic', "
+        "{'transition_matrix': [[0.7, 0.3], [0.4, 0.6]], 'lazy': True})\n"
+        "assert r7['ok'] is True\n"
+        "r8 = srv.call_tool('arah_ledoit_wolf_covariance', "
+        "{'x': [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]})\n"
+        "assert r8['ok'] is True\n"
+        "r9 = srv.call_tool('arah_prior_anchored_map_fit', "
+        "{'x': [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]], 'y': [0, 1, 0, 1]})\n"
+        "assert r9['ok'] is True\n"
+        "r10 = srv.call_tool('arah_plan_next_experiment', "
+        "{'baseline_errors': {'b0': [1.0, -1.0, 1.0, -1.0]}, "
+        "'candidates': [{'name': 'c0', 'hardware_tier': 'cpu', 'estimated_cost_usd': 0.1, "
+        "'estimated_wall_seconds': 1.0, 'pilot_errors': [1.0, 1.0, -1.0, -1.0]}], "
+        "'dataset_digest': 'sha256:test'})\n"
+        "assert r10['ok'] is True\n"
+        "r11 = srv.call_tool('arah_audit_arch_kernel_readiness', "
+        "{'preset': 'bert', 'index_bits': 64})\n"
+        "assert r11['ok'] is True\n"
+        "from arah.arch.shootout import make_bert_encoder_spec\n"
+        "r12 = srv.call_tool('arah_pebble_memory_schedule', "
+        "{'spec': make_bert_encoder_spec(d_model=8, n_layers=1, n_heads=2, d_ff=16).to_json()})\n"
+        "assert r12['ok'] is True\n"
         "for forbidden in ('scipy', 'arah.store'):\n"
         "    assert forbidden not in sys.modules, f'loaded {forbidden} during execution'\n"
         "assert sys.modules.get('fcntl') is None\n"
@@ -488,3 +516,409 @@ def test_off_posix_and_pure_numpy_isolation_for_new_modules() -> None:
     )
     assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
     assert proc.stdout.strip() == "OK"
+
+
+def test_mcp_tools_31_through_36_end_to_end_and_security_caps() -> None:
+    """Exercise all 6 integrated v1.2 MCP tools (31-36): valid paths, edge cases, and DoS caps."""
+    from arah.arch.shootout import make_bert_encoder_spec
+
+    server = ArahMCPServer(
+        procedure_library=ProcedureLibrary.default_library(),
+        max_request_bytes=16 * 1024 * 1024,
+    )
+    assert len(server.list_tools()) == 36
+
+    def _ok(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        env = server.call_tool(name, arguments)
+        assert json.dumps(env, allow_nan=False)
+        assert env["ok"] is True, f"{name} failed: {env}"
+        return env["result"]
+
+    def _fail(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        env = server.call_tool(name, arguments)
+        assert json.dumps(env, allow_nan=False)
+        assert env["ok"] is False, f"expected {name} to fail on {arguments!r:.120}, got {env}"
+        assert env["error"]["code"] != -32603, f"internal error on {name}: {env}"
+        return env
+
+    # 31. arah_pebble_memory_schedule (with and without cut_nodes)
+    bert = make_bert_encoder_spec(d_model=16, n_layers=1, n_heads=2, d_ff=32)
+    peb = _ok(
+        "arah_pebble_memory_schedule",
+        {
+            "spec": bert.to_json(),
+            "bytes_per_element": 2,
+            "seq_len": 32,
+            "batch_size": 2,
+            "cut_nodes": ["l0_ffn"],
+            "include_graph": True,
+        },
+    )
+    assert peb["peak_memory_floor_holds"] is True
+    assert peb["peak_live_bytes"] > 0
+    assert peb["n_slots"] >= 1
+    assert peb["n_morphisms"] >= 1
+    assert peb["cut_glue"] is not None
+    assert peb["cut_glue"]["congruence_valid"] is True
+    assert peb["taped_graph"]["name"] == bert.name
+
+    # 32. arah_markov_mixing_diagnostic (reversible + lazy + reducible)
+    mk = _ok(
+        "arah_markov_mixing_diagnostic",
+        {
+            "transition_matrix": [[0.7, 0.2, 0.1], [0.2, 0.6, 0.2], [0.1, 0.2, 0.7]],
+            "eps": 0.01,
+            "lazy": True,
+        },
+    )
+    assert mk["is_reversible"] is True
+    assert mk["lazy_applied"] is True
+    assert mk["cheeger_sandwich_holds"] is True
+    assert mk["spectral_gap"] > 0.0
+
+    mk_red = _ok("arah_markov_mixing_diagnostic", {"transition_matrix": [[1.0, 0.0], [0.0, 1.0]]})
+    assert mk_red["spectral_gap"] == 0.0
+    assert mk_red["relaxation_time"] is None
+
+    # 33. arah_plan_next_experiment (rejects linearly redundant candidate, approves orthogonal)
+    rng = np.random.default_rng(123)
+    e0 = rng.normal(size=64)
+    e1 = rng.normal(size=64)
+    e_redundant = 0.6 * e0 + 0.4 * e1
+    e_orth = rng.normal(size=64)
+    plan = _ok(
+        "arah_plan_next_experiment",
+        {
+            "baseline_errors": {"s0": e0.tolist(), "s1": e1.tolist()},
+            "candidates": [
+                {
+                    "name": "redundant_pod",
+                    "hardware_tier": "remote_pod",
+                    "estimated_cost_usd": 50.0,
+                    "estimated_wall_seconds": 3600.0,
+                    "pilot_errors": e_redundant.tolist(),
+                    "stream_family": "llm",
+                },
+                {
+                    "name": "orthogonal_cpu",
+                    "hardware_tier": "cpu",
+                    "estimated_cost_usd": 0.25,
+                    "estimated_wall_seconds": 5.0,
+                    "pilot_errors": e_orth.tolist(),
+                    "stream_family": "symbolic",
+                },
+            ],
+            "dataset_digest": "sha256:panel-mcp-test",
+            "value_per_unit_gain": 200.0,
+            "min_independence_ratio": 0.15,
+            "min_voi_roi": 1.0,
+            "max_budget_usd": 10.0,
+        },
+    )
+    assert plan["selected_candidate"] == "orthogonal_cpu"
+    assert plan["preregistration"] is not None
+    audits_by_name = {a["candidate_name"]: a for a in plan["audits"]}
+    assert audits_by_name["redundant_pod"]["independence_ratio"] < 1e-6
+    assert audits_by_name["orthogonal_cpu"]["independence_ratio"] > 0.5
+
+    # 34. arah_ledoit_wolf_covariance (including rank-deficient n < p)
+    x_lw = rng.normal(size=(8, 12))
+    lw = _ok("arah_ledoit_wolf_covariance", {"x": x_lw.tolist(), "centered": False})
+    assert lw["rank_wall_hit"] is True
+    assert 0.0 <= lw["shrinkage"] <= 1.0
+    assert len(lw["covariance"]) == 12
+
+    # 35. arah_prior_anchored_map_fit (with 1-D prior_logits n>32 & 1-D prior_weights p>32)
+    x_pam = np.vstack([rng.normal(loc=1.5, size=(20, 40)), rng.normal(loc=-1.5, size=(20, 40))])
+    y_pam = [0] * 20 + [1] * 20
+    pam = _ok(
+        "arah_prior_anchored_map_fit",
+        {
+            "x": x_pam.tolist(),
+            "y": y_pam,
+            "prior_logits": ([1.0] * 20 + [-1.0] * 20),
+            "prior_weights": [0.1] + [0.0] * 39,
+            "nuisance_cov": np.eye(40).tolist(),
+            "lam": 0.5,
+            "gamma_nuisance": 0.2,
+            "alpha_prior": 0.5,
+            "fit_intercept": True,
+            "max_iter": 100,
+        },
+    )
+    assert pam["converged"] is True
+    assert pam["monotone_objective_verified"] is True
+    assert pam["n_cholesky_factorizations"] == 1
+    assert pam["train_accuracy"] >= 0.85
+
+    # 36. arah_audit_arch_kernel_readiness (safe preset + unsafe int32/e8m0 disproof + spec)
+    kr_safe = _ok(
+        "arah_audit_arch_kernel_readiness",
+        {
+            "preset": "better_bert",
+            "target": "rtx_5060_8gb_16gb_ram",
+            "batch": [1, 8],
+            "seqlen_q": [128, 2048],
+            "input_format": "bf16",
+            "accum_format": "fp32",
+            "output_format": "bf16",
+            "tile_shape": [128, 64, 64],
+            "index_bits": 64,
+            "predicated_tail": True,
+        },
+    )
+    assert kr_safe["ready_for_deployment"] is True
+    assert kr_safe["total_violations"] == 0
+
+    kr_unsafe = _ok(
+        "arah_audit_arch_kernel_readiness",
+        {
+            "spec": bert.to_json(),
+            "batch": 32,
+            "seqlen_q": 524_288,
+            "input_format": "fp4_e2m1",
+            "accum_format": "fp32",
+            "output_format": "fp16",
+            "scale_format": "e8m0",
+            "index_bits": 32,
+            "predicated_tail": False,
+        },
+    )
+    assert kr_unsafe["ready_for_deployment"] is False
+    assert kr_unsafe["critical_violations"] >= 1
+    assert len(kr_unsafe["counterexamples"]) >= 1
+
+    # Strict validation, DoS caps, non-finite, and ragged rejections across tools 31-36
+    too_many_nodes_spec = {
+        "name": "huge",
+        "modalities": [{"name": "x", "kind": "tabular", "input_dim": 4}],
+        "nodes": [
+            {
+                "node_id": f"n{i}",
+                "op": "linear",
+                "inputs": ["x" if i == 0 else f"n{i - 1}"],
+                "in_dim": 4,
+                "out_dim": 4,
+            }
+            for i in range(257)
+        ],
+        "output_node": "n256",
+    }
+    bad_cases: list[tuple[str, dict[str, Any]]] = [
+        ("arah_pebble_memory_schedule", {}),
+        ("arah_pebble_memory_schedule", {"spec": too_many_nodes_spec}),
+        (
+            "arah_pebble_memory_schedule",
+            {"spec": bert.to_json(), "glue_rewire": {"l0_ffn": "tokens"}},
+        ),
+        ("arah_pebble_memory_schedule", {"spec": bert.to_json(), "bogus": 1}),
+        ("arah_markov_mixing_diagnostic", {}),
+        ("arah_markov_mixing_diagnostic", {"transition_matrix": [[1.0]]}),
+        ("arah_markov_mixing_diagnostic", {"transition_matrix": [[0.5, 0.5, 0.0], [0.5, 0.5]]}),
+        (
+            "arah_markov_mixing_diagnostic",
+            {"transition_matrix": [[0.5, float("nan")], [0.5, 0.5]]},
+        ),
+        ("arah_markov_mixing_diagnostic", {"transition_matrix": [[-0.1, 1.1], [0.5, 0.5]]}),
+        (
+            "arah_markov_mixing_diagnostic",
+            {"transition_matrix": [[1e308, 1e308], [0.5, 0.5]]},
+        ),
+        (
+            "arah_markov_mixing_diagnostic",
+            {"transition_matrix": [[0.5, 0.5], [0.5, 0.5]], "stationary": [1e308, 1e308]},
+        ),
+        (
+            "arah_markov_mixing_diagnostic",
+            {"transition_matrix": [[1.0 / 129.0] * 129 for _ in range(129)]},
+        ),
+        ("arah_plan_next_experiment", {}),
+        (
+            "arah_plan_next_experiment",
+            {
+                "baseline_errors": {f"s{i}": [0.1, 0.2] for i in range(33)},
+                "candidates": [
+                    {
+                        "name": "c",
+                        "hardware_tier": "cpu",
+                        "estimated_cost_usd": 1.0,
+                        "estimated_wall_seconds": 1.0,
+                    }
+                ],
+                "dataset_digest": "d",
+            },
+        ),
+        (
+            "arah_plan_next_experiment",
+            {
+                "baseline_errors": {"s0": [0.1] * 4097},
+                "candidates": [
+                    {
+                        "name": "c",
+                        "hardware_tier": "cpu",
+                        "estimated_cost_usd": 1.0,
+                        "estimated_wall_seconds": 1.0,
+                    }
+                ],
+                "dataset_digest": "d",
+            },
+        ),
+        (
+            "arah_plan_next_experiment",
+            {
+                "baseline_errors": {"s0": [0.1, 0.2]},
+                "candidates": [
+                    {
+                        "name": "c",
+                        "hardware_tier": "invalid_tier",
+                        "estimated_cost_usd": 1.0,
+                        "estimated_wall_seconds": 1.0,
+                    }
+                ],
+                "dataset_digest": "d",
+            },
+        ),
+        (
+            "arah_plan_next_experiment",
+            {
+                "baseline_errors": {"s0": [0.1, float("inf")]},
+                "candidates": [
+                    {
+                        "name": "c",
+                        "hardware_tier": "cpu",
+                        "estimated_cost_usd": 1.0,
+                        "estimated_wall_seconds": 1.0,
+                    }
+                ],
+                "dataset_digest": "d",
+            },
+        ),
+        ("arah_ledoit_wolf_covariance", {}),
+        ("arah_ledoit_wolf_covariance", {"x": [[1.0, 2.0]]}),
+        ("arah_ledoit_wolf_covariance", {"x": [[1.0, 2.0], [3.0]]}),
+        ("arah_ledoit_wolf_covariance", {"x": [[1.0, float("nan")], [2.0, 3.0]]}),
+        ("arah_ledoit_wolf_covariance", {"x": [[0.0] * 257, [1.0] * 257]}),
+        ("arah_prior_anchored_map_fit", {}),
+        ("arah_prior_anchored_map_fit", {"x": [[1.0], [2.0]], "y": [True, False]}),
+        ("arah_prior_anchored_map_fit", {"x": [[1.0], [2.0]], "y": [0, 0]}),
+        ("arah_prior_anchored_map_fit", {"x": [[1.0], [2.0]], "y": [0, 1], "max_iter": 501}),
+        (
+            "arah_prior_anchored_map_fit",
+            {"x": [[1.0, float("nan")], [2.0, 3.0]], "y": [0, 1]},
+        ),
+        ("arah_prior_anchored_map_fit", {"x": [[0.0] * 129, [1.0] * 129], "y": [0, 1]}),
+        (
+            "arah_prior_anchored_map_fit",
+            {"x": [[1.0], [2.0]], "y": [0, 1], "prior_logits": [0.0] * 2049},
+        ),
+        (
+            "arah_prior_anchored_map_fit",
+            {"x": [[1.0], [2.0]], "y": [0, 1], "prior_weights": [0.0] * 129},
+        ),
+        ("arah_audit_arch_kernel_readiness", {}),
+        ("arah_audit_arch_kernel_readiness", {"spec": bert.to_json(), "preset": "bert"}),
+        ("arah_audit_arch_kernel_readiness", {"spec": too_many_nodes_spec}),
+        ("arah_audit_arch_kernel_readiness", {"preset": "bert", "seqlen_q": [512, 128]}),
+        ("arah_audit_arch_kernel_readiness", {"preset": "bert", "tile_shape": [128, 64]}),
+        ("arah_audit_arch_kernel_readiness", {"preset": "bert", "index_bits": 16}),
+    ]
+    for tool_name, bad_args in bad_cases:
+        _fail(tool_name, bad_args)
+
+    # Explicit JSON-RPC error code assertions for overflow / cap regressions
+    ov_env = server.call_tool(
+        "arah_markov_mixing_diagnostic",
+        {"transition_matrix": [[0.5, 0.5], [0.5, 0.5]], "stationary": [1e308, 1e308]},
+    )
+    assert ov_env["ok"] is False
+    assert ov_env["error"]["code"] == -32602
+    assert ov_env["error"]["data"]["code"] == "src.mcp_invalid_params"
+
+    for cap_args in (
+        {"x": [[1.0], [2.0]], "y": [0, 1], "prior_logits": [0.0] * 2049},
+        {"x": [[1.0], [2.0]], "y": [0, 1], "prior_weights": [0.0] * 129},
+    ):
+        cap_env = server.call_tool("arah_prior_anchored_map_fit", cap_args)
+        assert cap_env["ok"] is False
+        assert cap_env["error"]["code"] == -32602
+        assert cap_env["error"]["data"]["code"] == "src.mcp_invalid_params"
+
+    # Multiclass extreme-scale prior_anchored_map_fit probes must never yield -32603
+    for extreme_pam in (
+        {
+            "x": [[1e308], [0.0], [-1e308]],
+            "y": [0, 1, 2],
+            "prior_weights": [[1e308, 0.0, -1e308]],
+            "lam": 1e308,
+        },
+        {
+            "x": [[1e160], [1e160 + 1e150], [1e160 - 1e150]],
+            "y": [0, 1, 2],
+            "prior_weights": [[1e149, 1e149, -2e149]],
+            "lam": 1.0,
+            "fit_intercept": True,
+        },
+        {
+            "x": [[1e308, 1e-5], [1e308, 0.0], [1e308, -1e-5]],
+            "y": [0, 1, 2],
+            "nuisance_cov": [[1.0, 0.9], [0.9, 1.0]],
+            "gamma_nuisance": 1e-12,
+            "lam": 1e-14,
+            "fit_intercept": True,
+        },
+        {
+            "x": [[1.0], [-1.0], [0.5], [-0.5], [0.2], [-0.2]],
+            "y": [0, 1, 2, 0, 1, 2],
+            "prior_logits": [
+                [0.0, 1e305, 0.0],
+                [0.0, 0.0, 1e305],
+                [1e305, 0.0, 0.0],
+                [0.0, 1e305, 0.0],
+                [0.0, 0.0, 1e305],
+                [1e305, 0.0, 0.0],
+            ],
+            "lam": 1e-310,
+            "fit_intercept": False,
+            "max_iter": 10,
+        },
+        {
+            "x": [[1.0, 0.2], [-1.0, 0.3], [0.5, -0.5], [-0.5, 0.1]],
+            "y": [0, 1, 0, 1],
+            "prior_logits": [1e304, -1e304, 1e304, -1e304],
+            "lam": 1e-310,
+            "fit_intercept": False,
+            "max_iter": 10,
+        },
+    ):
+        ext_env = server.call_tool("arah_prior_anchored_map_fit", extreme_pam)
+        assert json.dumps(ext_env, allow_nan=False)
+        if not ext_env["ok"]:
+            assert ext_env["error"]["code"] != -32603
+
+    # Tiny-scale plan_next_experiment without pilot_errors must compute KL in log-space (no /0)
+    tiny_plan = _ok(
+        "arah_plan_next_experiment",
+        {
+            "baseline_errors": {"s0": [1e-100, -1e-100, 1e-100, -1e-100]},
+            "candidates": [
+                {
+                    "name": "c0",
+                    "hardware_tier": "cpu",
+                    "estimated_cost_usd": 1.0,
+                    "estimated_wall_seconds": 1.0,
+                    "prior_correlation_with_baseline": 0.0,
+                    "expected_error_std": 1e-100,
+                }
+            ],
+            "dataset_digest": "sha256:tiny-scale",
+        },
+    )
+    assert len(tiny_plan["audits"]) == 1
+    assert tiny_plan["audits"][0]["independence_ratio"] == pytest.approx(1.0)
+
+    from arah.arch.diagnostics import markov_mixing_diagnostic
+    from arah.errors import ArchError
+
+    with pytest.raises(ArchError) as exc_info:
+        markov_mixing_diagnostic([[0.5, 0.5], [0.5, 0.5]], stationary=[1e308, 1e308])
+    assert exc_info.value.code == "arch.invalid_distribution"

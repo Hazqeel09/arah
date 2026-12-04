@@ -4794,7 +4794,14 @@ def markov_mixing_diagnostic(
                 "stationary distribution must have nonnegative entries",
                 code="arch.invalid_distribution",
             )
-        pi_sum = math.fsum(pi_arr.tolist())
+        try:
+            pi_sum = math.fsum(pi_arr.tolist())
+        except OverflowError as exc:
+            raise ArchError(
+                f"stationary distribution sum overflowed float64, expected 1.0 within "
+                f"{_STOCHASTIC_TOL}",
+                code="arch.invalid_distribution",
+            ) from exc
         if not math.isfinite(pi_sum) or abs(pi_sum - 1.0) > _STOCHASTIC_TOL:
             raise ArchError(
                 f"stationary distribution sums to {pi_sum!r}, expected 1.0 within "

@@ -14,8 +14,10 @@ if TYPE_CHECKING:
     from arah.run.bisect import (
         BisectResult,
         BisectStep,
+        NoisyBisectBudgetReport,
         bisect_regression,
         bisect_store_commits,
+        noisy_bisect_budget,
     )
     from arah.run.brief import (
         BriefAction,
@@ -52,6 +54,7 @@ __all__ = [
     "EpochBrief",
     "EpochRecord",
     "NextAction",
+    "NoisyBisectBudgetReport",
     "ParetoCommitMode",
     "Pathway",
     "RunLimits",
@@ -61,6 +64,7 @@ __all__ = [
     "bisect_regression",
     "bisect_store_commits",
     "build_epoch_brief",
+    "noisy_bisect_budget",
     "run_authoring_loop",
     "submodular_greedy_bound",
 ]
@@ -89,8 +93,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # bisect
     "BisectResult": ("arah.run.bisect", "BisectResult"),
     "BisectStep": ("arah.run.bisect", "BisectStep"),
+    "NoisyBisectBudgetReport": ("arah.run.bisect", "NoisyBisectBudgetReport"),
     "bisect_regression": ("arah.run.bisect", "bisect_regression"),
     "bisect_store_commits": ("arah.run.bisect", "bisect_store_commits"),
+    "noisy_bisect_budget": ("arah.run.bisect", "noisy_bisect_budget"),
 }
 
 
