@@ -15,6 +15,8 @@ from arah.errors import XferError
 from arah.xfer.imprint import (
     DonorImprintSpec,
     FreshFactSpec,
+    SubspaceImprintReport,
+    audit_subspace_imprint_interference,
     generate_post_freeze_facts,
     imprint_multi_donor_joint_null_space,
     imprint_trajectory_into_layers,
@@ -758,3 +760,399 @@ def test_imprint_seed_nonneg_and_eval_fn_return_validation() -> None:
                 auto_loo=False,
                 seed=0,
             )
+
+
+# ----------------------------------------------------------------------- Subspace Interference
+
+
+def test_subspace_imprint_interference_all_five_exact_theorems() -> None:
+    rng = np.random.default_rng(1201)
+    d = 10
+
+    # 1. Rank-1 exact identities: projector distance 2*(1 - <u,v>^2), Gram-Schmidt norm
+    #    conservation, exact opposing-target simultaneous norm 2/(1 - c), Pythagorean excess.
+    for theta in (0.5 * math.pi, math.pi / 3.0, 0.1, 1e-5):
+        u = np.zeros(d, dtype=np.float64)
+        v = np.zeros(d, dtype=np.float64)
+        u[0] = 1.0
+        v[0] = math.cos(theta)
+        v[1] = math.sin(theta)
+        c = math.cos(theta)
+        delta = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        rep = audit_subspace_imprint_interference(u, v, target_delta_u=delta, target_delta_v=-delta)
+        assert isinstance(rep, SubspaceImprintReport)
+        assert rep.rank_u == 1
+        assert rep.rank_v == 1
+        assert rep.principal_angles[0] == pytest.approx(theta, rel=1e-12, abs=1e-15)
+        assert rep.max_principal_cosine == pytest.approx(c, rel=1e-12, abs=1e-15)
+
+        # Theorem 2: ||u u^T - v v^T||_F^2 = 2 * (1 - <u, v>^2) = 2 * sin^2(theta)
+        proj_diff = np.outer(u, u) - np.outer(v, v)
+        direct_proj_sq = float(np.sum(proj_diff * proj_diff))
+        assert rep.projector_frobenius_sq == pytest.approx(2.0 * (math.sin(theta) ** 2), rel=1e-12)
+        assert rep.projector_frobenius_sq == pytest.approx(direct_proj_sq, abs=1e-13)
+
+        # Theorem 3: Gram-Schmidt orthogonal residual & exact norm conservation
+        assert rep.orthogonal_residual.shape == (d, 1)
+        assert abs(float(np.dot(u, rep.orthogonal_residual[:, 0]))) < 1e-14
+        assert rep.orthogonal_residual_fro == pytest.approx(math.sin(theta), rel=1e-12)
+        assert rep.parallel_projection_fro == pytest.approx(c, rel=1e-12)
+        assert rep.norm_conservation_error < 1e-14
+
+        # Theorem 4 & 5: Opposing unit targets achieve exact ||DeltaW_uv||_F^2 = 2 / (1 - c)
+        expected_blowup = 2.0 / (2.0 * (math.sin(0.5 * theta) ** 2))
+        assert rep.collinear_blowup_factor is not None
+        assert rep.collinear_blowup_factor == pytest.approx(expected_blowup, rel=1e-11)
+        assert rep.simultaneous_edit_norm is not None
+        assert rep.simultaneous_edit_norm**2 == pytest.approx(expected_blowup, rel=1e-9)
+        assert rep.donor_u_edit_norm == pytest.approx(1.0, rel=1e-12)
+        assert rep.donor_v_edit_norm == pytest.approx(1.0, rel=1e-12)
+        assert rep.orthogonal_baseline_norm == pytest.approx(math.sqrt(2.0), rel=1e-12)
+        assert rep.sequential_orthogonal_step_norm is not None
+        # Exact sequential identity: ||DeltaW_uv||_F^2 = ||DeltaW_u||_F^2 + ||DeltaW_{v|u}||_F^2
+        assert rep.simultaneous_edit_norm**2 == pytest.approx(
+            rep.donor_u_edit_norm**2 + rep.sequential_orthogonal_step_norm**2, rel=1e-9
+        )
+        assert rep.pythagorean_excess_sq is not None
+        assert rep.pythagorean_excess_sq == pytest.approx(expected_blowup - 2.0, rel=1e-9)
+        assert rep.targets_inconsistent is False
+        assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # 2. Multi-dimensional subspaces with known principal angles & unequal ranks
+    q_full, _ = np.linalg.qr(rng.standard_normal((d, d)))
+    true_angles = [0.2, 0.7, 1.3]
+    u_cols = q_full[:, :3]
+    v_cols = np.column_stack(
+        [
+            math.cos(a) * q_full[:, i] + math.sin(a) * q_full[:, 3 + i]
+            for i, a in enumerate(true_angles)
+        ]
+    )
+    rep_multi = audit_subspace_imprint_interference(u_cols, v_cols)
+    assert np.allclose(rep_multi.principal_angles, true_angles, atol=1e-12)
+    p_u = u_cols @ u_cols.T
+    p_v = v_cols @ v_cols.T
+    assert rep_multi.projector_frobenius_sq == pytest.approx(
+        float(np.sum((p_u - p_v) ** 2)), rel=1e-12
+    )
+    assert float(np.linalg.norm(u_cols.T @ rep_multi.orthogonal_residual)) < 1e-14
+    assert rep_multi.norm_conservation_error < 1e-14
+
+    # Unequal ranks: |r_u - r_v| + 2 * sum sin^2(theta_i) matches ||P_U - P_V||_F^2
+    v_wider = np.column_stack([v_cols, q_full[:, 6:8]])
+    rep_uneq = audit_subspace_imprint_interference(u_cols, v_wider)
+    p_vw = v_wider @ v_wider.T
+    assert rep_uneq.projector_frobenius_sq == pytest.approx(
+        float(np.sum((p_u - p_vw) ** 2)), rel=1e-12
+    )
+
+    # 3. Exact collinear c = 1.0: collinear_blowup_factor is None (NEVER inf in JSON!)
+    u_col = np.array([1.0, 2.0, -1.0, 0.5], dtype=np.float64)
+    d_pos = np.array([1.0, -1.0, 0.5], dtype=np.float64)
+    rep_col_opp = audit_subspace_imprint_interference(
+        u_col, u_col, target_delta_u=d_pos, target_delta_v=-d_pos
+    )
+    assert rep_col_opp.collinear_singular is True
+    assert rep_col_opp.collinear_blowup_factor is None
+    assert rep_col_opp.opposing_constraint_risk is True
+    assert rep_col_opp.targets_inconsistent is True
+    assert rep_col_opp.simultaneous_residual_fro is not None
+    assert rep_col_opp.simultaneous_residual_fro > 0.0
+    assert json.dumps(rep_col_opp.to_json(), allow_nan=False)
+
+    # Compatible targets on collinear keys have zero residual
+    rep_col_same = audit_subspace_imprint_interference(
+        u_col, u_col, target_delta_u=d_pos, target_delta_v=d_pos
+    )
+    assert rep_col_same.collinear_blowup_factor is None
+    assert rep_col_same.targets_inconsistent is False
+    assert rep_col_same.simultaneous_residual_fro == pytest.approx(0.0, abs=1e-13)
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e200])
+def test_subspace_imprint_interference_extreme_scales_and_edge_cases(scale: float) -> None:
+    u = np.array([1.0, 0.0, 0.0, 0.0]) * scale
+    v = np.array([0.6, 0.8, 0.0, 0.0]) * scale
+    du = np.array([1.0, -1.0]) * scale
+    dv = np.array([-1.0, 1.0]) * scale
+    rep = audit_subspace_imprint_interference(u, v, target_delta_u=du, target_delta_v=dv)
+    assert rep.max_principal_cosine == pytest.approx(0.6, rel=1e-12)
+    assert rep.collinear_blowup_factor == pytest.approx(2.0 / 0.4, rel=1e-12)
+    assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Zero matrices -> strictly finite JSON
+    z = np.zeros((4, 2), dtype=np.float64)
+    rep_z = audit_subspace_imprint_interference(z, z)
+    assert rep_z.rank_u == 0
+    assert rep_z.rank_v == 0
+    assert rep_z.projector_frobenius_sq == 0.0
+    assert json.dumps(rep_z.to_json(), allow_nan=False)
+
+    # Unit keys with 1e200 targets: linear norms finite, squared pythagorean_excess_sq safely None
+    rep_sq_ovf = audit_subspace_imprint_interference(
+        np.array([1.0, 0.0, 0.0, 0.0]),
+        np.array([0.6, 0.8, 0.0, 0.0]),
+        target_delta_u=np.array([1e200, 0.0]),
+        target_delta_v=np.array([-1e200, 0.0]),
+    )
+    assert rep_sq_ovf.simultaneous_edit_norm is not None
+    assert math.isfinite(rep_sq_ovf.simultaneous_edit_norm)
+    assert rep_sq_ovf.pythagorean_excess_sq is None
+    assert json.dumps(rep_sq_ovf.to_json(), allow_nan=False)
+
+    # Validation errors
+    with pytest.raises(XferError):
+        audit_subspace_imprint_interference(u, v, target_delta_u=du)
+    with pytest.raises(XferError):
+        audit_subspace_imprint_interference(np.array([True, False]), np.array([1.0, 0.0]))
+    with pytest.raises(XferError):
+        audit_subspace_imprint_interference(np.array([1 + 1j, 0j]), np.array([1.0, 0.0]))
+
+
+def test_subspace_imprint_interference_collinear_dust_and_partial_overlap() -> None:
+    """CGS2 rounding dust in span(U) is zeroed so sequential_orthogonal_step_norm is exact 0.0
+    on collinear donors and 1.0 on partial-overlap [q0, q1] vs [q0, 1e-8 * q2]."""
+    # 1. Non-axis collinear donor with opposing & compatible targets -> strictly 0.0
+    u_col = np.array([1.0, 2.0, -1.0, 0.5], dtype=np.float64)
+    d_pos = np.array([1.0, -1.0, 0.5], dtype=np.float64)
+    for dv in (-d_pos, d_pos):
+        rep_col = audit_subspace_imprint_interference(
+            u_col, u_col, target_delta_u=d_pos, target_delta_v=dv
+        )
+        assert rep_col.sequential_orthogonal_step_norm == 0.0
+        assert json.dumps(rep_col.to_json(), allow_nan=False)
+
+    # 2. Multi-column exact collinear subspaces from random QR basis -> strictly 0.0
+    rng = np.random.default_rng(1202)
+    q, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    u_sub = np.column_stack([q[:, 0], q[:, 1]])
+    v_sub = np.column_stack([q[:, 0] + 2.0 * q[:, 1], 3.0 * q[:, 0] - q[:, 1]])
+    e_out = np.eye(4, dtype=np.float64)
+    rep_sub = audit_subspace_imprint_interference(
+        u_sub,
+        v_sub,
+        target_delta_u=e_out[:, :2],
+        target_delta_v=-e_out[:, :2],
+    )
+    assert rep_sub.sequential_orthogonal_step_norm == 0.0
+    assert rep_sub.targets_inconsistent is True
+
+    # 3. Partial overlap repro: [q0, q1] vs [q0, 1e-8 * q2]
+    k_u = np.column_stack([q[:, 0], q[:, 1]])
+    k_v = np.column_stack([q[:, 0], 1e-8 * q[:, 2]])
+    d_u = np.column_stack([e_out[:, 0], e_out[:, 1]])
+
+    # Opposing on shared q0, unit-norm edit on orthogonal 1e-8 * q2
+    d_v_opp = np.column_stack([-e_out[:, 0], 1e-8 * e_out[:, 2]])
+    rep_part_opp = audit_subspace_imprint_interference(
+        k_u, k_v, target_delta_u=d_u, target_delta_v=d_v_opp
+    )
+    assert rep_part_opp.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-11)
+    assert rep_part_opp.targets_inconsistent is True
+    assert json.dumps(rep_part_opp.to_json(), allow_nan=False)
+
+    # Consistent on shared q0 -> sequential_orthogonal_step_norm == 1.0, simultaneous == sqrt(3)
+    d_v_ok = np.column_stack([e_out[:, 0], 1e-8 * e_out[:, 2]])
+    rep_part_ok = audit_subspace_imprint_interference(
+        k_u, k_v, target_delta_u=d_u, target_delta_v=d_v_ok
+    )
+    assert rep_part_ok.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-11)
+    assert rep_part_ok.simultaneous_edit_norm == pytest.approx(math.sqrt(3.0), rel=1e-11)
+    assert rep_part_ok.targets_inconsistent is False
+
+    # 4. Linear-combination overlap: [q0] vs [q0 + 1e-8 * q2, q0 - 1e-8 * q2]
+    k_v_comb = np.column_stack([q[:, 0] + 1e-8 * q[:, 2], q[:, 0] - 1e-8 * q[:, 2]])
+    d_v_comb_opp = np.column_stack(
+        [-e_out[:, 0] + 1e-8 * e_out[:, 2], -e_out[:, 0] - 1e-8 * e_out[:, 2]]
+    )
+    rep_comb_opp = audit_subspace_imprint_interference(
+        q[:, 0], k_v_comb, target_delta_u=e_out[:, 0], target_delta_v=d_v_comb_opp
+    )
+    # Dust singular value (~1e-16) is dropped by min_singular_tol (returns ~1.0, NEVER ~1e16)
+    assert rep_comb_opp.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-2)
+    assert json.dumps(rep_comb_opp.to_json(), allow_nan=False)
+
+    d_v_comb_ok = np.column_stack(
+        [e_out[:, 0] + 1e-8 * e_out[:, 2], e_out[:, 0] - 1e-8 * e_out[:, 2]]
+    )
+    rep_comb_ok = audit_subspace_imprint_interference(
+        q[:, 0], k_v_comb, target_delta_u=e_out[:, 0], target_delta_v=d_v_comb_ok
+    )
+    assert rep_comb_ok.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-7)
+    assert json.dumps(rep_comb_ok.to_json(), allow_nan=False)
+
+
+@pytest.mark.parametrize(("scale_u", "scale_v"), [(1e-10, 1e10), (1e-100, 1e100), (1e-200, 1e200)])
+def test_subspace_imprint_interference_mismatched_donor_scales_equilibration(
+    scale_u: float, scale_v: float
+) -> None:
+    """Column equilibration preserves orthogonal donors across extreme scale gaps."""
+    rng = np.random.default_rng(1203)
+    q, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    f, _ = np.linalg.qr(rng.standard_normal((6, 6)))
+
+    k_u = scale_u * q[:, 0]
+    k_v = scale_v * q[:, 1]
+    d_u = scale_u * f[:, 0]
+    d_v = scale_v * f[:, 1]
+
+    rep = audit_subspace_imprint_interference(k_u, k_v, target_delta_u=d_u, target_delta_v=d_v)
+    assert rep.donor_u_edit_norm == pytest.approx(1.0, rel=1e-12)
+    assert rep.donor_v_edit_norm == pytest.approx(1.0, rel=1e-12)
+    assert rep.orthogonal_baseline_norm == pytest.approx(math.sqrt(2.0), rel=1e-12)
+    assert rep.simultaneous_edit_norm == pytest.approx(math.sqrt(2.0), rel=1e-12)
+    assert rep.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-12)
+    assert rep.pythagorean_excess_sq == pytest.approx(0.0, abs=1e-12)
+    assert rep.simultaneous_residual_fro == pytest.approx(0.0, abs=1e-12)
+    assert rep.targets_inconsistent is False
+    assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Collinear opposing donors across mismatched scales still detect inconsistency cleanly
+    if scale_v <= 1e100:
+        rep_opp = audit_subspace_imprint_interference(
+            scale_u * q[:, 0],
+            scale_v * q[:, 0],
+            target_delta_u=scale_u * f[:, 0],
+            target_delta_v=-scale_v * f[:, 0],
+        )
+        assert rep_opp.targets_inconsistent is True
+        assert rep_opp.opposing_constraint_risk is True
+        assert rep_opp.sequential_orthogonal_step_norm == 0.0
+        assert json.dumps(rep_opp.to_json(), allow_nan=False)
+
+
+def test_subspace_imprint_interference_inter_column_scale_gaps_and_ulp_dust() -> None:
+    """Column-equilibrated orthonormal bases preserve orthogonal directions across extreme
+    inter-column scale gaps without amplifying 1-ULP collinear dust."""
+    rng = np.random.default_rng(1204)
+    q, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    e_out = np.eye(4, dtype=np.float64)
+
+    # Case A: large scale gap inside donor_v preserves rank_v == 2 and orthogonal component
+    for eps_scale in (1e-20, 1e-150):
+        k_u = np.column_stack([q[:, 0], q[:, 1]])
+        k_v = np.column_stack([q[:, 0], eps_scale * q[:, 2]])
+        d_u = np.column_stack([e_out[:, 0], e_out[:, 1]])
+        d_v = np.column_stack([e_out[:, 0], eps_scale * e_out[:, 2]])
+
+        rep_a = audit_subspace_imprint_interference(
+            k_u, k_v, target_delta_u=d_u, target_delta_v=d_v
+        )
+        assert rep_a.rank_u == 2
+        assert rep_a.rank_v == 2
+        assert rep_a.orthogonal_residual_fro == pytest.approx(1.0, rel=1e-12)
+        assert rep_a.simultaneous_edit_norm == pytest.approx(math.sqrt(3.0), rel=1e-11)
+        assert rep_a.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-11)
+        assert rep_a.targets_inconsistent is False
+        assert json.dumps(rep_a.to_json(), allow_nan=False)
+
+    # Case B: large scale gap inside donor_u preserves rank_u == 2 and detects collinearity
+    for eps_scale in (1e-20, 1e-150):
+        k_u = np.column_stack([q[:, 0], eps_scale * q[:, 1]])
+        k_v = q[:, 1:2]
+        d_u = np.column_stack([e_out[:, 0], eps_scale * e_out[:, 1]])
+
+        # Opposing target on q1 -> inconsistent, zero orthogonal residual & sequential step
+        rep_b_opp = audit_subspace_imprint_interference(
+            k_u, k_v, target_delta_u=d_u, target_delta_v=-e_out[:, 1:2]
+        )
+        assert rep_b_opp.rank_u == 2
+        assert rep_b_opp.rank_v == 1
+        assert rep_b_opp.collinear_singular is True
+        assert rep_b_opp.orthogonal_residual_fro == 0.0
+        assert rep_b_opp.sequential_orthogonal_step_norm == 0.0
+        assert rep_b_opp.targets_inconsistent is True
+        assert rep_b_opp.opposing_constraint_risk is True
+        assert json.dumps(rep_b_opp.to_json(), allow_nan=False)
+
+        # Consistent target on q1 -> consistent, simultaneous norm == sqrt(2)
+        rep_b_ok = audit_subspace_imprint_interference(
+            k_u, k_v, target_delta_u=d_u, target_delta_v=e_out[:, 1:2]
+        )
+        assert rep_b_ok.rank_u == 2
+        assert rep_b_ok.collinear_singular is True
+        assert rep_b_ok.orthogonal_residual_fro == 0.0
+        assert rep_b_ok.sequential_orthogonal_step_norm == 0.0
+        assert rep_b_ok.targets_inconsistent is False
+        assert rep_b_ok.simultaneous_edit_norm == pytest.approx(math.sqrt(2.0), rel=1e-11)
+        assert json.dumps(rep_b_ok.to_json(), allow_nan=False)
+
+    # Extreme 600-order inter-column gap with interleaved zero columns stays finite and exact
+    k_u_ext = np.column_stack([np.zeros(8), 1e-300 * q[:, 0], 1e300 * q[:, 1]])
+    k_v_ext = np.column_stack([1e300 * q[:, 0], np.zeros(8), 1e-300 * q[:, 2]])
+    rep_ext = audit_subspace_imprint_interference(k_u_ext, k_v_ext)
+    assert rep_ext.rank_u == 2
+    assert rep_ext.rank_v == 2
+    assert rep_ext.orthogonal_residual_fro == pytest.approx(1.0, rel=1e-12)
+    assert json.dumps(rep_ext.to_json(), allow_nan=False)
+
+    # 1-ULP collinear dust inside unit/extreme columns must still yield rank == 1
+    for scale in (1e-200, 1.0, 1e200):
+        k_dust = np.column_stack([scale * q[:, 0], scale * (q[:, 0] + 1e-17 * q[:, 1])])
+        rep_dust = audit_subspace_imprint_interference(k_dust, scale * q[:, 0:1])
+        assert rep_dust.rank_u == 1
+        assert rep_dust.rank_v == 1
+        assert rep_dust.collinear_singular is True
+        assert rep_dust.orthogonal_residual_fro == 0.0
+        assert json.dumps(rep_dust.to_json(), allow_nan=False)
+
+
+def test_subspace_imprint_interference_high_dim_nearly_collinear_and_collinear_dust() -> None:
+    """Sqrt(d)-scaled CGS2 dust thresholds preserve 1e-12 nearly-collinear residuals and
+    Theorem 4 Pythagorean identity at LLM widths (d=512, 4096) while zeroing collinear dust."""
+    rng = np.random.default_rng(1205)
+    angle = 1e-12
+
+    for d_width in (512, 4096):
+        q_hi, _ = np.linalg.qr(rng.standard_normal((d_width, 2)))
+        u_vec = q_hi[:, 0]
+        v_vec = math.cos(angle) * q_hi[:, 0] + math.sin(angle) * q_hi[:, 1]
+        du = np.array([1.0, 0.0], dtype=np.float64)
+        dv = np.array([math.cos(angle), math.sin(angle)], dtype=np.float64)
+
+        rep = audit_subspace_imprint_interference(
+            u_vec, v_vec, target_delta_u=du, target_delta_v=dv
+        )
+        assert rep.min_principal_angle == pytest.approx(angle, rel=1e-3)
+        assert rep.orthogonal_residual_fro == pytest.approx(angle, rel=1e-3)
+        assert rep.donor_u_edit_norm == pytest.approx(1.0, rel=1e-12)
+        assert rep.simultaneous_edit_norm is not None
+        assert rep.sequential_orthogonal_step_norm is not None
+        assert rep.simultaneous_edit_norm == pytest.approx(math.sqrt(2.0), rel=1e-3)
+        assert rep.sequential_orthogonal_step_norm == pytest.approx(1.0, rel=1e-3)
+        assert rep.simultaneous_edit_norm**2 == pytest.approx(
+            rep.donor_u_edit_norm**2 + rep.sequential_orthogonal_step_norm**2,
+            rel=1e-3,
+        )
+        assert json.dumps(rep.to_json(), allow_nan=False)
+
+    # Exact collinear d=4096, r=64 with 300-order scale disparity still zeroes rounding dust to 0.0
+    q64, _ = np.linalg.qr(rng.standard_normal((4096, 64)))
+    scales_u = np.geomspace(1e-150, 1e150, 64)
+    scales_v = np.geomspace(1e150, 1e-150, 64)
+    ku_64 = q64 * scales_u[None, :]
+    kv_64 = q64 * scales_v[None, :]
+    du_64 = np.eye(64, dtype=np.float64) * scales_u[None, :]
+    dv_64 = -np.eye(64, dtype=np.float64) * scales_v[None, :]
+
+    rep_col = audit_subspace_imprint_interference(
+        ku_64, kv_64, target_delta_u=du_64, target_delta_v=dv_64
+    )
+    assert rep_col.rank_u == 64
+    assert rep_col.rank_v == 64
+    assert rep_col.orthogonal_residual_fro == 0.0
+    assert rep_col.sequential_orthogonal_step_norm == 0.0
+    assert rep_col.targets_inconsistent is True
+    assert json.dumps(rep_col.to_json(), allow_nan=False)
+
+    mix = rng.standard_normal((64, 64))
+    kv_64_mix = (q64 @ mix) * scales_v[None, :]
+    rep_col_mix = audit_subspace_imprint_interference(
+        ku_64, kv_64_mix, target_delta_u=du_64, target_delta_v=dv_64
+    )
+    assert rep_col_mix.rank_u == 64
+    assert rep_col_mix.rank_v == 64
+    assert rep_col_mix.orthogonal_residual_fro == 0.0
+    assert rep_col_mix.sequential_orthogonal_step_norm == 0.0
+    assert json.dumps(rep_col_mix.to_json(), allow_nan=False)

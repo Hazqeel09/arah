@@ -63,6 +63,7 @@ __all__ = [
     "CausalCapabilityModule",
     "CausalCompositionReport",
     "CausalInterface",
+    "ContrastiveAlignmentReport",
     "CycleConsistencyReport",
     "LayerAlignmentEntry",
     "ProcrustesMap",
@@ -70,6 +71,7 @@ __all__ = [
     "SharedProbeTransferResult",
     "TrajectoryAlignment",
     "apply_procrustes_map",
+    "audit_contrastive_alignment_uniformity",
     "check_n_model_cycle_consistency",
     "compose_via_causal_interface",
     "fit_causal_interface",
@@ -2957,4 +2959,333 @@ def fit_shared_canonical_probe(
         source_train_auroc=train_auroc,
         n_source_samples=n_samples,
         canonical_maps=resolved_maps,
+    )
+
+
+# --------------------------------------------------------------------------- 6. Contrastive & EWC
+
+
+def _row_normalize_unit_sphere(
+    arr: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.bool_]]:
+    """Scale-invariantly normalize rows onto ``S^{d-1}`` across ``1e-308..1e308``.
+
+    Zero rows remain zero and are flagged ``False`` in the returned ``nonzero_mask``.
+    """
+    n = int(arr.shape[0])
+    out = np.zeros_like(arr, dtype=np.float64)
+    row_max = np.max(np.abs(arr), axis=1)
+    nz = row_max > 0.0
+    if bool(np.any(nz)):
+        with np.errstate(under="ignore"):
+            scaled = arr[nz] / row_max[nz, None]
+            norms = np.sqrt(np.sum(scaled * scaled, axis=1))
+            valid = norms > 0.0
+            nz_indices = np.flatnonzero(nz)
+            valid_indices = nz_indices[valid]
+            out[valid_indices] = scaled[valid] / norms[valid, None]
+        mask = np.zeros(n, dtype=np.bool_)
+        mask[valid_indices] = True
+        return out, mask
+    return out, np.zeros(n, dtype=np.bool_)
+
+
+def _sphere_uniformity_loss(
+    unit_rows: NDArray[np.float64],
+    *,
+    t_scale: float = 2.0,
+    block_size: int = 512,
+) -> float:
+    """Compute Wang--Isola uniformity ``log(mean_{i != j} exp(-t * ||u_i - u_j||_2^2))``."""
+    n = int(unit_rows.shape[0])
+    if n < 2:
+        return 0.0
+    sq_norms = np.sum(unit_rows * unit_rows, axis=1)
+    log_denom = math.log(float(n * (n - 1)))
+
+    if n <= 1024:
+        gram = unit_rows @ unit_rows.T
+        sq_dist = np.maximum(0.0, sq_norms[:, None] + sq_norms[None, :] - 2.0 * gram)
+        exponents = -t_scale * sq_dist
+        np.fill_diagonal(exponents, -math.inf)
+        m_max = float(np.max(exponents))
+        if not math.isfinite(m_max):
+            return 0.0
+        with np.errstate(under="ignore"):
+            sum_exp = math.fsum(np.exp(exponents - m_max).ravel().tolist())
+        return _canonical_zero(m_max + math.log(sum_exp) - log_denom)
+
+    # Memory-bounded two-pass streaming log-sum-exp for large N
+    m_max = -math.inf
+    for i0 in range(0, n, block_size):
+        i1 = min(i0 + block_size, n)
+        ui = unit_rows[i0:i1]
+        ni = sq_norms[i0:i1]
+        for j0 in range(0, n, block_size):
+            j1 = min(j0 + block_size, n)
+            uj = unit_rows[j0:j1]
+            nj = sq_norms[j0:j1]
+            sq_d = np.maximum(0.0, ni[:, None] + nj[None, :] - 2.0 * (ui @ uj.T))
+            exps = -t_scale * sq_d
+            if i0 == j0:
+                np.fill_diagonal(exps, -math.inf)
+            b_max = float(np.max(exps))
+            if b_max > m_max:
+                m_max = b_max
+    if not math.isfinite(m_max):
+        return 0.0
+    total_exp = 0.0
+    for i0 in range(0, n, block_size):
+        i1 = min(i0 + block_size, n)
+        ui = unit_rows[i0:i1]
+        ni = sq_norms[i0:i1]
+        for j0 in range(0, n, block_size):
+            j1 = min(j0 + block_size, n)
+            uj = unit_rows[j0:j1]
+            nj = sq_norms[j0:j1]
+            sq_d = np.maximum(0.0, ni[:, None] + nj[None, :] - 2.0 * (ui @ uj.T))
+            exps = -t_scale * sq_d
+            if i0 == j0:
+                np.fill_diagonal(exps, -math.inf)
+            with np.errstate(under="ignore"):
+                total_exp += float(np.sum(np.exp(exps - m_max)))
+    return _canonical_zero(m_max + math.log(total_exp) - log_denom)
+
+
+def _compute_ewc_quadratic_penalty(
+    fisher_diag: NDArray[np.float64],
+    param_delta: NDArray[np.float64],
+) -> tuple[float, float, int]:
+    """Compute exact scale-safe EWC penalty ``0.5 * sum_i F_i * Delta_i^2``.
+
+    Returns ``(total_penalty, max_single_term, active_param_count)``.
+    """
+    if fisher_diag.shape != param_delta.shape:
+        raise XferError(
+            f"ewc_fisher_diag shape {fisher_diag.shape} must match "
+            f"param_delta shape {param_delta.shape}",
+            code="xfer.shape_mismatch",
+        )
+    if bool(np.any(fisher_diag < 0.0)):
+        raise XferError("ewc_fisher_diag must be non-negative", code="xfer.invalid")
+
+    active_mask = (fisher_diag > 0.0) & (param_delta != 0.0)
+    active_count = int(np.sum(active_mask))
+    if active_count == 0:
+        return 0.0, 0.0, 0
+
+    f_act = fisher_diag[active_mask]
+    d_act = param_delta[active_mask]
+    log_terms = math.log(0.5) + np.log(f_act) + 2.0 * np.log(np.abs(d_act))
+    log_max = float(np.max(log_terms))
+    if log_max > _LOG_MAX_F64:
+        raise XferError("EWC max quadratic term overflowed float64", code="xfer.overflow")
+    with np.errstate(under="ignore"):
+        shifted = np.exp(log_terms - log_max)
+    sum_exp = (
+        math.fsum(shifted.tolist())
+        if shifted.size <= 65536
+        else float(np.sum(shifted, dtype=np.float64))
+    )
+    log_total = log_max + math.log(sum_exp)
+    if log_total > _LOG_MAX_F64:
+        raise XferError("EWC quadratic penalty overflowed float64", code="xfer.overflow")
+    try:
+        total_pen = 0.0 if log_total < -745.0 else _canonical_zero(math.exp(log_total))
+        max_term = 0.0 if log_max < -745.0 else _canonical_zero(math.exp(log_max))
+    except OverflowError as exc:
+        raise XferError("EWC quadratic penalty overflowed float64", code="xfer.overflow") from exc
+    if not (math.isfinite(total_pen) and math.isfinite(max_term)):
+        raise XferError("EWC quadratic penalty overflowed float64", code="xfer.overflow")
+    return total_pen, max_term, active_count
+
+
+@dataclass(frozen=True)
+class ContrastiveAlignmentReport:
+    """Exact unit-sphere contrastive alignment--uniformity, InfoNCE, and EWC preservation report."""
+
+    n_pairs: int
+    embedding_dim: int
+    temperature: float
+    alignment_loss: float
+    mean_positive_cosine: float
+    sphere_identity_error: float
+    anchor_uniformity_loss: float
+    positive_uniformity_loss: float
+    uniformity_loss: float
+    mean_negative_cosine: float
+    infonce_loss: float
+    log_k_cap: float
+    mutual_info_lower_bound: float
+    top1_retrieval_accuracy: float
+    tied_logit_collapsed: bool
+    n_zero_norm_anchors: int
+    n_zero_norm_positives: int
+    ewc_penalty: float | None
+    ewc_max_term: float | None
+    ewc_active_param_count: int | None
+    report_digest: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.report_digest:
+            object.__setattr__(
+                self,
+                "report_digest",
+                canonical_digest(self._digest_payload()),
+            )
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "alignment_loss": self.alignment_loss,
+            "anchor_uniformity_loss": self.anchor_uniformity_loss,
+            "embedding_dim": self.embedding_dim,
+            "ewc_active_param_count": self.ewc_active_param_count,
+            "ewc_max_term": self.ewc_max_term,
+            "ewc_penalty": self.ewc_penalty,
+            "infonce_loss": self.infonce_loss,
+            "log_k_cap": self.log_k_cap,
+            "mean_negative_cosine": self.mean_negative_cosine,
+            "mean_positive_cosine": self.mean_positive_cosine,
+            "mutual_info_lower_bound": self.mutual_info_lower_bound,
+            "n_pairs": self.n_pairs,
+            "n_zero_norm_anchors": self.n_zero_norm_anchors,
+            "n_zero_norm_positives": self.n_zero_norm_positives,
+            "positive_uniformity_loss": self.positive_uniformity_loss,
+            "sphere_identity_error": self.sphere_identity_error,
+            "temperature": self.temperature,
+            "tied_logit_collapsed": self.tied_logit_collapsed,
+            "top1_retrieval_accuracy": self.top1_retrieval_accuracy,
+            "uniformity_loss": self.uniformity_loss,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["report_digest"] = self.report_digest
+        return out
+
+
+def audit_contrastive_alignment_uniformity(
+    anchors: Any,
+    positives: Any,
+    *,
+    temperature: float = 0.1,
+    ewc_fisher_diag: Any | None = None,
+    param_delta: Any | None = None,
+) -> ContrastiveAlignmentReport:
+    """Audit unit-sphere alignment--uniformity, InfoNCE ``ln K`` bound, and optional EWC penalty.
+
+    Certifies:
+
+    * Exact unit-sphere alignment identity ``||u - v||_2^2 = 2 - 2 <u, v>``;
+    * Wang--Isola hyperspherical uniformity loss ``log E[exp(-2 ||u_i - u_j||_2^2)]``;
+    * Exact InfoNCE loss ``L_InfoNCE``, tied-logit ceiling ``log_k_cap = ln(N)``, and mutual
+      information lower bound ``max(0, ln(N) - L_InfoNCE)``;
+    * Optional exact EWC quadratic preservation penalty ``0.5 * sum_i F_i * Delta_i^2``.
+    """
+    a_arr = _as_2d_matrix(anchors, "anchors", min_rows=2, min_cols=1)
+    p_arr = _as_2d_matrix(positives, "positives", min_rows=2, min_cols=1)
+    if a_arr.shape != p_arr.shape:
+        raise XferError(
+            f"positives shape {p_arr.shape} must match anchors shape {a_arr.shape}",
+            code="xfer.shape_mismatch",
+        )
+    tau = _check_pos_float(temperature, "temperature")
+
+    if (ewc_fisher_diag is None) != (param_delta is None):
+        raise XferError(
+            "ewc_fisher_diag and param_delta must either both be provided or both be None",
+            code="xfer.invalid",
+        )
+
+    ewc_pen: float | None = None
+    ewc_max: float | None = None
+    ewc_cnt: int | None = None
+    if ewc_fisher_diag is not None and param_delta is not None:
+        f_arr = _to_f64_array(ewc_fisher_diag, "ewc_fisher_diag")
+        d_arr = _to_f64_array(param_delta, "param_delta")
+        ewc_pen, ewc_max, ewc_cnt = _compute_ewc_quadratic_penalty(f_arr, d_arr)
+
+    n, d = int(a_arr.shape[0]), int(a_arr.shape[1])
+    u_rows, u_nz = _row_normalize_unit_sphere(a_arr)
+    v_rows, v_nz = _row_normalize_unit_sphere(p_arr)
+    n_zero_a = int(n - np.sum(u_nz))
+    n_zero_p = int(n - np.sum(v_nz))
+
+    diff = u_rows - v_rows
+    sq_dists = np.sum(diff * diff, axis=1)
+    pos_cos = np.clip(np.sum(u_rows * v_rows, axis=1), -1.0, 1.0)
+    alignment_loss = _canonical_zero(math.fsum(sq_dists.tolist()) / float(n))
+    mean_pos_cos = _canonical_zero(math.fsum(pos_cos.tolist()) / float(n))
+
+    both_nz = u_nz & v_nz
+    if bool(np.any(both_nz)):
+        n_both = int(np.sum(both_nz))
+        lhs_align = math.fsum(sq_dists[both_nz].tolist()) / float(n_both)
+        rhs_align = 2.0 - 2.0 * (math.fsum(pos_cos[both_nz].tolist()) / float(n_both))
+        sphere_id_err = _canonical_zero(abs(lhs_align - rhs_align))
+    else:
+        sphere_id_err = 0.0
+
+    anc_unif = _sphere_uniformity_loss(u_rows, t_scale=2.0)
+    pos_unif = _sphere_uniformity_loss(v_rows, t_scale=2.0)
+    unif_loss = _canonical_zero(0.5 * (anc_unif + pos_unif))
+
+    # Exact InfoNCE over batch similarity matrix S = U @ V^T
+    sim_mat = np.clip(u_rows @ v_rows.T, -1.0, 1.0)
+    off_mask = ~np.eye(n, dtype=np.bool_)
+    neg_sum = math.fsum(sim_mat[off_mask].tolist())
+    mean_neg_cos = _canonical_zero(neg_sum / float(n * (n - 1)))
+
+    s_max = float(np.max(np.abs(sim_mat)))
+    if s_max > 0.0 and (math.log(s_max) - math.log(tau)) > (_LOG_MAX_F64 - 10.0):
+        raise XferError(
+            "InfoNCE scaled logits overflowed float64 (temperature too small)",
+            code="xfer.overflow",
+        )
+    logits = sim_mat / tau
+    row_max = np.max(logits, axis=1)
+    row_min = np.min(logits, axis=1)
+    max_logit_spread = float(np.max(row_max - row_min))
+
+    losses: list[float] = []
+    hits: list[float] = []
+    for i in range(n):
+        mi = float(row_max[i])
+        shifted = logits[i] - mi
+        with np.errstate(under="ignore"):
+            log_sum = math.log(math.fsum(np.exp(shifted).tolist()))
+        losses.append(max(0.0, (mi - float(logits[i, i])) + log_sum))
+        n_tied_max = int(np.sum(logits[i] == mi))
+        if float(logits[i, i]) == mi and n_tied_max > 0:
+            hits.append(1.0 / float(n_tied_max))
+        else:
+            hits.append(0.0)
+
+    infonce_loss = _canonical_zero(math.fsum(losses) / float(n))
+    log_k_cap = _canonical_zero(math.log(float(n)))
+    mi_lb = _canonical_zero(max(0.0, log_k_cap - infonce_loss))
+    top1_acc = _canonical_zero(math.fsum(hits) / float(n))
+    tied_collapsed = bool(max_logit_spread <= 1e-9)
+
+    return ContrastiveAlignmentReport(
+        n_pairs=n,
+        embedding_dim=d,
+        temperature=tau,
+        alignment_loss=alignment_loss,
+        mean_positive_cosine=mean_pos_cos,
+        sphere_identity_error=sphere_id_err,
+        anchor_uniformity_loss=anc_unif,
+        positive_uniformity_loss=pos_unif,
+        uniformity_loss=unif_loss,
+        mean_negative_cosine=mean_neg_cos,
+        infonce_loss=infonce_loss,
+        log_k_cap=log_k_cap,
+        mutual_info_lower_bound=mi_lb,
+        top1_retrieval_accuracy=top1_acc,
+        tied_logit_collapsed=tied_collapsed,
+        n_zero_norm_anchors=n_zero_a,
+        n_zero_norm_positives=n_zero_p,
+        ewc_penalty=ewc_pen,
+        ewc_max_term=ewc_max,
+        ewc_active_param_count=ewc_cnt,
     )

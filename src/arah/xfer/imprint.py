@@ -8,29 +8,27 @@ Reuses :func:`arah.fb.solvers.null_space_fit`,
 :func:`arah.eval.sequential.grapa_eprocess`, and
 :func:`arah.claim.two_layer.verify_weight_gap` with zero algorithmic duplication.
 
-Off-POSIX safe (zero imports of ``arah.store`` or ``fcntl``).
+Off-POSIX safe (zero eager imports of ``arah.store``, ``fcntl``, or ``torch``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
+import re
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import torch
 from numpy.typing import NDArray
 
 from arah._canonical import canonical_digest
-from arah._util import HEX64_RE
-from arah.claim.two_layer import WeightGapCertificate, verify_weight_gap
 from arah.errors import ClaimError, EvalError, FeedbackError, XferError
 from arah.eval.sequential import grapa_eprocess
 from arah.eval.shift import multi_target_bayes_conflict
 from arah.fb.epistasis import select_active_probes_d_optimal
-from arah.fb.solvers import NullSpaceFitResult, null_space_fit
 from arah.xfer.geometry import (
     _F64_EPS,
     _LOG_MAX_F64,
@@ -45,10 +43,17 @@ from arah.xfer.geometry import (
     _freeze_array,
     _pow2_scale,
     _safe_fro_norm,
+    _safe_fro_norm_log,
     _safe_matmul,
     _safe_scale,
     _to_f64_array,
 )
+
+if TYPE_CHECKING:
+    import torch
+
+    from arah.claim.two_layer import WeightGapCertificate
+    from arah.fb.solvers import NullSpaceFitResult
 
 __all__ = [
     "DonorImprintSpec",
@@ -61,6 +66,8 @@ __all__ = [
     "PreservationPlasticityPoint",
     "ShuffledControlResult",
     "StrictAbsenceReport",
+    "SubspaceImprintReport",
+    "audit_subspace_imprint_interference",
     "generate_post_freeze_facts",
     "imprint_multi_donor_joint_null_space",
     "imprint_trajectory_into_layers",
@@ -83,9 +90,12 @@ def _translate_fb_error(exc: FeedbackError) -> XferError:
     return XferError(str(exc), code=code_map.get(exc.code or "", "xfer.invalid"), hint=exc.hint)
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _check_hex64(value: object, name: str) -> str:
     s = _check_str(value, name)
-    if HEX64_RE.fullmatch(s) is None:
+    if _HEX64_RE.fullmatch(s) is None:
         raise XferError(
             f"{name} must be a 64-character lowercase hex digest, got {s!r}",
             code="xfer.invalid",
@@ -100,6 +110,7 @@ def _validate_eval_fn_scores(raw: object, label: str) -> list[float]:
             f"got {type(raw).__name__}",
             code="xfer.invalid",
         )
+    torch_mod = sys.modules.get("torch")
     if isinstance(raw, np.ndarray):
         if raw.ndim != 1:
             raise XferError(
@@ -107,7 +118,7 @@ def _validate_eval_fn_scores(raw: object, label: str) -> list[float]:
                 code="xfer.shape_mismatch",
             )
         items: Sequence[object] = raw.tolist()
-    elif isinstance(raw, torch.Tensor):
+    elif torch_mod is not None and isinstance(raw, torch_mod.Tensor):
         if raw.ndim != 1:
             raise XferError(
                 f"{label} must return a 1-D tensor of scores, got shape {tuple(raw.shape)}",
@@ -154,6 +165,33 @@ def _orthonormal_col_basis(mat: NDArray[np.float64]) -> NDArray[np.float64]:
     return np.ascontiguousarray(u[:, :r], dtype=np.float64)
 
 
+def _equilibrated_orthonormal_col_basis(mat: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return an orthonormal column basis ``(d, r)`` for ``col(mat)`` via column equilibration.
+
+    Rescaling every nonzero column independently by its exact power-of-2 scale preserves
+    the exact linear span while preventing inter-column scale disparities across
+    ``1e-300..1e300`` from truncating orthogonal directions during thin SVD.
+    """
+    d, m = int(mat.shape[0]), int(mat.shape[1])
+    if d == 0 or m == 0:
+        return np.zeros((d, 0), dtype=np.float64)
+    col_max = np.max(np.abs(mat), axis=0)
+    nz_cols = [j for j in range(m) if float(col_max[j]) > 0.0]
+    if not nz_cols:
+        return np.zeros((d, 0), dtype=np.float64)
+    eq_mat = np.empty((d, len(nz_cols)), dtype=np.float64)
+    for idx, j in enumerate(nz_cols):
+        c_j = _pow2_scale(float(col_max[j]))
+        eq_mat[:, idx] = mat[:, j] / c_j
+    u, svals, _ = np.linalg.svd(eq_mat, full_matrices=False)
+    s_max = float(svals[0]) if svals.size > 0 else 0.0
+    if s_max == 0.0:
+        return np.zeros((d, 0), dtype=np.float64)
+    tol = math.sqrt(float(max(eq_mat.shape))) * 16.0 * _F64_EPS * s_max
+    r = int(np.sum(svals > tol))
+    return np.ascontiguousarray(u[:, :r], dtype=np.float64)
+
+
 def _safe_mean(arr: NDArray[np.float64], *, axis: int) -> NDArray[np.float64]:
     """Compute ``np.mean(arr, axis=axis)`` via power-of-2 scaling so ``1e308`` never overflows."""
     max_abs = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
@@ -188,6 +226,8 @@ def _safe_subtract(a: NDArray[np.float64], b: NDArray[np.float64]) -> NDArray[np
 
 
 def _safe_add_tensors(w: torch.Tensor, delta_w: torch.Tensor) -> torch.Tensor:
+    import torch
+
     w_np = w.detach().cpu().to(torch.float64).numpy()
     d_np = delta_w.detach().cpu().to(torch.float64).numpy()
     out_np = _safe_subtract(w_np, -d_np)
@@ -205,6 +245,8 @@ def _call_null_space_fit(
     eps: float,
     exact_null: bool | None = None,
 ) -> NullSpaceFitResult:
+    from arah.fb.solvers import null_space_fit
+
     try:
         return null_space_fit(
             k_edit,
@@ -221,6 +263,8 @@ def _call_null_space_fit(
 
 
 def _call_verify_weight_gap(orig: torch.Tensor, updated: torch.Tensor) -> WeightGapCertificate:
+    from arah.claim.two_layer import verify_weight_gap
+
     try:
         return verify_weight_gap(orig, updated)
     except ClaimError as exc:
@@ -482,6 +526,8 @@ def _run_sequential_imprint(
         if max_background_probes is None
         else _check_int(max_background_probes, "max_background_probes", min_value=1)
     )
+
+    import torch
 
     # Validate and clone all layers to float64 tensors without mutating caller inputs
     orig_tensors: list[torch.Tensor] = []
@@ -841,6 +887,8 @@ def run_shuffled_imprint_control(
         max_background_probes=max_background_probes,
         residual_permutation=perm,
     )
+
+    import torch
 
     base_tensors = tuple(
         torch.from_numpy(_as_2d_matrix(w, f"recipient_layers[{i}]").copy()).to(torch.float64)
@@ -1821,6 +1869,8 @@ def imprint_multi_donor_joint_null_space(
     )
     conflict_detected = conflict_floor > c_thresh
 
+    import torch
+
     w_base_t = torch.from_numpy(w_base_np.copy()).to(torch.float64)
     donor_names = tuple(sp.donor_name for sp in parsed_specs)
 
@@ -1960,4 +2010,734 @@ def imprint_multi_donor_joint_null_space(
         final_remaining_null_dim=final_rem_null,
         weight_gap=w_gap,
         result_digest=digest,
+    )
+
+
+# ----------------------------------------------------------------------- 6. Subspace Interference
+
+
+def _parse_donor_subspace_matrix(raw: object, name: str) -> tuple[NDArray[np.float64], bool]:
+    """Validate 1-D vector ``(d,)`` or 2-D column matrix ``(d, m)`` -> ``(mat_2d, was_1d)``."""
+    arr = _to_f64_array(raw, name)
+    if arr.ndim == 1:
+        if arr.shape[0] < 1:
+            raise XferError(f"{name} must be non-empty", code="xfer.invalid")
+        return np.ascontiguousarray(arr.reshape(-1, 1), dtype=np.float64), True
+    if arr.ndim == 2:
+        if arr.shape[0] < 1 or arr.shape[1] < 1:
+            raise XferError(
+                f"{name} must be a 2-D matrix with >= 1 row and >= 1 col, got shape {arr.shape}",
+                code="xfer.invalid",
+            )
+        return arr, False
+    raise XferError(
+        f"{name} must be a 1-D vector or 2-D column matrix, got shape {arr.shape}",
+        code="xfer.invalid",
+    )
+
+
+def _parse_target_delta_matrix(
+    raw: object,
+    name: str,
+    expected_cols: int,
+) -> NDArray[np.float64]:
+    """Validate target delta: 1-D ``(d_out,)`` (if ``expected_cols == 1``) or 2-D ``(d_out, m)``."""
+    arr = _to_f64_array(raw, name)
+    if arr.ndim == 1:
+        if expected_cols != 1:
+            raise XferError(
+                f"{name} is 1-D (shape {arr.shape}) but donor has {expected_cols} columns",
+                code="xfer.shape_mismatch",
+            )
+        return np.ascontiguousarray(arr.reshape(-1, 1), dtype=np.float64)
+    if arr.ndim == 2:
+        if arr.shape[0] < 1 or arr.shape[1] < 1:
+            raise XferError(
+                f"{name} must have >= 1 row and >= 1 col, got shape {arr.shape}",
+                code="xfer.invalid",
+            )
+        if int(arr.shape[1]) != expected_cols:
+            raise XferError(
+                f"{name} columns ({arr.shape[1]}) must match donor columns ({expected_cols})",
+                code="xfer.shape_mismatch",
+            )
+        return arr
+    raise XferError(
+        f"{name} must be 1-D or 2-D, got shape {arr.shape}",
+        code="xfer.invalid",
+    )
+
+
+def _log_norm_materialize(norm_u: float, log_s: float, what: str) -> float:
+    """Materialize ``norm_u * exp(log_s)`` or raise ``XferError(code='xfer.overflow')``."""
+    if norm_u == 0.0:
+        return 0.0
+    log_val = math.log(norm_u) + log_s
+    if log_val > _LOG_MAX_F64:
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    if log_val < -745.0:
+        return 0.0
+    val = math.exp(log_val)
+    if not math.isfinite(val):
+        raise XferError(f"{what} overflowed float64", code="xfer.overflow")
+    return _canonical_zero(val)
+
+
+def _log_hypot(u1: float, log1: float, u2: float, log2: float) -> tuple[float, float]:
+    """Return ``(u, log_s)`` with ``u * exp(log_s) = hypot(u1 * exp(log1), u2 * exp(log2))``."""
+    if u1 == 0.0 and u2 == 0.0:
+        return 0.0, 0.0
+    if u1 == 0.0:
+        return u2, log2
+    if u2 == 0.0:
+        return u1, log1
+    l1 = math.log(u1) + log1
+    l2 = math.log(u2) + log2
+    l_max = max(l1, l2)
+    l_min = min(l1, l2)
+    diff = l_min - l_max
+    if diff < -745.0:
+        return 1.0, l_max
+    return math.hypot(1.0, math.exp(diff)), l_max
+
+
+def _solve_equilibrated_min_norm(
+    ku_raw: NDArray[np.float64],
+    du_scaled: NDArray[np.float64],
+    log_sd: float,
+    *,
+    min_singular_tol: float = 0.0,
+) -> tuple[NDArray[np.float64], float, float, float, NDArray[np.float64]]:
+    """Solve ``min ||DeltaW||_F`` s.t. ``DeltaW @ ku_raw ~= exp(log_sd) * du_scaled``.
+
+    Returns ``(dw_unit, dw_log_scale, dw_norm_u, dw_norm_log, res_eq_scaled)`` where
+    ``DeltaW = dw_unit * exp(dw_log_scale)`` and ``res_eq_scaled`` is the residual in
+    ``du_scaled`` coordinates (scaled by ``exp(-log_sd)``).
+    """
+    d_out = int(du_scaled.shape[0])
+    d_in = int(ku_raw.shape[0])
+    ku_max = float(np.max(np.abs(ku_raw))) if ku_raw.size > 0 else 0.0
+    du_max = float(np.max(np.abs(du_scaled))) if du_scaled.size > 0 else 0.0
+
+    if du_max == 0.0:
+        return (
+            np.zeros((d_out, d_in), dtype=np.float64),
+            0.0,
+            0.0,
+            0.0,
+            np.zeros_like(du_scaled),
+        )
+    if ku_max == 0.0 or (
+        min_singular_tol > 0.0 and ku_max * math.sqrt(float(ku_raw.size)) <= min_singular_tol
+    ):
+        return (
+            np.zeros((d_out, d_in), dtype=np.float64),
+            0.0,
+            0.0,
+            0.0,
+            du_scaled.copy(),
+        )
+
+    sk = _pow2_scale(ku_max)
+    ku = ku_raw / sk
+    try:
+        u_k, s_k, vt_k = np.linalg.svd(ku, full_matrices=False)
+    except np.linalg.LinAlgError as exc:
+        raise XferError(
+            f"subspace minimum-norm edit SVD failed: {exc}",
+            code="xfer.linalg",
+        ) from exc
+
+    s_max = float(s_k[0]) if s_k.size > 0 else 0.0
+    rel_tol = math.sqrt(float(max(ku.shape))) * 16.0 * _F64_EPS * s_max if s_max > 0.0 else 0.0
+    abs_tol = (min_singular_tol / sk) if min_singular_tol > 0.0 else 0.0
+    tol = max(rel_tol, abs_tol)
+    rank = int(np.sum(s_k > tol))
+    if rank == 0:
+        return (
+            np.zeros((d_out, d_in), dtype=np.float64),
+            0.0,
+            0.0,
+            0.0,
+            du_scaled.copy(),
+        )
+
+    u_r = u_k[:, :rank]
+    s_r = s_k[:rank]
+    vt_r = vt_k[:rank, :]
+
+    # Exact minimum-norm solution: DeltaW_u = (du @ V_r) @ diag(1 / s_r) @ U_r^T
+    proj_r = du_scaled @ vt_r.T  # (d_out, rank)
+    scaled_r = proj_r / s_r[None, :]
+    dw_raw = scaled_r @ u_r.T  # (d_out, d_in)
+    dw_raw_max = float(np.max(np.abs(dw_raw))) if dw_raw.size > 0 else 0.0
+    log_scale_base = log_sd - math.log(sk)
+    if dw_raw_max == 0.0:
+        dw_unit = np.zeros((d_out, d_in), dtype=np.float64)
+        dw_log_scale = 0.0
+        dw_norm_u, dw_norm_log = 0.0, 0.0
+    else:
+        sdw = _pow2_scale(dw_raw_max)
+        dw_unit = dw_raw / sdw
+        dw_log_scale = log_scale_base + math.log(sdw)
+        nu, nl = _safe_fro_norm_log(dw_unit)
+        dw_norm_u = nu
+        dw_norm_log = nl + dw_log_scale
+
+    # Full column rank (rank == m) has mathematically zero residual (I - V_r V_r^T == 0)
+    res_eq_mat = (
+        np.zeros_like(du_scaled) if rank == int(ku.shape[1]) else (du_scaled - proj_r @ vt_r)
+    )
+    return dw_unit, dw_log_scale, dw_norm_u, dw_norm_log, res_eq_mat
+
+
+def _min_norm_edit_solution(
+    k_mat: NDArray[np.float64],
+    d_mat: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], float, float, float, float, float, bool]:
+    """Solve ``min ||DeltaW||_F`` s.t. ``DeltaW @ K ~= Delta`` via column-equilibrated thin SVD.
+
+    Power-of-2 column equilibration ``DeltaW @ (k_j / c_j) = d_j / c_j`` defines the exact same
+    feasible linear constraints while preserving orthogonal donors across arbitrary scale
+    disparities (e.g., ``1e-100`` vs ``1e100``).
+
+    Returns ``(dw_unit, dw_log_scale, dw_norm_u, dw_norm_log, res_norm_u, res_norm_log,
+    targets_inconsistent)`` where ``DeltaW = dw_unit * exp(dw_log_scale)`` and
+    ``||DeltaW @ K - Delta||_F = res_norm_u * exp(res_norm_log)``.
+    """
+    d_out = int(d_mat.shape[0])
+    d_in = int(k_mat.shape[0])
+    m = int(k_mat.shape[1])
+
+    col_k_max = np.max(np.abs(k_mat), axis=0) if m > 0 else np.zeros(0, dtype=np.float64)
+    nz_cols = [j for j in range(m) if float(col_k_max[j]) > 0.0]
+    z_cols = [j for j in range(m) if float(col_k_max[j]) == 0.0]
+
+    if z_cols:
+        z_res_u, z_res_log = _safe_fro_norm_log(d_mat[:, z_cols])
+    else:
+        z_res_u, z_res_log = 0.0, 0.0
+
+    if not nz_cols:
+        return (
+            np.zeros((d_out, d_in), dtype=np.float64),
+            0.0,
+            0.0,
+            0.0,
+            z_res_u,
+            z_res_log,
+            z_res_u > 0.0,
+        )
+
+    m_nz = len(nz_cols)
+    ku_eq = np.empty((d_in, m_nz), dtype=np.float64)
+    c_exps: list[int] = []
+    d_col_info: list[tuple[float, int] | None] = []
+    max_diff_exp: int | None = None
+
+    for idx, j in enumerate(nz_cols):
+        c_j = _pow2_scale(float(col_k_max[j]))
+        e_c = math.frexp(c_j)[1] - 1
+        c_exps.append(e_c)
+        ku_eq[:, idx] = k_mat[:, j] / c_j
+
+        dm_j = float(np.max(np.abs(d_mat[:, j])))
+        if dm_j > 0.0:
+            sd_j = _pow2_scale(dm_j)
+            e_d = math.frexp(sd_j)[1] - 1
+            d_col_info.append((sd_j, e_d))
+            diff_e = e_d - e_c
+            if max_diff_exp is None or diff_e > max_diff_exp:
+                max_diff_exp = diff_e
+        else:
+            d_col_info.append(None)
+
+    if max_diff_exp is None:
+        return (
+            np.zeros((d_out, d_in), dtype=np.float64),
+            0.0,
+            0.0,
+            0.0,
+            z_res_u,
+            z_res_log,
+            z_res_u > 0.0,
+        )
+
+    du_scaled = np.zeros((d_out, m_nz), dtype=np.float64)
+    for idx, j in enumerate(nz_cols):
+        info = d_col_info[idx]
+        if info is not None:
+            sd_j, e_d = info
+            delta_exp = e_d - c_exps[idx] - max_diff_exp
+            if delta_exp >= -1074:
+                du_scaled[:, idx] = (d_mat[:, j] / sd_j) * math.ldexp(1.0, delta_exp)
+
+    ln2 = math.log(2.0)
+    log_sd = float(max_diff_exp) * ln2
+    dw_unit, dw_log_scale, dw_norm_u, dw_norm_log, res_eq_mat = _solve_equilibrated_min_norm(
+        ku_eq,
+        du_scaled,
+        log_sd,
+    )
+
+    # Check consistency in equilibrated coordinates (plus any nonzero targets on zero keys)
+    re_u, re_log = _safe_fro_norm_log(res_eq_mat)
+    du_u, du_log = _safe_fro_norm_log(du_scaled)
+    if z_res_u > 0.0:
+        inconsistent = True
+    elif re_u == 0.0:
+        inconsistent = False
+    elif du_u == 0.0:
+        inconsistent = True
+    else:
+        log_rel_res = (math.log(re_u) + re_log) - (math.log(du_u) + du_log)
+        inconsistent = bool(log_rel_res > math.log(1e-9))
+
+    # Reconstruct exact original-coordinate residual norm ||DeltaW @ K - D||_F in log-space
+    log_res_cols: list[float] = []
+    for idx in range(m_nz):
+        col_u, col_l = _safe_fro_norm_log(res_eq_mat[:, idx])
+        if col_u > 0.0:
+            log_res_cols.append(math.log(col_u) + col_l + float(max_diff_exp + c_exps[idx]) * ln2)
+    if z_res_u > 0.0:
+        log_res_cols.append(math.log(z_res_u) + z_res_log)
+
+    if not log_res_cols:
+        res_norm_u, res_norm_log = 0.0, 0.0
+    else:
+        l_max = max(log_res_cols)
+        sum_sq = math.fsum(
+            math.exp(2.0 * (lr - l_max)) if (lr - l_max) > -372.0 else 0.0 for lr in log_res_cols
+        )
+        res_norm_u = math.sqrt(sum_sq)
+        res_norm_log = l_max
+
+    return dw_unit, dw_log_scale, dw_norm_u, dw_norm_log, res_norm_u, res_norm_log, inconsistent
+
+
+@dataclass(frozen=True)
+class SubspaceImprintReport:
+    """Exact principal-angle subspace geometry and two-donor edit-interference report.
+
+    Certifies all five exact subspace-imprint theorems:
+
+    1. Principal angles ``theta_1 <= ... <= theta_r in [0, pi / 2]`` from SVD of ``U^T V``;
+    2. Projector Frobenius distance ``||U U^T - V V^T||_F^2 = |r_u - r_v| + 2 * sum sin^2(theta_i)``
+       (reducing to ``2 * (1 - <u, v>^2)`` for rank-1 unit vectors);
+    3. Gram--Schmidt orthogonal residual ``V_perp = V - U (U^T V)`` with exact norm conservation
+       ``||V||_F^2 = ||V_par||_F^2 + ||V_perp||_F^2``;
+    4. Two-donor minimum-norm simultaneous edit norm & Pythagorean excess when targets are given;
+    5. Collinear blow-up factor ``2 / (1 - c)`` (``c = |cos(theta_min)|``, ``None`` when
+       ``c >= 1 - 1e-12``) flagging opposing-constraint interference.
+    """
+
+    ambient_dim: int
+    rank_u: int
+    rank_v: int
+    principal_angles: tuple[float, ...]
+    principal_cosines: tuple[float, ...]
+    principal_sines: tuple[float, ...]
+    min_principal_angle: float
+    max_principal_cosine: float
+    projector_frobenius_sq: float
+    projector_frobenius_distance: float
+    chordal_distance_sq: float
+    orthogonal_residual: NDArray[np.float64]
+    parallel_projection_fro: float
+    orthogonal_residual_fro: float
+    norm_conservation_error: float
+    collinear_blowup_factor: float | None
+    collinear_singular: bool
+    opposing_constraint_risk: bool
+    donor_u_edit_norm: float | None
+    donor_v_edit_norm: float | None
+    orthogonal_baseline_norm: float | None
+    simultaneous_edit_norm: float | None
+    sequential_orthogonal_step_norm: float | None
+    pythagorean_excess_sq: float | None
+    simultaneous_residual_fro: float | None
+    targets_inconsistent: bool | None
+    report_digest: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "orthogonal_residual", _freeze_array(self.orthogonal_residual))
+        if not self.report_digest:
+            object.__setattr__(
+                self,
+                "report_digest",
+                canonical_digest(self._digest_payload()),
+            )
+
+    def _digest_payload(self) -> dict[str, Any]:
+        return {
+            "ambient_dim": self.ambient_dim,
+            "chordal_distance_sq": self.chordal_distance_sq,
+            "collinear_blowup_factor": self.collinear_blowup_factor,
+            "collinear_singular": self.collinear_singular,
+            "donor_u_edit_norm": self.donor_u_edit_norm,
+            "donor_v_edit_norm": self.donor_v_edit_norm,
+            "max_principal_cosine": self.max_principal_cosine,
+            "min_principal_angle": self.min_principal_angle,
+            "norm_conservation_error": self.norm_conservation_error,
+            "opposing_constraint_risk": self.opposing_constraint_risk,
+            "orthogonal_baseline_norm": self.orthogonal_baseline_norm,
+            "orthogonal_residual": self.orthogonal_residual.tolist(),
+            "orthogonal_residual_fro": self.orthogonal_residual_fro,
+            "parallel_projection_fro": self.parallel_projection_fro,
+            "principal_angles": list(self.principal_angles),
+            "principal_cosines": list(self.principal_cosines),
+            "principal_sines": list(self.principal_sines),
+            "projector_frobenius_distance": self.projector_frobenius_distance,
+            "projector_frobenius_sq": self.projector_frobenius_sq,
+            "pythagorean_excess_sq": self.pythagorean_excess_sq,
+            "rank_u": self.rank_u,
+            "rank_v": self.rank_v,
+            "sequential_orthogonal_step_norm": self.sequential_orthogonal_step_norm,
+            "simultaneous_edit_norm": self.simultaneous_edit_norm,
+            "simultaneous_residual_fro": self.simultaneous_residual_fro,
+            "targets_inconsistent": self.targets_inconsistent,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        out = self._digest_payload()
+        out["report_digest"] = self.report_digest
+        return out
+
+
+def audit_subspace_imprint_interference(
+    donor_u: Any,
+    donor_v: Any,
+    *,
+    target_delta_u: Any | None = None,
+    target_delta_v: Any | None = None,
+) -> SubspaceImprintReport:
+    """Audit principal-angle subspace geometry and two-donor simultaneous edit interference.
+
+    Parameters
+    ----------
+    donor_u, donor_v:
+        1-D vectors ``(d,)`` or 2-D column matrices ``(d, m_u)``, ``(d, m_v)`` whose columns
+        span the two donor key subspaces inside ``R^d``.
+    target_delta_u, target_delta_v:
+        Optional paired target edit deltas (1-D ``(d_out,)`` for single-column donors or 2-D
+        ``(d_out, m_u)`` / ``(d_out, m_v)``). When both are supplied, computes the exact
+        minimum-Frobenius-norm single-donor and simultaneous edit norms, sequential orthogonal
+        Gram--Schmidt step norm, Pythagorean excess, and consistency residual.
+    """
+    if (target_delta_u is None) != (target_delta_v is None):
+        raise XferError(
+            "target_delta_u and target_delta_v must either both be provided or both be None",
+            code="xfer.invalid",
+        )
+
+    k_u, _ = _parse_donor_subspace_matrix(donor_u, "donor_u")
+    k_v, _ = _parse_donor_subspace_matrix(donor_v, "donor_v")
+    d = int(k_u.shape[0])
+    if int(k_v.shape[0]) != d:
+        raise XferError(
+            f"donor_v ambient dim ({k_v.shape[0]}) must match donor_u ambient dim ({d})",
+            code="xfer.shape_mismatch",
+        )
+    m_u = int(k_u.shape[1])
+    m_v = int(k_v.shape[1])
+
+    d_u_mat: NDArray[np.float64] | None = None
+    d_v_mat: NDArray[np.float64] | None = None
+    if target_delta_u is not None and target_delta_v is not None:
+        d_u_mat = _parse_target_delta_matrix(target_delta_u, "target_delta_u", m_u)
+        d_v_mat = _parse_target_delta_matrix(target_delta_v, "target_delta_v", m_v)
+        if int(d_u_mat.shape[0]) != int(d_v_mat.shape[0]):
+            raise XferError(
+                f"target_delta_v output dim ({d_v_mat.shape[0]}) must match "
+                f"target_delta_u output dim ({d_u_mat.shape[0]})",
+                code="xfer.shape_mismatch",
+            )
+
+    try:
+        u_basis = _equilibrated_orthonormal_col_basis(k_u)
+        v_basis = _equilibrated_orthonormal_col_basis(k_v)
+    except np.linalg.LinAlgError as exc:
+        raise XferError(f"subspace basis SVD failed: {exc}", code="xfer.linalg") from exc
+
+    r_u = int(u_basis.shape[1])
+    r_v = int(v_basis.shape[1])
+
+    # Preserve input direction sign for single-column (rank-1) donors
+    if r_u == 1 and m_u == 1:
+        ku_max = float(np.max(np.abs(k_u[:, 0])))
+        if ku_max > 0.0 and float(np.dot(u_basis[:, 0], k_u[:, 0] / ku_max)) < 0.0:
+            u_basis = -u_basis
+    if r_v == 1 and m_v == 1:
+        kv_max = float(np.max(np.abs(k_v[:, 0])))
+        if kv_max > 0.0 and float(np.dot(v_basis[:, 0], k_v[:, 0] / kv_max)) < 0.0:
+            v_basis = -v_basis
+
+    r_min = min(r_u, r_v)
+
+    # Theorem 1: Exact principal angles via SVD(U^T V) + Kahan 2*atan2 formula (zero loss near 0)
+    if r_min == 0:
+        thetas: tuple[float, ...] = ()
+        cosines: tuple[float, ...] = ()
+        sines: tuple[float, ...] = ()
+        min_angle = _canonical_zero(0.5 * math.pi)
+        max_cos = 0.0
+    else:
+        cross = u_basis.T @ v_basis
+        try:
+            p_svd, _, qt_svd = np.linalg.svd(cross, full_matrices=False)
+        except np.linalg.LinAlgError as exc:
+            raise XferError(
+                f"principal-angle SVD of U^T V failed: {exc}",
+                code="xfer.linalg",
+            ) from exc
+        p_canon = u_basis @ p_svd  # (d, r_min)
+        q_canon = v_basis @ qt_svd.T  # (d, r_min)
+        angle_list: list[float] = []
+        for idx in range(r_min):
+            pi = p_canon[:, idx]
+            qi = q_canon[:, idx]
+            if float(np.dot(pi, qi)) < 0.0:
+                qi = -qi
+            n_minus = _safe_fro_norm(qi - pi)
+            n_plus = _safe_fro_norm(qi + pi)
+            theta_i = 2.0 * math.atan2(n_minus, n_plus)
+            theta_i = min(0.5 * math.pi, max(0.0, theta_i))
+            angle_list.append(_canonical_zero(theta_i))
+        angle_list.sort()
+        thetas = tuple(angle_list)
+        cosines = tuple(_canonical_zero(min(1.0, max(0.0, math.cos(t)))) for t in thetas)
+        sines = tuple(_canonical_zero(min(1.0, max(0.0, math.sin(t)))) for t in thetas)
+        min_angle = thetas[0]
+        max_cos = cosines[0]
+
+    # Theorem 2: Exact projector Frobenius distance: |r_u - r_v| + 2 * sum sin^2(theta_i)
+    chordal_sq = _canonical_zero(math.fsum(s * s for s in sines))
+    proj_fro_sq = _canonical_zero(float(abs(r_u - r_v)) + 2.0 * chordal_sq)
+    proj_fro_dist = _canonical_zero(math.sqrt(max(0.0, proj_fro_sq)))
+
+    # Theorem 3: Exact Gram--Schmidt orthogonal residual V_perp & norm conservation
+    if r_v == 0:
+        v_perp = np.zeros((d, 0), dtype=np.float64)
+        par_fro = 0.0
+        perp_fro = 0.0
+        norm_cons_err = 0.0
+    elif r_u == 0:
+        v_perp = v_basis.copy()
+        v_sq = math.fsum((v_basis * v_basis).ravel().tolist())
+        par_fro = 0.0
+        perp_fro = _canonical_zero(math.sqrt(max(0.0, v_sq)))
+        norm_cons_err = 0.0
+    else:
+        v_par = u_basis @ (u_basis.T @ v_basis)
+        v_perp = v_basis - v_par
+        # One re-orthogonalization pass (CGS2) for full machine precision near collinearity
+        corr = u_basis.T @ v_perp
+        v_par = v_par + u_basis @ corr
+        v_perp = v_perp - u_basis @ corr
+        # Zero columns whose residual lies strictly within CGS2 float64 roundoff dust
+        v_perp_col_tol = math.sqrt(float(max(d, r_u, r_v))) * 32.0 * _F64_EPS
+        col_norms = np.linalg.norm(v_perp, axis=0)
+        dust_cols = col_norms <= v_perp_col_tol
+        if bool(np.any(dust_cols)):
+            v_perp[:, dust_cols] = 0.0
+        par_sq = math.fsum((v_par * v_par).ravel().tolist())
+        perp_sq = math.fsum((v_perp * v_perp).ravel().tolist())
+        v_sq = math.fsum((v_basis * v_basis).ravel().tolist())
+        par_fro = _canonical_zero(math.sqrt(max(0.0, par_sq)))
+        perp_fro = _canonical_zero(math.sqrt(max(0.0, perp_sq)))
+        norm_cons_err = _canonical_zero(abs(v_sq - (par_sq + perp_sq)))
+
+    # Theorem 5: Exact collinear blow-up factor 2 / (1 - c) where 1 - c = 2 * sin^2(theta_min / 2)
+    if r_min == 0:
+        collinear_singular = False
+        blowup: float | None = 2.0
+        opposing_risk = False
+    else:
+        one_minus_c = 2.0 * (math.sin(0.5 * min_angle) ** 2)
+        if one_minus_c <= 1e-12:
+            collinear_singular = True
+            blowup = None
+            opposing_risk = True
+        else:
+            collinear_singular = False
+            blowup = _canonical_zero(2.0 / one_minus_c)
+            opposing_risk = bool(blowup >= 20.0)
+
+    # Theorem 4: Two-donor minimum-norm simultaneous edit norm & Pythagorean excess
+    donor_u_edit_norm: float | None = None
+    donor_v_edit_norm: float | None = None
+    orth_base_norm: float | None = None
+    sim_edit_norm: float | None = None
+    seq_orth_step_norm: float | None = None
+    pythagorean_excess_sq: float | None = None
+    sim_res_fro: float | None = None
+    targets_inconsistent: bool | None = None
+
+    if d_u_mat is not None and d_v_mat is not None:
+        dw_u_unit, dw_u_log, nu_u, nu_log, _, _, _ = _min_norm_edit_solution(k_u, d_u_mat)
+        _, _, nv_u, nv_log, _, _, _ = _min_norm_edit_solution(k_v, d_v_mat)
+
+        k_joint = np.hstack([k_u, k_v])
+        d_joint = np.hstack([d_u_mat, d_v_mat])
+        _, _, n_uv_u, n_uv_log, res_u, res_log, targets_inconsistent = _min_norm_edit_solution(
+            k_joint, d_joint
+        )
+
+        donor_u_edit_norm = _log_norm_materialize(nu_u, nu_log, "donor_u_edit_norm")
+        donor_v_edit_norm = _log_norm_materialize(nv_u, nv_log, "donor_v_edit_norm")
+        ob_u, ob_log = _log_hypot(nu_u, nu_log, nv_u, nv_log)
+        orth_base_norm = _log_norm_materialize(ob_u, ob_log, "orthogonal_baseline_norm")
+        sim_edit_norm = _log_norm_materialize(n_uv_u, n_uv_log, "simultaneous_edit_norm")
+        sim_res_fro = _log_norm_materialize(res_u, res_log, "simultaneous_residual_fro")
+
+        # Sequential Gram--Schmidt step: DeltaW_{v|u} = (Delta_v - DeltaW_u K_v) K_{v,perp}^+
+        # Pre-equilibrate each nonzero column of K_v by c_j = _pow2_scale(max(|k_v[:, j]|)) before
+        # CGS2 projection, strictly zeroing columns whose residual lies within machine-eps dust
+        # of span(U) and passing a reference min_singular_tol tied to pre-projection ||K_{v,eq}||_F.
+        if r_u == 0:
+            seq_u, seq_log = nv_u, nv_log
+        else:
+            d_out_mat = int(d_v_mat.shape[0])
+            col_zero_factor = math.sqrt(float(max(d, m_v, r_u))) * 32.0 * _F64_EPS
+            kept_p: list[NDArray[np.float64]] = []
+            kept_kv_eq: list[NDArray[np.float64]] = []
+            kept_d_rem: list[tuple[NDArray[np.float64] | None, float]] = []
+
+            for j in range(m_v):
+                km_j = float(np.max(np.abs(k_v[:, j])))
+                if km_j == 0.0:
+                    continue
+                c_j = _pow2_scale(km_j)
+                kv_col_eq = k_v[:, j] / c_j
+                col_norm = float(np.linalg.norm(kv_col_eq))
+
+                p_col = kv_col_eq - u_basis @ (u_basis.T @ kv_col_eq)
+                p_col = p_col - u_basis @ (u_basis.T @ p_col)
+                p_norm = float(np.linalg.norm(p_col))
+                if p_norm <= col_zero_factor * col_norm:
+                    continue
+
+                kept_p.append(p_col)
+                kept_kv_eq.append(kv_col_eq)
+
+                dm_j = float(np.max(np.abs(d_v_mat[:, j])))
+                if dm_j > 0.0:
+                    sd_j = _pow2_scale(dm_j)
+                    a_u: NDArray[np.float64] | None = d_v_mat[:, j] / sd_j
+                    a_log = math.log(sd_j) - math.log(c_j)
+                else:
+                    a_u = None
+                    a_log = -math.inf
+
+                if nu_u > 0.0:
+                    prod_col = dw_u_unit @ kv_col_eq
+                    pm_j = float(np.max(np.abs(prod_col)))
+                    if pm_j > 0.0:
+                        sp_j = _pow2_scale(pm_j)
+                        b_u: NDArray[np.float64] | None = prod_col / sp_j
+                        b_log = dw_u_log + math.log(sp_j)
+                    else:
+                        b_u = None
+                        b_log = -math.inf
+                else:
+                    b_u = None
+                    b_log = -math.inf
+
+                if a_u is None and b_u is None:
+                    kept_d_rem.append((None, -math.inf))
+                elif b_u is None:
+                    kept_d_rem.append((a_u, a_log))
+                elif a_u is None:
+                    assert b_u is not None
+                    kept_d_rem.append((-b_u, b_log))
+                else:
+                    m_log = max(a_log, b_log)
+                    da_l = a_log - m_log
+                    db_l = b_log - m_log
+                    term_a = (
+                        a_u * math.exp(da_l)
+                        if da_l > -745.0
+                        else np.zeros(d_out_mat, dtype=np.float64)
+                    )
+                    term_b = (
+                        b_u * math.exp(db_l)
+                        if db_l > -745.0
+                        else np.zeros(d_out_mat, dtype=np.float64)
+                    )
+                    diff_col = term_a - term_b
+                    diff_m = float(np.max(np.abs(diff_col)))
+                    if diff_m == 0.0:
+                        kept_d_rem.append((None, -math.inf))
+                    else:
+                        sdiff = _pow2_scale(diff_m)
+                        kept_d_rem.append((diff_col / sdiff, m_log + math.log(sdiff)))
+
+            if not kept_p:
+                seq_u, seq_log = 0.0, 0.0
+            else:
+                global_log_d = max(col_l for _, col_l in kept_d_rem)
+                if not math.isfinite(global_log_d):
+                    seq_u, seq_log = 0.0, 0.0
+                else:
+                    kv_p_eq = np.column_stack(kept_p)
+                    kv_eq_ref = np.column_stack(kept_kv_eq)
+                    min_sv_tol = col_zero_factor * _safe_fro_norm(kv_eq_ref)
+                    du_rem = np.zeros((d_out_mat, len(kept_p)), dtype=np.float64)
+                    for idx, (col_u, col_l) in enumerate(kept_d_rem):
+                        if col_u is not None and math.isfinite(col_l):
+                            dl = col_l - global_log_d
+                            if dl > -745.0:
+                                du_rem[:, idx] = col_u * math.exp(dl)
+                    _, _, seq_u, seq_log, _ = _solve_equilibrated_min_norm(
+                        kv_p_eq,
+                        du_rem,
+                        global_log_d,
+                        min_singular_tol=min_sv_tol,
+                    )
+
+        seq_orth_step_norm = _log_norm_materialize(
+            seq_u, seq_log, "sequential_orthogonal_step_norm"
+        )
+
+        # Pythagorean excess: ||DeltaW_uv||_F^2 - (||DeltaW_u||_F^2 + ||DeltaW_v||_F^2)
+        # Compute via (a - b)(a + b) to avoid cancellation and detect squared overflow cleanly
+        max_n = max(sim_edit_norm, orth_base_norm)
+        if max_n == 0.0:
+            pythagorean_excess_sq = 0.0
+        elif 2.0 * math.log(max_n) > _LOG_MAX_F64 - 2.0:
+            pythagorean_excess_sq = None
+        else:
+            excess = (sim_edit_norm - orth_base_norm) * (sim_edit_norm + orth_base_norm)
+            pythagorean_excess_sq = _canonical_zero(excess) if math.isfinite(excess) else None
+
+        if targets_inconsistent:
+            opposing_risk = True
+
+    return SubspaceImprintReport(
+        ambient_dim=d,
+        rank_u=r_u,
+        rank_v=r_v,
+        principal_angles=thetas,
+        principal_cosines=cosines,
+        principal_sines=sines,
+        min_principal_angle=min_angle,
+        max_principal_cosine=max_cos,
+        projector_frobenius_sq=proj_fro_sq,
+        projector_frobenius_distance=proj_fro_dist,
+        chordal_distance_sq=chordal_sq,
+        orthogonal_residual=v_perp,
+        parallel_projection_fro=par_fro,
+        orthogonal_residual_fro=perp_fro,
+        norm_conservation_error=norm_cons_err,
+        collinear_blowup_factor=blowup,
+        collinear_singular=collinear_singular,
+        opposing_constraint_risk=opposing_risk,
+        donor_u_edit_norm=donor_u_edit_norm,
+        donor_v_edit_norm=donor_v_edit_norm,
+        orthogonal_baseline_norm=orth_base_norm,
+        simultaneous_edit_norm=sim_edit_norm,
+        sequential_orthogonal_step_norm=seq_orth_step_norm,
+        pythagorean_excess_sq=pythagorean_excess_sq,
+        simultaneous_residual_fro=sim_res_fro,
+        targets_inconsistent=targets_inconsistent,
     )
