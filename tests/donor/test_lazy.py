@@ -468,7 +468,7 @@ def test_checkpoint_or_store_compat(tmp_path: Path) -> None:
             imported(extra_blob, "local:blob"),
         )
         ckpt = tmp_path / "ckpt"
-        manifest = arah.save(m, ckpt)
+        manifest = arah.save(m, ckpt, allow_nonportable_class=True)
         assert manifest.origin_summary == "contains-imported"
         # Donor bytes are NOT duplicated into checkpoint imports; only the Imported blob is.
         assert list(manifest.imports) == [digest(extra_blob)]
@@ -960,7 +960,7 @@ def test_bare_and_special_tensor_names_end_to_end(tmp_path: Path) -> None:
 
         m = BareNet(r_full)
         ckpt = tmp_path / "bare_ckpt"
-        arah.save(m, ckpt)
+        arah.save(m, ckpt, allow_nonportable_class=True)
         fresh = BareNet(full(0.0, (3, 4)))
         arah.load(fresh, ckpt, donors=[bare_donor])
         assert torch.equal(fresh.w, bare)
@@ -1021,7 +1021,7 @@ def test_bare_and_special_tensor_names_end_to_end(tmp_path: Path) -> None:
 
         m_st = SpecialNet(built[""], built[" "], built["   "], built[".weight"])
         st_ckpt = tmp_path / "special_ckpt"
-        arah.save(m_st, st_ckpt)
+        arah.save(m_st, st_ckpt, allow_nonportable_class=True)
         fresh_st = SpecialNet(
             full(0.0, (2, 3)), full(0.0, (2, 3)), full(0.0, (2, 3)), full(0.0, (2, 3))
         )
@@ -1057,7 +1057,7 @@ def test_fresh_process_import_arah_registers_imported_lazy_and_off_posix_safe(
         r = Recipe.of(lazy, why="donor weight", author="alice")
         m = FreshNet(r)
         ckpt = tmp_path / "ckpt"
-        arah.save(m, ckpt)
+        arah.save(m, ckpt, allow_nonportable_class=True)
 
         recipe_path = tmp_path / "recipe.json"
         recipe_path.write_text(canonical_dumps(r.to_json()), encoding="utf-8")
@@ -1422,7 +1422,7 @@ def test_closed_donor_rejected_fail_fast(tmp_path: Path) -> None:
             )
 
     ckpt = tmp_path / "closed_ckpt"
-    arah.save(ClosedNet(r), ckpt)
+    arah.save(ClosedNet(r), ckpt, allow_nonportable_class=True)
 
     # Create a resolver while donor is still open, then close donor.
     resolver = DonorResolver.of(donor)
